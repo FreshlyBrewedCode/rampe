@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use common::front::{Front, TOO_OLD};
 use common::{Desk, Machine, id, state, there};
+use rampe_core::ahead::{Care, Margin};
 use rampe_core::cleanup::Settings;
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{Id, Target};
@@ -779,9 +780,19 @@ fn quick() -> Pace {
         calm: Duration::from_millis(50),
         rest: Duration::from_millis(400),
         look: Duration::from_millis(100),
+        care: Care {
+            margin: NO_MARGIN,
+            ..Care::default()
+        },
         ..Pace::default()
     }
 }
+
+/// The disk that runs these tests may be as full as it likes.
+const NO_MARGIN: Margin = Margin {
+    bytes: 0,
+    percent: 0,
+};
 
 fn ahead(data: &Snapshot, release: &ReleaseRef) -> Option<Ahead> {
     data.release(release).and_then(|r| r.ahead.clone())
@@ -832,6 +843,10 @@ fn a_release_is_prepared_by_itself_and_not_started() {
     let release = data.release(&new).unwrap();
     assert!(release.can_start() && release.activity.is_none());
     assert_eq!(release.quietly().as_deref(), Some("prepared"));
+    // All of it, so that a press on Play starts it at once.
+    let trusted = here.store.trusted(&id("lab")).unwrap();
+    let there = trusted.release(&new.app, &new.release).unwrap();
+    assert!(here.store.is_unpacked(&there, &Target::current()));
     std::thread::sleep(Duration::from_millis(500));
     assert!(here.store.runs().unwrap().is_empty());
     // It is said that there is something new, and nothing about what happens by itself.
@@ -847,8 +862,6 @@ fn a_release_is_prepared_by_itself_and_not_started() {
     desk.until("removed", |d| state(d, &new) == Some(State::Available));
     std::thread::sleep(Duration::from_millis(500));
     assert!(here.store.was_removed(&new));
-    let trusted = here.store.trusted(&id("lab")).unwrap();
-    let there = trusted.release(&new.app, &new.release).unwrap();
     let state = here.store.state(&there, &Target::current());
     assert_eq!(state, rampe_core::store::State::Available);
 }
@@ -893,6 +906,86 @@ fn preparing_gives_way_and_goes_on_later() {
     assert!(had > 0 && data.release(&large).unwrap().problem.is_none());
     assert_eq!(ahead(&data, &large), None);
     assert!(front.asked(&sha) >= asked + 2);
+}
+
+#[test]
+fn what_somebody_stopped_stays_stopped() {
+    let (here, lab, front) = behind_front(|_| None);
+    let target = Target::current();
+    let first = lab.publish_with("First", target.as_str(), b"first");
+    let first = there("lab", &ReleaseRef::from(&first));
+    let mut desk = Desk::with(here.root(), quick());
+    desk.until("the first", |d| ahead(d, &first) == Some(Ahead::Done));
+
+    front.slow_down(true);
+    let large = lab.publish_with("Large", target.as_str(), &noise(3_000_000, 3));
+    let sha = large.record().payloads[0].sha256.to_string();
+    let mut large = there("lab", &ReleaseRef::from(&large));
+    let loads = |d: &Snapshot, r: &ReleaseRef| matches!(state(d, r), Some(State::Downloading { have, .. }) if have > 0);
+    let stopped = |d: &Snapshot, r: &ReleaseRef| {
+        state(d, r) == Some(State::Available) && ahead(d, r) == Some(Ahead::Stopped)
+    };
+    desk.until("there", |d| state(d, &large).is_some());
+    desk.engine.send(Intent::Download(large.clone()));
+    desk.until("downloading", |d| loads(d, &large));
+    desk.engine.send(Intent::StopDownload(large.clone()));
+    let data = desk.until("stopped", |d| stopped(d, &large));
+    let words = data.release(&large).unwrap().explain();
+    assert!(words.contains("You stopped its download"), "{words}");
+    let asked = front.asked(&sha);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(front.asked(&sha), asked);
+
+    // Neither something new nor another name changes that.
+    let small = lab.publish_with("Small", target.as_str(), b"small");
+    let small = there("lab", &ReleaseRef::from(&small));
+    desk.until("another", |d| ahead(d, &small) == Some(Ahead::Done));
+    let new = id("workshop");
+    desk.engine
+        .send(Intent::RenameServer(id("lab"), new.clone()));
+    desk.until_told("is called workshop now");
+    large.source = new.clone();
+    desk.engine
+        .send(Intent::Prepare(new, large.app.clone(), Preparation::All));
+    desk.until("the same", |d| stopped(d, &large));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(front.asked(&sha), asked);
+
+    // Until somebody asks for it again.
+    desk.engine.send(Intent::Download(large.clone()));
+    desk.until("downloading again", |d| loads(d, &large));
+    desk.engine.send(Intent::StopDownload(large.clone()));
+    desk.until("stopped again", |d| stopped(d, &large));
+    front.slow_down(false);
+    drop(desk);
+    // Or opens the window again.
+    let mut desk = Desk::with(here.root(), quick());
+    desk.until("prepared", |d| ahead(d, &large) == Some(Ahead::Done));
+}
+
+#[test]
+fn preparing_waits_for_free_space_and_a_person_does_not() {
+    let (here, lab, front) = behind_front(|_| None);
+    let release = there("lab", &lab.publish("Painted garden"));
+    // No disk has all of itself free.
+    let margin = Margin {
+        bytes: u64::MAX,
+        percent: 100,
+    };
+    let care = Care {
+        margin,
+        ..quick().care
+    };
+    let mut desk = Desk::with(here.root(), Pace { care, ..quick() });
+    let data = desk.until("waiting", |d| ahead(d, &release) == Some(Ahead::DiskFull));
+    let words = data.release(&release).unwrap().explain();
+    assert!(words.contains("too little free space"), "{words}");
+    assert!(desk.told.iter().all(|n| !n.bad), "{:?}", desk.told);
+    assert_eq!(front.asked("/v1/blobs/"), 0);
+
+    desk.engine.send(Intent::Download(release.clone()));
+    desk.until_told("are free on this computer");
+    desk.until("downloaded", |d| state(d, &release) == Some(State::Ready));
 }
 
 #[test]
@@ -969,9 +1062,13 @@ fn set_unused(here: &Machine, release: &ReleaseRef) {
 fn hasty() -> Pace {
     let cleanup = rampe_core::cleanup::Pace {
         settle: Duration::ZERO,
-        ..quick().cleanup
+        ..quick().care.cleanup
     };
-    Pace { cleanup, ..quick() }
+    let care = Care {
+        cleanup,
+        ..quick().care
+    };
+    Pace { care, ..quick() }
 }
 
 #[test]
@@ -1032,14 +1129,27 @@ fn a_full_store_makes_room_before_the_newest_comes() {
         old.push(publish(title, 1 + seed as u64));
         desk.until(title, |d| ahead(d, &old[seed]) == Some(Ahead::Done));
     }
-    let new = publish("Four", 4);
-    // The others were fetched today.
-    desk.until("no room", |d| ahead(d, &new) == Some(Ahead::NoRoom));
-    old.iter().for_each(|release| set_unused(&here, release));
-    fs::write(here.root().join("policy.toml"), policy).unwrap();
-    desk.until("room", |d| ahead(d, &new) == Some(Ahead::Done));
+    // Nobody has wanted any of them, so the oldest made room at once.
     let data = desk.until("the oldest went", |d| {
         ahead(d, &old[0]) == Some(Ahead::NoRoom)
+    });
+    assert_eq!(state(&data, &old[1]), Some(State::Ready));
+    // The others are played today, and stay for a day.
+    for (played, release) in old[1..].iter().enumerate() {
+        desk.play(release, "play", None);
+        desk.until("played", |d| {
+            d.all_runs().iter().filter(|r| !r.is_running()).count() > played
+        });
+    }
+    let new = publish("Four", 4);
+    desk.until("no room", |d| ahead(d, &new) == Some(Ahead::NoRoom));
+    old[1..]
+        .iter()
+        .for_each(|release| set_unused(&here, release));
+    fs::write(here.root().join("policy.toml"), policy).unwrap();
+    desk.until("room", |d| ahead(d, &new) == Some(Ahead::Done));
+    let data = desk.until("the next went", |d| {
+        ahead(d, &old[1]) == Some(Ahead::NoRoom)
     });
     assert_eq!(state(&data, &old[2]), Some(State::Ready));
     assert!(here.store.last_cleanup().unwrap().automatic);

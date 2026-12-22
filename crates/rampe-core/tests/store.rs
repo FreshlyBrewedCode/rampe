@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
+use rampe_core::ahead::{Care, Margin};
 use rampe_core::cleanup::{Decision, Detail, Pace, Policy, Reason, Settings, explain_blocked};
 use rampe_core::keys::PublicKey;
 use rampe_core::linked::{Linked, Preparation, Preparing, SourceChange};
@@ -2154,13 +2155,22 @@ fn want(store: &Store, what: Preparation) {
     store.change_source(&id("lab"), &change).unwrap();
 }
 
+/// Nothing waits, and the disk that runs these tests may be as full as it likes.
+const CARE: Care = Care {
+    cleanup: HASTY,
+    margin: Margin {
+        bytes: 0,
+        percent: 0,
+    },
+};
+
 /// What `look_ahead` finds, one after the other, as if each was then got or failed.
 fn wanted(store: &Store, now: jiff::Timestamp) -> Vec<Id> {
     let mut found: Vec<Id> = Vec::new();
     loop {
         let skip = |r: &ReleaseRef| found.contains(&r.release);
         let ahead = store
-            .look_ahead(&Target::current(), &HASTY, now, &skip)
+            .look_ahead(&Target::current(), &CARE, now, &skip)
             .unwrap();
         match ahead.next {
             Some(release) => found.push(release.record().release.clone()),
@@ -2245,7 +2255,7 @@ fn nothing_is_wanted_that_does_not_count() {
     }
     .parse()
     .unwrap();
-    let ahead = store.look_ahead(&foreign, &HASTY, now(), &other).unwrap();
+    let ahead = store.look_ahead(&foreign, &CARE, now(), &other).unwrap();
     assert!(ahead.next.is_none() && ahead.no_room.is_empty());
 
     assert_eq!(wanted(&store, now()), std::slice::from_ref(&release));
@@ -2270,7 +2280,7 @@ fn nothing_is_wanted_that_goes_over_the_size_limit() {
     let look = || {
         let any = |_: &ReleaseRef| false;
         let target = Target::current();
-        store.look_ahead(&target, &HASTY, now(), &any).unwrap()
+        store.look_ahead(&target, &CARE, now(), &any).unwrap()
     };
     // Nothing of this can be cleaned up.
     let other = store.root().join("downloads/other");
@@ -2289,6 +2299,55 @@ fn nothing_is_wanted_that_goes_over_the_size_limit() {
     fs::create_dir(&run).unwrap();
     fs::write(run.join("video"), vec![0; 3_000_000]).unwrap();
     assert!(look().next.is_some());
+}
+
+#[test]
+fn nothing_is_wanted_that_fills_the_disk() {
+    let machine = Machine::new();
+    let dir = tempfile::tempdir().unwrap();
+    machine.publish();
+    let store = synced_launcher(dir.path(), &machine);
+    want(&store, Preparation::Newest);
+    let target = Target::current();
+    let look = |care: &Care| {
+        let any = |_: &ReleaseRef| false;
+        store.look_ahead(&target, care, now(), &any).unwrap()
+    };
+    let release = look(&CARE).next.unwrap();
+    let payload = &release.record().payloads[0];
+    let space = store.space_for(&release, &target, &CARE.margin).unwrap();
+    // Packed and unpacked, because both are there at the end.
+    assert_eq!(space.needed, payload.size + payload.unpacked_size);
+    // The smaller of the two counts.
+    for (bytes, percent) in [(1000, 100), (u64::MAX, 0)] {
+        let margin = Margin { bytes, percent };
+        let with = store.space_for(&release, &target, &margin).unwrap();
+        assert_eq!(
+            with.needed - space.needed,
+            [0, 1000][usize::from(percent > 0)]
+        );
+    }
+
+    // No disk has all of itself free.
+    let full = Care {
+        margin: Margin {
+            bytes: u64::MAX,
+            percent: 100,
+        },
+        ..CARE
+    };
+    let ahead = look(&full);
+    assert!(ahead.next.is_none() && ahead.no_room.is_empty());
+    assert_eq!(ahead.disk_full.len(), 1);
+    assert_eq!(ahead.wanted, [ReleaseRef::from(&release)]);
+    // It may have got full since somebody looked.
+    let go_on = &mut |_| ControlFlow::Continue(());
+    let error = store
+        .prepare_ahead(&release, &target, &full, now(), go_on)
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable);
+    assert!(error.message.contains("free space"), "{error}");
+    assert!(names(&store.root().join("partial")).is_empty());
 }
 
 #[test]
@@ -2315,9 +2374,9 @@ fn room_is_made_only_at_the_cost_of_older_releases() {
     let blob = store.root().join("blobs").join(blob.as_str());
     let file = fs::File::options().append(true).open(blob).unwrap();
     file.set_len(2_999_000).unwrap();
-    let look = |pace: &Pace| {
+    let look = |care: &Care| {
         let any = |_: &ReleaseRef| false;
-        let ahead = store.look_ahead(&target, pace, now(), &any).unwrap();
+        let ahead = store.look_ahead(&target, care, now(), &any).unwrap();
         let names = |r: Release| r.record().release.clone();
         let no_room: Vec<_> = ahead.no_room.into_iter().map(names).collect();
         (ahead.next.map(names), no_room)
@@ -2330,20 +2389,30 @@ fn room_is_made_only_at_the_cost_of_older_releases() {
     let nothing = (None, vec![name(newest)]);
     set_policy(&store, "max_total_mb = 3\nautomatic = true\n");
     // Somebody fetched it today.
-    assert_eq!(look(&HASTY), nothing);
+    assert_eq!(look(&CARE), nothing);
     let lease = store.root().join("releases/lab/demo");
     let lease = lease.join(name(used).as_str()).join("lease");
+    let room = (Some(name(newest)), vec![]);
     set_age(&lease, Duration::from_secs(2 * 86_400));
-    assert_eq!(look(&HASTY), (Some(name(newest)), vec![]));
+    assert_eq!(look(&CARE), room);
+    // What came unasked was never wanted, however new it is.
+    set_age(&lease, Duration::ZERO);
+    assert_eq!(look(&CARE), nothing);
+    fs::write(lease.with_file_name("prepared"), "").unwrap();
+    assert_eq!(look(&CARE), room);
     // Not in the first minutes after the policy changed, and not if nobody switched that on.
-    assert_eq!(look(&Pace::default()), nothing);
+    let careful = Care {
+        cleanup: Pace::default(),
+        ..CARE
+    };
+    assert_eq!(look(&careful), nothing);
     set_policy(&store, "max_total_mb = 3\n");
-    assert_eq!(look(&HASTY), nothing);
+    assert_eq!(look(&CARE), nothing);
     // An older one never takes the place of a newer one.
     set_policy(&store, "max_total_mb = 3\nautomatic = true\n");
     want(&store, Preparation::All);
     let skip = |r: &ReleaseRef| r.release == name(newest);
-    let ahead = store.look_ahead(&target, &HASTY, now(), &skip).unwrap();
+    let ahead = store.look_ahead(&target, &CARE, now(), &skip).unwrap();
     assert!(ahead.next.is_none());
     assert_ne!(name(&ahead.no_room[0]), name(oldest));
 }

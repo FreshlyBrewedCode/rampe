@@ -334,8 +334,70 @@ fn releases_are_prepared_when_asked_for_and_never_started() {
     assert_eq!(state_of(&here, &newer), "available");
     here.json(0, &["fetch", &newer]);
     assert_eq!(state_of(&here, &newer), "ready");
+    // Somebody wanted it, so it gets unpacked as well.
+    assert_eq!(releases(&here.json(0, &sync)["prepared"]), [newer]);
     let nothing = here.text(0, &sync);
     assert!(nothing.contains("nothing to prepare"), "{nothing}");
+}
+
+#[test]
+fn preparing_ends_with_what_would_stop_the_rest_too() {
+    let (there, here) = (Machine::new(), Machine::new());
+    there.text(0, &["key", "create"]);
+    let mut all = vec![publish_old(&there, 3), publish_old(&there, 2)];
+    there.change_app("new");
+    all.push(there.publish());
+    let (_server, address, link) = serve_at(&there, "127.0.0.1:0");
+    let gone = Arc::new(AtomicBool::new(true));
+    let front = {
+        let gone = gone.clone();
+        Front::start(address.parse().unwrap(), Duration::ZERO, move |line| {
+            let refuse = line.contains("/v1/blobs/") && gone.load(Ordering::SeqCst);
+            refuse.then_some("503 Service Unavailable")
+        })
+    };
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let path = here.path("store/sources/lab.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let config = config.replace(&address, &front.address.to_string());
+    fs::write(&path, config).unwrap();
+    here.text(0, &["source", "set", "lab", "--prepare-new-apps", "all"]);
+    let check = |code: i32, kind: &str| {
+        let synced = here.json(code, &["sync", "--prepare"]);
+        assert_eq!(synced["prepared"], json!([]), "{synced}");
+        let not = synced["not_prepared"].as_array().unwrap().clone();
+        assert_eq!(not.len(), 3, "{synced}");
+        for (at, entry) in not.iter().enumerate() {
+            assert_eq!(entry["error"]["kind"], kind, "{entry}");
+            let why = entry["error"]["message"].as_str().unwrap();
+            assert_eq!(why.starts_with("not tried after that: "), at > 0, "{why}");
+        }
+        // The newest is tried, and the rest is named.
+        assert_eq!(not[0]["release"], all[2].as_str());
+    };
+    // A server that has gone away.
+    check(9, "unreachable");
+    assert_eq!(front.asked("/v1/blobs/"), 1);
+    let text = here.text(9, &["sync", "--prepare"]);
+    assert!(
+        text.contains("2 more releases from lab left for another time"),
+        "{text}"
+    );
+    // Something in the store that can't be written.
+    gone.store(false, Ordering::SeqCst);
+    let record = here
+        .path("store/releases/lab/hello")
+        .join(&all[2])
+        .join("release.json");
+    let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    let partial = record["payloads"][0]["sha256"].as_str().unwrap();
+    let partial = here.path("store/partial").join(partial);
+    let _ = fs::remove_file(&partial);
+    fs::create_dir(&partial).unwrap();
+    check(1, "io");
+    fs::remove_dir(&partial).unwrap();
+    let synced = here.json(0, &["sync", "--prepare"]);
+    assert_eq!(synced["prepared"].as_array().unwrap().len(), 3);
 }
 
 #[test]

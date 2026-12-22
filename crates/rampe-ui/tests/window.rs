@@ -621,6 +621,18 @@ fn what_is_prepared_is_said_and_takes_nothing(cx: &mut TestAppContext) {
 
     screen.show(&with(Ahead::NoRoom, State::Available));
     assert!(screen.label("state").contains("no room"));
+    screen.show(&with(Ahead::DiskFull, State::Available));
+    assert!(screen.label("state").contains("too little free space"));
+    screen.show(&with(Ahead::Stopped, State::Available));
+    assert!(screen.label("state").contains("You stopped"));
+    assert_eq!(screen.label("primary"), "Download");
+    let unpacking = Ahead::Now {
+        have: 100,
+        size: 100,
+    };
+    screen.show(&with(unpacking, State::Ready));
+    assert!(screen.label("state").contains("being unpacked"));
+    assert_eq!(screen.label("primary"), "Play");
     let failed = Ahead::Failed("The server is asleep.".into());
     screen.show(&with(failed, State::Available));
     assert!(screen.label("state").contains("The server is asleep."));

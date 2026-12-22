@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use jiff::Timestamp;
+use rampe_core::ahead::Care;
 use rampe_core::changes::Changes;
-use rampe_core::cleanup::{self, Cleaned, Usage};
+use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
@@ -66,7 +67,7 @@ pub struct Pace {
     pub longest_rest: Duration,
     /// How often to see whether a cleanup is due.
     pub look: Duration,
-    pub cleanup: cleanup::Pace,
+    pub care: Care,
 }
 
 impl Default for Pace {
@@ -76,7 +77,7 @@ impl Default for Pace {
             rest: Duration::from_secs(60),
             longest_rest: Duration::from_secs(60 * 60),
             look: Duration::from_secs(5),
-            cleanup: cleanup::Pace::default(),
+            care: Care::default(),
         }
     }
 }
@@ -153,6 +154,10 @@ struct Ahead {
     /// Why the last attempt for a release failed.
     failed: BTreeMap<ReleaseRef, String>,
     no_room: BTreeSet<ReleaseRef>,
+    disk_full: BTreeSet<ReleaseRef>,
+    /// Downloads that somebody stopped. They aren't started again until somebody asks for them, or
+    /// opens the window again.
+    stopped: BTreeSet<ReleaseRef>,
     /// Nothing starts while there is one.
     holds: usize,
 }
@@ -389,9 +394,12 @@ impl Work {
                 self.wake(Wake::Show);
             }
             Intent::StopDownload(release) => {
-                if let Some(download) = locked(&self.live).downloads.get(&release) {
+                let mut live = locked(&self.live);
+                if let Some(download) = live.downloads.get(&release) {
                     download.stop.store(true, Ordering::Relaxed);
+                    live.ahead.stopped.insert(release);
                 }
+                drop(live);
                 self.wake(Wake::Show);
             }
             Intent::Measure => {
@@ -525,6 +533,16 @@ impl Work {
             Intent::RenameServer(name, new) => {
                 let _hold = self.hold();
                 store.rename_source(&name, &new)?;
+                let stopped = &mut locked(&self.live).ahead.stopped;
+                *stopped = std::mem::take(stopped)
+                    .into_iter()
+                    .map(|mut release| {
+                        if release.source == name {
+                            release.source = new.clone();
+                        }
+                        release
+                    })
+                    .collect();
                 return Ok(Some(format!("{name} is called {new} now.")));
             }
             Intent::SetReports(name, reports) => {
@@ -580,6 +598,7 @@ impl Work {
                 return;
             }
             live.problems.remove(&release);
+            live.ahead.stopped.remove(&release);
             live.ahead.give_way();
             live.preparing.insert(release.clone(), stop.clone());
         }
@@ -673,6 +692,7 @@ impl Work {
                 return;
             }
             live.problems.remove(&release);
+            live.ahead.stopped.remove(&release);
             // Also if it is the same one. This download takes over what is there.
             live.ahead.give_way();
             let download = Download {
@@ -706,6 +726,15 @@ impl Work {
         let release: Release = store.trusted(&id.source)?.release(&id.app, &id.release)?;
         let target = Target::current();
         let size = release.record().build(&target).map_or(0, |p| p.size);
+        let space = store.space_for(&release, &target, &self.pace.care.margin)?;
+        if !space.is_enough() {
+            let free = model::bytes(space.free);
+            let title = &release.record().title;
+            self.tell(
+                format!("Only {free} are free on this computer. With “{title}” its disk gets full, or nearly."),
+                true,
+            );
+        }
         let source = store.source(&id.source)?.online();
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
@@ -741,13 +770,16 @@ impl Work {
         hold
     }
 
-    /// Finds one release to prepare and downloads it. Starts nothing.
+    /// Finds one release to prepare, downloads and unpacks it. Starts nothing.
     fn look_ahead(&self) {
         let found = Store::open(&self.root).and_then(|store| {
             let target = Target::current();
             let now = Timestamp::now();
-            let ahead = store.look_ahead(&target, &self.pace.cleanup, now, &|release| {
+            let ahead = store.look_ahead(&target, &self.pace.care, now, &|release| {
                 let live = locked(&self.live);
+                if live.ahead.stopped.contains(release) {
+                    return true;
+                }
                 let server = live.servers.get(&release.source);
                 // Without its server it can only fail.
                 server.is_none_or(|s| s.answer != Some(Ok(()))) || live.ahead.rests(release)
@@ -759,12 +791,14 @@ impl Work {
             // The list says what is wrong with the store.
             Err(_) => return self.looked_ahead(|_| {}),
         };
-        let no_room = ahead.no_room.iter().map(ReleaseRef::from).collect();
+        let [no_room, disk_full] = [&ahead.no_room, &ahead.disk_full]
+            .map(|releases| releases.iter().map(ReleaseRef::from).collect());
         let Some(release) = ahead.next else {
             return self.looked_ahead(|ahead| {
-                ahead.no_room = no_room;
+                let is_full = no_room != BTreeSet::new() || disk_full != BTreeSet::new();
+                (ahead.no_room, ahead.disk_full) = (no_room, disk_full);
                 // There may be room again without anything having changed here.
-                let later = (!ahead.no_room.is_empty()).then_some(Instant::now() + NO_ROOM);
+                let later = is_full.then_some(Instant::now() + NO_ROOM);
                 let now = Instant::now();
                 let rests = ahead.rests.values().map(|rest| rest.until);
                 let next = rests.filter(|until| *until > now).chain(later).min();
@@ -776,7 +810,7 @@ impl Work {
         let stop = Flag::default();
         {
             let mut live = locked(&self.live);
-            live.ahead.no_room = no_room;
+            (live.ahead.no_room, live.ahead.disk_full) = (no_room, disk_full);
             // Somebody may have wanted something while this looked.
             if live.is_wanted() {
                 drop(live);
@@ -791,7 +825,7 @@ impl Work {
         }
         self.wake(Wake::Show);
         let mut told = Instant::now();
-        let result = store.prepare_ahead(&release, &target, &self.pace.cleanup, now, &mut |have| {
+        let result = store.prepare_ahead(&release, &target, &self.pace.care, now, &mut |have| {
             if told.elapsed() >= QUIET_PROGRESS {
                 told = Instant::now();
                 if let Some((_, download)) = &mut locked(&self.live).ahead.now {
@@ -827,7 +861,8 @@ impl Work {
 
     /// `store` has to be the same each time: it knows how long to wait after an error.
     fn clean_if_due(&self, store: &Store) {
-        let cleaned = store.clean_if_due(&self.pace.cleanup, Timestamp::now(), &mut |_| Ok(()));
+        let cleaned =
+            store.clean_if_due(&self.pace.care.cleanup, Timestamp::now(), &mut |_| Ok(()));
         {
             let by_itself = &mut locked(&self.live).cleanup;
             by_itself.busy = false;
@@ -1466,16 +1501,20 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
 fn add_ahead(release: &mut model::Release, live: &Live) {
     let server = live.servers.get(&release.id.source);
     let what = server.map(|s| s.linked.preparing.of(&release.id.app));
-    if release.state != State::Available || matches!(what, None | Some(Preparation::Nothing)) {
+    if matches!(what, None | Some(Preparation::Nothing)) {
         return;
     }
     let ahead = &live.ahead;
     release.ahead = match &ahead.now {
+        // Also while it is unpacked. Then it could be started already.
         Some((id, download)) if *id == release.id => Some(model::Ahead::Now {
             have: download.have,
             size: download.size,
         }),
+        _ if release.state != State::Available => return,
+        _ if ahead.stopped.contains(&release.id) => Some(model::Ahead::Stopped),
         _ if ahead.no_room.contains(&release.id) => Some(model::Ahead::NoRoom),
+        _ if ahead.disk_full.contains(&release.id) => Some(model::Ahead::DiskFull),
         _ => {
             let failed = ahead.failed.get(&release.id).cloned();
             failed.map(model::Ahead::Failed)

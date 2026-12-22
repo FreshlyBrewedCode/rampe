@@ -1,5 +1,5 @@
-//! Downloading releases before anybody asks for them, as the settings of each build server say.
-//! Nothing in here starts one.
+//! Downloading and unpacking releases before anybody asks for them, as the settings of each build
+//! server say. Nothing in here starts one.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::cleanup::{Pace, Policy, Room, Settings};
-use crate::error::{Error, Kind, Result};
+use crate::error::{At, Error, Kind, Result};
 use crate::linked::Preparation;
 use crate::model::{Id, Target};
 use crate::release::Release;
@@ -18,8 +18,51 @@ use crate::store::{Progress, ReleaseRef, State, Store};
 pub struct Ahead {
     /// The first one to get now.
     pub next: Option<Release>,
+    /// All that is wanted and isn't here, whether there is room for it or not. In this order.
+    pub wanted: Vec<ReleaseRef>,
     /// What would be next of an app if the size limit of the store left room for it.
     pub no_room: Vec<Release>,
+    /// What would be next of an app if there was more free space on the disk.
+    pub disk_full: Vec<Release>,
+}
+
+/// What preparing has to leave alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Care {
+    /// That of the cleanup, if the store does it by itself.
+    pub cleanup: Pace,
+    pub margin: Margin,
+}
+
+/// How much of a disk stays free. A full one stops everything else on the computer, so nothing
+/// that nobody asked for may bring it there. The smaller of the two counts: a tenth of a large
+/// disk is more than anybody needs, and 2 GB are half of a small one.
+#[derive(Clone, Copy, Debug)]
+pub struct Margin {
+    pub bytes: u64,
+    pub percent: u64,
+}
+
+impl Default for Margin {
+    fn default() -> Self {
+        Margin {
+            bytes: 2_000_000_000,
+            percent: 10,
+        }
+    }
+}
+
+/// How much is free on the disk of the store, and how much a release needs with the margin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub free: u64,
+    pub needed: u64,
+}
+
+impl Space {
+    pub fn is_enough(self) -> bool {
+        self.free >= self.needed
+    }
 }
 
 /// Where a release is among those of its app.
@@ -30,13 +73,13 @@ struct Place {
 }
 
 impl Store {
-    /// Finds what the settings want on this computer and isn't here. The newest of each app come
-    /// first. Leaves out what `skip` says, what somebody removed here by hand, and what the next
-    /// cleanup would remove again. `pace` is that of the cleanup, if the store does it by itself.
+    /// Finds what the settings want on this computer and isn't here, or isn't unpacked. The newest
+    /// of each app come first. Leaves out what `skip` says, what somebody removed here by hand, and
+    /// what the next cleanup would remove again.
     pub fn look_ahead(
         &self,
         target: &Target,
-        pace: &Pace,
+        care: &Care,
         now: Timestamp,
         skip: &dyn Fn(&ReleaseRef) -> bool,
     ) -> Result<Ahead> {
@@ -61,7 +104,7 @@ impl Store {
                 let newest = seen.insert(app);
                 let id = ReleaseRef::from(&release);
                 if (newest || what == Preparation::All)
-                    && state == State::Available
+                    && !self.is_unpacked(&release, target)
                     && !skip(&id)
                     && !self.was_removed(&id)
                     && places.get(&id).is_some_and(|p| p.is_kept(&policy, now))
@@ -72,7 +115,15 @@ impl Store {
         }
         wanted.sort_by_key(|(older, release)| (*older, Reverse(release.record().created)));
 
-        let mut ahead = Ahead::default();
+        let is_here = |release: &Release| self.state(release, target) == State::Ready;
+        let missing = wanted.iter().map(|(_, release)| release);
+        let mut ahead = Ahead {
+            wanted: missing
+                .filter(|r| !is_here(r))
+                .map(ReleaseRef::from)
+                .collect(),
+            ..Ahead::default()
+        };
         // An older one must not take the room that a newer one of the same app needs.
         let mut full: BTreeSet<(Id, Id)> = BTreeSet::new();
         for (_, release) in wanted {
@@ -80,42 +131,93 @@ impl Store {
             if full.contains(&app) {
                 continue;
             }
-            if self.room_for(bytes(&release, target), release.record().created, pace, now)?
-                == Room::Missing
-            {
-                full.insert(app);
-                ahead.no_room.push(release);
-                continue;
+            let has_disk = self.space_for(&release, target, &care.margin)?.is_enough();
+            if has_disk && self.has_room(&release, target, care, now)? {
+                ahead.next = Some(release);
+                break;
             }
-            ahead.next = Some(release);
-            break;
+            // One that only isn't unpacked can be started all the same.
+            if !is_here(&release) {
+                full.insert(app);
+                match has_disk {
+                    true => ahead.no_room.push(release),
+                    false => ahead.disk_full.push(release),
+                }
+            }
         }
         Ok(ahead)
     }
 
-    /// Downloads one that [`look_ahead`](Store::look_ahead) found. If the store cleans up by
-    /// itself, that happens first where it is needed, so the store never gets larger than allowed.
+    fn has_room(
+        &self,
+        release: &Release,
+        target: &Target,
+        care: &Care,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let bytes = self.bytes(release, target);
+        let room = self.room_for(bytes, release.record().created, &care.cleanup, now)?;
+        Ok(room != Room::Missing)
+    }
+
+    /// Gets one that [`look_ahead`](Store::look_ahead) found, so far that starting it takes no
+    /// time. If the store cleans up by itself, that happens first where it is needed, so the store
+    /// never gets larger than allowed.
     pub fn prepare_ahead(
         &self,
         release: &Release,
         target: &Target,
-        pace: &Pace,
+        care: &Care,
         now: Timestamp,
         progress: Progress<'_>,
     ) -> Result<()> {
         let source = self.source(release.source())?.online();
         let id = ReleaseRef::from(release);
-        let bytes = bytes(release, target);
-        match self.room_for(bytes, release.record().created, pace, now)? {
+        if !self.space_for(release, target, &care.margin)?.is_enough() {
+            let message = format!("there is too little free space on the disk for {id}");
+            return Err(Error::new(Kind::Unavailable, message));
+        }
+        let bytes = self.bytes(release, target);
+        match self.room_for(bytes, release.record().created, &care.cleanup, now)? {
             Room::Enough => {}
-            Room::AfterCleanup if self.clean_for(bytes, pace, now)? => {}
+            Room::AfterCleanup if self.clean_for(bytes, &care.cleanup, now)? => {}
             _ => {
                 let message = format!("there is no room for {id} below the size limit");
                 return Err(Error::new(Kind::Unavailable, message));
             }
         }
-        self.download(&source, release, target, progress)?;
-        self.set_prepared(&id)
+        self.get_ready(&source, release, target, progress)
+    }
+
+    /// Whether the disk has room for a release and stays usable. Somebody who asks for one can be
+    /// told, and decides that alone.
+    pub fn space_for(&self, release: &Release, target: &Target, margin: &Margin) -> Result<Space> {
+        let disk = rustix::fs::statvfs(self.root())
+            .map_err(std::io::Error::from)
+            .at(self.root())?;
+        let bytes = |blocks: u64| blocks.saturating_mul(disk.f_frsize);
+        let part = bytes(disk.f_blocks) / 100 * margin.percent;
+        let missing = self.bytes(release, target);
+        Ok(Space {
+            free: bytes(disk.f_bavail),
+            needed: missing.saturating_add(margin.bytes.min(part)),
+        })
+    }
+
+    /// What a release still takes until it is unpacked. With less, starting it would go over the
+    /// limit.
+    fn bytes(&self, release: &Release, target: &Target) -> u64 {
+        let Some(payload) = release.record().build(target) else {
+            return 0;
+        };
+        match (
+            self.is_unpacked(release, target),
+            self.has_file(&payload.sha256),
+        ) {
+            (true, _) => 0,
+            (false, true) => payload.unpacked_size,
+            (false, false) => payload.size.saturating_add(payload.unpacked_size),
+        }
     }
 
     /// Counts like cleanup does, so the releases that are refused too.
@@ -138,12 +240,6 @@ impl Store {
         });
         Ok(places.collect())
     }
-}
-
-/// What a release takes once it is unpacked too. With less, starting it would go over the limit.
-fn bytes(release: &Release, target: &Target) -> u64 {
-    let build = release.record().build(target);
-    build.map_or(0, |p| p.size.saturating_add(p.unpacked_size))
 }
 
 impl Place {

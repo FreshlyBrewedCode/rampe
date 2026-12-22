@@ -282,6 +282,8 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
             Ahead::Failed("The build server didn't answer in time.".into()),
             State::Available,
         ),
+        ("56-disk-full", Ahead::DiskFull, State::Available),
+        ("57-stopped", Ahead::Stopped, State::Available),
     ] {
         let data = ahead(what, state);
         scenes.push(scene(name, &data, on_release(&data, "Rain on")));
@@ -524,6 +526,15 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     unsaved.storage[1].outdated = Some(reason.into());
     let outdated = unsaved.clone();
     unsaved.storage[1].saving = Some(Saving::Failed(reason.into()));
+    // The next one waits for a disk with more on it than it should have.
+    let mut waiting = usual.clone();
+    if let Library::Open(releases) = &mut waiting.library {
+        let lab = &usual.servers[0].name;
+        let next = releases
+            .iter_mut()
+            .find(|r| r.id.source == *lab && r.state == State::Available);
+        next.expect("a release").ahead = Some(Ahead::DiskFull);
+    }
     let mut trusting = data.clone();
     trusting.servers.clear();
     trusting.storage.truncate(1);
@@ -531,6 +542,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     vec![
         scene("33-settings", &usual, |_, _| {}, WIDE),
         scene("34-settings-top", &usual, |_, _| {}, SIZE),
+        scene("58-settings-disk-full", &waiting, |_, _| {}, WIDE),
         scene("35-settings-narrow", &usual, |_, _| {}, (860., 1640.)),
         scene("36-settings-small", &usual, |_, _| {}, (860., 520.)),
         scene("37-settings-empty", &empty, |_, _| {}, SIZE),

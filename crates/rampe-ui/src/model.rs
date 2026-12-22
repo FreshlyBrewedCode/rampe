@@ -260,15 +260,17 @@ impl State {
 /// What came of getting a release before anybody asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ahead {
-    Now {
-        have: u64,
-        size: u64,
-    },
+    /// It is being downloaded, and unpacked once all of it is there.
+    Now { have: u64, size: u64 },
     /// The size limit of this computer leaves no room for it.
     NoRoom,
+    /// The disk of this computer has too little free space.
+    DiskFull,
+    /// Somebody stopped its download, so it waits until somebody asks for it.
+    Stopped,
     /// It is tried again by itself.
     Failed(String),
-    /// Nobody has started it since.
+    /// It is here and unpacked, and nobody has started it since.
     Done,
 }
 
@@ -291,7 +293,10 @@ impl Release {
             (_, Some(Activity::Running)) => "It is running.".into(),
             (State::Ready, _) => match self.ahead {
                 Some(Ahead::Done) => {
-                    "Ready. It was prepared in the background. Starts in a few seconds.".into()
+                    "Ready. It was prepared in the background, so it starts at once.".into()
+                }
+                Some(Ahead::Now { .. }) => {
+                    "Ready. It is being unpacked in the background, then it starts at once.".into()
                 }
                 _ => "Ready. Starts in a few seconds.".into(),
             },
@@ -310,6 +315,12 @@ impl Release {
                     ),
                     Some(Ahead::NoRoom) => format!(
                         "{there} It isn't prepared, because the size limit of this computer leaves no room for it."
+                    ),
+                    Some(Ahead::DiskFull) => format!(
+                        "{there} It isn't prepared, because this computer has too little free space. That happens by itself once there is more."
+                    ),
+                    Some(Ahead::Stopped) => format!(
+                        "{there} You stopped its download, so it stays there until you ask for it."
                     ),
                     Some(Ahead::Failed(reason)) => format!(
                         "{there} Preparing it didn't work and is tried again later. {reason}"
@@ -344,6 +355,7 @@ impl Release {
     /// The state in a few words for the list, if it got here or gets here by itself.
     pub fn quietly(&self) -> Option<String> {
         match &self.ahead {
+            Some(Ahead::Now { have, size }) if have >= size => Some("unpacking".into()),
             Some(Ahead::Now { have, size }) => {
                 Some(format!("preparing, {}%", 100 * have / (*size).max(1)))
             }

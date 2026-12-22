@@ -450,7 +450,9 @@ pub fn prepared_ahead(store: &Store, prepared: &Prepared, output: &mut Output) {
     let Prepared {
         done,
         failed,
+        left,
         no_room,
+        disk_full,
     } = prepared;
     let mut not = Vec::new();
     for (name, e) in failed {
@@ -458,9 +460,34 @@ pub fn prepared_ahead(store: &Store, prepared: &Prepared, output: &mut Output) {
         let error = json!({"kind": e.kind.name(), "message": e.message});
         not.push(not_prepared(name, error));
     }
-    for release in no_room {
+    let mut whys: Vec<(&str, usize)> = Vec::new();
+    for (name, e) in left {
+        let why = format!("not tried after that: {}", e.message);
+        not.push(not_prepared(
+            name,
+            json!({"kind": e.kind.name(), "message": why}),
+        ));
+        match whys
+            .iter_mut()
+            .find(|(source, _)| *source == name.source.as_str())
+        {
+            Some((_, count)) => *count += 1,
+            None => whys.push((name.source.as_str(), 1)),
+        }
+    }
+    for (source, count) in whys {
+        let releases = match count {
+            1 => "1 more release",
+            _ => &format!("{count} more releases"),
+        };
+        output.text += &format!("{releases} from {source} left for another time\n");
+    }
+    let full = "the size limit of the store leaves no room for it, see `rampe storage policy`";
+    let disk = "there is too little free space on the disk";
+    let no_room = no_room.iter().map(|release| (release, full));
+    let disk_full = disk_full.iter().map(|release| (release, disk));
+    for (release, why) in no_room.chain(disk_full) {
         let name = ReleaseRef::from(release);
-        let why = "the size limit of the store leaves no room for it, see `rampe storage policy`";
         output.text += &format!("{name} wasn't prepared: {why}\n");
         not.push(not_prepared(
             &name,

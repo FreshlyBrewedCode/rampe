@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use jiff::Timestamp;
-use rampe_core::cleanup::Pace;
+use rampe_core::ahead::{Care, Margin};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::{Link, ServerUrl};
 use rampe_core::linked::{Linked, Preparation, SourceChange};
@@ -419,32 +419,53 @@ pub fn sync(store: &Store, source: Option<Id>, prepare: bool) -> Result<(Output,
 pub struct Prepared {
     pub done: Vec<Release>,
     pub failed: Vec<(ReleaseRef, Error)>,
+    /// Not even tried, because what stopped another one would stop these too: what that was.
+    pub left: Vec<(ReleaseRef, Error)>,
     /// The size limit of the store leaves no room for these.
     pub no_room: Vec<Release>,
+    /// The disk leaves none.
+    pub disk_full: Vec<Release>,
 }
 
-/// Downloads what the settings of these sources want, one after the other.
+/// Downloads what the settings of these sources want, one after the other. A server that can't be
+/// reached or a disk that can't be written is no better for the next release, so that ends it.
 fn prepare(store: &Store, sources: &BTreeSet<Id>) -> Result<Prepared> {
     let target = Target::current();
-    let pace = Pace::default();
+    let care = Care::default();
     let mut prepared = Prepared::default();
     loop {
         let now = Timestamp::now();
         let skip = |id: &ReleaseRef| {
-            !sources.contains(&id.source) || prepared.failed.iter().any(|(failed, _)| failed == id)
+            let mut given_up = prepared.failed.iter().chain(&prepared.left);
+            !sources.contains(&id.source) || given_up.any(|(other, _)| other == id)
         };
-        let ahead = store.look_ahead(&target, &pace, now, &skip)?;
+        let ahead = store.look_ahead(&target, &care, now, &skip)?;
         let Some(release) = ahead.next else {
             prepared.no_room = ahead.no_room;
+            prepared.disk_full = ahead.disk_full;
             return Ok(prepared);
         };
         let name = ReleaseRef::from(&release);
         eprintln!("{name}");
         let size = release.record().build(&target).map_or(0, |p| p.size);
-        match store.prepare_ahead(&release, &target, &pace, now, &mut telling(size)) {
-            Ok(()) => prepared.done.push(release),
-            Err(e) => prepared.failed.push((name, e)),
-        }
+        let error = match store.prepare_ahead(&release, &target, &care, now, &mut telling(size)) {
+            Ok(()) => {
+                prepared.done.push(release);
+                continue;
+            }
+            Err(e) => e,
+        };
+        let is_hit = |other: &ReleaseRef| match error.kind {
+            Kind::Unreachable => other.source == name.source,
+            Kind::Io => true,
+            _ => false,
+        };
+        let left = ahead.wanted.into_iter();
+        let left = left.filter(|other| *other != name && is_hit(other));
+        prepared
+            .left
+            .extend(left.map(|other| (other, error.clone())));
+        prepared.failed.push((name, error));
     }
 }
 
@@ -559,6 +580,13 @@ pub fn download(store: &Store, release: &Release) -> Result<bool> {
         _ => store.source(release.source())?.online(),
     };
     let size = release.record().build(&target).map_or(0, |p| p.size);
+    let space = store.space_for(release, &target, &Margin::default())?;
+    if !space.is_enough() {
+        eprintln!(
+            "warning: only {} are free on the disk of the store. With this release it gets full, or nearly",
+            size_text(space.free)
+        );
+    }
     store.download(&source, release, &target, &mut telling(size))?;
     Ok(true)
 }

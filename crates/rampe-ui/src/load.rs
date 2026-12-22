@@ -120,7 +120,8 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             targets: record.targets().map(Target::to_string).collect(),
         }),
         activity: None,
-        ahead: store.is_prepared(&id).then_some(model::Ahead::Done),
+        ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))
+            .then_some(model::Ahead::Done),
         problem: None,
         stored: true,
         id,

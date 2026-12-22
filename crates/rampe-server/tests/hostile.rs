@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Machine, id, noise};
+use rampe_core::ahead::{Care, Margin};
 use rampe_core::link::ServerUrl;
 use rampe_core::linked::Linked;
 use rampe_core::model::Target;
 use rampe_core::release::Release;
 use rampe_core::server::{BuildServer, Patience};
 use rampe_core::source::TrustedSource;
-use rampe_core::store::{State, Store};
+use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{self, Bounds, Follow, Synced};
 use rampe_core::{Error, Kind};
 
@@ -563,6 +564,54 @@ fn a_download_goes_on_where_it_stopped() {
     // Nothing is left to download now.
     download(&launcher, &source, &release).unwrap();
     assert_eq!(working.asked_for("/v1/blobs/").len(), 1);
+}
+
+#[test]
+fn what_is_prepared_is_unpacked_and_nobodys_until_it_is_wanted() {
+    let machine = Machine::new();
+    let first = machine.publish("demo", "First", &noise(1, 300_000));
+    let second = machine.publish("demo", "Second", &noise(2, 300_000));
+    let address = machine.serve_openly();
+    let launcher = Launcher::trusting(&machine, address);
+    let store = &launcher.store;
+    let source = machine.linked("lab", address).online();
+    let target = Target::current();
+    let care = Care {
+        margin: Margin {
+            bytes: 0,
+            percent: 0,
+        },
+        ..Care::default()
+    };
+    let prepare = |release: &Release, go_on: bool| {
+        let now = jiff::Timestamp::now();
+        store.prepare_ahead(release, &target, &care, now, &mut |_| match go_on {
+            true => ControlFlow::Continue(()),
+            false => ControlFlow::Break(()),
+        })
+    };
+
+    let first = release_of(&source, &first);
+    let name = ReleaseRef::from(&first);
+    // Also when it stops on the way: nobody wanted what is there of it.
+    assert_eq!(prepare(&first, false).unwrap_err().kind, Kind::Unreachable);
+    assert!(store.is_prepared(&name) && !store.is_unpacked(&first, &target));
+    prepare(&first, true).unwrap();
+    assert!(store.is_prepared(&name) && store.is_unpacked(&first, &target));
+    store.prepare(&source, &first, &target).unwrap();
+    assert!(!store.is_prepared(&name));
+
+    // Somebody fetched this one, so only the rest is done for them. That can be stopped too.
+    let second = release_of(&source, &second);
+    let name = ReleaseRef::from(&second);
+    download(&launcher, &source, &second).unwrap();
+    assert!(!store.is_unpacked(&second, &target));
+    let error = prepare(&second, false).unwrap_err();
+    assert!(error.message.contains("unpacking"), "{error}");
+    assert_eq!(store.state(&second, &target), State::Ready);
+    assert!(!store.is_unpacked(&second, &target));
+    prepare(&second, true).unwrap();
+    assert!(store.is_unpacked(&second, &target) && !store.is_prepared(&name));
 }
 
 #[test]

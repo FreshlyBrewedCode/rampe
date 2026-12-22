@@ -94,12 +94,16 @@ pub type Progress<'a> = &'a mut dyn FnMut(u64) -> ControlFlow<()>;
 /// Keeps cleanup away from a release. The time of its file says when somebody last had one.
 struct Lease {
     file: File,
+    /// Whether somebody wants the release. If not, it is only being prepared.
+    wanted: bool,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         // It may have been held for days.
-        let _ = self.file.set_modified(SystemTime::now());
+        if self.wanted {
+            let _ = self.file.set_modified(SystemTime::now());
+        }
         let _ = self.file.unlock();
     }
 }
@@ -478,13 +482,15 @@ impl Store {
         self.mark(&self.lock()?, release, "pinned", pinned)
     }
 
-    /// Whether it was downloaded before anybody asked for it, and nobody has started it since.
+    /// Whether it was got before anybody asked for it, and nobody has fetched or started it since.
     pub fn is_prepared(&self, release: &ReleaseRef) -> bool {
         self.release_dir(release).join("prepared").exists()
     }
 
-    pub(crate) fn set_prepared(&self, release: &ReleaseRef) -> Result<()> {
-        self.mark(&self.lock()?, release, "prepared", true)
+    /// Whether the build for `target` is unpacked, so that starting it takes no time.
+    pub fn is_unpacked(&self, release: &Release, target: &Target) -> bool {
+        let build = release.record().build(target);
+        build.is_some_and(|p| self.build_path(&p.sha256).is_dir())
     }
 
     /// Whether the build server had lost the files the last time it was asked.
@@ -670,11 +676,30 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<()> {
         let payload = build_for(release, target)?;
-        let _lease = self.lease(source, release)?;
+        let _lease = self.lease(source, release, true)?;
         if self.has_payload(&payload.sha256) {
             return Ok(());
         }
         self.fetch(source, &release.into(), payload, progress)
+    }
+
+    /// Fetches and unpacks a build that nobody has asked for, in the same way as for somebody who
+    /// starts it. `progress` hears how much of the file is there, also while it is unpacked.
+    pub(crate) fn get_ready(
+        &self,
+        source: &TrustedSource,
+        release: &Release,
+        target: &Target,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        let name = ReleaseRef::from(release);
+        let payload = build_for(release, target)?;
+        let _lease = self.lease(source, release, false)?;
+        if !self.build_path(&payload.sha256).is_dir() {
+            self.fetch(source, &name, payload, progress)?;
+            self.unpack(&name, payload, progress)?;
+        }
+        Ok(())
     }
 
     /// Fetches, checks and unpacks the build for `target`, as far as that isn't done yet.
@@ -686,11 +711,12 @@ impl Store {
     ) -> Result<Build> {
         let name = ReleaseRef::from(release);
         let payload = build_for(release, target)?;
-        let lease = self.lease(source, release)?;
+        let lease = self.lease(source, release, true)?;
         let dir = self.build_path(&payload.sha256);
         if !dir.is_dir() {
-            self.fetch(source, &name, payload, &mut |_| ControlFlow::Continue(()))?;
-            self.unpack(&name, payload)?;
+            let go_on = &mut |_| ControlFlow::Continue(());
+            self.fetch(source, &name, payload, go_on)?;
+            self.unpack(&name, payload, go_on)?;
         }
         Ok(Build {
             release: release.clone(),
@@ -701,8 +727,8 @@ impl Store {
     }
 
     /// Makes sure that the release is known here, and keeps its files from being cleaned up for as
-    /// long as the returned lock exists.
-    fn lease(&self, source: &TrustedSource, release: &Release) -> Result<Lease> {
+    /// long as the returned lock exists. Notes whether it is `wanted` by somebody or only prepared.
+    fn lease(&self, source: &TrustedSource, release: &Release, wanted: bool) -> Result<Lease> {
         let name = ReleaseRef::from(release);
         if source.id() != release.source() {
             let message = format!("{name} is not from the source `{}`", source.id());
@@ -716,24 +742,35 @@ impl Store {
         let workspace = self.workspace(&lock)?;
         self.add_record(&lock, &workspace, &name, release.signed())?;
         let path = self.release_dir(&name).join("lease");
-        let file = files::lock_file(&path)?;
-        file.lock_shared().at(&path)?;
-        file.set_modified(SystemTime::now()).at(&path)?;
-        // Somebody wants it. When nobody does, `prepare_ahead` says so once it is there.
-        for mark in [
-            self.release_dir(&name).join("prepared"),
-            self.removed_path(&name),
-        ] {
-            match fs::remove_file(&mark) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&mark),
-                _ => {}
+        let prepared = self.release_dir(&name).join("prepared");
+        if wanted {
+            for mark in [&prepared, &self.removed_path(&name)] {
+                match fs::remove_file(mark) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(mark),
+                    _ => {}
+                }
+            }
+        } else {
+            let mut payloads = release.record().payloads.iter();
+            // Somebody may have fetched it, and it only gets unpacked now.
+            if !path.exists() || !payloads.any(|p| self.has_payload(&p.sha256)) {
+                files::write_synced(&prepared, b"")?;
             }
         }
-        Ok(Lease { file })
+        let file = files::lock_file(&path)?;
+        file.lock_shared().at(&path)?;
+        if wanted {
+            file.set_modified(SystemTime::now()).at(&path)?;
+        }
+        Ok(Lease { file, wanted })
     }
 
-    /// When a release was last fetched or run, or was about to be.
+    /// When somebody last fetched or ran a release, or was about to. What was only prepared for
+    /// them was never used.
     pub(crate) fn last_used(&self, release: &ReleaseRef) -> Option<Timestamp> {
+        if self.is_prepared(release) {
+            return None;
+        }
         let meta = self.release_dir(release).join("lease").metadata().ok()?;
         files::modified(&meta)
     }
@@ -798,7 +835,7 @@ impl Store {
         result
     }
 
-    fn unpack(&self, name: &ReleaseRef, payload: &Payload) -> Result<()> {
+    fn unpack(&self, name: &ReleaseRef, payload: &Payload, progress: Progress<'_>) -> Result<()> {
         let workspace = self.workspace(&self.lock()?)?;
         let refused = |e: Error| Error::new(e.kind, format!("{name} is refused: {e}"));
         let path = self.blob_path(&payload.sha256);
@@ -806,7 +843,18 @@ impl Store {
         // Checked again right before use, so the unpacker only ever sees signed bytes.
         archive::check_blob(&mut file, &payload.sha256, payload.size).map_err(refused)?;
         let new = workspace.path("build");
-        archive::unpack(file, payload.unpacked_size, &new).map_err(refused)?;
+        let mut file = Stoppable {
+            file,
+            size: payload.size,
+            progress,
+            stopped: false,
+        };
+        let unpacked = archive::unpack(&mut file, payload.unpacked_size, &new);
+        if file.stopped {
+            let message = format!("unpacking {name} was stopped");
+            return Err(Error::unreachable(message));
+        }
+        unpacked.map_err(refused)?;
         let _lock = self.lock()?;
         let dir = self.build_path(&payload.sha256);
         // Another process may have been faster with the same files.
@@ -815,6 +863,25 @@ impl Store {
             files::sync_dir(&self.root.join("builds"))?;
         }
         Ok(())
+    }
+}
+
+/// A payload that is unpacked for as long as `progress` says so. It is there completely, and that
+/// is what `progress` hears each time.
+struct Stoppable<'a> {
+    file: File,
+    size: u64,
+    progress: Progress<'a>,
+    stopped: bool,
+}
+
+impl Read for Stoppable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stopped = self.stopped || (self.progress)(self.size).is_break();
+        match self.stopped {
+            true => Err(io::Error::other("stopped")),
+            false => self.file.read(buffer),
+        }
     }
 }
 
