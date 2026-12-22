@@ -1,0 +1,115 @@
+# The `rampe` command
+
+For agents and scripts. Everything here works on one machine. `rampe COMMAND --help` has the rest.
+
+```sh
+nix develop -c cargo build --release -p rampe     # target/release/rampe
+```
+
+## Publish something
+
+Once per machine:
+
+```sh
+rampe key create
+```
+
+Write a `rampe.toml` ([format](architecture.md#manifest)). The smallest useful one, for an app that a script puts into `dist/`:
+
+```toml
+[app]
+id = "clock"
+name = "Tiny Clock"
+
+[build.linux-x86_64]
+command = ["tools/package"]
+output = "dist"
+
+[[action]]
+id = "play"
+label = "Show the time"
+[action.run.linux-x86_64]
+command = ["clock.sh"]           # dist/clock.sh, must be executable
+```
+
+Then:
+
+```sh
+rampe publish --dry-run                                    # checks the manifest, builds nothing
+rampe publish --title "Bigger hands" --notes "Is it readable from the sofa?"
+rampe run clock --note "smoke test"                        # the newest release
+rampe runs show 20261222-1015                              # the start of an id is enough
+```
+
+- Commit first, and git-ignore the output directory. Otherwise the release is marked as made from uncommitted changes.
+- What build commands print goes to standard error, and so does the app's output during `rampe run`. Standard output has only the result.
+- Say in `--notes` what to look at. Publish several looks of the same thing as variants of one release.
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `key create`, `key show` | The key that signs releases on this machine |
+| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
+| `releases list [APP]` | Newest first, and what is refused |
+| `releases show RELEASE` | One release with its notes, actions and variants |
+| `releases verify [RELEASE]` | Checks signatures and reads all files |
+| `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
+| `releases remove RELEASE` | Removes files and record, keeps the runs |
+| `run APP [RELEASE] [--action A] [--variant V] [--note N]` | Starts it and waits for its end |
+| `runs list [APP]`, `runs show RUN` | What happened |
+| `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
+
+`RELEASE` and `RUN` are ids or the unique start of one. `APP/RELEASE` works too.
+
+`--store DIR` or `RAMPE_STORE` chooses another store with its own key. **Use a temporary one for tests.** The default is `~/.local/share/rampe`, on a Mac `~/Library/Application Support/Rampe`.
+
+## Exit codes
+
+| Code | `error.kind` | Meaning |
+| --- | --- | --- |
+| 0 | | Done. For `run`: the app exited with 0 |
+| 1 | `io` | The operating system refused something |
+| 2 | `invalid` | The command line or the manifest is wrong |
+| 3 | `not-found` | No such app, release, run, action, variant or key |
+| 4 | `refused` | A signature, hash or archive failed its check |
+| 5 | `unavailable` | No build for this platform, its files expired, or it couldn't be started |
+| 6 | `build-failed` | A build command failed, nothing was published |
+| 7 | | The app ran and ended badly. The result is printed as usual |
+| 8 | `busy` | The release is pinned or in use |
+
+## JSON
+
+With `--json`, standard output is one JSON document, also after an error: `{"error": {"kind", "message"}}`. Only mistakes in the command line itself are plain text. Fields may be added, but are not renamed or removed. Times are RFC 3339 in UTC, sizes are bytes.
+
+| Command | Document |
+| --- | --- |
+| `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
+| `publish`, `releases show` | A *release* |
+| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, builds: [{target, command, output}]}` |
+| `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
+| `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
+| `releases pin\|unpin\|remove` | `{source, app, release, done}` |
+| `run`, `runs show` | A *run* |
+| `runs list` | `{runs: [run]}` |
+| `storage show` | `{store, policy, total, payloads, builds, runs, temporary, releases: [{source, app, release, pinned, in_use, bytes}]}` |
+| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}` |
+
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `expired` or `not-for-this-platform`.
+
+A **run**:
+
+```json
+{
+  "run": "20261222-101530-d4e5f6",
+  "source": "local", "app": "clock", "release": "20261222-101500-a1b2c3",
+  "target": "linux-x86_64", "action": "play", "variant": null, "note": "smoke test",
+  "started": "2026-12-22T10:15:30.120Z", "ended": "2026-12-22T10:15:31.480Z",
+  "outcome": { "status": "exited", "code": 0 },
+  "output_bytes": 24, "output_dropped": 0,
+  "files": [{ "path": "result.txt", "bytes": 5 }], "files_dropped": [],
+  "log": "/…/output.log", "files_dir": "/…/files"
+}
+```
+
+`outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.

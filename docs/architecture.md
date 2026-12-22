@@ -16,6 +16,8 @@ There is no background service on the launcher's computer. Window and CLI share 
 
 ## Manifest
 
+*Built, except for publishing `[source]`.*
+
 `rampe.toml` describes how to build and run an app. The publisher reads it. The launcher only reads the signed release made from it.
 
 ```toml
@@ -37,6 +39,7 @@ command = ["Sunward.app/Contents/MacOS/Sunward"]
 id = "garden"
 label = "Painted garden"
 args = ["look=garden"]
+env = { LOOK_QUALITY = "high" }
 
 [source]                         # optional, how a launcher may build it itself
 build = ["tools/islands", "build"]
@@ -44,22 +47,62 @@ build = ["tools/islands", "build"]
 play = ["tools/islands", "solo"]
 ```
 
-Targets are `macos-arm64`, `linux-x86_64`, and so on. Commands are argument lists, never shell strings. Paths stay inside the payload.
+- **Ids** are 1 to 64 of `a-z`, `0-9` and `-`. They become directory names. **Targets** are `linux-arm64`, `linux-x86_64`, `macos-arm64` and `macos-x86_64`.
+- **Commands are argument lists**, never shell strings.
+- **`output` is a directory**, and its *contents* are the payload. For a Mac app, the `.app` lies inside it. `command` can be left out if something else fills the directory.
+- **Paths start at the manifest's directory**, and build commands run there. A program with a `/` is a file below it, a bare name such as `cargo` comes from `PATH`. An action's program is always a file in the payload, also as a bare name. No path is absolute or contains `.` or `..`.
+- **An action runs in the payload's directory.** The first action that runs on a platform is its default. A variant's `args` go after the action's own, its `env` can't set `RAMPE_*`.
+- Every action target needs a `[build.<target>]` and every build needs an action.
+- **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
+- Unknown keys are errors.
+
+`[source]` is checked. Publishing it comes with local builds in wave 2, until then `rampe publish` says that it is left out.
 
 ## Release and signature
 
+*Built, except for `rampe server invite` and unsigned sources.*
+
 A release is a JSON document plus a detached Ed25519 signature over its exact bytes with a fixed context prefix. It names every payload by SHA-256 and size, so the signature covers the files too.
 
-- The **publisher** signs, in the CLI. The server never holds the private key and only stores and serves.
-- A launcher **verifies** the signature against the keys pinned for that source, checks the app and format, then verifies each file's hash while downloading. Failure means the release is listed as refused with a reason, never as playable.
+```json
+{
+  "format": 1,
+  "app": { "id": "sunward", "name": "Sunward Court" },
+  "release": "20261222-101500-a1b2c3",
+  "version": "3e4942a606", "title": "Warmer light", "notes": "",
+  "created": "2026-12-22T10:15:00.123Z",
+  "commit": { "id": "3e4942a6061c58eae7bf0fa2ccf1eddc70cb0897", "dirty": false },
+  "actions": [{ "id": "play", "label": "Play", "run": { "macos-arm64": { "command": ["Sunward.app/Contents/MacOS/Sunward"] } } }],
+  "variants": [{ "id": "garden", "label": "Painted garden", "args": ["look=garden"], "env": {} }],
+  "payloads": [{ "kind": "build", "target": "macos-arm64", "sha256": "…", "size": 123, "unpacked_size": 456 }]
+}
+```
+
+- `format` rises with every change of shape, and a reader refuses unknown fields. An older launcher then says "update Rampe" instead of ignoring something it should have honoured.
+- The signature file is `{"key": "<fingerprint>", "signature": "<hex>"}`. The signed bytes are `rampe release v1`, a zero byte and the record. The fingerprint is the first 16 bytes of the public key's SHA-256. It only helps to find the key among the trusted ones.
+- The **publisher** signs, in the CLI. The server never reads the private key and only stores and serves.
+- A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
+- In code this is a chain of types: `TrustedSource` → `Release` → `Build` → `Running`. Each can only be made from the one before, so an unverified release can't be started by mistake.
 - `rampe server invite` prints a link, `rampe://source?url=…&key=…`. The key travels in the link, not from the server it describes. The launcher shows name, address and fingerprint and asks before adding.
 - Sources without Rampe signatures (a plain git branch, GitHub releases made elsewhere) are possible, but the user picks *unsigned* explicitly and the UI keeps saying so.
 
-What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates.
+What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. An app that changes its own unpacked files changes them for later runs of that build.
+
+**Keys.** One publishing key per machine, in the store under `keys/` (directory 0700, `publish.key` 0600). Rampe refuses a key file that other users can read, and never replaces a key. Rotation is not solved yet.
+
+### Payload archives
+
+*Built.* A payload is a tar inside zstd. The same files give the same bytes, so unchanged builds share one file. It keeps the executable bit and symbolic links, because a Mac app's code signature depends on them, and drops owners, times and other modes. Extended attributes are not kept.
+
+Packing refuses links that leave the payload or lead nowhere, and anything that is no file, directory or link. Unpacking checks the hash first, then accepts only what packing makes. It refuses absolute paths, `.` and `..`, hard links, devices, two entries for one path, files whose directory didn't come first, and more or fewer bytes than the signed `unpacked_size`. Links are created last, so nothing is written through one, and each must lead to something inside.
+
+## Sources
+
+*The abstraction and the local directory are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. A build server's client, GitHub releases and git branches become further implementations.
 
 ## Build server
 
-State is a directory, not a database: releases, content-addressed blobs, reports. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.**
+State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.**
 
 HTTP on loopback, published to the tailnet with `tailscale serve`. Requests need the configured Tailscale login. Without a configured login the server refuses to start, except with an explicit development flag. Routes: list and read releases, download blobs with range requests, upload a report, read storage, delete or pin a release, and one human-readable page per release that links into the launcher.
 
@@ -71,8 +114,40 @@ Preparing in the background is a per-app setting: nothing, the newest release, o
 
 ## Runs and reports
 
-A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and `RAMPE_VARIANT`. Rampe records output, exit status and times. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to a size limit. Reports from a build server's releases go back on exit unless turned off. Failed uploads wait and retry. Agents read them with `rampe runs list|show|wait --json`.
+*Built, except for sending reports and `runs wait`.*
+
+A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and, with a variant, `RAMPE_VARIANT`. Other `RAMPE_*` variables are removed. Standard input is empty.
+
+Rampe records output, exit status and times. The log keeps the first and last 4 MiB of standard output and error together. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to 256 MiB and 1000 files in order of name. What goes over, and anything that isn't a plain file, is deleted when the run ends and listed as dropped.
+
+An app runs in its own process group. Stopping sends SIGTERM to the group and SIGKILL after five seconds. **If the launcher is killed**, the app keeps running and its run still counts as running, because the app itself holds the run's lock as its standard input. When it ends, the run is `lost`: log and files are there, the exit status isn't.
+
+Reports from a build server's releases go back on exit unless turned off. Failed uploads wait and retry. Agents read them with `rampe runs list|show|wait --json`.
 
 ## Storage
 
-Both sides use the same store layout and the same policy: keep the newest N releases per app, keep anything younger than D days, stay under a total size, never remove what is pinned, running or being downloaded. Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. The storage view covers this computer and every linked server.
+*Built for one machine. Showing linked servers is not.*
+
+Both sides use the same store layout and the same policy.
+
+```
+format                              layout version
+lock                                held while something is added or removed
+policy.toml                         optional, see below
+keys/publish.key, publish.pub       only where something is published
+releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned` and `lease`
+blobs/<sha256>                      payloads as published or downloaded
+builds/<sha256>/                    the same, unpacked
+runs/<run>/                         run.json, output.log, files/, lock
+tmp/                                work in progress, each with its own lock
+```
+
+Releases are kept per source, because a key is trusted per source. Payloads are shared, because their name proves their content.
+
+**Crashes.** Everything appears by renaming something finished into place, and disappears by renaming it into `tmp`. Files are synced before that. A crash leaves garbage in `tmp` or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
+
+**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`.
+
+Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs have a size limit each but no lifetime yet.
+
+The storage view covers this computer and every linked server.
