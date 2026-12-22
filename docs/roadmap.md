@@ -9,18 +9,33 @@ Each wave ends with something to try. The current one is specified, later ones a
 
 Neither was checked on a person's own Mac before wave 1's playtest.
 
-## Wave 1 · from an agent to Play
+## Wave 1 · from an agent to Play · done 2026-12-22
 
 An agent publishes the game from the VM with one command. It appears in the launcher on the MacBook, signed and verified. Pick a variant, press Play, and the log and a note come back to the agent.
 
-Core model, manifest, signatures, store with cleanup, build server, CLI, first UI with Releases, Runs and Storage.
+Built: core model, manifest, signatures, store with cleanup, build server, CLI, the first window with Releases, Runs and Storage, and the Mac app handed out by the server.
 
-**Done when** the user has done that on their own Mac.
+**Playtest on the user's Mac:** install without a macOS warning, the server trusted through its link, two releases, five runs with three variants, all reports back. A release published during the session appeared by itself. The name Rampe stays for now.
 
-## Wave 2 · other ways in
+What it taught:
 
-Source payloads and opt-in local builds, background preparation, GitHub releases and git branches as sources.
+- **Notes get lost.** A report went out two minutes after a run, and a note written later stayed on the Mac. Four of five reports arrived without one. A note has to be able to follow its report.
+- **Settings are missing**, in the user's words for "apps, build servers, auto download and build, cleanup".
+- **The manifest is too thin for real apps**: no default or required variant, no action meant only for agents, no extra arguments for one run, and the recorded commit is the packaging commit and not the app's revision.
+- **A new version of the launcher needs a Terminal line again.** That is one step too many for every change.
+
+## Wave 2 · settings and other ways in
+
+Roughly in this order. The first group is small and goes first.
+
+1. **Notes that arrive.** The report goes back at once, a note follows whenever it is written, and the window asks for one when a run ends.
+2. **A better manifest**, with a new record format: default and required variants, variants limited to actions, hidden actions, `rampe run … -- ARGS`, the app's own revision in the release.
+3. **Rampe as a release of itself**, so a new launcher arrives like any other release. Replacing the running app can wait for wave 3.
+4. **Settings**: sources (add by pasted link, rename, remove), per app what is prepared in the background (nothing, the newest release, all), the cleanup policy with an automatic mode, whether reports are sent. The same for a linked server where the server allows it.
+5. **Background preparation** of builds, as the setting says.
+6. **Other sources**: GitHub releases and git branches, marked unsigned unless they carry Rampe signatures.
+7. **Source payloads and opt-in local builds**, including the fallback when a release has no build for this platform.
 
 ## Wave 3 · working copies
 
-Open a release in its editor on a separate copy and send changes back as a branch. Rampe updates itself as an app in its own list. Retire the earlier game launcher once this covers its daily use.
+Open a release in its editor on a separate copy and send changes back as a branch, through git and GitHub: the user asked for "Open in Godot" as a secondary action, also for a build server's work in progress, "then handing changes back". Rampe stays ignorant of Godot: the app's manifest declares the editor action and what it needs. Rampe replaces itself when a newer release of it is there. Retire the earlier game launcher once this covers its daily use.
