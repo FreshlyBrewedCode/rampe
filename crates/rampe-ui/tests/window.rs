@@ -922,6 +922,21 @@ fn keys_and_typing_move_through_the_list(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_list_ends_with_the_version_that_runs(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    machine.publish("One");
+    let (_desk, data) = open_data(&machine, 1);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    assert!(!screen.has("version"));
+    screen.view(|view, _, cx| {
+        view.set_version("Rampe 1.2.3 · 3e4942a606");
+        cx.notify();
+    });
+    assert_eq!(screen.label("version"), "Rampe 1.2.3 · 3e4942a606");
+}
+
+#[gpui_kit::test]
 fn an_empty_or_broken_store_says_what_to_do(cx: &mut TestAppContext) {
     let mut screen = Screen::open(cx);
     let library = |library| Snapshot {

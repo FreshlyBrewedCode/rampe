@@ -24,7 +24,7 @@ The window never waits for the engine. A release becomes something to start only
 
 **Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away.
 
-**State of the window** (lock, socket, `ui.log`) is in `~/.local/state/rampe`, on a Mac in `~/Library/Application Support/dev.rampe.Rampe`, never in the store. `ui.log` says which links arrived.
+**State of the window** (lock, socket, `ui.log`) is in `~/.local/state/rampe`, on a Mac in `~/Library/Application Support/dev.rampe.Rampe`, never in the store. `ui.log` says which version started and which links arrived.
 
 ## Behaviour worth knowing
 
@@ -35,7 +35,8 @@ The window never waits for the engine. A release becomes something to start only
 - **Download comes before Play**, and nothing starts by itself when a download ends. A stopped download goes on where it was.
 - **A run that ends asks for a note.** Its release comes to the front with the cursor in the note, and nothing waits or counts down. But the window never takes the page or the keyboard away from somebody: not while a text field has the cursor, not while a question is open, and not within five seconds of a key, a click or scrolling anywhere in it. Then the bar at the top says that the run has ended, and a click there leads to its note. Pressing Play or Stop is no reason to wait, because that is about the run. Each run is asked about once, however often the store is read again.
 - **The report goes at once, the note whenever it is saved**, also days later from the Runs page. The line below the note says whether the build server has it. A note that was typed and left alone for a minute is saved by itself, and so are all when the window closes, also what is typed while it waits for an app to end. What can't be sent then goes the next time, and while the window is open as soon as the server answers again. A note that the server is [too old for](architecture.md#reports) says so and goes after the update. One thing at a time goes to each build server.
-- **Closing** with something running asks first, because its log would end there.
+- **Closing** with something running asks first, because its log would end there. `rampe quit` closes the window from outside in the same way, with the same question, and waits until it is gone.
+- **Which version runs** is the last line under the list of releases, and in `rampe --version`. The revision comes from `RAMPE_REVISION` at build time. A build without it says "unknown revision".
 - **Removing and cleaning up** say what goes and what stays before they do it.
 
 ## Tests
@@ -59,7 +60,33 @@ nix develop -c scripts/shot --window dist/shots    # the real program in a virtu
 
 `scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures.
 
-The app is signed ad hoc and not notarised. To get it onto a Mac, offer the archive on the build machine:
+The app is signed ad hoc and not notarised. There are two ways onto a Mac: a line in Terminal **for the first time**, and a release **for every new version** after that.
+
+### A new version
+
+Rampe is an app like any other, with a [`rampe.toml`](../rampe.toml) of its own. On the build machine, when a run of the workflow is green:
+
+```sh
+gh workflow run macos.yml --ref main               # if main has no run yet
+nix develop -c scripts/publish-self                # the newest successful one on main
+```
+
+The release appears in the launcher. **Download**, then **Install and restart**: the window closes and opens again as the new version. The log of that comes back as a report like any other, with the old and the new version in it.
+
+`scripts/publish-self` takes only `Rampe.app` from GitHub. It refuses a run of another repository or workflow, one that failed, one of a commit that isn't on main (unless `--commit` names it), and an app that doesn't say it was built from that commit. The manifest and the install program come from the commit itself. `--artifact DIR --commit ID --store DIR` publishes what is in a directory already. Without `--store` it takes the store that `rampe` itself takes, and it always says which one before it publishes. The release says its revision, so it has record format 2. For a launcher from before that, `--no-revision` makes one that it can still read and install.
+
+`packaging/macos/install-rampe` is the action:
+
+- It checks the signature of the new app, copies it next to the old one, checks the copy and that it starts, and swaps the two by renaming. If anything fails, the old one is in its place. If the process is killed between the two renames, the next install puts the old one back first, and until then it is in `/Applications`, as `old.app` in a hidden folder `.Rampe-install-…`. If the old one can't be deleted after the swap, the log says where it is, and the install counts all the same.
+- It always installs to `/Applications/Rampe.app`. A Rampe that runs from somewhere else stays there, and the log says so.
+- Older versions can be installed the same way. The very first ones don't know `rampe quit`. Those have to be quit and opened again by hand, once, as the log says.
+- When its run is over and recorded, a process that it left behind calls `rampe quit` and opens the new app on the same store. If an app is running, the window asks as always. After *Cancel*, or a minute without an answer, everything stays as it is, and the new version runs from the next start on. A window that wasn't open isn't opened. A Rampe that is started while the old window still sends its last reports, up to about 18 seconds, is handed to that window and closes with it. `~/Library/Logs/Rampe-install.log` has what this process did.
+
+`scripts/test-install` and `scripts/test-publish-self` test both without a Mac, also everything they refuse.
+
+### The first time
+
+A computer without Rampe can't install a release. Offer the archive on the build machine:
 
 ```sh
 rampe server offer Rampe-macos-arm64.tar.gz

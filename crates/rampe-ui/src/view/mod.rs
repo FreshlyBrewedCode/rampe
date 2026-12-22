@@ -105,6 +105,8 @@ pub struct Launcher {
     data: Snapshot,
     send: Send,
     clock: Rc<dyn Fn() -> Timestamp>,
+    /// Which Rampe this is. Empty if nobody said.
+    version: SharedString,
     section: Section,
     release: Option<ReleaseRef>,
     run: Option<Id>,
@@ -167,6 +169,7 @@ impl Launcher {
             data: Snapshot::default(),
             send,
             clock: Rc::new(Timestamp::now),
+            version: SharedString::default(),
             section: Section::Releases,
             release: None,
             run: None,
@@ -371,6 +374,10 @@ impl Launcher {
     /// For pictures and tests that must look the same every time.
     pub fn set_clock(&mut self, clock: impl Fn() -> Timestamp + 'static) {
         self.clock = Rc::new(clock);
+    }
+
+    pub fn set_version(&mut self, version: impl Into<SharedString>) {
+        self.version = version.into();
     }
 
     pub fn selected_release(&self) -> Option<&ReleaseRef> {

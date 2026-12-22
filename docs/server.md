@@ -54,7 +54,9 @@ It can be stopped at any time. Publishing needs no restart and works without it.
 
 ## Hand out the launcher
 
-A computer without Rampe has to get it from somewhere. The server hands out files besides the releases, each under a plain name:
+A computer without Rampe has to get it from somewhere. This is for that first time only. **A computer that has Rampe gets a new version as a release**, signed and checked like every other: `scripts/publish-self`, see [the window](ui.md#a-new-version).
+
+The server hands out files besides the releases, each under a plain name:
 
 ```sh
 rampe server offer dist/Rampe-macos-arm64.tar.gz           # copies it into the store. Again replaces it

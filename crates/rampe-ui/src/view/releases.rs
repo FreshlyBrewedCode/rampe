@@ -180,12 +180,12 @@ impl Launcher {
                     .child(list)
                     .vertical_scrollbar(&self.releases_scroll),
             )
-            .children(self.servers(cx))
+            .children(self.footer(cx))
     }
 
-    /// Where else releases come from, and whether that works at the moment.
-    fn servers(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.data.servers.is_empty() {
+    /// Where else releases come from, whether that works at the moment, and which Rampe this is.
+    fn footer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.data.servers.is_empty() && self.version.is_empty() {
             return None;
         }
         let theme = cx.theme();
@@ -226,7 +226,19 @@ impl Launcher {
                 .border_t_1()
                 .border_color(theme.sidebar_border)
                 .text_size(px(12.))
-                .children(lines),
+                .children(lines)
+                .when(!self.version.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .id("version")
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(self.version.clone())
+                            .test_support()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(self.version.clone()),
+                    )
+                }),
         )
     }
 

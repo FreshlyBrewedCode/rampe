@@ -4,6 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use async_channel::Receiver;
 use gpui_kit::{
@@ -18,7 +19,7 @@ use rampe_core::store::Store;
 
 use crate::assets::Assets;
 use crate::engine::{self, Engine};
-use crate::instance::{self, Claim};
+use crate::instance::{self, Claim, Closed};
 use crate::view::{self, CloseWindow, Launcher, shortcut};
 use crate::{model, theme};
 
@@ -29,13 +30,23 @@ actions!(rampe_app, [Quit]);
 enum Outside {
     Link(String),
     Focus,
+    Quit,
+}
+
+const FOCUS: &str = "focus";
+const QUIT: &str = "quit";
+
+/// Asks the window that is open on the store in `root` to close, as its own menu does, and waits
+/// for that. It asks the person first if something is running.
+pub fn quit(root: &Path, patience: Duration) -> std::io::Result<Closed> {
+    instance::close(&state_dir(root), QUIT, patience)
 }
 
 /// Opens the window on the store in `root`, or brings the one that is open to the front. A `link`
-/// says what to show.
-pub fn run(root: PathBuf, link: Option<String>) -> ExitCode {
+/// says what to show, `version` who is running.
+pub fn run(root: PathBuf, link: Option<String>, version: String) -> ExitCode {
     let log = Log(state_dir(&root).join("ui.log"));
-    let first = match instance::claim(&state_dir(&root), link.as_deref().unwrap_or("focus")) {
+    let first = match instance::claim(&state_dir(&root), link.as_deref().unwrap_or(FOCUS)) {
         Ok(Claim::First(first)) => first,
         Ok(Claim::Handed) => {
             log.line("already running, handed over");
@@ -46,7 +57,7 @@ pub fn run(root: PathBuf, link: Option<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    log.start();
+    log.start(&version);
 
     let (outside, incoming) = async_channel::unbounded();
     if let Some(link) = link {
@@ -56,7 +67,8 @@ pub fn run(root: PathBuf, link: Option<String>) -> ExitCode {
         let outside = outside.clone();
         move |line| {
             let _ = outside.try_send(match line.as_str() {
-                "focus" => Outside::Focus,
+                FOCUS => Outside::Focus,
+                QUIT => Outside::Quit,
                 _ => Outside::Link(line),
             });
         }
@@ -84,7 +96,11 @@ pub fn run(root: PathBuf, link: Option<String>) -> ExitCode {
                 sync_appearance(window, cx);
                 window.observe_window_appearance(sync_appearance).detach();
                 let send = Rc::new(move |intent| engine.send(intent));
-                cx.new(|cx| Launcher::new(send, window, cx))
+                cx.new(|cx| {
+                    let mut launcher = Launcher::new(send, window, cx);
+                    launcher.set_version(version);
+                    launcher
+                })
             }
         });
         cx.activate(true);
@@ -154,7 +170,11 @@ async fn follow_outside(
         let shown = window.update(cx, |_, window, cx| {
             cx.activate(true);
             window.activate_window();
-            let Outside::Link(url) = event else { return };
+            let url = match event {
+                Outside::Link(url) => url,
+                Outside::Focus => return,
+                Outside::Quit => return window.dispatch_action(Box::new(Quit), cx),
+            };
             launcher.update(cx, |view, cx| match url.parse::<Link>() {
                 Ok(link) => view.open(link, window, cx),
                 Err(e) => {
@@ -334,13 +354,17 @@ fn state_dir(root: &Path) -> PathBuf {
         },
         PathBuf::from,
     );
-    if Store::default_root().is_ok_and(|default| default == root) {
+    // Whoever takes the path from a run sees it without links, and means the same store.
+    let real = |path: &Path| {
+        let real = path.canonicalize().or_else(|_| std::path::absolute(path));
+        real.unwrap_or_else(|_| path.to_owned())
+    };
+    let root = real(root);
+    if Store::default_root().is_ok_and(|default| real(&default) == root) {
         return base;
     }
     let mut hash = DefaultHasher::new();
-    std::path::absolute(root)
-        .unwrap_or_else(|_| root.to_owned())
-        .hash(&mut hash);
+    root.hash(&mut hash);
     base.join(format!("{:016x}", hash.finish()))
 }
 
@@ -348,9 +372,9 @@ fn state_dir(root: &Path) -> PathBuf {
 struct Log(PathBuf);
 
 impl Log {
-    fn start(&self) {
+    fn start(&self, version: &str) {
         let _ = std::fs::write(&self.0, "");
-        self.line("first instance");
+        self.line(&format!("first instance, {version}"));
     }
 
     fn line(&self, line: &str) {

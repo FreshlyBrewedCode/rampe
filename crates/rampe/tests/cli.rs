@@ -9,6 +9,15 @@ use common::{Machine, check, kill, target, until};
 use serde_json::{Value, json};
 
 #[test]
+fn says_what_it_was_built_from() {
+    let revision = option_env!("RAMPE_REVISION").filter(|r| !r.is_empty());
+    let revision = revision.unwrap_or("unknown revision");
+    let number = env!("CARGO_PKG_VERSION");
+    let text = Machine::new().text(0, &["--version"]);
+    assert_eq!(text, format!("rampe {number} ({revision})\n"));
+}
+
+#[test]
 fn from_a_key_to_a_clean_store() {
     let machine = Machine::new();
     let error = machine.json(3, &["publish"]);

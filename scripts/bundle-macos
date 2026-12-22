@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Builds dist/Rampe.app and dist/Rampe-macos-arm64.tar.gz. Needs macOS and Rust, not full Xcode.
+# RAMPE_REVISION says what it is built from. Without it that is the commit, if git knows one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=13.0
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "needs a Mac with Apple Silicon" >&2; exit 1; }
+
+if [ -z "${RAMPE_REVISION:-}" ]; then
+  RAMPE_REVISION=$(git rev-parse HEAD 2>/dev/null || true)
+  [ -z "$(git status --porcelain 2>/dev/null)" ] || RAMPE_REVISION+=+changes
+fi
+case $RAMPE_REVISION in *[!0-9A-Za-z.+-]*) echo "RAMPE_REVISION has odd characters" >&2; exit 1 ;; esac
+export RAMPE_REVISION
 
 cargo build --release --locked -p rampe --features ui
 binary=${CARGO_TARGET_DIR:-target}/release/rampe
@@ -14,7 +22,7 @@ rm -rf dist
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/rampe"
 sed -e "s/@VERSION@/$version/" -e "s/@MINIMUM@/$MACOSX_DEPLOYMENT_TARGET/" \
-  packaging/macos/Info.plist >"$app/Contents/Info.plist"
+  -e "s/@REVISION@/${RAMPE_REVISION:-unknown}/" packaging/macos/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
 iconset=$(mktemp -d)/Rampe.iconset

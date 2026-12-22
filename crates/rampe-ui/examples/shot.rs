@@ -414,6 +414,7 @@ fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {
     let window: AnyWindowHandle = cx
         .open_window(size(px(width), px(height)), |window, cx| {
             let view = cx.new(|cx| Launcher::new(Rc::new(|_| {}), window, cx));
+            view.update(cx, |view, _| view.set_version("Rampe 0.1.0 · 3e4942a606"));
             launcher = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))
         })
