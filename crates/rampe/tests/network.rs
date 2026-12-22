@@ -282,3 +282,177 @@ fn a_server_needs_to_know_whom_to_answer() {
     let message = refused["sources"][0]["error"]["message"].as_str().unwrap();
     assert!(message.contains("login"), "{message}");
 }
+
+#[test]
+fn a_report_comes_back_to_whoever_waits_for_it() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    let id = there.publish();
+    let (server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    assert_eq!(
+        kind(&there.json(10, &["runs", "wait", "--timeout", "0"])),
+        "timeout"
+    );
+
+    let args = [
+        "runs",
+        "wait",
+        "--release",
+        &id,
+        "--timeout",
+        "60",
+        "--json",
+    ];
+    let waiting = there.command(&args).stdout(Stdio::piped()).spawn().unwrap();
+    let args = [
+        "run",
+        "hello",
+        "--fetch",
+        "--variant",
+        "loud",
+        "--note",
+        "too dark in the corner",
+    ];
+    let run = here.json(0, &args);
+    assert_eq!(run["report"]["state"], "sent");
+    let output = waiting.wait_with_output().unwrap();
+    check(0, &["runs", "wait"], &output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&report["run"], &report["release"]),
+        (&run["run"], &(*id).into())
+    );
+    assert_eq!(
+        (&report["note"], &report["variant"]),
+        (&run["note"], &"loud".into())
+    );
+    assert_eq!(report["source"], "local");
+    assert!(report["received"]["at"].is_string());
+    let log = fs::read_to_string(report["log"].as_str().unwrap()).unwrap();
+    assert_eq!(log, "hello from hello as loud\n");
+    let file = std::path::Path::new(report["files_dir"].as_str().unwrap()).join("argument");
+    assert_eq!(fs::read_to_string(file).unwrap(), "play\n");
+    assert_eq!(there.json(0, &["runs", "list"])["runs"][0], report);
+
+    // An app that ends badly is what its author most wants to hear of.
+    let failed = here.json(7, &["run", "hello", "--action", "fail"]);
+    assert_eq!(failed["report"]["state"], "sent");
+    here.json(0, &["run", "hello", "--no-report"]);
+    assert_eq!(
+        there.json(0, &["runs", "list"])["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let after = [
+        "runs",
+        "wait",
+        "--after",
+        run["run"].as_str().unwrap(),
+        "--timeout",
+        "5",
+    ];
+    assert_eq!(there.json(0, &after)["run"], failed["run"]);
+
+    // Without the server the run counts all the same, and its report goes with a later one.
+    drop(server);
+    let run = here.json(0, &["run", "hello"]);
+    assert_eq!(
+        (&run["report"]["state"], &run["report"]["retry"]),
+        (&"failed".into(), &true.into())
+    );
+    assert_eq!(
+        here.json(9, &["runs", "send"])["runs"][0]["run"],
+        run["run"]
+    );
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "remove", "lab"]);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let sent = here.json(0, &["runs", "show", run["run"].as_str().unwrap()]);
+    assert_eq!(sent["report"]["state"], "sent");
+    assert_eq!(
+        there.json(0, &["runs", "list"])["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        here.json(0, &["runs", "send"])["runs"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn a_servers_storage_is_managed_only_when_asked_to() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    let id = there.publish();
+    fs::write(
+        there.path("store/policy.toml"),
+        "keep_newest = 0\nkeep_days = 0\n",
+    )
+    .unwrap();
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let is_pinned =
+        |machine: &Machine| machine.json(0, &["releases", "show", &id])["pinned"].clone();
+    here.json(0, &["releases", "pin", &id]);
+    assert_eq!(
+        (is_pinned(&here), is_pinned(&there)),
+        (true.into(), false.into())
+    );
+    here.json(0, &["releases", "unpin", &id]);
+    let pinned = here.json(0, &["releases", "pin", &id, "--on-server"]);
+    assert_eq!(pinned["on_server"], true);
+    assert_eq!(
+        (is_pinned(&here), is_pinned(&there)),
+        (false.into(), true.into())
+    );
+    assert_eq!(
+        kind(&here.json(8, &["releases", "remove", &id, "--on-server"])),
+        "busy"
+    );
+    here.json(0, &["releases", "unpin", &id, "--on-server"]);
+    assert_eq!(
+        kind(&there.json(2, &["releases", "pin", &id, "--on-server"])),
+        "invalid"
+    );
+
+    let usage = here.json(0, &["storage", "show", "--source", "lab"]);
+    assert_eq!(
+        (&usage["source"], &usage["releases"][0]["release"]),
+        (&"lab".into(), &(*id).into())
+    );
+    let clean = ["storage", "clean", "--source", "lab"];
+    let planned = here.json(0, &[&clean[..], &["--dry-run"]].concat());
+    assert_eq!(planned["releases"][0]["keep"], false);
+    // Shows the plan, but nobody is there to agree.
+    let output = here.command(&clean).output().unwrap();
+    check(2, &clean, &output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expire, frees"));
+    assert_eq!(there.json(0, &["releases", "show", &id])["state"], "ready");
+    here.json(0, &[&clean[..], &["--yes"]].concat());
+    assert_eq!(
+        there.json(0, &["releases", "show", &id])["state"],
+        "expired"
+    );
+    here.json(0, &["sync"]);
+    assert_eq!(
+        here.json(0, &["releases", "list"])["releases"][0]["state"],
+        "expired"
+    );
+    here.json(0, &["releases", "remove", &id, "--on-server"]);
+    here.json(0, &["sync"]);
+    assert_eq!(
+        here.json(0, &["releases", "list"])["releases"],
+        serde_json::json!([])
+    );
+    let log = fs::read_to_string(there.path("store/changes.log")).unwrap();
+    assert_eq!(log.lines().count(), 4);
+}

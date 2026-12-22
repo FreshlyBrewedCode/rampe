@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 rampe-core = { path = "../rampe-core" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

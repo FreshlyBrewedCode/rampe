@@ -1,10 +1,11 @@
 //! The build server: shows a store to launchers on other computers.
 //!
 //! It listens on this machine only. `tailscale serve` in front of it speaks TLS and says who is
-//! asking. It hands out names, signed records and payload files exactly as they are and never
-//! reads the private key. No route publishes. `docs/server.md` lists the routes.
+//! asking. It hands out names, signed records and payload files exactly as they are, takes reports
+//! of runs, and never reads the private key. No route publishes. `docs/server.md` lists the routes.
 
 mod answer;
+mod change;
 mod config;
 mod page;
 mod routes;
@@ -122,7 +123,7 @@ async fn answer_to(
 ) -> std::result::Result<answer::Answer, Infallible> {
     // Before anything else, so that nobody else learns even which paths exist.
     let answer = match shared.access.check(request.headers()) {
-        Ok(()) => routes::route(shared, request).await,
+        Ok(login) => routes::route(shared, login, request).await,
         Err(why) => Err(answer::Refusal::forbidden(why)),
     };
     Ok(answer.unwrap_or_else(answer::Refusal::into_answer))

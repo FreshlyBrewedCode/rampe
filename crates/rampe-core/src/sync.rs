@@ -45,7 +45,7 @@ pub struct Follow {
 impl Follow {
     pub fn new(linked: Linked) -> Self {
         Follow {
-            server: BuildServer::new(linked.url.clone()),
+            server: linked.server(),
             source: linked.online(),
             linked,
             token: None,

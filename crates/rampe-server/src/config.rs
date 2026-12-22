@@ -41,17 +41,18 @@ impl Access {
         Ok(Access::Logins(logins))
     }
 
-    /// Fails with a reason unless exactly one login is given and it is an allowed one.
-    pub(crate) fn check(&self, headers: &HeaderMap) -> std::result::Result<(), String> {
+    /// Who is asking, or nobody in particular if anybody may. Fails with a reason unless exactly
+    /// one login is given and it is an allowed one.
+    pub(crate) fn check(&self, headers: &HeaderMap) -> std::result::Result<Option<String>, String> {
         let Access::Logins(allowed) = self else {
-            return Ok(());
+            return Ok(None);
         };
         let mut given = headers.get_all(LOGIN).iter();
         let (Some(login), None) = (given.next(), given.next()) else {
             return Err("This server answers only signed-in users of its tailnet.".to_owned());
         };
-        if allowed.iter().any(|a| a.as_bytes() == login.as_bytes()) {
-            return Ok(());
+        if let Some(known) = allowed.iter().find(|a| a.as_bytes() == login.as_bytes()) {
+            return Ok(Some(known.clone()));
         }
         let login = String::from_utf8_lossy(login.as_bytes());
         let login = login.escape_debug();

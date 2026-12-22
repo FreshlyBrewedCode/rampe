@@ -8,12 +8,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use rampe_core::cleanup::Policy;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
+use rampe_core::report::Wanted;
 use rampe_core::source::{Listing, TrustedSource};
 use rampe_core::store::{FileState, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
@@ -114,11 +116,19 @@ enum Releases {
     /// Check signatures and read all files. Default: every release.
     Verify { release: Option<String> },
     /// Keep a release's files through every cleanup.
-    Pin { release: String },
+    Pin(Named),
     /// Leave a release to the cleanup policy again.
-    Unpin { release: String },
+    Unpin(Named),
     /// Remove a release and its record. Its runs stay.
-    Remove { release: String },
+    Remove(Named),
+}
+
+#[derive(Args)]
+struct Named {
+    release: String,
+    /// Do it on the build server that the release is from, and not on this computer.
+    #[arg(long)]
+    on_server: bool,
 }
 
 #[derive(Args)]
@@ -140,6 +150,9 @@ struct Run {
     /// Download the build first if it isn't here yet.
     #[arg(long)]
     fetch: bool,
+    /// Don't send the report back to the build server that the release is from.
+    #[arg(long)]
+    no_report: bool,
 }
 
 #[derive(Subcommand)]
@@ -148,17 +161,43 @@ enum Runs {
     List { app: Option<Id> },
     /// Show one run with the end of its output. RUN is an id or the start of one.
     Show { run: String },
+    /// Send reports to the build servers of their releases. Default: all that are waiting.
+    Send { run: Option<String> },
+    /// On a build server: wait until a report arrives from another computer, and show it.
+    Wait {
+        #[arg(long)]
+        app: Option<Id>,
+        /// Also counts a report that is here already.
+        #[arg(long)]
+        release: Option<String>,
+        /// Only what arrived after this run. Also counts what is here already.
+        #[arg(long, value_name = "RUN")]
+        after: Option<String>,
+        /// Give up after this time. Default: never.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
 enum Storage {
     /// Show what takes space.
-    Show,
+    Show {
+        /// On this build server instead of this computer.
+        #[arg(long, value_name = "NAME")]
+        source: Option<Id>,
+    },
     /// Remove files by the policy. Records and runs stay.
     Clean {
         /// Only say what would go, and why.
         #[arg(long)]
         dry_run: bool,
+        /// On this build server, by its own policy. Shows first what would go, and asks.
+        #[arg(long, value_name = "NAME")]
+        source: Option<Id>,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -175,6 +214,7 @@ fn exit_code(kind: Kind) -> u8 {
         Kind::BuildFailed => 6,
         Kind::Busy => 8,
         Kind::Unreachable => 9,
+        Kind::Timeout => 10,
     }
 }
 
@@ -185,13 +225,17 @@ fn main() -> ExitCode {
         Ok(done) => done,
         Err(e) => {
             if !json {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", output::printable(&e.message));
             }
             let error = json!({"error": {"kind": e.kind.name(), "message": e.message}});
             (Output::new(error, String::new()), exit_code(e.kind))
         }
     };
-    let text = if json { output.json() } else { output.text };
+    let text = if json {
+        output.json()
+    } else {
+        output::printable(&output.text)
+    };
     // A reader that has seen enough, such as `head`, is no reason to fail.
     let _ = std::io::stdout().write_all(text.as_bytes());
     ExitCode::from(code)
@@ -218,8 +262,34 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
             output::runs(&store, &runs)
         }
         Command::Runs(Runs::Show { run }) => output::run_details(&store, &store.run(&run)?),
-        Command::Storage(Storage::Show) => output::usage(store.root(), &store.usage()?),
-        Command::Storage(Storage::Clean { dry_run }) => {
+        Command::Runs(Runs::Send { run }) => return network::send(&store, run),
+        Command::Runs(Runs::Wait {
+            app,
+            release,
+            after,
+            timeout,
+        }) => {
+            let wanted = Wanted {
+                app,
+                release: release.map(|r| store.find(&r)).transpose()?,
+                after: after.map(|r| store.run(&r)).transpose()?,
+            };
+            let timeout = timeout.map(Duration::from_secs);
+            output::run_details(&store, &store.wait_for_report(&wanted, timeout)?)
+        }
+        Command::Storage(Storage::Show { source: None }) => {
+            let more = json!({"store": store.root()});
+            output::usage(&store.root().display().to_string(), more, &store.usage()?)
+        }
+        Command::Storage(Storage::Show {
+            source: Some(source),
+        }) => network::usage(&store, &source)?,
+        Command::Storage(Storage::Clean {
+            dry_run,
+            source: Some(source),
+            yes,
+        }) => network::clean(&store, &source, dry_run, yes, cli.json)?,
+        Command::Storage(Storage::Clean { dry_run, .. }) => {
             let policy = Policy::read(&store)?;
             output::cleaned(&store.clean(&policy, jiff::Timestamp::now(), dry_run)?)
         }
@@ -265,20 +335,37 @@ fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
             output::release(store, &source.release(&found.app, &found.release)?)
         }
         Releases::Verify { release } => return verify(store, release),
-        Releases::Pin { release } => {
-            let found = store.find(&release)?;
-            store.set_pinned(&found, true)?;
-            output::done(&found, "pinned")
+        Releases::Pin(named) => {
+            let found = store.find(&named.release)?;
+            match named.on_server {
+                true => network::server_of(store, &found)?.set_pinned(
+                    &found.app,
+                    &found.release,
+                    true,
+                )?,
+                false => store.set_pinned(&found, true)?,
+            }
+            output::done(&found, "pinned", named.on_server)
         }
-        Releases::Unpin { release } => {
-            let found = store.find(&release)?;
-            store.set_pinned(&found, false)?;
-            output::done(&found, "unpinned")
+        Releases::Unpin(named) => {
+            let found = store.find(&named.release)?;
+            match named.on_server {
+                true => network::server_of(store, &found)?.set_pinned(
+                    &found.app,
+                    &found.release,
+                    false,
+                )?,
+                false => store.set_pinned(&found, false)?,
+            }
+            output::done(&found, "unpinned", named.on_server)
         }
-        Releases::Remove { release } => {
-            let found = store.find(&release)?;
-            store.remove(&found)?;
-            output::done(&found, "removed")
+        Releases::Remove(named) => {
+            let found = store.find(&named.release)?;
+            match named.on_server {
+                true => network::server_of(store, &found)?.remove(&found.app, &found.release)?,
+                false => store.remove(&found)?,
+            }
+            output::done(&found, "removed", named.on_server)
         }
     };
     Ok((output, 0))
@@ -341,8 +428,10 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
 
     // From here on a signal ends the app and records that, instead of ending only Rampe.
     let stop = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signal_hook::flag::register(signal, stop.clone())
+        signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, ended.clone())
+            .and_then(|_| signal_hook::flag::register(signal, stop.clone()))
             .map_err(|e| Error::new(Kind::Io, format!("can't handle signals: {e}")))?;
     }
     let build = store.prepare(&source, &release, &target)?;
@@ -350,11 +439,16 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
         action: args.action,
         variant: args.variant,
         note: args.note,
+        keep_report: args.no_report,
         ..run::Request::default()
     };
     let echo = (!json).then(|| Box::new(std::io::stderr()) as Box<dyn Write + Send>);
-    let running = run::start(store, build, request, echo)?;
-    let record = running.wait(&stop)?;
+    let record = run::start(store, build, request, echo).and_then(|running| running.wait(&stop));
+    // Nothing is lost if this is interrupted. The next run or sync sends it.
+    ended.store(true, Ordering::Relaxed);
+    // Also if the app couldn't be started: that is what its author needs to hear.
+    network::send_waiting(store, release.source())?;
+    let record = store.run(record?.run.as_str())?;
     let code = match record.outcome.is_success() {
         true => 0,
         false => APP_FAILED,

@@ -6,18 +6,21 @@
 use std::io::{self, Read};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ureq::http::{Response, StatusCode, header};
-use ureq::{Agent, Body};
+use ureq::{Agent, Body, SendBody};
 
+use crate::cleanup::{Cleaned, Usage};
 use crate::error::{Error, Kind, Result};
 use crate::files;
 use crate::link::ServerUrl;
 use crate::model::{BlobId, Id, Payload};
 use crate::release::{RECORD_LIMIT, SIGNATURE_LIMIT, Unverified};
+use crate::report::Outgoing;
 use crate::source::Source;
-use crate::store::Store;
+use crate::store::{ReleaseRef, Store};
 
 /// How long the server holds a question for changes before it answers that there were none.
 pub const HOLD: Duration = Duration::from_secs(25);
@@ -44,6 +47,50 @@ impl Default for Patience {
 const SLOWEST: u64 = 20_000;
 
 const OFFER_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// The answer to a change, or a list of everything in a store.
+const ANSWER_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Every request that changes something carries this.
+pub const CHANGE_HEADER: &str = "rampe-request";
+pub const CHANGE_VALUE: &str = "1";
+
+/// The content type of a report.
+pub const REPORT_TYPE: &str = "application/x-rampe-report";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanRequest {
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinRequest {
+    pub pinned: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveRequest {}
+
+/// The answer when there is nothing else to say.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Done {
+    pub done: bool,
+}
+
+/// Why something wasn't changed, the same that the command prints with `--json`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ErrorAnswer {
+    pub error: ErrorText,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ErrorText {
+    pub kind: String,
+    pub message: String,
+}
 
 /// What a build server has. Only names, nothing in it is trusted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +203,91 @@ impl BuildServer {
             return Err(Error::refused(message));
         }
         Ok(bytes)
+    }
+
+    /// Asks the server to change something. The header can't come from a web page of another site,
+    /// not even with the login that the browser's own connection would have.
+    fn change(
+        &self,
+        path: &str,
+        content_type: &str,
+        length: u64,
+        body: SendBody,
+    ) -> Result<Vec<u8>> {
+        let time = self.patience.answer + Duration::from_secs(600 + length / SLOWEST);
+        let mut response = self
+            .agent
+            .post(format!("{}{path}", self.url))
+            .header(CHANGE_HEADER, CHANGE_VALUE)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, length)
+            // The server can say no before a large report is on its way.
+            .header(header::EXPECT, "100-continue")
+            .config()
+            .timeout_global(Some(time))
+            .timeout_recv_response(Some(self.patience.answer * 3))
+            .timeout_per_write(Some(self.patience.silence))
+            .build()
+            .send(body)
+            .map_err(|e| self.failed(e))?;
+        if response.status().is_success() {
+            return self.small(&mut response, ANSWER_LIMIT);
+        }
+        if response.status().is_client_error()
+            && let Ok(answer) = self.small(&mut response, ANSWER_LIMIT)
+            && let Ok(answer) = serde_json::from_slice::<ErrorAnswer>(&answer)
+            && let Some(kind) = Kind::from_name(&answer.error.kind)
+        {
+            let why: String = answer.error.message.chars().take(1000).collect();
+            let message = format!("{}: {why}", self.url);
+            return Err(Error::new(kind, message));
+        }
+        self.expect(response, &[]).map(|_| Vec::new())
+    }
+
+    fn change_json<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let body = serde_json::to_vec(body)
+            .map_err(|e| Error::invalid(format!("can't write the request: {e}")))?;
+        let length = body.len() as u64;
+        let mut body = &body[..];
+        let body = SendBody::from_reader(&mut body);
+        self.read(&self.change(path, "application/json", length, body)?)
+    }
+
+    fn read<T: DeserializeOwned>(&self, answer: &[u8]) -> Result<T> {
+        serde_json::from_slice(answer)
+            .map_err(|e| self.failed(format!("its answer can't be read: {e}")))
+    }
+
+    pub(crate) fn send(&self, mut report: Outgoing) -> Result<()> {
+        let ReleaseRef { app, release, .. } = &report.release;
+        let path = format!("/v1/releases/{app}/{release}/runs/{}", report.run);
+        let length = report.length;
+        let body = SendBody::from_reader(&mut report);
+        self.change(&path, REPORT_TYPE, length, body).map(|_| ())
+    }
+
+    /// What takes space on the server.
+    pub fn usage(&self) -> Result<Usage> {
+        self.read(&self.get_small("/v1/storage", ANSWER_LIMIT)?)
+    }
+
+    /// Applies the server's own cleanup policy there, or says what that would do.
+    pub fn clean(&self, dry_run: bool) -> Result<Cleaned> {
+        self.change_json("/v1/storage/clean", &CleanRequest { dry_run })
+    }
+
+    pub fn set_pinned(&self, app: &Id, release: &Id, pinned: bool) -> Result<()> {
+        let path = format!("/v1/releases/{app}/{release}/pinned");
+        self.change_json::<Done>(&path, &PinRequest { pinned })
+            .map(|_| ())
+    }
+
+    /// Removes a release from the server, for everybody.
+    pub fn remove(&self, app: &Id, release: &Id) -> Result<()> {
+        let path = format!("/v1/releases/{app}/{release}/remove");
+        self.change_json::<Done>(&path, &RemoveRequest {})
+            .map(|_| ())
     }
 
     fn get_small(&self, path: &str, limit: u64) -> Result<Vec<u8>> {

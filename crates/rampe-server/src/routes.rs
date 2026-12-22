@@ -1,4 +1,4 @@
-//! What each path answers. All of them only read.
+//! What each path answers. Everything here only reads, `change.rs` has the rest.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use tokio::time::{Instant, sleep};
 
 use crate::Shared;
 use crate::answer::{Answer, Body, Refusal, answer, file, json, ok};
+use crate::change::change;
 use crate::page;
 
 const HTML: &str = "text/html; charset=utf-8";
@@ -20,10 +21,19 @@ const HTML: &str = "text/html; charset=utf-8";
 /// How often the store is looked at while somebody waits for a change.
 const LOOK: Duration = Duration::from_millis(500);
 
-pub async fn route(shared: Arc<Shared>, request: Request<Incoming>) -> Result<Answer, Refusal> {
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        let message = "This server only shows what it has.";
-        return Err(Refusal::new(StatusCode::METHOD_NOT_ALLOWED, message));
+pub async fn route(
+    shared: Arc<Shared>,
+    login: Option<String>,
+    request: Request<Incoming>,
+) -> Result<Answer, Refusal> {
+    match *request.method() {
+        Method::GET | Method::HEAD => {}
+        Method::POST => return change(shared, login, request).await,
+        // That includes the question of a browser whether another site may ask for something.
+        _ => {
+            let message = "This server doesn't do that.";
+            return Err(Refusal::new(StatusCode::METHOD_NOT_ALLOWED, message));
+        }
     }
     if request.uri().path() == "/v1/releases" {
         return offer(shared, request.uri().query()).await;
@@ -35,7 +45,7 @@ pub async fn route(shared: Arc<Shared>, request: Request<Incoming>) -> Result<An
 }
 
 /// Nothing in a path is ever decoded: what needs an escape is no id and no hash.
-fn parse<T: std::str::FromStr>(text: &str) -> Result<T, Refusal> {
+pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, Refusal> {
     text.parse().map_err(|_| Refusal::not_found())
 }
 
@@ -58,6 +68,7 @@ fn read(store: &Store, request: &Request<Incoming>) -> Result<Answer, Refusal> {
                 _ => ok("application/json", signed.signature),
             })
         }
+        ["v1", "storage"] => json(&store.usage()?),
         ["v1", "blobs", hash] => {
             let blob = published.file(&parse::<BlobId>(hash)?)?;
             file(blob, request.headers().get(header::RANGE))

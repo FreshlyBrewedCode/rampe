@@ -113,7 +113,7 @@ A build server is added with its address and key and gets a name on this compute
 
 ## Build server
 
-*Built for reading.* [server.md](server.md) says how to run it and lists the routes.
+*Built.* [server.md](server.md) says how to run it and lists the routes.
 
 State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.** The server hands out names, signed records and payload files exactly as they are. It never reads the private key.
 
@@ -123,7 +123,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-Next: reports, and storage from a linked launcher.
+**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login, and if that can't be opened, nothing is changed.
 
 ## Launcher states
 
@@ -133,7 +133,7 @@ Preparing in the background is a per-app setting: nothing, the newest release, o
 
 ## Runs and reports
 
-*Built, except for sending reports and `runs wait`.*
+*Built.*
 
 A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and, with a variant, `RAMPE_VARIANT`. Other `RAMPE_*` variables are removed. Standard input is empty.
 
@@ -141,11 +141,17 @@ Rampe records output, exit status and times. The log keeps the first and last 4 
 
 An app runs in its own process group. Stopping sends SIGTERM to the group and SIGKILL after five seconds. **If the launcher is killed**, the app keeps running and its run still counts as running, because the app itself holds the run's lock as its standard input. When it ends, the run is `lost`: log and files are there, the exit status isn't.
 
-Reports from a build server's releases go back on exit unless turned off. Failed uploads wait and retry. Agents read them with `rampe runs list|show|wait --json`.
+### Reports
+
+The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
+
+On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. Links are not followed, also not those that appear after the run ended.
+
+The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`. Text from other computers is printed without control characters.
 
 ## Storage
 
-*Built for one machine. Showing linked servers is not.*
+*Built.*
 
 Both sides use the same store layout and the same policy.
 
@@ -161,7 +167,8 @@ releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `
 blobs/<sha256>                      payloads as published or downloaded
 partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
-runs/<run>/                         run.json, output.log, files/, lock
+runs/<run>/                         run.json, output.log, files/, lock. Also received reports
+changes.log                         what was changed over the network
 tmp/                                work in progress, each with its own lock
 ```
 
@@ -171,6 +178,6 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
 
-Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs have a size limit each but no lifetime yet.
+Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs have a size limit each but no lifetime yet, and that includes received reports.
 
-The storage view covers this computer and every linked server.
+The storage view covers this computer and every linked server. Each keeps its own policy: a launcher can ask a server to show its usage, pin, remove or clean up, but not change how long it keeps things.
