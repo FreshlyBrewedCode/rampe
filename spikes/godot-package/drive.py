@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 
-def ask(port, action="state", timeout=1.0):
+def ask(port, action="state", timeout=30.0):   # shaders may compile between two frames
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(timeout)
@@ -79,7 +79,7 @@ def main():
 
     def picture(path, label):
         path.unlink(missing_ok=True)
-        ask(port, "capture", 20)
+        ask(port, "capture")
         deadline = time.monotonic() + 30
         while not (path.exists() and path.read_bytes().endswith(b"IEND\xaeB`\x82")):
             if time.monotonic() > deadline:
@@ -111,7 +111,7 @@ def main():
             report["state"] = {k: state[k] for k in ("light", "clouds", "surface", "sdfgi", "gain")}
             if options.capture:
                 for view in ("Approach", "Orchard", "Breach"):
-                    start = ask(port, f"view {view}", 20)
+                    start = ask(port, f"view {view}")
                     state = wait(lambda s: s["rendered"] >= start["rendered"] + 120, view, 240)
                     report[f"fps_{view}"] = round((state["rendered"] - start["rendered"]) * 1000
                                                   / (state["time_ms"] - start["time_ms"]), 1)
