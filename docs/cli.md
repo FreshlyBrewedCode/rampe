@@ -1,6 +1,6 @@
 # The `rampe` command
 
-For agents and scripts. Everything here works on one machine. `rampe COMMAND --help` has the rest.
+For agents and scripts. `rampe COMMAND --help` has the rest.
 
 ```sh
 nix develop -c cargo build --release -p rampe     # target/release/rampe
@@ -45,22 +45,48 @@ rampe runs show 20261222-1015                              # the start of an id 
 - What build commands print goes to standard error, and so does the app's output during `rampe run`. Standard output has only the result.
 - Say in `--notes` what to look at. Publish several looks of the same thing as variants of one release.
 
+## Use another machine's releases
+
+On the build machine, with the [server](server.md) running:
+
+```sh
+rampe server invite --url https://build.example.com:8449   # prints a link with the public key
+```
+
+On the other computer:
+
+```sh
+rampe source add 'rampe://source?url=…&key=…&name=build'   # shows the fingerprint and asks
+rampe sync                                                 # what is there, verified
+rampe run clock --fetch                                    # downloads the newest if needed, then runs it
+rampe watch --json                                         # one line per release as it appears
+```
+
+Only `sync`, `watch`, `fetch` and `run --fetch` use the network.
+
 ## Commands
 
 | Command | Does |
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
 | `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
-| `releases list [APP]` | Newest first, and what is refused |
+| `server invite --url URL [--name NAME]` | Prints the link that adds this machine as a source |
+| `serve [--listen ADDR] [--allow-login LOGIN]…` | [The build server](server.md) |
+| `source add LINK [--name NAME] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
+| `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
+| `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
+| `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away |
+| `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped |
+| `releases list [APP]` | Of all sources, newest first, and what is refused |
 | `releases show RELEASE` | One release with its notes, actions and variants |
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
-| `run APP [RELEASE] [--action A] [--variant V] [--note N]` | Starts it and waits for its end |
+| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch]` | Starts it and waits for its end. Downloads only with `--fetch` |
 | `runs list [APP]`, `runs show RUN` | What happened |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
 
-`RELEASE` and `RUN` are ids or the unique start of one. `APP/RELEASE` works too.
+`RELEASE` and `RUN` are ids or the unique start of one. `APP/RELEASE` and `SOURCE/APP/RELEASE` work too. If several sources have an app, `run` without a release needs `--source`. What was published on this machine is the source `local`.
 
 `--store DIR` or `RAMPE_STORE` chooses another store with its own key. **Use a temporary one for tests.** The default is `~/.local/share/rampe`, on a Mac `~/Library/Application Support/Rampe`.
 
@@ -73,19 +99,26 @@ rampe runs show 20261222-1015                              # the start of an id 
 | 2 | `invalid` | The command line or the manifest is wrong |
 | 3 | `not-found` | No such app, release, run, action, variant or key |
 | 4 | `refused` | A signature, hash or archive failed its check |
-| 5 | `unavailable` | No build for this platform, its files expired, or it couldn't be started |
+| 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started |
 | 6 | `build-failed` | A build command failed, nothing was published |
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use |
+| 9 | `unreachable` | A build server didn't answer, broke off or doesn't accept the login |
 
 ## JSON
 
-With `--json`, standard output is one JSON document, also after an error: `{"error": {"kind", "message"}}`. Only mistakes in the command line itself are plain text. Fields may be added, but are not renamed or removed. Times are RFC 3339 in UTC, sizes are bytes.
+With `--json`, standard output is one JSON document (only `watch` prints one per line), also after an error: `{"error": {"kind", "message"}}`. Only mistakes in the command line itself are plain text. Fields may be added, but are not renamed or removed. Times are RFC 3339 in UTC, sizes are bytes.
 
 | Command | Document |
 | --- | --- |
 | `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
-| `publish`, `releases show` | A *release* |
+| `publish`, `releases show`, `fetch` | A *release* |
+| `server invite` | `{link, key, id}` |
+| `serve` | `{listening}`, then nothing more |
+| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}]}` |
+| `source add\|remove` | `{source: source, done}` |
+| `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error |
+| `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
 | `publish --dry-run` | `{dry_run, app, version, title, notes, commit, builds: [{target, command, output}]}` |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
@@ -95,7 +128,7 @@ With `--json`, standard output is one JSON document, also after an error: `{"err
 | `storage show` | `{store, policy, total, payloads, builds, runs, temporary, releases: [{source, app, release, pinned, in_use, bytes}]}` |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}` |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `expired` or `not-for-this-platform`.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`.
 
 A **run**:
 

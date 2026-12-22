@@ -10,7 +10,7 @@ The target design. Mark a section *built* once code exists. Decisions with their
 | Server | `rampe serve` | on the build machine, long-running, bound to loopback |
 | CLI | `rampe publish`, `releases`, `runs`, `storage`, `source`, … | on either |
 
-`rampe-core` holds the model, manifest, signatures, store, sources, runs and cleanup, with no UI or HTTP server. `rampe-server` and `rampe-ui` are thin layers on it. The `rampe` binary joins them. The UI is a Cargo feature, so a server build links no graphics libraries.
+`rampe-core` holds the model, manifest, signatures, store, sources with the client of a build server, runs and cleanup, with no UI or HTTP server. `rampe-server` and `rampe-ui` are thin layers on it. The `rampe` binary joins them. The UI is a Cargo feature, so a server build links no graphics libraries.
 
 There is no background service on the launcher's computer. Window and CLI share one store and coordinate through file locks.
 
@@ -60,7 +60,7 @@ play = ["tools/islands", "solo"]
 
 ## Release and signature
 
-*Built, except for `rampe server invite` and unsigned sources.*
+*Built, except for unsigned sources.*
 
 A release is a JSON document plus a detached Ed25519 signature over its exact bytes with a fixed context prefix. It names every payload by SHA-256 and size, so the signature covers the files too.
 
@@ -83,7 +83,7 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 - The **publisher** signs, in the CLI. The server never reads the private key and only stores and serves.
 - A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
 - In code this is a chain of types: `TrustedSource` → `Release` → `Build` → `Running`. Each can only be made from the one before, so an unverified release can't be started by mistake.
-- `rampe server invite` prints a link, `rampe://source?url=…&key=…`. The key travels in the link, not from the server it describes. The launcher shows name, address and fingerprint and asks before adding.
+- `rampe server invite` prints a link, `rampe://source?url=…&key=…&name=…`. The key travels in the link, not from the server it describes. The launcher shows name, address and fingerprint and asks before adding.
 - Sources without Rampe signatures (a plain git branch, GitHub releases made elsewhere) are possible, but the user picks *unsigned* explicitly and the UI keeps saying so.
 
 What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. An app that changes its own unpacked files changes them for later runs of that build.
@@ -98,17 +98,36 @@ Packing refuses links that leave the payload or lead nowhere, and anything that 
 
 ## Sources
 
-*The abstraction and the local directory are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. A build server's client, GitHub releases and git branches become further implementations.
+*The local directory and build servers are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. GitHub releases and git branches become further implementations.
+
+A build server is added with its address and key and gets a name on this computer, in `sources/<name>.toml`. The name also names the directory of its releases, so a key never counts for anything but its own source. Removing a source removes its releases and keeps its runs.
+
+- **Syncing** asks for the names, fetches the records that aren't here yet, verifies them and keeps those that hold. Refused ones are reported each time and never kept. A release that is here is not asked for again, because it can't change. Everything else works offline from what was synced.
+- **Files stay on the server** until somebody fetches or runs the release. A download that breaks off goes on where it stopped. The whole file is checked before it counts, and if an earlier part was damaged, it is downloaded once more from the start.
+- **What the server lost** is `expired`. A release that is neither there nor here any more disappears from the list.
+- **The client trusts nothing.** Everything it reads has a limit in size and time, redirects are never followed, proxies aren't used, and plain `http` is accepted only for this computer. Certificates are checked against the public roots.
+
+### Links
+
+*Built, except for opening them.* `rampe://source?url=…&key=…&name=…` adds a build server, `rampe://release?key=<fingerprint>&app=…&release=…` shows a release. The fingerprint says which source is meant, because every launcher names its sources itself. A link with an unknown, missing or repeated part is refused.
 
 ## Build server
 
-State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.**
+*Built for reading.* [server.md](server.md) says how to run it and lists the routes.
 
-HTTP on loopback, published to the tailnet with `tailscale serve`. Requests need the configured Tailscale login. Without a configured login the server refuses to start, except with an explicit development flag. Routes: list and read releases, download blobs with range requests, upload a report, read storage, delete or pin a release, and one human-readable page per release that links into the launcher.
+State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.** The server hands out names, signed records and payload files exactly as they are. It never reads the private key.
+
+It refuses to listen on anything but loopback. `tailscale serve` in front of it speaks TLS and adds `Tailscale-User-Login`. Every route, also an unknown one, needs exactly one such header with an allowed login. Without an allowed login the server refuses to start, except with `--unauthenticated-for-development`. The header is only as good as the machine: whoever has an account on it can reach the port and claim any login.
+
+**Changes** are noticed by asking. The list of names has a token, and asking for the list *after* that token is answered when the list changes, or after 25 seconds. The server looks twice a second while somebody waits, so there is nothing to notify when something is published, removed or cleaned up.
+
+**In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
+
+Next: reports, and storage from a linked launcher.
 
 ## Launcher states
 
-For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.
+*Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.
 
 Preparing in the background is a per-app setting: nothing, the newest release, or all. It downloads builds. It builds source only where building is allowed.
 
@@ -134,9 +153,13 @@ Both sides use the same store layout and the same policy.
 format                              layout version
 lock                                held while something is added or removed
 policy.toml                         optional, see below
+server.toml                         optional, whom `rampe serve` answers
+sources/<source>.toml               a build server: its address and pinned keys
 keys/publish.key, publish.pub       only where something is published
-releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned` and `lease`
+releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
+                                    `lease` and `expired` (the server lost the files)
 blobs/<sha256>                      payloads as published or downloaded
+partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
 runs/<run>/                         run.json, output.log, files/, lock
 tmp/                                work in progress, each with its own lock
@@ -144,9 +167,9 @@ tmp/                                work in progress, each with its own lock
 
 Releases are kept per source, because a key is trusted per source. Payloads are shared, because their name proves their content.
 
-**Crashes.** Everything appears by renaming something finished into place, and disappears by renaming it into `tmp`. Files are synced before that. A crash leaves garbage in `tmp` or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
+**Crashes.** Everything appears by renaming something finished into place, and disappears by renaming it into `tmp`. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
 
-**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`.
+**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
 
 Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs have a size limit each but no lifetime yet.
 

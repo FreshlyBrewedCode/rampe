@@ -15,6 +15,7 @@ const CONTEXT: &[u8] = b"rampe release v1\0";
 
 /// The largest record worth reading from a source.
 pub(crate) const RECORD_LIMIT: u64 = 1024 * 1024;
+pub(crate) const SIGNATURE_LIMIT: u64 = 4096;
 
 /// A record and its signature as they came from somewhere. Nothing about them is checked.
 #[derive(Clone, Debug, PartialEq, Eq)]

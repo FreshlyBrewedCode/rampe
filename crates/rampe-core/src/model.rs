@@ -424,6 +424,16 @@ pub(crate) fn check_variants(variants: &[Variant]) -> Result<()> {
     Ok(())
 }
 
+/// A number of bytes for people.
+pub fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        1000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
+    }
+}
+
 fn unique<'a>(what: &str, ids: impl Iterator<Item = &'a Id>) -> Result<()> {
     let mut seen = BTreeSet::new();
     for id in ids {

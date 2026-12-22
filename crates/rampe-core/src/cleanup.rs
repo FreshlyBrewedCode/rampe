@@ -4,7 +4,7 @@
 //! A file goes only when no kept release refers to it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -182,7 +182,8 @@ pub struct Cleaned {
     pub policy: Policy,
     /// Releases that had files. Those that expired earlier are not repeated.
     pub releases: Vec<Decision>,
-    /// Bytes of files that no release refers to, from a crash for example.
+    /// Bytes of files that no release refers to, from a crash for example, and of downloads that
+    /// were broken off.
     pub unreferenced: u64,
     pub total_before: u64,
     pub total_after: u64,
@@ -201,7 +202,7 @@ pub struct Usage {
     pub builds: u64,
     /// Output and files of runs.
     pub runs: u64,
-    /// Work in progress, or what a crash left.
+    /// Work in progress, unfinished downloads and what a crash left.
     pub temporary: u64,
     pub releases: Vec<ReleaseUsage>,
 }
@@ -239,7 +240,7 @@ impl Store {
             payloads: part("blobs"),
             builds: part("builds"),
             runs: part("runs"),
-            temporary: part("tmp"),
+            temporary: part("tmp") + part("partial"),
             releases,
         })
     }
@@ -300,7 +301,9 @@ impl Store {
             true => self.payloads_except(&referenced)?,
             false => BTreeSet::new(),
         };
-        let unreferenced = orphans.iter().map(|b| self.payload_bytes(b)).sum::<u64>();
+        let unfinished = self.unfinished_downloads()?;
+        let unreferenced = orphans.iter().map(|b| self.payload_bytes(b)).sum::<u64>()
+            + unfinished.iter().map(|path| files::size(path)).sum::<u64>();
         let total_before = files::size(self.root());
         let known: u64 = sizes.values().sum();
         let other = total_before.saturating_sub(known + unreferenced);
@@ -322,6 +325,9 @@ impl Store {
             for blob in gone.iter().copied().chain(&orphans) {
                 self.discard_payload(&lock, &workspace, blob)?;
             }
+            for path in &unfinished {
+                workspace.discard(path)?;
+            }
             // Deleting many files takes a while. They are out of the way already.
             drop(lock);
         }
@@ -342,6 +348,18 @@ impl Store {
             total_after,
             over_limit: total_after > policy.max_bytes(),
         })
+    }
+
+    /// Partly downloaded files that nobody is working on.
+    fn unfinished_downloads(&self) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for name in files::names(&self.partial_dir())? {
+            let path = self.partial_dir().join(name);
+            if !files::is_locked(&path)? {
+                found.push(path);
+            }
+        }
+        Ok(found)
     }
 
     fn payloads_except(&self, referenced: &BTreeSet<BlobId>) -> Result<BTreeSet<BlobId>> {

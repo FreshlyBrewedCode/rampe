@@ -18,6 +18,8 @@ pub enum Kind {
     Busy,
     /// A build command failed.
     BuildFailed,
+    /// A build server didn't answer, or not in a usable way.
+    Unreachable,
     /// The operating system said no.
     Io,
 }
@@ -31,6 +33,7 @@ impl Kind {
             Kind::Unavailable => "unavailable",
             Kind::Busy => "busy",
             Kind::BuildFailed => "build-failed",
+            Kind::Unreachable => "unreachable",
             Kind::Io => "io",
         }
     }
@@ -63,6 +66,10 @@ impl Error {
 
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(Kind::Unavailable, message)
+    }
+
+    pub fn unreachable(message: impl Into<String>) -> Self {
+        Self::new(Kind::Unreachable, message)
     }
 
     pub fn busy(message: impl Into<String>) -> Self {

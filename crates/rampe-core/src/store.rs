@@ -7,9 +7,10 @@
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,9 @@ pub struct ReleaseRef {
 
 impl fmt::Display for ReleaseRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.source.as_str() != Store::LOCAL {
+            write!(f, "{}/", self.source)?;
+        }
         write!(f, "{}/{}", self.app, self.release)
     }
 }
@@ -47,7 +51,9 @@ impl fmt::Display for ReleaseRef {
 #[serde(rename_all = "kebab-case")]
 pub enum State {
     Ready,
-    /// There was a build for this platform, but cleanup removed it.
+    /// The build server has a build for this platform. It isn't on this computer yet.
+    Available,
+    /// There was a build for this platform, but cleanup removed it where it was published.
     Expired,
     NotForThisPlatform,
 }
@@ -74,9 +80,14 @@ impl Drop for StoreLock {
     }
 }
 
-impl Drop for Build {
+/// Keeps cleanup away from a release.
+struct Lease {
+    file: File,
+}
+
+impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = self.lease.unlock();
+        let _ = self.file.unlock();
     }
 }
 
@@ -109,12 +120,25 @@ impl Drop for Workspace {
     }
 }
 
+/// A payload file that isn't complete yet. It outlives its process, so that the next attempt can
+/// go on where this one stopped. Whoever writes to it holds its lock.
+struct Partial {
+    file: File,
+    path: PathBuf,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// A verified and unpacked build. While it exists, cleanup leaves its release alone.
 pub struct Build {
     release: Release,
     target: Target,
     dir: PathBuf,
-    lease: File,
+    _lease: Lease,
 }
 
 impl Build {
@@ -178,7 +202,7 @@ impl Store {
                 FORMAT.trim()
             )));
         }
-        for dir in ["releases", "blobs", "builds", "runs", "tmp"] {
+        for dir in ["releases", "blobs", "partial", "builds", "runs", "tmp"] {
             private.create(root.join(dir)).at(&root)?;
         }
         Ok(Store { root })
@@ -287,15 +311,17 @@ impl Store {
         Ok(refs)
     }
 
-    /// Finds the release that somebody typed: its id, the start of it, or either after `APP/`.
+    /// Finds the release that somebody typed: its id, the start of it, or either after `APP/` or
+    /// `SOURCE/APP/`.
     pub fn find(&self, text: &str) -> Result<ReleaseRef> {
-        let (app, start) = match text.split_once('/') {
-            Some((app, start)) => (Some(app), start),
-            None => (None, text),
-        };
+        let mut parts = text.rsplitn(3, '/');
+        let start = parts.next().unwrap_or_default();
+        let (app, source) = (parts.next(), parts.next());
         let mut found = self.release_refs()?;
         found.retain(|r| {
-            r.release.as_str().starts_with(start) && app.is_none_or(|app| r.app.as_str() == app)
+            r.release.as_str().starts_with(start)
+                && app.is_none_or(|app| r.app.as_str() == app)
+                && source.is_none_or(|source| r.source.as_str() == source)
         });
         if let Some(exact) = found.iter().position(|r| r.release.as_str() == start)
             && found.iter().filter(|r| r.release.as_str() == start).count() == 1
@@ -370,6 +396,20 @@ impl Store {
         files::sync_dir(&self.root.join("blobs"))
     }
 
+    /// Keeps the record of a verified release from a build server. Its files stay there.
+    pub(crate) fn keep_record(&self, release: &Release) -> Result<()> {
+        let lock = self.lock()?;
+        // It may have been removed while its releases were read.
+        if !self.has_source(release.source()) {
+            return Err(Error::not_found(format!(
+                "the source `{}` was removed",
+                release.source()
+            )));
+        }
+        let workspace = self.workspace(&lock)?;
+        self.add_record(&lock, &workspace, &release.into(), release.signed())
+    }
+
     fn add_record(
         &self,
         _lock: &StoreLock,
@@ -402,9 +442,25 @@ impl Store {
     }
 
     pub fn set_pinned(&self, release: &ReleaseRef, pinned: bool) -> Result<()> {
+        self.mark(release, "pinned", pinned)
+    }
+
+    /// Whether the build server had lost the files the last time it was asked.
+    fn is_expired_there(&self, release: &ReleaseRef) -> bool {
+        self.release_dir(release).join("expired").exists()
+    }
+
+    pub(crate) fn set_expired_there(&self, release: &ReleaseRef, expired: bool) -> Result<()> {
+        match self.is_expired_there(release) == expired {
+            true => Ok(()),
+            false => self.mark(release, "expired", expired),
+        }
+    }
+
+    fn mark(&self, release: &ReleaseRef, marker: &str, set: bool) -> Result<()> {
         let _lock = self.lock()?;
-        let path = self.existing_dir(release)?.join("pinned");
-        if pinned {
+        let path = self.existing_dir(release)?.join(marker);
+        if set {
             return files::write_synced(&path, b"");
         }
         match fs::remove_file(&path) {
@@ -413,20 +469,25 @@ impl Store {
         }
     }
 
-    /// Removes a release with its record and the files that no other release uses. Its runs stay.
-    pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
-        let lock = self.lock()?;
-        let dir = self.existing_dir(release)?;
+    pub(crate) fn check_removable(&self, lock: &StoreLock, release: &ReleaseRef) -> Result<()> {
         if self.is_pinned(release) {
             return Err(Error::busy(format!(
                 "{release} is pinned, run `rampe releases unpin {release}` first"
             )));
         }
-        if self.in_use(&lock, release)? {
+        if self.in_use(lock, release)? {
             return Err(Error::busy(format!(
                 "{release} is running or being prepared, try again when it has ended"
             )));
         }
+        Ok(())
+    }
+
+    /// Removes a release with its record and the files that no other release uses. Its runs stay.
+    pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
+        let lock = self.lock()?;
+        let dir = self.existing_dir(release)?;
+        self.check_removable(&lock, release)?;
         // An unreadable record has no known files. Cleanup finds them.
         let mut files: Vec<BlobId> = self
             .unchecked_record(release)
@@ -477,12 +538,19 @@ impl Store {
         match release.record().build(target) {
             None => State::NotForThisPlatform,
             Some(p) if self.has_payload(&p.sha256) => State::Ready,
-            Some(_) => State::Expired,
+            Some(_) if release.source().as_str() == Self::LOCAL => State::Expired,
+            Some(_) if self.is_expired_there(&release.into()) => State::Expired,
+            Some(_) => State::Available,
         }
     }
 
     pub(crate) fn has_payload(&self, blob: &BlobId) -> bool {
         self.build_path(blob).is_dir() || self.blob_path(blob).is_file()
+    }
+
+    /// Whether the payload file itself is here, as a launcher would download it.
+    pub fn has_file(&self, blob: &BlobId) -> bool {
+        self.blob_path(blob).is_file()
     }
 
     /// Reads a payload file completely and compares it with the signed record.
@@ -499,6 +567,23 @@ impl Store {
         }
     }
 
+    /// Downloads the build for `target` if it isn't here yet. `progress` hears how many bytes
+    /// are there, again and again.
+    pub fn download(
+        &self,
+        source: &TrustedSource,
+        release: &Release,
+        target: &Target,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let payload = build_for(release, target)?;
+        let _lease = self.lease(source, release)?;
+        if self.has_payload(&payload.sha256) {
+            return Ok(());
+        }
+        self.fetch(source, &release.into(), payload, progress)
+    }
+
     /// Fetches, checks and unpacks the build for `target`, as far as that isn't done yet.
     pub fn prepare(
         &self,
@@ -507,37 +592,61 @@ impl Store {
         target: &Target,
     ) -> Result<Build> {
         let name = ReleaseRef::from(release);
-        if source.id() != release.source() {
-            let message = format!("{name} is not from the source `{}`", source.id());
-            return Err(Error::invalid(message));
-        }
-        let Some(payload) = release.record().build(target) else {
-            let targets: Vec<_> = release.record().targets().map(Target::as_str).collect();
-            return Err(Error::unavailable(format!(
-                "{name} has no build for {target}, only for {}",
-                targets.join(", ")
-            )));
-        };
-
-        let lock = self.lock()?;
-        let workspace = self.workspace(&lock)?;
-        self.add_record(&lock, &workspace, &name, release.signed())?;
-        let path = self.release_dir(&name).join("lease");
-        let lease = files::lock_file(&path)?;
-        lease.lock_shared().at(&path)?;
-        drop(lock);
-
+        let payload = build_for(release, target)?;
+        let lease = self.lease(source, release)?;
         let dir = self.build_path(&payload.sha256);
         if !dir.is_dir() {
-            self.fetch(source, &name, payload, &workspace)?;
-            self.unpack(&name, payload, &workspace)?;
+            self.fetch(source, &name, payload, &mut |_| {})?;
+            self.unpack(&name, payload)?;
         }
         Ok(Build {
             release: release.clone(),
             target: target.clone(),
             dir,
-            lease,
+            _lease: lease,
         })
+    }
+
+    /// Makes sure that the release is known here, and keeps its files from being cleaned up for as
+    /// long as the returned lock exists.
+    fn lease(&self, source: &TrustedSource, release: &Release) -> Result<Lease> {
+        let name = ReleaseRef::from(release);
+        if source.id() != release.source() {
+            let message = format!("{name} is not from the source `{}`", source.id());
+            return Err(Error::invalid(message));
+        }
+        let lock = self.lock()?;
+        let workspace = self.workspace(&lock)?;
+        self.add_record(&lock, &workspace, &name, release.signed())?;
+        let path = self.release_dir(&name).join("lease");
+        let file = files::lock_file(&path)?;
+        file.lock_shared().at(&path)?;
+        Ok(Lease { file })
+    }
+
+    pub(crate) fn partial_dir(&self) -> PathBuf {
+        self.root.join("partial")
+    }
+
+    /// Takes over the unfinished file of a payload. If another process is at it, waits for that
+    /// one, and returns nothing if it finished the file.
+    fn partial(&self, blob: &BlobId) -> Result<Option<Partial>> {
+        let path = self.partial_dir().join(blob.as_str());
+        loop {
+            {
+                let _lock = self.lock()?;
+                if self.blob_path(blob).is_file() {
+                    return Ok(None);
+                }
+                let file = files::lock_file(&path)?;
+                match file.try_lock() {
+                    Ok(()) => return Ok(Some(Partial { file, path })),
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(e)) => return Err(e).at(&path),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn fetch(
@@ -545,26 +654,38 @@ impl Store {
         source: &TrustedSource,
         name: &ReleaseRef,
         payload: &Payload,
-        workspace: &Workspace,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<()> {
-        if self.blob_path(&payload.sha256).is_file() {
+        let Some(mut partial) = self.partial(&payload.sha256)? else {
             return Ok(());
+        };
+        let mut start = partial.file.metadata().at(&partial.path)?.len();
+        if start > payload.size {
+            start = 0;
         }
-        let from = source.blob(&payload.sha256).map_err(|e| match e.kind {
-            Kind::NotFound => Error::unavailable(format!(
-                "the files of {name} have expired. Publish it again, and pin what should stay"
-            )),
-            _ => e,
-        })?;
-        let path = workspace.path("blob");
-        let file = File::create_new(&path).at(&path)?;
-        archive::copy_checked(from, &file, &payload.sha256, payload.size)
-            .map_err(|e| Error::new(e.kind, format!("{name} is refused: {e}")))?;
-        file.sync_all().at(&path)?;
-        self.add_blob(&self.lock()?, &payload.sha256, &path)
+        let mut result = complete(&mut partial, source, name, payload, start, progress);
+        // What an earlier attempt left may be the damaged part.
+        if start > 0 && result.as_ref().is_err_and(|e| e.kind == Kind::Refused) {
+            result = complete(&mut partial, source, name, payload, 0, progress);
+        }
+        let _lock = self.lock()?;
+        match &result {
+            Ok(()) => {
+                let path = self.blob_path(&payload.sha256);
+                fs::rename(&partial.path, &path).at(&path)?;
+                files::sync_dir(&self.root.join("blobs"))?;
+            }
+            // Broken off. The rest can come later.
+            Err(e) if matches!(e.kind, Kind::Unreachable | Kind::Io) => {}
+            Err(_) => fs::remove_file(&partial.path).at(&partial.path)?,
+        }
+        // Before the store's lock, or somebody could take over a file that is gone.
+        drop(partial);
+        result
     }
 
-    fn unpack(&self, name: &ReleaseRef, payload: &Payload, workspace: &Workspace) -> Result<()> {
+    fn unpack(&self, name: &ReleaseRef, payload: &Payload) -> Result<()> {
+        let workspace = self.workspace(&self.lock()?)?;
         let refused = |e: Error| Error::new(e.kind, format!("{name} is refused: {e}"));
         let path = self.blob_path(&payload.sha256);
         let mut file = File::open(&path).at(&path)?;
@@ -581,4 +702,77 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
+    release.record().build(target).ok_or_else(|| {
+        let targets: Vec<_> = release.record().targets().map(Target::as_str).collect();
+        Error::unavailable(format!(
+            "{} has no build for {target}, only for {}",
+            ReleaseRef::from(release),
+            targets.join(", ")
+        ))
+    })
+}
+
+/// Downloads a payload from the byte `start` on, then checks all of it.
+fn complete(
+    partial: &mut Partial,
+    source: &TrustedSource,
+    name: &ReleaseRef,
+    payload: &Payload,
+    start: u64,
+    progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let refused = |e: Error| match e.kind {
+        Kind::Refused => Error::refused(format!("{name} is refused: {e}")),
+        _ => e,
+    };
+    let Partial { file, path } = partial;
+    let size = payload.size;
+    file.set_len(start).at(path)?;
+    file.seek(SeekFrom::Start(start)).at(path)?;
+    if start < size {
+        let mut from = source.blob(payload, start).map_err(|e| match e.kind {
+            Kind::NotFound => Error::unavailable(format!(
+                "the files of {name} have expired. Publish it again, and pin what should stay"
+            )),
+            _ => refused(e),
+        })?;
+        let mut have = start;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            // One byte more than promised tells a file that is too large.
+            let room = usize::try_from(size + 1 - have).unwrap_or(usize::MAX);
+            let room = room.min(buffer.len());
+            let read = match from.read(&mut buffer[..room]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    file.sync_all().at(path)?;
+                    return Err(Error::unreachable(format!(
+                        "the download of {name} stopped after {have} of {size} bytes: {e}. Start it again to go on from there"
+                    )));
+                }
+                Ok(read) => read,
+            };
+            have += read as u64;
+            if read == 0 && have < size {
+                let message = format!("the payload ends after {have} of {size} bytes");
+                return Err(refused(Error::refused(message)));
+            }
+            if have > size {
+                let message =
+                    format!("the payload is larger than the {size} bytes in the signed record");
+                return Err(refused(Error::refused(message)));
+            }
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read]).at(path)?;
+            progress(have);
+        }
+        file.sync_all().at(path)?;
+    }
+    file.rewind().at(path)?;
+    archive::check_blob(file, &payload.sha256, size).map_err(refused)
 }

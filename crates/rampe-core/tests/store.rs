@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rampe_core::cleanup::{Policy, Reason};
-use rampe_core::model::{BlobId, Id, Target};
+use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
 use rampe_core::run::{self, Outcome};
 use rampe_core::source::{Directory, Source, TrustedSource};
@@ -118,10 +118,14 @@ fn names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+fn offer(machine: &Machine) -> Directory {
+    Directory::new(machine.store.root(), id(Store::LOCAL))
+}
+
 /// A launcher that knows `machine` as the source `lab`.
 fn launcher(dir: &Path, machine: &Machine) -> (Store, TrustedSource) {
     let keys = vec![machine.store.public_key().unwrap()];
-    let source = Directory::new(machine.store.root());
+    let source = offer(machine);
     let store = Store::open(&dir.join("launcher")).unwrap();
     (store, TrustedSource::new(id("lab"), keys, source))
 }
@@ -183,7 +187,6 @@ fn a_key_counts_only_for_its_source() {
     let release = ours.publish();
     theirs.publish();
     let key = |machine: &Machine| machine.store.public_key().unwrap();
-    let offer = |machine: &Machine| Directory::new(machine.store.root());
 
     // Both keys are trusted, each for its own source. Swapped, everything is refused.
     let good = TrustedSource::new(id("ours"), vec![key(&ours)], offer(&ours));
@@ -256,7 +259,7 @@ fn changed_payloads_never_unpack() {
         let error = prepare_error(&store, &source, &offered);
         assert_eq!(error.kind, Kind::Refused);
         assert!(error.message.contains(expected), "{error}");
-        for part in ["blobs", "builds", "tmp"] {
+        for part in ["blobs", "partial", "builds", "tmp"] {
             assert!(names(&store.root().join(part)).is_empty(), "{part}");
         }
 
@@ -279,8 +282,8 @@ impl Source for Interrupted {
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
         self.0.signed_record(app, release)
     }
-    fn blob(&self, blob: &BlobId) -> Result<Box<dyn Read>> {
-        Ok(Box::new(self.0.blob(blob)?.take(100)))
+    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+        Ok(Box::new(self.0.blob(payload, from)?.take(100)))
     }
 }
 
@@ -291,7 +294,7 @@ fn a_truncated_download_is_refused_and_can_be_repeated() {
     let dir = tempfile::tempdir().unwrap();
     let (store, good) = launcher(dir.path(), &machine);
     let keys = vec![machine.store.public_key().unwrap()];
-    let broken = Interrupted(Directory::new(machine.store.root()));
+    let broken = Interrupted(offer(&machine));
     let broken = TrustedSource::new(id("lab"), keys, broken);
     let release = broken
         .release(&id("demo"), &release.record().release)
@@ -485,12 +488,21 @@ fn what_a_crash_leaves_is_cleaned_up() {
     fs::write(root.join("tmp/dead/.lock"), "").unwrap();
     fs::write(root.join("tmp/dead/half"), "half").unwrap();
     fs::write(root.join("blobs").join("ab".repeat(32)), "orphan").unwrap();
-    let cleaned = machine
-        .store
-        .clean(&Policy::default(), now(), false)
-        .unwrap();
-    assert_eq!(cleaned.unreferenced, 6);
+    // One download was broken off, another one is under way.
+    fs::write(root.join("partial").join("cd".repeat(32)), "broken").unwrap();
+    let busy = root.join("partial").join("ef".repeat(32));
+    let writer = fs::File::create(&busy).unwrap();
+    writer.lock().unwrap();
+    let clean = |dry_run| {
+        let store = &machine.store;
+        store.clean(&Policy::default(), now(), dry_run).unwrap()
+    };
+    assert_eq!(clean(true).unreferenced, 12);
+    assert_eq!(names(&root.join("partial")).len(), 2);
+    let cleaned = clean(false);
+    assert_eq!(cleaned.unreferenced, 12);
     assert!(names(&root.join("tmp")).is_empty());
+    assert_eq!(names(&root.join("partial")), ["ef".repeat(32)]);
     assert_eq!(names(&root.join("blobs")).len(), 1);
     assert!(machine.blob(&release).exists());
 }
