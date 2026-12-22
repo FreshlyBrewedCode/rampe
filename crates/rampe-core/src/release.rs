@@ -320,6 +320,14 @@ mod tests {
             ("/revision", json!("a\u{1b}[2J"), "control characters"),
             ("/revision", json!("a\tb"), "how text is shown"),
             ("/revision", json!("a\u{202e}b"), "how text is shown"),
+            ("/revision", json!("\u{200b}"), "can't be seen"),
+            ("/revision", json!("\u{2800}"), "can't be seen"),
+            ("/revision", json!("a\u{200d}b"), "can't be seen"),
+            ("/revision", json!("a\u{200f}b"), "can't be seen"),
+            ("/revision", json!("a\u{61c}b"), "can't be seen"),
+            ("/revision", json!("a\u{feff}b"), "can't be seen"),
+            ("/revision", json!("a\u{ad}b"), "can't be seen"),
+            ("/revision", json!("a\u{e0041}b"), "can't be seen"),
             ("/surprise", json!(1), "unknown field"),
             ("/format", json!(1), "came with format 2"),
             ("/format", json!(3), "update Rampe"),
@@ -338,6 +346,89 @@ mod tests {
             verify(sign_anything(&key, &bad), &[key.public()]),
             "requires a variant",
         );
+    }
+
+    /// The same record in both formats, with a second platform that only `second` runs on.
+    fn on_two_platforms(second: Value) -> [Value; 2] {
+        [1, 2].map(|format| {
+            let mut json = serde_json::to_value(record()).unwrap();
+            json["format"] = json!(format);
+            let mut mac = json["payloads"][0].clone();
+            mac["target"] = json!("macos-arm64");
+            json["payloads"].as_array_mut().unwrap().push(mac);
+            json["actions"].as_array_mut().unwrap().push(second.clone());
+            json
+        })
+    }
+
+    #[test]
+    fn builds_and_actions_need_each_other() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let run = json!({"macos-arm64": {"command": ["run.sh"]}});
+        let tour = json!({"id": "tour", "label": "Tour", "run": run});
+        for good in on_two_platforms(tour.clone()) {
+            check(&good).unwrap();
+            let mut idle = good.clone();
+            idle["actions"].as_array_mut().unwrap().remove(1);
+            refused(check(&idle), "the build for macos-arm64 has no action");
+            let mut missing = good.clone();
+            missing["payloads"].as_array_mut().unwrap().remove(1);
+            refused(
+                check(&missing),
+                "`tour` runs on macos-arm64, but there is no",
+            );
+            // Files to build it from are no build.
+            let mut source = good;
+            let payload = source["payloads"][1].as_object_mut().unwrap();
+            payload.insert("kind".into(), json!("source"));
+            payload.remove("target");
+            refused(
+                check(&source),
+                "`tour` runs on macos-arm64, but there is no",
+            );
+        }
+        // Something to press on one platform doesn't help on the other.
+        let mut hidden = tour;
+        hidden["hidden"] = json!(true);
+        let [_, record] = on_two_platforms(hidden);
+        refused(check(&record), "for macos-arm64 are hidden");
+    }
+
+    #[test]
+    fn a_list_does_not_pass_for_an_object() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let mut good = serde_json::to_value(record()).unwrap();
+        good["commit"] = json!({"id": "3e4942a606", "dirty": false});
+        good["variants"] = json!([{"id": "split", "label": "Split", "args": [], "env": {}}]);
+        let run = good["actions"][0]["run"].clone();
+        let sha = good["payloads"][0]["sha256"].clone();
+        for format in [1, 2] {
+            good["format"] = json!(format);
+            check(&good).unwrap();
+            for (pointer, list) in [
+                ("/app", json!(["demo", "Demo"])),
+                ("/commit", json!(["3e4942a606", false])),
+                (
+                    "/actions/0",
+                    json!(["play", "Play", null, false, false, run]),
+                ),
+                ("/actions/0/run/linux-x86_64", json!([["run.sh"]])),
+                ("/variants/0", json!(["split", "Split", null, [], {}])),
+                ("/payloads/0", json!(["build", "linux-x86_64", sha, 1, 1])),
+            ] {
+                let mut bad = good.clone();
+                *bad.pointer_mut(pointer).unwrap() = list;
+                refused(check(&bad), "has a list where an object");
+            }
+            let fields = [
+                "format", "app", "release", "version", "title", "notes", "created", "commit",
+                "revision", "actions", "variants", "payloads",
+            ];
+            let all: Vec<_> = fields.map(|name| good[name].clone()).into();
+            refused(check(&json!(all)), "");
+        }
     }
 
     #[test]

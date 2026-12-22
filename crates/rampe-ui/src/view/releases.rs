@@ -372,23 +372,20 @@ impl Launcher {
                 .gap_2()
                 .text_color(theme.muted_foreground)
                 .child(model::ago(details.created, self.now()))
-                .child(dot())
-                // Two ids side by side need a word that tells them apart.
-                .children(details.revision.as_ref().map(|revision| {
-                    let revision = model::short_revision(revision);
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            parts::mono(revision.clone(), cx)
-                                .id("revision")
+                .children(model::origin(details).into_iter().enumerate().map(
+                    |(at, (word, text))| {
+                        h_flex().gap_2().child(dot()).children(word).child(
+                            parts::mono(text.clone(), cx)
+                                .id(("origin", at))
                                 .role(gpui_kit::Role::Label)
-                                .aria_label(revision)
+                                .aria_label(match word {
+                                    Some(word) => format!("{word} {text}"),
+                                    None => text,
+                                })
                                 .test_support(),
                         )
-                        .child(dot())
-                        .child("packaging")
-                }))
-                .child(parts::mono(model::origin(details), cx))
+                    },
+                ))
                 .when(details.commit.as_ref().is_some_and(|c| c.dirty), |this| {
                     this.child(parts::tag("with uncommitted changes", cx))
                 })

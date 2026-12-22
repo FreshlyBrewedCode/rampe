@@ -194,7 +194,10 @@ fn a_default_variant_is_picked_already(cx: &mut TestAppContext) {
     let (_desk, data) = open_data(&machine, 1);
     let mut screen = Screen::open(cx);
     screen.show(&data);
-    assert_eq!(screen.label("revision"), "dusk-study 4f2a1c9");
+    // Published outside of a repository, so there is no commit that packaged it.
+    assert_eq!(screen.label(("origin", 0usize)), "dusk-study 4f2a1c9");
+    assert!(screen.label(("origin", 1usize)).starts_with("version 20"));
+    assert!(!screen.has(("origin", 2usize)));
     // There is no choice without a variant, none that isn't for Play, and no hidden button.
     assert!(!screen.has(("variant", 2usize)) && !screen.has("action-bench"));
     screen.click("primary");
@@ -218,7 +221,7 @@ fn a_required_variant_has_to_be_picked(cx: &mut TestAppContext) {
     let (mut desk, data) = open_data(&machine, 1);
     let mut screen = Screen::open(cx);
     screen.show(&data);
-    assert!(!screen.has("revision"));
+    assert!(!screen.has(("origin", 1usize)));
     assert!(screen.disabled("primary") && screen.disabled("action-tour"));
     assert!(screen.label("state").contains("Pick a variant"));
     screen.click("primary");

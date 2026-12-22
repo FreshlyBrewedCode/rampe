@@ -472,8 +472,8 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
         keep_report: args.no_report,
         ..run::Request::default()
     };
-    // A missing variant is better known before a long download than after it. Preparing has the
-    // message for a release without a build for this platform.
+    // What is missing or too long is better known before a long download than after it. Preparing
+    // has the message for a release without a build for this platform.
     if release.record().build(&target).is_some() {
         run::pick(release.record(), &target, &request)?;
     }

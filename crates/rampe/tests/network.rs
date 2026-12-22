@@ -421,6 +421,13 @@ fn choices_and_extra_arguments_travel_both_ways() {
     );
     // Before anything is downloaded.
     here.json(2, &["run", "hello", "--action", "bench", "--fetch"]);
+    let note = "n".repeat(65_537);
+    here.json(2, &["run", "hello", "--fetch", "--note", &note]);
+    let args = ["run", "hello", "--fetch", "--"];
+    let args = [&args[..], &["x"; 1001]].concat();
+    let output = here.command(&args).output().unwrap();
+    check(2, &args[..4], &output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("extra arguments"));
     let shown = here.json(0, &["releases", "show", &id]);
     assert_eq!(shown["state"], "available");
 
@@ -640,6 +647,18 @@ fn text_from_elsewhere_cannot_pass_for_ours() {
         run["outcome"] = json!({"status": "failed", "error": error});
         run["note"] = json!("abc\u{202e}def");
     });
+
+    // What can't be seen is marked, what people write stays, and the report is never refused.
+    let written = "\u{200b}\u{feff}ok\u{e0041} 👩\u{200d}👧 می\u{200c}خواهم";
+    plant(&machine, "unseen", |run| run["note"] = json!(written));
+    let shown = machine.text(0, &["runs", "show", "unseen"]);
+    let expected = "\u{fffd}\u{fffd}ok\u{fffd} 👩\u{200d}👧 می\u{200c}خواهم";
+    assert!(shown.contains(expected), "{shown}");
+    assert_eq!(
+        machine.json(0, &["runs", "show", "unseen"])["note"],
+        written
+    );
+    fs::remove_dir_all(machine.path("store/runs/unseen")).unwrap();
 
     let shown = machine.text(0, &["runs", "show", "noted"]);
     let outcomes = shown.lines().filter(|l| l.starts_with("outcome"));

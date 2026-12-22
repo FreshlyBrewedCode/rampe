@@ -74,9 +74,11 @@ release() { # when, id, size in kB, title, notes
   echo "$4" >change
   git add -A && git commit -qm "$4"
   [ "${dirty:-}" ] && echo "$dirty" >>change
+  [ "${unpacked:-}" ] && export GIT_DIR=/nonexistent
   rampe_at "$1" --json publish --manifest "$2.toml" --title "$4" --notes "$5" \
     ${revision:+--revision "$revision"} |
     sed -n 's/^  "release": "\(.*\)",$/\1/p'
+  unset GIT_DIR
 }
 
 rampe key create >/dev/null
@@ -161,7 +163,10 @@ release -52h lantern 4100 "Which one feels closer?" "Play both. There is no righ
 looks 'default_variant = "split"' >lantern.toml
 revision="dusk-study 4f2a1c9"
 release -28h lantern 4300 "One lantern, two rooms" "The light should reach the other half of the screen." >/dev/null
-revision=
+# Packaged from a plain folder, so there is no commit to name next to the revision.
+revision="dusk-study 9be07d3" unpacked=yes
+release -27h lantern 4350 "The lantern casts a longer shadow" "Hold it low. The shadow should reach the door." >/dev/null
+revision='' unpacked=''
 cat >>lantern.toml <<TOML
 [[action]]
 id = "tour"

@@ -77,7 +77,7 @@ play = ["tools/islands", "solo"]
 
 `[source]` is checked. Publishing it comes with local builds in wave 2, until then `rampe publish` says that it is left out.
 
-**The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown. It is for people, nothing is looked up by it.
+**The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown or that can't be seen. In a title or a note such characters are allowed, and the CLI prints a mark in their place. It is for people, nothing is looked up by it.
 
 ## Release and signature
 
@@ -102,7 +102,7 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 
 - `format` rises with every change of shape, and a reader refuses unknown fields. An older launcher then says "update Rampe" instead of ignoring something it should have honoured. It keeps nothing of such a release, so after an update the next sync brings it.
 - **Format 2** added `revision`, `default_variant`, `requires_variant` and `hidden` of an action, and `actions` of a variant. They are left out where they aren't used. A release that uses none of them is written as format 1, byte for byte as before, so launchers that weren't updated go on reading it. Readers accept both, and refuse a format 1 record that has one of the new fields, whatever its value.
-- **The reader checks what the publisher checks.** The signature says who made a record, not that it makes sense, and another program may have made it. A record whose parts don't fit together, by the rules of the [manifest](#manifest), is refused like one with a bad signature.
+- **The reader checks what the publisher checks.** The signature says who made a record, not that it makes sense, and another program may have made it. A record whose parts don't fit together, by the rules of the [manifest](#manifest), is refused like one with a bad signature. In every format each build has an action and each action a build for all its platforms. A list of values where an object with named fields belongs is refused too.
 - The signature file is `{"key": "<fingerprint>", "signature": "<hex>"}`. The signed bytes are `rampe release v1`, a zero byte and the record. This prefix stays the same for every `format`: it only keeps signatures for releases apart from signatures for anything else, and the format is in the signed bytes already, so nobody can pass one off as another. With a new prefix, older launchers would say that the record was changed after signing instead of asking for an update. The fingerprint is the first 16 bytes of the public key's SHA-256. It only helps to find the key among the trusted ones.
 - The **publisher** signs, in the CLI. The server never reads the private key and only stores and serves.
 - A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
@@ -170,7 +170,7 @@ Preparing in the background is a per-app setting: nothing, the newest release, o
 
 *Built.*
 
-A run may have extra arguments, `rampe run APP -- ARGS`. They come after those of the action and the variant, are not part of the release, and only the CLI takes them. The run records them exactly, at most 1000 with 64 KiB together. They are only arguments: no shell reads them, and none of them can set a variable.
+A run may have extra arguments, `rampe run APP -- ARGS`. They come after those of the action and the variant, are not part of the release, and only the CLI takes them. The run records them exactly, at most 1000 with 64 KiB together. More are refused before anything is downloaded. They are only arguments: no shell reads them, and none of them can set a variable.
 
 A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and, with a variant, `RAMPE_VARIANT`. Other `RAMPE_*` variables are removed. Standard input is empty.
 

@@ -64,7 +64,10 @@ fn escaped(json: String) -> String {
         true => json
             .chars()
             .map(|c| match is_deceptive(c) && c != '\n' {
-                true => format!("\\u{:04x}", u32::from(c)),
+                // JSON writes those above U+FFFF as two.
+                true => (c.encode_utf16(&mut [0; 2]).iter())
+                    .map(|unit| format!("\\u{unit:04x}"))
+                    .collect(),
                 false => c.to_string(),
             })
             .collect(),
@@ -102,7 +105,13 @@ fn arguments(args: &[String]) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
     let shown = args.iter().map(|arg| match arg.is_empty() {
         false if arg.chars().all(plain) => arg.clone(),
-        _ => format!("{arg:?}"),
+        // What Rust shows as it is although it can't be seen.
+        _ => (format!("{arg:?}").chars())
+            .map(|c| match is_deceptive(c) {
+                true => c.escape_unicode().to_string(),
+                false => c.to_string(),
+            })
+            .collect(),
     });
     shown.collect::<Vec<_>>().join(" ")
 }
@@ -753,11 +762,12 @@ mod tests {
             "two words",
             "a\"b'c",
             "\u{1b}[2J\n| ok\u{202e}",
+            "\u{3164}",
         ];
         let text = arguments(&args.map(str::to_owned));
         assert_eq!(
             text,
-            r#"--seed=7 "" "two words" "a\"b'c" "\u{1b}[2J\n| ok\u{202e}""#
+            r#"--seed=7 "" "two words" "a\"b'c" "\u{1b}[2J\n| ok\u{202e}" "\u{3164}""#
         );
         assert_eq!(printable(&text), text);
     }
@@ -768,9 +778,17 @@ mod tests {
         let printed = printable(text);
         assert_eq!(printed.matches('\u{fffd}').count(), 7, "{printed:?}");
         assert!(printed.ends_with("\tö\n"));
+        let unseen = "\u{200f}\u{61c}\u{200b}\u{feff}\u{ad}\u{e0041}\u{3164}";
+        let printed = printable(unseen);
+        assert!(printed.chars().all(|c| c == '\u{fffd}'), "{printed:?}");
+        // What people write: Persian with a joiner, Hindi, Hebrew, Japanese with a variation
+        // selector, a family, a heart and a flag.
+        let written = "می\u{200c}خواهم क्षत्रिय שלום 葛\u{e0100}城 👩\u{200d}👧 ❤\u{fe0f} 🇩🇪";
+        assert_eq!(printable(written), written);
+        let text = &format!("{text}{unseen}{written}");
         let line = json_line(&json!({"note": text}));
         assert!(line.chars().all(|c| c == '\n' || !is_deceptive(c)));
         assert_eq!(line.lines().count(), 1);
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["note"], text);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["note"], *text);
     }
 }

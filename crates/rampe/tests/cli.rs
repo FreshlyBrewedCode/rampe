@@ -287,6 +287,8 @@ fn a_choice_that_was_not_made_is_made_or_asked_for() {
         "one\ntwo",
         "a\u{1b}[2J",
         "a\u{202e}b",
+        "a\u{200f}b",
+        "\u{200b}",
         &"r".repeat(101),
     ] {
         machine.json(2, &["publish", "--dry-run", "--revision", bad]);
@@ -330,6 +332,32 @@ fn extra_arguments_are_recorded_and_change_nothing_else() {
     // Without the two dashes they are arguments of Rampe, which doesn't know them.
     let args = ["run", "hello", "newest", "--seed=7"];
     check(2, &args, &machine.command(&args).output().unwrap());
+}
+
+#[test]
+fn a_hidden_action_is_never_started_by_itself() {
+    let machine = Machine::new();
+    machine.choose_variants();
+    let path = machine.path("project/rampe.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    // The hidden one comes first, and would start without a choice.
+    let start = manifest.find("[[action]]").unwrap();
+    let second = manifest.rfind("[[action]]").unwrap();
+    let end = manifest.find("[[variant]]").unwrap();
+    let bench = manifest[second..end].replace("requires_variant = true\n", "");
+    let parts = [
+        &manifest[..start],
+        &bench,
+        &manifest[start..second],
+        &manifest[end..],
+    ];
+    fs::write(&path, parts.concat()).unwrap();
+    machine.text(0, &["key", "create"]);
+    let release = machine.json(0, &["publish"]);
+    assert_eq!(release["actions"][0]["id"], "bench");
+    assert_eq!(machine.json(0, &["run", "hello"])["action"], "play");
+    let args = ["run", "hello", "--action", "bench"];
+    assert_eq!(machine.json(0, &args)["action"], "bench");
 }
 
 /// What doesn't fit together is refused by whoever publishes it, and by whoever reads a record in

@@ -209,6 +209,18 @@ play = ["tools/islands", "solo"]
     }
 
     #[test]
+    fn each_platform_needs_an_action_for_people() {
+        let more = "\n[[action]]\nid = \"bench\"\nlabel = \"Benchmark\"\nhidden = true\n\
+             run.linux-x86_64.command = [\"bench\"]\n[build.linux-x86_64]\noutput = \"dist\"\n";
+        let error = Manifest::parse(&format!("{GOOD}{more}")).unwrap_err();
+        assert!(
+            error.message.contains("for linux-x86_64 are hidden"),
+            "{error}"
+        );
+        Manifest::parse(&format!("{GOOD}{}", more.replace("hidden = true", ""))).unwrap();
+    }
+
+    #[test]
     fn refuses_what_is_unsafe_or_mistyped() {
         let second_play = "[[action]]\nid = \"play\"\nlabel = \"Again\"\n\
              [action.run.macos-arm64]\ncommand = [\"x\"]\n\n[[variant]]";

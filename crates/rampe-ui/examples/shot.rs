@@ -329,6 +329,11 @@ fn scenes(root: &Path, key: &str) -> Vec<Scene> {
         &data,
         on_release(&data, "The camera looks"),
     ));
+    scenes.push(scene(
+        "27-revision",
+        &data,
+        on_release(&data, "The lantern casts"),
+    ));
 
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {

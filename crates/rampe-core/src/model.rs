@@ -10,6 +10,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 
@@ -359,10 +360,16 @@ impl ReleaseRecord {
                 FORMATS.end()
             )));
         }
+        let given = serde_json::from_slice(bytes).map_err(unreadable)?;
         if format < 2 {
-            refuse_newer_fields(&serde_json::from_slice(bytes).map_err(unreadable)?)?;
+            refuse_newer_fields(&given)?;
         }
         let record: Self = serde_json::from_slice(bytes).map_err(unreadable)?;
+        if !names_its_fields(&given, &serde_json::to_value(&record).map_err(unreadable)?) {
+            return Err(Error::refused(
+                "the release record has a list where an object with named fields belongs",
+            ));
+        }
         record.check()?;
         Ok(record)
     }
@@ -418,6 +425,22 @@ impl ReleaseRecord {
                 return Err(Error::invalid("two payloads are for the same target"));
             }
         }
+        // As in the manifest: whatever is offered can be started, and the other way round.
+        for target in self.targets() {
+            if !self.actions.iter().any(|a| a.run.contains_key(target)) {
+                return Err(Error::invalid(format!(
+                    "the build for {target} has no action"
+                )));
+            }
+        }
+        for action in &self.actions {
+            if let Some(target) = action.run.keys().find(|t| self.build(t).is_none()) {
+                let id = &action.id;
+                return Err(Error::invalid(format!(
+                    "action `{id}` runs on {target}, but there is no build for it"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -433,10 +456,26 @@ impl ReleaseRecord {
     }
 }
 
+/// Whether everything that Rampe writes as an object is one in what was `given` too. serde also
+/// takes a list of the values in their order, and in that no field has a name to check.
+fn names_its_fields(given: &Value, written: &Value) -> bool {
+    match (given, written) {
+        (Value::Object(given), Value::Object(written)) => written
+            .iter()
+            .all(|(name, value)| given.get(name).is_none_or(|g| names_its_fields(g, value))),
+        (_, Value::Object(_)) => false,
+        (Value::Array(given), Value::Array(written)) => given
+            .iter()
+            .zip(written)
+            .all(|(given, written)| names_its_fields(given, written)),
+        _ => true,
+    }
+}
+
 /// A record of format 1 that carries something of format 2 was made by nothing that we know. The
 /// launchers that read only format 1 refuse it, and so does everybody else. This looks at what is
 /// written, because `"hidden": false` and a missing one are the same once they are parsed.
-fn refuse_newer_fields(record: &serde_json::Value) -> Result<()> {
+fn refuse_newer_fields(record: &Value) -> Result<()> {
     let list = |name: &str| record[name].as_array().into_iter().flatten();
     let action_fields = ["default_variant", "requires_variant", "hidden"];
     let revision = record.get("revision").map(|_| "revision");
@@ -453,9 +492,9 @@ fn refuse_newer_fields(record: &serde_json::Value) -> Result<()> {
 
 pub(crate) fn check_revision(revision: &str) -> Result<()> {
     check_line("the revision", revision, 100)?;
-    if revision.chars().any(is_deceptive) {
+    if revision.chars().any(|c| is_deceptive(c) || is_unseen(c)) {
         return Err(Error::invalid(
-            "the revision has characters that change how text is shown",
+            "the revision has characters that can't be seen or that change how text is shown",
         ));
     }
     Ok(())
@@ -567,11 +606,31 @@ pub(crate) fn check_variants(variants: &[Variant]) -> Result<()> {
     Ok(())
 }
 
-/// Characters that change how the text around them is shown: control characters, line ends that
-/// don't look like one, and those that turn the direction of reading.
+/// Characters that change how the text around them is shown, or that hide in it: control
+/// characters, line ends that don't look like one, those that turn the direction of reading, and
+/// those that show nothing. Joiners and variation selectors are not among them, because Persian,
+/// Mongolian, Japanese names and emoji are written with them.
 pub fn is_deceptive(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c,
+            // Soft hyphen, grapheme joiner, Arabic letter mark, fillers without a shape.
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180e}' | '\u{3164}' | '\u{ffa0}'
+            // Zero width space, left-to-right and right-to-left marks.
+            | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            // Line ends, embeddings, overrides, isolates, invisible operators.
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            // Byte order mark, annotations, shorthand and musical controls, tags.
+            | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// What else can't be seen. It belongs into text in some scripts, but not into a name that people
+/// compare.
+fn is_unseen(c: char) -> bool {
+    matches!(c,
+        '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{2800}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// At most `limit` characters of a text, in a form that `check_text` accepts.

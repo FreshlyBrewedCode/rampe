@@ -315,18 +315,30 @@ impl Release {
     }
 }
 
-/// The version and the commit, which are often the same.
-pub fn origin(details: &Details) -> String {
-    let Some(commit) = &details.commit else {
-        return details.version.clone();
-    };
-    let short = &commit.id[..commit.id.len().min(10)];
+/// What a release was made from: names and ids, each with a word where it needs one. The version
+/// and the commit are often the same.
+pub fn origin(details: &Details) -> Vec<(Option<&'static str>, String)> {
+    let commit = details.commit.as_ref();
+    let short = commit.map(|c| c.id[..c.id.len().min(10)].to_owned());
     // Without a version of its own an app is named by its commit, and `+changes` has its own mark.
-    let version = details.version.split('+').next().unwrap_or_default();
-    match commit.id.starts_with(version) {
-        true => short.to_owned(),
-        false => format!("{} ({short})", details.version),
+    let named = details.version.split('+').next().unwrap_or_default();
+    let version =
+        (!commit.is_some_and(|c| c.id.starts_with(named))).then(|| details.version.clone());
+    if let Some(revision) = &details.revision {
+        let version = version.map(|version| (Some("version"), version));
+        let commit = short.map(|commit| (Some("packaging"), commit));
+        let revision = (None, short_revision(revision));
+        return [Some(revision), version, commit]
+            .into_iter()
+            .flatten()
+            .collect();
     }
+    let text = match (version, short) {
+        (Some(version), Some(short)) => format!("{version} ({short})"),
+        (Some(text), None) | (None, Some(text)) => text,
+        (None, None) => return Vec::new(),
+    };
+    vec![(None, text)]
 }
 
 /// A revision for a line that has other things in it. The whole one is in the details.
@@ -788,6 +800,46 @@ mod tests {
         let expected = [&["play", "tour", "credits"][..], &["fly"], &["other"]];
         assert_eq!(ids, expected);
         assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_origin_says_what_each_part_is() {
+        let origin = |version: &str, revision: Option<&str>, commit: bool| {
+            let details = Details {
+                version: version.to_owned(),
+                notes: String::new(),
+                created: at("2026-12-22T12:00:00Z"),
+                commit: commit.then(|| Commit {
+                    id: "3e4942a6061c58eae7bf0fa2ccf1eddc70cb0897".into(),
+                    dirty: true,
+                }),
+                revision: revision.map(str::to_owned),
+                key: String::new(),
+                size: 0,
+                actions: Vec::new(),
+                variants: Vec::new(),
+                targets: Vec::new(),
+            };
+            let parts = super::origin(&details).into_iter();
+            let parts = parts.map(|(word, text)| match word {
+                Some(word) => format!("{word} {text}"),
+                None => text,
+            });
+            parts.collect::<Vec<_>>().join(" · ")
+        };
+        let (own, short) = ("3e4942a606+changes", "3e4942a606");
+        assert_eq!(origin(own, None, true), short);
+        assert_eq!(origin("0.4", None, true), "0.4 (3e4942a606)");
+        assert_eq!(origin("0.4", None, false), "0.4");
+        assert_eq!(
+            origin(own, Some("dusk"), true),
+            "dusk · packaging 3e4942a606"
+        );
+        assert_eq!(
+            origin("0.4", Some("dusk"), true),
+            "dusk · version 0.4 · packaging 3e4942a606"
+        );
+        assert_eq!(origin("0.4", Some("dusk"), false), "dusk · version 0.4");
     }
 
     #[test]

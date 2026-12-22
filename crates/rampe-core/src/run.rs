@@ -164,10 +164,6 @@ pub fn start(
         return Err(Error::unavailable(message));
     }
     let (action, variant) = pick(build.release().record(), build.target(), &request)?;
-    check_args(&request.args)?;
-    if let Some(note) = &request.note {
-        check_text("the note", note, NOTE_LIMIT)?;
-    }
     let launch = &action.run[build.target()].command;
     let root = fs::canonicalize(build.dir()).at(build.dir())?;
     let program = root.join(launch.program.as_str());
@@ -259,12 +255,17 @@ fn sends_reports(store: &Store, source: &Id) -> Result<bool> {
     }
 }
 
-/// What a request means for this release. Callers can ask before they download anything.
+/// What a request means for this release, or what is wrong with it. Callers can ask before they
+/// download anything.
 pub fn pick<'a>(
     record: &'a ReleaseRecord,
     target: &Target,
     request: &Request,
 ) -> Result<(&'a Action, Option<&'a Variant>)> {
+    check_args(&request.args)?;
+    if let Some(note) = &request.note {
+        check_text("the note", note, NOTE_LIMIT)?;
+    }
     let action = pick_action(record, target, request.action.as_ref())?;
     let variant = pick_variant(record, action, request.variant.as_ref())?;
     Ok((action, variant))
