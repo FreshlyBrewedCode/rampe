@@ -25,7 +25,9 @@ trap cleanup EXIT
 if [ "$mode" = offscreen ]; then
   cargo build --quiet --locked -p rampe
   scripts/demo-store "$state/store" "$target/debug/rampe"
-  cargo run --quiet --locked -p rampe-ui --features shot --example shot -- "$state/store" "$out"
+  scripts/demo-store "$state/lab" "$target/debug/rampe" server
+  cargo run --quiet --locked -p rampe-ui --features shot --example shot -- \
+    "$state/store" "$state/lab" "$out"
   exit
 fi
 

@@ -2,11 +2,13 @@
 
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rampe_core::cleanup::{Policy, Reason};
+use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
 use rampe_core::run::{self, Outcome};
@@ -302,6 +304,29 @@ fn a_truncated_download_is_refused_and_can_be_repeated() {
     let error = prepare_error(&store, &broken, &release);
     assert!(error.message.contains("ends after 100 of"), "{error}");
     store.prepare(&good, &release, &Target::current()).unwrap();
+}
+
+#[test]
+fn a_download_can_be_stopped_and_goes_on_from_there() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+    let release = source
+        .release(&id("demo"), &release.record().release)
+        .unwrap();
+    let here = Target::current();
+    let error = store
+        .download(&source, &release, &here, &mut |_| ControlFlow::Break(()))
+        .unwrap_err();
+    assert!(error.message.contains("was stopped after"), "{error}");
+    assert_ne!(store.state(&release, &here), State::Ready);
+    assert_eq!(names(&store.root().join("partial")).len(), 1);
+    store
+        .download(&source, &release, &here, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(store.state(&release, &here), State::Ready);
+    assert!(names(&store.root().join("partial")).is_empty());
 }
 
 #[test]
@@ -633,6 +658,14 @@ fn every_change_to_the_store_shows() {
     changed("noted");
     fs::write(store.root().join("policy.toml"), "keep_days = 0").unwrap();
     changed("policy");
+    let linked = Linked {
+        name: id("lab"),
+        url: "https://lab.example.com".parse().unwrap(),
+        keys: vec![store.public_key().unwrap()],
+        reports: true,
+    };
+    store.add_source(&linked).unwrap();
+    changed("a source");
     store.clean(&STRICT, now(), false).unwrap();
     changed("cleaned");
     store.remove(&name).unwrap();

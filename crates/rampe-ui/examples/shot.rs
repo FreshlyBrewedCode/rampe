@@ -1,10 +1,11 @@
-//! Draws the window offscreen: `shot STORE DIRECTORY`. No display server, only Vulkan or Metal.
-//! `scripts/shot` prepares the store.
+//! Draws the window offscreen: `shot STORE SERVED DIRECTORY`. No display server, only Vulkan or
+//! Metal. `scripts/shot` prepares the two stores. The second one is served on loopback, and what
+//! the first one shows of it went through the real build server and client.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use gpui_kit::{
@@ -14,10 +15,12 @@ use gpui_kit::{
     platform, px, size,
     test::TestWindowExt,
 };
+use rampe_core::linked::Linked;
 use rampe_core::model::Id;
 use rampe_core::store::Store;
+use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event};
-use rampe_ui::model::{Intent, Library, Release, Run, Sending, Snapshot, State};
+use rampe_ui::model::{Intent, Library, Release, Run, Sending, Snapshot, State, Where};
 use rampe_ui::view::{Launcher, Section};
 use rampe_ui::{app, assets::Assets};
 
@@ -34,15 +37,18 @@ struct Scene {
 }
 
 const SIZE: (f32, f32) = (1080., 740.);
+/// Shown in place of the port on loopback.
+const URL: &str = "https://lab.example.com:8449";
 
 fn main() {
     let mut args = std::env::args().skip(1).map(PathBuf::from);
-    let (Some(store), Some(out)) = (args.next(), args.next()) else {
-        eprintln!("usage: shot STORE DIRECTORY");
+    let (Some(store), Some(served), Some(out)) = (args.next(), args.next(), args.next()) else {
+        eprintln!("usage: shot STORE SERVED DIRECTORY");
         std::process::exit(2);
     };
+    let key = serve(&served, &store);
     std::fs::create_dir_all(&out).expect("create the output directory");
-    for scene in scenes(&store) {
+    for scene in scenes(&store, &key) {
         for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
             let path = out.join(format!("{}-{suffix}.png", scene.name));
             render(&scene, mode).save(&path).expect("write the PNG");
@@ -51,15 +57,42 @@ fn main() {
     }
 }
 
+/// Serves a store, makes the other one trust it, and says its public key.
+fn serve(served: &Path, store: &Path) -> String {
+    let served = Store::open(served).expect("open the served store");
+    let key = served.public_key().expect("the key of the served store");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().expect("an address"),
+        access: Access::Unauthenticated,
+    };
+    let server = Server::bind(served, config).expect("listen on loopback");
+    let linked = Linked {
+        name: "lab".parse().expect("a name"),
+        url: format!("http://{}", server.address().expect("the port"))
+            .parse()
+            .expect("the URL"),
+        keys: vec![key.clone()],
+        reports: true,
+    };
+    std::thread::spawn(move || server.run());
+    let store = Store::open(store).expect("open the store");
+    store.add_source(&linked).expect("trust the server");
+    key.to_string()
+}
+
 /// Waits until the engine says something that fits.
+#[track_caller]
 fn until(events: &Receiver<Event>, fits: impl Fn(&Snapshot) -> bool) -> Snapshot {
-    loop {
-        match events.recv_blocking().expect("the engine is running") {
-            Event::Changed(data) if fits(&data) => return *data,
-            Event::Changed(_) => {}
-            Event::Notice(notice) => println!("{}", notice.text),
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end {
+        match events.try_recv() {
+            Ok(Event::Changed(data)) if fits(&data) => return *data,
+            Ok(Event::Changed(_)) => {}
+            Ok(Event::Notice(notice)) => println!("{}", notice.text),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
+    panic!("this state never came")
 }
 
 fn release<'a>(data: &'a Snapshot, title: &str) -> &'a Release {
@@ -80,9 +113,13 @@ fn on_run(id: Id) -> Look {
     Box::new(move |view, window, cx| view.show_run(id.clone(), window, cx))
 }
 
-fn scenes(root: &Path) -> Vec<Scene> {
+fn scenes(root: &Path, key: &str) -> Vec<Scene> {
     let (engine, events) = Engine::start(root.to_owned());
-    let data = until(&events, |d| d.storage.is_some());
+    until(&events, |d| d.servers.iter().any(|s| s.answer.is_some()));
+    engine.send(Intent::Measure);
+    let data = until(&events, |d| {
+        d.storage.len() == 2 && d.storage.iter().all(|p| p.kept.is_some())
+    });
     let scene = |name, data: &Snapshot, look: Look| Scene {
         name,
         data: data.clone(),
@@ -142,7 +179,10 @@ fn scenes(root: &Path) -> Vec<Scene> {
     scenes.push(scene("10-run", &seen, on_run(run)));
     let (seen, run) = with_log(&|r| r.outcome().starts_with("Ended"));
     scenes.push(scene("11-run-failed", &seen, on_run(run)));
-    scenes.push(scene("12-storage", &data, on_section(Section::Storage)));
+    scenes.push(Scene {
+        size: (1080., 1640.),
+        ..scene("12-storage", &data, on_section(Section::Storage))
+    });
     scenes.push(Scene {
         press: |window, cx| window.click(("remove", 1usize), cx),
         ..scene("13-remove", &data, on_section(Section::Storage))
@@ -194,60 +234,98 @@ fn scenes(root: &Path) -> Vec<Scene> {
             reason: "It has format 2, this Rampe needs format 1. Update Rampe.".into(),
         },
     ));
-    scenes.extend(later(&data, &scenes[7].data));
-    // Paths of this computer have no place in a picture.
+
+    // A release of the build server: there, on the way, and played.
+    let rain = release(&data, "Rain on").clone();
+    scenes.push(scene("17-available", &data, on_release(&data, "Rain on")));
+    let mut download = data.clone();
+    if let Library::Open(releases) = &mut download.library {
+        let found = releases.iter_mut().find(|r| r.id == rain.id);
+        // Loopback is too fast to see it for real.
+        found.expect("the release").state = State::Downloading {
+            have: 9_200_000,
+            size: 14_800_000,
+            stopping: false,
+        };
+    }
+    scenes.push(scene(
+        "18-downloading",
+        &download,
+        on_release(&download, "Rain on"),
+    ));
+    let trust = format!("rampe://source?url={URL}&key={key}&name=workshop");
+    let trust: rampe_core::link::Link = trust.parse().expect("a link");
+    let mut unknown = data.clone();
+    unknown.servers.clear();
+    scenes.push(scene(
+        "19-trust",
+        &unknown,
+        Box::new(move |view, window, cx| view.open(trust.clone(), window, cx)),
+    ));
+    engine.send(Intent::Download(rain.id.clone()));
+    until(&events, |d| {
+        d.release(&rain.id).is_some_and(Release::can_start)
+    });
+    engine.send(Intent::Play {
+        release: rain.id.clone(),
+        action: "play".parse().expect("an id"),
+        variant: None,
+    });
+    let running = until(&events, |d| last_run(d).is_some_and(|r| r.is_running()));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.send(Intent::Stop(last_run(&running).expect("a run").id));
+    let held = until(&events, |d| {
+        last_run(d).is_some_and(|r| !r.is_running() && r.sending == Some(Sending::Waiting))
+    });
+    scenes.push(scene(
+        "20-report-waits",
+        &held,
+        on_release(&held, "Rain on"),
+    ));
+    let run = last_run(&held).expect("a run").id;
+    engine.send(Intent::ShowLog(Some(run.clone())));
+    let mut failed = until(&events, |d| {
+        d.log.as_ref().is_some_and(|(id, _)| *id == run)
+    });
+    let runs = failed.runs.as_mut().expect("the runs");
+    runs.iter_mut()
+        .find(|r| r.id == run)
+        .expect("the run")
+        .sending = Some(Sending::Failed {
+        reason: "lab didn't answer within 10 seconds".into(),
+    });
+    scenes.push(scene("21-report-failed", &failed, on_run(run.clone())));
+    let mut away = data.clone();
+    let reason = "Can't reach lab.example.com. Is that computer on, and Tailscale connected here?";
+    away.servers[0].answer = Some(Err(reason.into()));
+    for place in &mut away.storage {
+        if place.at != Where::Here {
+            place.kept = Some(Err(reason.into()));
+        }
+    }
+    scenes.push(scene(
+        "22-server-away",
+        &away,
+        on_release(&away, "Swallows"),
+    ));
+    scenes.push(Scene {
+        size: (1080., 1300.),
+        ..scene("23-storage-away", &away, on_section(Section::Storage))
+    });
+
+    // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
-        for place in scene.data.storage.iter_mut().flatten().flatten() {
-            place.location = match Store::default_root() {
-                Ok(_) => "/home/demo/.local/share/rampe".into(),
-                Err(e) => e.message,
+        for server in &mut scene.data.servers {
+            server.url = URL.into();
+        }
+        for place in &mut scene.data.storage {
+            place.location = match place.at {
+                Where::Here => "/home/demo/.local/share/rampe".into(),
+                Where::Server(_) => URL.into(),
             };
         }
     }
     scenes
-}
-
-/// States that only the server client can bring, with made-up data, to see that there is room.
-fn later(data: &Snapshot, with_log: &Snapshot) -> Vec<Scene> {
-    let mut download = data.clone();
-    if let Library::Open(releases) = &mut download.library {
-        releases[0].state = State::Downloading(62.);
-        releases[1].state = State::Available;
-        releases[2].state = State::NeedsBuilding;
-    }
-    let mut sending = with_log.clone();
-    let mut failed = None;
-    for (at, run) in sending.runs.iter_mut().flatten().enumerate() {
-        run.sending = Some(match at {
-            0 => Sending::Failed {
-                reason: "the server didn't answer".into(),
-            },
-            1 => Sending::Unsent,
-            _ => Sending::Sent,
-        });
-        failed.get_or_insert(run.id.clone());
-    }
-    let failed = failed.expect("a run");
-    let scene = |name, data: Snapshot, look| Scene {
-        name,
-        data,
-        look,
-        press: |_, _| {},
-        size: SIZE,
-    };
-    vec![
-        scene(
-            "20-later-downloading",
-            download.clone(),
-            on_release(&download, "Painted garden"),
-        ),
-        scene(
-            "21-later-available",
-            download.clone(),
-            on_release(&download, "Softer"),
-        ),
-        scene("22-later-sending-failed", sending, on_run(failed)),
-    ]
 }
 
 fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {

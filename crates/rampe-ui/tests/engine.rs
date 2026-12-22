@@ -1,0 +1,319 @@
+//! The engine and the view model on temporary stores, without a window.
+
+mod common;
+
+use std::fs;
+use std::time::Duration;
+
+use common::{Desk, Machine, id, state, there};
+use rampe_core::run::Outcome;
+use rampe_core::store::Store;
+use rampe_ui::engine::Patience;
+use rampe_ui::model::{Intent, Kept, Library, Place, Release, Sending, Snapshot, State, Where};
+
+fn kept<'a>(data: &'a Snapshot, at: &Where) -> Option<&'a Kept> {
+    let place = data.storage.iter().find(|p: &&Place| p.at == *at)?;
+    place.kept.as_ref()?.as_ref().ok()
+}
+
+fn titles(data: &Snapshot) -> Vec<&str> {
+    data.releases().iter().map(|r| r.title.as_str()).collect()
+}
+
+#[test]
+fn a_store_that_is_not_there_is_not_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let mut desk = Desk::at(root.clone());
+    desk.until("missing", |d| matches!(d.library, Library::Missing(_)));
+    assert!(!root.exists());
+
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("holiday.jpg"), "").unwrap();
+    let data = desk.until("broken", |d| matches!(d.library, Library::Broken { .. }));
+    let Library::Broken { reason, .. } = data.library else {
+        unreachable!()
+    };
+    assert_eq!(reason, "It is not empty and not a Rampe store.");
+
+    fs::remove_file(root.join("holiday.jpg")).unwrap();
+    Store::open(&root).unwrap();
+    let data = desk.until("open", |d| matches!(d.library, Library::Open(_)));
+    assert!(data.releases().is_empty());
+}
+
+#[test]
+fn what_another_process_does_appears() {
+    let machine = Machine::new();
+    let mut desk = Desk::at(machine.root());
+    desk.until("empty", |d| matches!(d.library, Library::Open(_)));
+    let old = machine.publish("Softer shadows");
+    let new = machine.publish("Painted garden");
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let other = machine.publish_for("For the others", foreign);
+    let data = desk.until("three", |d| d.releases().len() == 3);
+    assert_eq!(state(&data, &new), Some(State::Ready));
+    assert_eq!(state(&data, &other), Some(State::OtherPlatform));
+
+    machine.tamper(&old);
+    machine.store.set_pinned(&new, true).unwrap();
+    let data = desk.until("refused", |d| {
+        matches!(state(d, &old), Some(State::Refused { .. }))
+    });
+    let refused = data.release(&old).unwrap();
+    assert!(!refused.can_start() && refused.details.is_none());
+    // Nothing that the changed record says is shown.
+    assert_eq!(
+        (&*refused.title, &*refused.app),
+        ("Refused release", "Sunward Court")
+    );
+    assert!(data.release(&new).unwrap().pinned);
+    machine.store.remove(&old).unwrap();
+    desk.until("removed", |d| d.release(&old).is_none());
+}
+
+#[test]
+fn a_refused_release_does_not_start_even_when_asked() {
+    let machine = Machine::new();
+    let release = machine.publish("Painted garden");
+    machine.tamper(&release);
+    let mut desk = Desk::at(machine.root());
+    desk.play(&release, "play", None);
+    let data = desk.until("the reason", |d| {
+        d.release(&release).is_some_and(|r| r.problem.is_some())
+    });
+    let problem = data.release(&release).unwrap().problem.clone().unwrap();
+    assert!(problem.text.contains("refused"), "{problem:?}");
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_is_followed_noted_and_stopped() {
+    let machine = Machine::new();
+    let release = machine.publish("Painted garden");
+    let mut desk = Desk::at(machine.root());
+    desk.play(&release, "play", Some("garden"));
+    let data = desk.until("ended", |d| d.all_runs().iter().any(|r| !r.is_running()));
+    let run = &data.all_runs()[0];
+    assert_eq!(run.outcome(), "Finished");
+    assert_eq!(run.variant.as_deref(), Some("Painted garden"));
+    assert!(run.here && run.sending.is_none());
+
+    let run = run.id.clone();
+    desk.engine.send(Intent::ShowLog(Some(run.clone())));
+    let data = desk.until("the log", |d| d.log.is_some());
+    assert_eq!(data.log.unwrap().1, "look: garden");
+    desk.engine
+        .send(Intent::SaveNote(run.clone(), "Slower, please.\n".into()));
+    desk.until("the note", |d| {
+        d.run(&run).is_some_and(|r| r.note == "Slower, please.")
+    });
+
+    desk.play(&release, "wait", None);
+    let running = |d: &Snapshot| d.all_runs().iter().find(|r| r.is_running()).cloned();
+    let data = desk.until("running", |d| running(d).is_some());
+    assert!(!data.release(&release).unwrap().can_start());
+    let run = running(&data).unwrap().id;
+    desk.engine
+        .send(Intent::Remove(Where::Here, release.clone()));
+    desk.until_told("running");
+    desk.engine.send(Intent::Stop(run.clone()));
+    let data = desk.until("stopped", |d| d.run(&run).is_some_and(|r| !r.is_running()));
+    assert_eq!(data.run(&run).unwrap().outcome(), "Stopped");
+    assert_eq!(
+        machine.store.run(run.as_str()).unwrap().outcome,
+        Outcome::Killed { signal: 15 }
+    );
+}
+
+#[test]
+fn storage_is_explained_and_cleaned() {
+    let machine = Machine::new();
+    fs::write(
+        machine.root().join("policy.toml"),
+        "keep_newest = 1\nkeep_days = 0\n",
+    )
+    .unwrap();
+    let old = machine.publish("Softer shadows");
+    let new = machine.publish("Painted garden");
+    let mut desk = Desk::at(machine.root());
+    let data = desk.until("measured", |d| kept(d, &Where::Here).is_some());
+    let here = kept(&data, &Where::Here).unwrap();
+    assert_eq!((here.items.len(), here.cleanup.releases), (2, 1));
+    let item = |release| here.items.iter().find(|i| i.release == release).unwrap();
+    assert_eq!(item(old.clone()).why, "Goes with the next cleanup, too old");
+    assert_eq!(item(new.clone()).why, "Stays, the newest of its app");
+    assert!(data.bytes_here(&old) > 0);
+
+    desk.engine.send(Intent::Clean(Where::Here));
+    let data = desk.until("expired", |d| {
+        state(d, &old) == Some(State::Expired)
+            && kept(d, &Where::Here).is_some_and(|k| k.expired == 1)
+    });
+    assert_eq!(state(&data, &new), Some(State::Ready));
+    desk.until_told("Freed");
+}
+
+/// A computer that trusts `lab`, which has one release.
+fn linked() -> (Machine, Machine, rampe_core::linked::Linked) {
+    let (here, lab) = (Machine::new(), Machine::new());
+    let linked = lab.serve("lab");
+    (here, lab, linked)
+}
+
+#[test]
+fn a_release_comes_from_a_server_and_the_report_goes_back_with_the_note() {
+    let (here, lab, linked) = linked();
+    let first = there("lab", &lab.publish("Painted garden"));
+    let mut desk = Desk::at(here.root());
+    desk.engine.send(Intent::AddServer(Box::new(linked)));
+    let data = desk.until("available", |d| state(d, &first) == Some(State::Available));
+    let release = data.release(&first).unwrap();
+    assert!(!release.can_start() && !release.removable());
+    assert_eq!(data.servers[0].answer, Some(Ok(())));
+    desk.until_told("New from lab: “Painted garden”");
+
+    // Published there while the window is open.
+    let second = there("lab", &lab.publish("Softer shadows"));
+    desk.until("the second", |d| {
+        state(d, &second) == Some(State::Available)
+    });
+    desk.until_told("New from lab: “Softer shadows”");
+
+    desk.engine.send(Intent::Download(first.clone()));
+    let data = desk.until("ready", |d| state(d, &first) == Some(State::Ready));
+    assert!(data.release(&first).unwrap().removable());
+    assert_eq!(state(&data, &second), Some(State::Available));
+
+    desk.play(&first, "play", Some("flat"));
+    let sending = |d: &Snapshot| d.all_runs().first().and_then(|r| r.sending.clone());
+    let data = desk.until("waiting", |d| sending(d) == Some(Sending::Waiting));
+    // It waits for the note, because the server keeps only the first report.
+    assert!(desk.engine.has_reports() && lab.store.runs().unwrap().is_empty());
+    let run = data.all_runs()[0].id.clone();
+    desk.engine
+        .send(Intent::SaveNote(run.clone(), "The path reads well.".into()));
+    desk.until("sent", |d| sending(d) == Some(Sending::Sent));
+    let report = lab.store.run(run.as_str()).unwrap();
+    assert_eq!(report.note.as_deref(), Some("The path reads well."));
+    assert_eq!(report.release.release, first.release);
+
+    // On the build server the same run is one from somewhere else, with a note to read.
+    let mut there = Desk::at(lab.root());
+    let data = there.until("received", |d| !d.all_runs().is_empty());
+    assert!(data.all_runs()[0].from.is_some());
+    there.engine.send(Intent::SaveNote(run, "Not mine".into()));
+    there.until_told("another computer");
+
+    desk.engine.send(Intent::Remove(Where::Here, first.clone()));
+    desk.until("available again", |d| {
+        state(d, &first) == Some(State::Available)
+    });
+    desk.engine.send(Intent::ForgetServer(id("lab")));
+    let data = desk.until("forgotten", |d| {
+        d.servers.is_empty() && titles(d).is_empty()
+    });
+    assert_eq!(data.all_runs().len(), 1);
+}
+
+#[test]
+fn a_report_without_a_note_goes_by_itself_or_when_the_window_closes() {
+    let (here, lab, linked) = linked();
+    let release = there("lab", &lab.publish("Painted garden"));
+    here.store.add_source(&linked).unwrap();
+    let short = Patience {
+        note: Duration::from_millis(50),
+        writing: Duration::from_secs(600),
+    };
+    let mut desk = Desk::with_patience(here.root(), short);
+    desk.until("available", |d| {
+        state(d, &release) == Some(State::Available)
+    });
+    desk.engine.send(Intent::Download(release.clone()));
+    desk.until("ready", |d| state(d, &release) == Some(State::Ready));
+    desk.play(&release, "fail", None);
+    desk.until("sent", |d| {
+        d.all_runs().first().and_then(|r| r.sending.clone()) == Some(Sending::Sent)
+    });
+    assert_eq!(lab.store.runs().unwrap().len(), 1);
+
+    let mut desk = Desk::at(here.root());
+    desk.until("ready", |d| state(d, &release) == Some(State::Ready));
+    desk.play(&release, "play", None);
+    desk.until("waiting", |d| {
+        d.all_runs()[0].sending == Some(Sending::Waiting)
+    });
+    desk.engine.finish();
+    assert!(!desk.engine.has_reports());
+    assert_eq!(lab.store.runs().unwrap().len(), 2);
+}
+
+#[test]
+fn a_server_that_is_away_or_wrong_is_said_so() {
+    let (here, lab, linked) = linked();
+    let good = there("lab", &lab.publish("Painted garden"));
+    let bad = lab.publish("Softer shadows");
+    lab.tamper(&bad);
+    let bad = there("lab", &bad);
+    here.store.add_source(&linked).unwrap();
+    // Nobody listens there.
+    let mut gone = linked.clone();
+    (gone.name, gone.url) = (id("attic"), "http://127.0.0.1:9".parse().unwrap());
+    here.store.add_source(&gone).unwrap();
+
+    let mut desk = Desk::at(here.root());
+    let answered = |d: &Snapshot| d.servers.iter().all(|s| s.answer.is_some());
+    let data = desk.until("both", |d| answered(d) && d.releases().len() == 2);
+    let answer = |name: &str| data.server(&id(name)).unwrap().answer.clone().unwrap();
+    assert!(answer("attic").unwrap_err().contains("127.0.0.1:9"));
+    assert_eq!(answer("lab"), Ok(()));
+    let refused: &Release = data.release(&bad).unwrap();
+    assert!(matches!(refused.state, State::Refused { .. }));
+    assert!(!refused.stored && !refused.removable() && refused.details.is_none());
+    assert_eq!(state(&data, &good), Some(State::Available));
+
+    // A refused one can't be had by asking for it directly either.
+    desk.engine.send(Intent::Download(bad.clone()));
+    desk.until("the reason", |d| {
+        d.release(&bad).is_some_and(|r| r.problem.is_some())
+    });
+}
+
+#[test]
+fn a_server_is_a_second_place_to_keep_things() {
+    let (here, lab, linked) = linked();
+    let old = there("lab", &lab.publish("Softer shadows"));
+    let new = there("lab", &lab.publish("Painted garden"));
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    let at = Where::Server(id("lab"));
+    desk.until("synced", |d| d.releases().len() == 2);
+    desk.engine.send(Intent::Measure);
+    let data = desk.until("measured", |d| kept(d, &at).is_some());
+    assert_eq!(data.storage.len(), 2);
+    let titles: Vec<_> = kept(&data, &at).unwrap().items.iter().collect();
+    assert!(
+        titles
+            .iter()
+            .any(|i| i.title == "Painted garden" && i.changeable)
+    );
+
+    desk.engine.send(Intent::Pin(at.clone(), new.clone(), true));
+    desk.until("pinned there", |d| {
+        kept(d, &at).is_some_and(|k| k.items.iter().any(|i| i.pinned))
+    });
+    let local = |r: &rampe_core::store::ReleaseRef| there(Store::LOCAL, r);
+    assert!(lab.store.is_pinned(&local(&new)) && !here.store.is_pinned(&new));
+
+    desk.engine.send(Intent::Remove(at.clone(), new.clone()));
+    desk.until_told("pinned");
+    desk.engine.send(Intent::Remove(at.clone(), old.clone()));
+    desk.until("removed there, so also here", |d| {
+        d.release(&old).is_none() && kept(d, &at).is_some_and(|k| k.items.len() == 1)
+    });
+    desk.engine.send(Intent::Clean(at));
+    desk.until_told("on lab");
+}

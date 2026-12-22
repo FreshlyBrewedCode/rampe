@@ -269,7 +269,7 @@ pub fn confirm_server(
         });
         let keys: Vec<_> = keys.collect();
         let text = "This computer will show and run what this build server signs. Add it only if \
-                    you know whose it is, and if this key is the one that `rampe key show` prints \
+                    you know whose it is, and if this key is the one that “rampe key show” prints \
                     there.";
         let done = done.clone();
         dialog

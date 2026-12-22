@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Fills an empty directory with a store that has some of everything: `demo-store DIR RAMPE`.
+# With `server` at the end, it is one for a build server to serve.
 # For pictures and for trying the window. Everything in it is made by the real command.
 set -euo pipefail
 store=$(mkdir -p "$1" && cd "$1" && pwd)
@@ -78,6 +79,21 @@ release() { # when, id, size in kB, title, notes
 }
 
 rampe key create >/dev/null
+
+if [ "${3:-}" = server ]; then
+  manifest sunward "Sunward Court" $here >sunward.toml
+  release -75h sunward 11200 "The gate creaks again" "Open it slowly. It should sound heavy, not broken." >/dev/null
+  swallows=$(release -30h sunward 12400 "Swallows above the arcade" "They should settle when nobody moves.")
+  release -2h sunward 14800 "Rain on the painted garden" "\
+It rains in the court. The drops land on what is really there, so the arcade keeps you dry.
+
+## What to look at
+
+- Stand at the edge of the arcade and look out. Does the rain feel close?
+- Walk through the puddles. The rings should follow your steps." >/dev/null
+  rampe releases pin "$swallows" >/dev/null
+  exit
+fi
 
 {
   manifest sunward "Sunward Court" $here
