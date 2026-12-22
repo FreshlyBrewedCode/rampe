@@ -313,6 +313,40 @@ fn a_running_release_has_stop_and_no_play(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn leaving_while_something_runs_is_asked_once(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let release = machine.publish("Painted garden");
+    let (mut desk, _) = open_data(&machine, 1);
+    desk.play(&release, "wait", None);
+    let data = desk.until("running", |d| d.all_runs().iter().any(|r| r.is_running()));
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    let close = app::closer(desk.engine.clone(), screen.launcher.clone());
+    let ask = |screen: &mut Screen| screen.with(|window, cx| assert!(!close(window, cx)));
+    // Whatever closes the one question, nothing is below it, and the next time it is there again.
+    for answer in ["escape", "cancel"] {
+        ask(&mut screen);
+        ask(&mut screen);
+        assert!(screen.has("ok"));
+        match answer {
+            "escape" => screen.with(|window, cx| window.press("escape", cx)),
+            button => screen.click(button),
+        }
+        assert!(!screen.has("ok"), "{answer}");
+    }
+    let run = data.all_runs()[0].id.clone();
+    ask(&mut screen);
+    screen.with(|window, cx| {
+        window.click("ok", cx);
+        // It closes now. That takes a while if there are reports to send.
+        assert!(!close(window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("ok").is_none());
+    });
+    desk.until("stopped", |d| d.run(&run).is_some_and(|r| !r.is_running()));
+}
+
+#[gpui_kit::test]
 fn a_refused_release_cannot_be_started(cx: &mut TestAppContext) {
     let machine = Machine::new();
     let release = machine.publish("Painted garden");

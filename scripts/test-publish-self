@@ -56,6 +56,11 @@ with tarfile.open(path, "w:gz") as tar:
     add("Rampe.app/Contents/MacOS/rampe", program)
     if wrong == "beside": add("install-rampe", b"#!/bin/sh\n")
     if wrong == "outside": add("Rampe.app/../../../../escaped", b"x")
+    if wrong == "absolute": add(path + ".escaped", b"x")
+    if wrong == "planted": add("Rampe.app/../install-rampe", b"#!/bin/sh\n")
+    if wrong == "planted through a link":
+        add("Rampe.app/up", link="..")
+        add("Rampe.app/up/install-rampe", b"#!/bin/sh\n")
     if wrong == "link": add("Rampe.app/Contents/out", link="../../../../..")
 PY
 }
@@ -125,6 +130,12 @@ what="refuses a branch as the expected commit"
 refused "takes the id of a commit" --run 5 --commit main
 what="needs to know what a directory should have"
 refused "needs --commit" --artifact "$top/x"
+what="needs to know where a directory should go"
+artifact "$top/first" "$first"
+! PATH=$top/bin:$PATH "$project/scripts/publish-self" --rampe "$rampe" --artifact "$top/first" --commit "$first" \
+  >"$top/output" 2>&1 || wrong "wasn't refused"
+grep -qF "needs --store" "$top/output" || wrong "doesn't say so"
+echo "ok $what"
 what="says that there is no run"
 : >"$GH/newest"
 refused "no successful run"
@@ -137,12 +148,15 @@ bad app "is another app"
 bad unknown "was built from None"
 bad linux "not for a Mac"
 bad beside "not in Rampe.app"
-bad outside "error:"
-[ ! -e "$top/escaped" ] || wrong "wrote outside"
+bad planted "not in Rampe.app"
+bad "planted through a link" "error:"
+bad outside "not in Rampe.app"
+bad absolute "not in Rampe.app"
+[ -z "$(find "$top" -name "*escaped*")" ] || wrong "wrote outside"
 bad link "error:"
 what="a dry run publishes nothing"
-artifact "$top/first" "$first"
 publish --artifact "$top/first" --commit "$first" --dry-run || wrong "failed"
+grep -qF "Would publish Rampe 0.1.0, commit $first, into the store $store" "$top/output" || wrong "doesn't say where"
 [ -z "$(releases)" ] || wrong "published something"
 echo "ok $what"
 
@@ -164,6 +178,44 @@ echo "ok $what"
 what="publishes for launchers from before record format 2"
 publish --no-revision || wrong "failed"
 [[ $(releases | head -1) == *", 1, "*", null, {"* ]] || wrong "$(releases | head -1)"
+releases | head -1 | grep -qF "quit Rampe and open it again. Later versions" || wrong "doesn't say that those have to be restarted"
+echo "ok $what"
+
+# As at the top of the script: \`rampe\` from PATH, and the store that it chooses itself.
+ln -s "$rampe" "$top/bin/rampe"
+by_itself() { # more variables, then arguments after --
+  local more=(); while [ "$1" != -- ]; do more+=("$1"); shift; done; shift
+  # What calls itself for ever ends here instead of taking all the memory.
+  (ulimit -v 4000000 2>/dev/null || true
+    exec env PATH="$top/bin:$PATH" ${more[@]+"${more[@]}"} timeout 60 "$project/scripts/publish-self" "$@") >"$top/output" 2>&1
+}
+what="finds rampe and its store without being told"
+github 9 "$good $second true" "$second"
+own="$HOME/data/rampe"
+XDG_DATA_HOME="$HOME/data" "$rampe" key create >/dev/null
+for notes in "" x; do
+  by_itself XDG_DATA_HOME="$HOME/data" -- ${notes:+--notes "$notes"} || wrong "failed"
+  grep -qF "into the store $own" "$top/output" || wrong "doesn't say where"
+done
+[ "$(releases "$own" | wc -l)" = 2 ] || wrong "not there"
+"$rampe" --store "$top/named" key create >/dev/null
+by_itself RAMPE_STORE="$top/named" -- || wrong "failed"
+grep -qF "into the store $top/named" "$top/output" || wrong "doesn't say where"
+echo "ok $what"
+
+what="leaves no worktree when it fails late or is stopped"
+printf '#!/bin/sh\necho "$*" >>"$HOME/asked"; exit 1\n' >"$top/bin/broken"; chmod +x "$top/bin/broken"
+for notes in "" x; do
+  ! by_itself -- --rampe broken ${notes:+--notes "$notes"} || wrong "wasn't refused"
+  [ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+done
+printf '#!/bin/sh\n: >"$HOME/waits"; sleep 1\n' >"$top/bin/slow"; chmod +x "$top/bin/slow"
+PATH=$top/bin:$PATH "$project/scripts/publish-self" --rampe slow >"$top/output" 2>&1 & stopped=$!
+for _ in $(seq 200); do [ ! -e "$HOME/waits" ] || break; sleep 0.05; done
+[ "$(in_project worktree list | wc -l)" = 2 ] || wrong "was too fast"
+kill -TERM "$stopped"
+! wait "$stopped" || wrong "went on"
+[ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
 echo "ok $what"
 
 what="publishes a commit that isn't on main if it is named"

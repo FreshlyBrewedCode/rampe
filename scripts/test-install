@@ -30,17 +30,33 @@ tool ps <<SH
 #!/bin/sh
 case "\$*" in *comm=*) echo "\${RAMPE_TEST_LAUNCHER:-/sbin/launchd}" ;; *) exec "$(real ps)" "\$@" ;; esac
 SH
-# \`mv\` that fails for one target, and \`cp\` that waits.
+# \`mv\` that can't put the new one in place, or waits after that, and \`cp\` that waits.
 tool mv <<SH
 #!/bin/sh
 for last in "\$@"; do :; done
-[ -z "\${RAMPE_TEST_MV_FAILS:-}" ] || [ "\$last" != "\$RAMPE_TEST_MV_FAILS" ] || [ "\${1%new.app}" = "\$1" ] || exit 1
-exec "$(real mv)" "\$@"
+[ "\$last" = "\$RAMPE_TEST_APPLICATIONS/Rampe.app" ] && [ "\${1%new.app}" != "\$1" ] || exec "$(real mv)" "\$@"
+[ -z "\${RAMPE_TEST_MV_FAILS:-}" ] || exit 1
+"$(real mv)" "\$@" || exit
+[ -z "\${RAMPE_TEST_SWAP_GATE:-}" ] || { : >"\$RAMPE_TEST_SWAP_GATE.reached"; while [ ! -e "\$RAMPE_TEST_SWAP_GATE" ]; do "$(real sleep)" 0.05; done; }
 SH
 tool cp <<SH
 #!/bin/sh
 "$(real cp)" "\$@" || exit
 [ -z "\${RAMPE_TEST_GATE:-}" ] || { : >"\$RAMPE_TEST_GATE.reached"; while [ ! -e "\$RAMPE_TEST_GATE" ]; do "$(real sleep)" 0.05; done; }
+SH
+# \`rm\` that can't remove an old Rampe, as macOS may decide.
+tool rm <<SH
+#!/bin/sh
+for last in "\$@"; do :; done
+[ -z "\${RAMPE_TEST_RM_FAILS:-}" ] || [ ! -e "\$last/old.app" ] || exit 1
+exec "$(real rm)" "\$@"
+SH
+# Says when the copy was on the disk.
+tool sync <<SH
+#!/bin/sh
+for work in "\$RAMPE_TEST_APPLICATIONS"/.Rampe-install-*; do
+  [ ! -e "\$work/new.app/Contents/Info.plist" ] || [ -e "\$work/old.app" ] || : >"\$HOME/synced"
+done
 SH
 tool sleep <<SH
 #!/bin/sh
@@ -108,6 +124,7 @@ touch "$home/open-fails"
 install || wrong "failed"
 says "Installed Rampe 2 (new) in $apps/Rampe.app, in place of 1 (old)."
 [ "$(installed)" = "rampe 2 (new)" ] || wrong "not installed"
+[ -e "$home/synced" ] || wrong "the copy was not on the disk before the swap"
 clean
 eventually helper_said opened
 store="$home/store of releases"
@@ -125,8 +142,24 @@ echo 3 >"$home/quit-code"
 install || wrong "failed"
 says "There was none before."
 clean
-eventually helper_said "nothing to open again"
+eventually helper_said "no window was open"
 ! called open || wrong "opened a window that wasn't open"
+passed
+
+what="says when the window stays open"
+computer
+echo 8 >"$home/quit-code"
+install || wrong "failed"
+eventually helper_said "the window is still open"
+! called open || wrong "opened a second one"
+passed
+
+what="restarts also where it can't write its log"
+computer
+mkdir "$home/Library/Logs/Rampe-install.log"
+install || wrong "failed"
+says "it closes in a moment"
+eventually called "open -n"
 passed
 
 what="holds neither output nor lock of the run"
@@ -166,6 +199,18 @@ says "Quit Rampe and open it again"
 ! grep -q . "$home/calls" || wrong "did more"
 passed
 
+what="doesn't wait for a window that already couldn't be closed the last time"
+install || wrong "failed"
+says "Installed Rampe 2 (new) in $apps/Rampe.app again."
+says "Quit Rampe and open it again"
+! grep -q . "$home/calls" || wrong "did more"
+helper_said "has to be closed by hand" || wrong "forgot it"
+# Another window can be closed.
+echo "the window of process 1$$ has to be closed by hand" >"$home/Library/Logs/Rampe-install.log"
+install || wrong "failed"
+eventually helper_said opened
+passed
+
 what="refuses a damaged bundle"
 computer; touch "$payload/Rampe.app/damaged"
 refused "its signature doesn't hold"; passed
@@ -198,7 +243,7 @@ fi
 
 what="puts the old one back when the swap fails"
 computer
-refused "could not be put in place" RAMPE_TEST_MV_FAILS="$apps/Rampe.app"
+refused "could not be put in place" RAMPE_TEST_MV_FAILS=yes
 says "The old Rampe is back"; passed
 
 what="cleans up when it is stopped"
@@ -221,15 +266,77 @@ mv "$home/output" "$home/first"
 ! install || wrong "the second one went on"
 says "another install is running"
 [ "$(installed)" = "rampe 1 (old)" ] || wrong "the second one changed something"
-[ -d "$apps/.Rampe-install" ] || wrong "the second one cleaned up after the first"
+ls -d "$apps"/.Rampe-install-*/new.app >/dev/null || wrong "the second one cleaned up after the first"
 touch "$gate"
 wait "$first" || wrong "the first one failed"
 [ "$(installed)" = "rampe 2 (new)" ] || wrong "the first one didn't install"
 clean; eventually helper_said opened; passed
 
+what="says so when it is stopped right after the swap"
+computer
+gate="$home/gate"
+install RAMPE_TEST_SWAP_GATE="$gate" & first=$!
+eventually test -e "$gate.reached"
+kill -TERM "$(readlink "$apps/.Rampe-install.lock")"; touch "$gate"
+wait "$first" || wrong "failed"
+says "Stopped, but the new version is installed. Quit Rampe and open it again"
+! grep -q error "$home/output" || wrong "says that it failed"
+[ "$(installed)" = "rampe 2 (new)" ] || wrong "not installed"
+! grep -q . "$home/calls" || wrong "did more"
+clean; passed
+
+what="leaves another install alone that took over its lock"
+computer
+gate="$home/gate"
+install RAMPE_TEST_GATE="$gate" & first=$!
+eventually test -e "$gate.reached"
+# The other one is just between its two renames.
+mkdir "$home/other"
+printf '#!/bin/sh\nwhile :; do "%s" 0.05; done\n' "$(real sleep)" >"$home/other/install-rampe"
+chmod +x "$home/other/install-rampe"
+"$home/other/install-rampe" & other=$!
+theirs="$apps/.Rampe-install-$other-abcdef"
+mkdir "$theirs"; mv "$apps/Rampe.app" "$theirs/old.app"
+rm "$apps/.Rampe-install.lock"; ln -s "$other" "$apps/.Rampe-install.lock"
+touch "$gate"
+! wait "$first" || wrong "went on"
+says "another install took over"
+[ -d "$theirs/old.app/Contents" ] || wrong "took the only Rampe away"
+[ "$(readlink "$apps/.Rampe-install.lock")" = "$other" ] || wrong "took the lock away"
+[ "$(ls -A "$apps" | wc -l)" = 2 ] || wrong "left something of its own"
+# One that starts now doesn't touch them either.
+! install || wrong "went on"
+says "another install is running"
+[ -d "$theirs/old.app/Contents" ] || wrong "took the only Rampe away"
+kill "$other"; wait "$other" 2>/dev/null || true
+install || wrong "failed"
+says "in place of 1 (old)"
+clean; eventually helper_said opened; passed
+
+what="removes an old one with folders that are read-only"
+computer; mkdir "$apps/Rampe.app/fixed"; touch "$apps/Rampe.app/fixed/file"; chmod a-w "$apps/Rampe.app/fixed"
+install || wrong "failed"
+clean; eventually helper_said opened; passed
+
+what="an old one that can't be removed is only a warning"
+computer
+install RAMPE_TEST_RM_FAILS=yes || wrong "failed"
+says "could not be removed"
+[ "$(installed)" = "rampe 2 (new)" ] || wrong "not installed"
+! [ -L "$apps/.Rampe-install.lock" ] || wrong "left the lock"
+eventually helper_said opened
+echo '"status": "running"' >"$home/run.json"; : >"$home/calls"
+install RAMPE_TEST_RM_FAILS=yes || wrong "the next one failed"
+says "Installed Rampe 2 (new) in $apps/Rampe.app again."
+[ "$(grep -c "could not be removed" "$home/output")" = 2 ] || wrong "not both"
+eventually helper_said opened
+install || wrong "failed"
+clean; eventually helper_said opened; passed
+
 what="goes on after one that was killed in the middle"
 computer
-mkdir "$apps/.Rampe-install"; mv "$apps/Rampe.app" "$apps/.Rampe-install/old.app"
+left="$apps/.Rampe-install-$$-abcdef"
+mkdir "$left"; mv "$apps/Rampe.app" "$left/old.app"
 # Not an install any more, whoever has this number now.
 ln -s "$$" "$apps/.Rampe-install.lock"
 touch "$payload/Rampe.app/damaged"

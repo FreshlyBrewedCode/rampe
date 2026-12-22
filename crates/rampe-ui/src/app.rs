@@ -1,7 +1,7 @@
 //! Starts the application: one instance, menus, theme, links, the window.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
@@ -230,9 +230,8 @@ pub fn closer(
                 .detach();
             }
         };
-        let running = launcher.read(cx).running_here();
-        if !running.is_empty() {
-            view::confirm_quit(&running, window, cx, finish);
+        if !launcher.read(cx).running_here().is_empty() {
+            launcher.update(cx, |view, cx| view.ask_to_quit(window, cx, finish));
             return false;
         }
         if engine.is_sending() {
@@ -354,18 +353,37 @@ fn state_dir(root: &Path) -> PathBuf {
         },
         PathBuf::from,
     );
-    // Whoever takes the path from a run sees it without links, and means the same store.
-    let real = |path: &Path| {
-        let real = path.canonicalize().or_else(|_| std::path::absolute(path));
-        real.unwrap_or_else(|_| path.to_owned())
-    };
-    let root = real(root);
-    if Store::default_root().is_ok_and(|default| real(&default) == root) {
+    state_dir_in(base, Store::default_root().ok().as_deref(), root)
+}
+
+fn state_dir_in(base: PathBuf, default: Option<&Path>, root: &Path) -> PathBuf {
+    let root = without_links(root);
+    if default.is_some_and(|default| without_links(default) == root) {
         return base;
     }
     let mut hash = DefaultHasher::new();
     root.hash(&mut hash);
     base.join(format!("{:016x}", hash.finish()))
+}
+
+/// The path without symbolic links, also of what doesn't exist yet: a store has the same one
+/// before and after it is made. Whoever takes it from a run sees it like this too.
+fn without_links(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for there in path.ancestors() {
+        let (Ok(mut real), Ok(rest)) = (there.canonicalize(), path.strip_prefix(there)) else {
+            continue;
+        };
+        // These will be plain directories, so `..` is simply the one before.
+        for part in rest.components() {
+            match part {
+                Component::ParentDir => drop(real.pop()),
+                part => real.push(part),
+            }
+        }
+        return real;
+    }
+    path
 }
 
 /// A few lines about starts and links, for when somebody asks why nothing happened.
@@ -386,5 +404,42 @@ impl Log {
         if let Ok(mut file) = file {
             let _ = writeln!(file, "{} {line}", std::process::id());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_has_one_window_whatever_its_path_looks_like() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (real, link) = (top.join("real"), top.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let base = top.join("windows");
+        let of = |root: &Path| state_dir_in(base.clone(), Some(&link.join("default")), root);
+
+        // A plain path, before and after the store is made.
+        let plain = of(&real.join("new"));
+        assert_eq!(plain.parent(), Some(&*base));
+        // Behind a link, also below directories that don't exist.
+        assert_eq!(of(&link.join("new")), plain);
+        assert_eq!(of(&link.join("other/../new")), plain);
+        let deep = of(&link.join("a/b"));
+        assert_ne!(deep, plain);
+        std::fs::create_dir_all(real.join("a/b")).unwrap();
+        std::fs::create_dir(real.join("new")).unwrap();
+        for path in [link.join("new"), real.join("new"), link.join("a/../new")] {
+            assert_eq!(of(&path), plain, "{}", path.display());
+        }
+        assert_eq!(of(&link.join("a/b")), deep);
+        // The link is the store itself.
+        assert_eq!(of(&link), of(&real));
+
+        assert_eq!(of(&real.join("default")), base);
+        std::fs::create_dir(real.join("default")).unwrap();
+        assert_eq!(of(&real.join("default")), base);
     }
 }

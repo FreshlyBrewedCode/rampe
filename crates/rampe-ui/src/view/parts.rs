@@ -222,10 +222,24 @@ pub fn confirm(
     window: &mut Window,
     cx: &mut App,
 ) {
+    confirm_or(heading, text, button, done, |_| {}, window, cx);
+}
+
+/// As [`confirm`]. `cancelled` runs when the question goes away without a press on `button`.
+pub fn confirm_or(
+    heading: String,
+    text: String,
+    button: &'static str,
+    done: impl Fn(&mut Window, &mut App) + 'static,
+    cancelled: impl Fn(&mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     use gpui_kit::component::WindowExt;
     let done = std::rc::Rc::new(done);
+    let cancelled = std::rc::Rc::new(cancelled);
     window.open_alert_dialog(cx, move |dialog, _, _| {
-        let done = done.clone();
+        let (done, cancelled) = (done.clone(), cancelled.clone());
         dialog
             .width(px(420.))
             .title(heading.clone())
@@ -235,6 +249,10 @@ pub fn confirm(
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, window, cx| {
                 done(window, cx);
+                true
+            })
+            .on_cancel(move |_, _, cx| {
+                cancelled(cx);
                 true
             })
     });
