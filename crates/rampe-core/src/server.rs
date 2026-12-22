@@ -6,6 +6,7 @@
 use std::io::{self, Read};
 use std::time::Duration;
 
+use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use crate::link::ServerUrl;
 use crate::model::{BlobId, Id, Payload};
 use crate::release::{RECORD_LIMIT, SIGNATURE_LIMIT, Unverified};
 use crate::report::Outgoing;
+use crate::run::NOTE_LIMIT;
 use crate::source::Source;
 use crate::store::{ReleaseRef, Store};
 
@@ -76,6 +78,38 @@ pub struct PinRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveRequest {}
+
+/// The content type of a [`NoteRequest`]. Its own, because a server that doesn't know notes says so
+/// to this one before it looks at anything else of the request.
+pub const NOTE_TYPE: &str = "application/x-rampe-note+json";
+
+/// A note about a run whose report the server has.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteRequest {
+    /// Empty to remove it.
+    pub note: String,
+    /// When it was written, so that a later note wins whatever arrives first. Absent for one from
+    /// before this was recorded.
+    #[serde(default)]
+    pub written: Option<Timestamp>,
+}
+
+impl NoteRequest {
+    /// Bytes of a request with the longest note. No character needs more than four in JSON, except
+    /// those that a note can't have.
+    pub const LIMIT: u64 = NOTE_LIMIT as u64 * 4 + 1024;
+}
+
+/// The answer to a report.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReportAnswer {
+    pub done: bool,
+    /// Whether this request brought it. If not, the server has the report from an earlier one, and
+    /// maybe with another note. Older servers don't say.
+    #[serde(default)]
+    pub new: Option<bool>,
+}
 
 /// The answer when there is nothing else to say.
 #[derive(Debug, Serialize, Deserialize)]
@@ -195,6 +229,11 @@ impl BuildServer {
                 "it doesn't go by this name. Start `rampe serve` there with this address as --public-url",
             ),
             s if s.is_redirection() => self.failed("it redirects elsewhere, which is not followed"),
+            // These say that nobody has the time, or that `tailscale serve` finds no server.
+            s if s.is_server_error() && !matches!(s.as_u16(), 502..=504) => Error {
+                answered: true,
+                ..self.failed(format!("it answered {status}"))
+            },
             _ => self.failed(format!("it answered {status}")),
         })
     }
@@ -239,7 +278,8 @@ impl BuildServer {
         if response.status().is_success() {
             return self.small(&mut response, ANSWER_LIMIT);
         }
-        if response.status().is_client_error()
+        let status = response.status();
+        if status.is_client_error()
             && let Ok(answer) = self.small(&mut response, ANSWER_LIMIT)
             && let Ok(answer) = serde_json::from_slice::<ErrorAnswer>(&answer)
             && let Some(kind) = Kind::from_name(&answer.error.kind)
@@ -248,16 +288,35 @@ impl BuildServer {
             let message = format!("{}: {why}", self.url);
             return Err(Error::new(kind, message));
         }
+        // A server gives reasons for what it knows and doesn't want.
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        ) {
+            return Err(Error::unavailable(format!(
+                "{}: the Rampe there is older and can't do this yet. Update it there first",
+                self.url
+            )));
+        }
         self.expect(response, &[]).map(|_| Vec::new())
     }
 
     fn change_json<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        self.change_as("application/json", path, body)
+    }
+
+    fn change_as<T: DeserializeOwned>(
+        &self,
+        content_type: &str,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
         let body = serde_json::to_vec(body)
             .map_err(|e| Error::invalid(format!("can't write the request: {e}")))?;
         let length = body.len() as u64;
         let mut body = &body[..];
         let body = SendBody::from_reader(&mut body);
-        self.read(&self.change(path, "application/json", length, body)?)
+        self.read(&self.change(path, content_type, length, body)?)
     }
 
     fn read<T: DeserializeOwned>(&self, answer: &[u8]) -> Result<T> {
@@ -265,12 +324,20 @@ impl BuildServer {
             .map_err(|e| self.failed(format!("its answer can't be read: {e}")))
     }
 
-    pub(crate) fn send(&self, mut report: Outgoing) -> Result<()> {
+    /// Sends a report. Says whether the server keeps this one, or has an earlier one already.
+    pub(crate) fn send(&self, mut report: Outgoing) -> Result<Option<bool>> {
         let ReleaseRef { app, release, .. } = &report.release;
         let path = format!("/v1/releases/{app}/{release}/runs/{}", report.run);
         let length = report.length;
         let body = SendBody::from_reader(&mut report);
-        self.change(&path, REPORT_TYPE, length, body).map(|_| ())
+        let answer = self.change(&path, REPORT_TYPE, length, body)?;
+        Ok(self.read::<ReportAnswer>(&answer)?.new)
+    }
+
+    /// Changes the note of a report that the server has.
+    pub fn send_note(&self, app: &Id, release: &Id, run: &Id, note: &NoteRequest) -> Result<()> {
+        let path = format!("/v1/releases/{app}/{release}/runs/{run}/note");
+        self.change_as::<Done>(NOTE_TYPE, &path, note).map(|_| ())
     }
 
     /// What takes space on the server.

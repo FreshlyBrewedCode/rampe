@@ -6,9 +6,10 @@ use jiff::Timestamp;
 use rampe_core::Result;
 use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::linked::Linked;
-use rampe_core::model::{Id, ReleaseRecord, Target};
+use rampe_core::model::{Id, ReleaseRecord, Target, printable};
 use rampe_core::release::Release as Verified;
 use rampe_core::report::Sending;
+use rampe_core::run::Outcome;
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
@@ -130,10 +131,33 @@ fn size(record: &ReleaseRecord, target: &Target) -> u64 {
     }
 }
 
+fn sending(state: &Sending) -> Option<model::Sending> {
+    match state {
+        Sending::Off => None,
+        Sending::Unsent => Some(model::Sending::Unsent),
+        Sending::Sent { .. } => Some(model::Sending::Sent),
+        Sending::Failed { reason, retry, .. } => Some(model::Sending::Failed {
+            reason: model::plain(reason),
+            again: *retry,
+        }),
+        Sending::ServerTooOld { reason, .. } => Some(model::Sending::ServerTooOld {
+            reason: model::plain(reason),
+        }),
+    }
+}
+
 /// All runs, newest first, with the names from the releases that are still there.
 pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
     let known: BTreeMap<_, _> = releases.iter().map(|r| (&r.id, r)).collect();
-    let runs = store.runs()?.into_iter().map(|record| {
+    let runs = store.runs()?.into_iter().map(|mut record| {
+        // What another computer wrote is made harmless. What was written here goes into an editor
+        // and back, so it stays as it is.
+        if record.received.is_some() {
+            record.note = record.note.as_deref().map(printable);
+            if let Outcome::Failed { error } = &mut record.outcome {
+                *error = printable(error);
+            }
+        }
         let release = known.get(&record.release);
         let details = release.and_then(|r| r.details.as_ref());
         let action = details.and_then(|d| d.actions.iter().find(|a| a.id == record.action));
@@ -142,6 +166,7 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
             found.map_or_else(|| id.to_string(), |v| v.label.clone())
         };
         Run {
+            reports: store.wants_reports(&record),
             app: app_name(releases, &record.release),
             title: match (release, details) {
                 (Some(release), Some(_)) => release.title.clone(),
@@ -158,14 +183,12 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
             folder: store.run_dir(&record.run),
             here: false,
             stopping: false,
-            sending: match record.report {
-                Sending::Off => None,
-                Sending::Unsent => Some(model::Sending::Unsent),
-                Sending::Sent { .. } => Some(model::Sending::Sent),
-                Sending::Failed { reason, .. } => Some(model::Sending::Failed {
-                    reason: model::plain(&reason),
-                }),
-            },
+            sending: sending(&record.report),
+            note_sending: sending(&record.note_report),
+            note_arrived: record
+                .received
+                .as_ref()
+                .and_then(|r| Some(r.note.as_ref()?.at)),
             from: record
                 .received
                 .map(|r| r.login.unwrap_or_else(|| "another computer".into())),

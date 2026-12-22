@@ -49,12 +49,7 @@ impl Output {
 /// Text for a terminal. Reports and errors can come from other computers, and control characters
 /// could rewrite what the screen shows.
 pub fn printable(text: &str) -> String {
-    let visible = |c: char| match c {
-        '\n' | '\t' => c,
-        c if is_deceptive(c) => char::REPLACEMENT_CHARACTER,
-        c => c,
-    };
-    text.chars().map(visible).collect()
+    rampe_core::model::printable(text)
 }
 
 /// JSON may have such characters as they are inside of strings, and then a terminal obeys them.
@@ -544,30 +539,87 @@ fn origin(run: &RunRecord) -> String {
     }
 }
 
-fn sending(run: &RunRecord) -> String {
+fn sending(run: &RunRecord, what: &Sending) -> String {
     let source = &run.release.source;
-    match &run.report {
+    match what {
         Sending::Off => "stays here".to_owned(),
         Sending::Unsent => format!("not sent to `{source}` yet"),
         Sending::Sent { at } => format!("sent to `{source}` {}", time(*at)),
         Sending::Failed { reason, retry, .. } => {
             let next = match retry {
-                true => "It is tried again with the next run or sync",
-                false => "It is not tried again by itself",
+                true => "It is tried again with the next run or sync".to_owned(),
+                false => format!(
+                    "It is not tried again by itself, only with `rampe runs send {}`",
+                    run.run
+                ),
             };
             format!("could not be sent to `{source}`: {reason}. {next}")
         }
+        Sending::ServerTooOld { reason, .. } => format!(
+            "could not be sent to `{source}`: {reason}. It is tried again with the next sync"
+        ),
     }
 }
 
-pub fn sending_line(run: &RunRecord) -> String {
-    format!("report of {} {}\n", run.run, continued(&sending(run)))
+/// Where the note is, if there is or was one.
+fn note_state(run: &RunRecord) -> Option<String> {
+    if let Some(received) = &run.received {
+        let note = received.note.as_ref()?;
+        let login = note.login.as_deref().unwrap_or("elsewhere");
+        let what = match run.note {
+            Some(_) => "arrived",
+            None => "removed",
+        };
+        return Some(format!("{what} from {login} {}", time(note.at)));
+    }
+    let nothing = run.note.is_none() && run.note_report == Sending::Off;
+    let with_report = run.note_report == Sending::Unsent
+        && matches!(run.report, Sending::Unsent | Sending::Failed { .. });
+    match (nothing, with_report) {
+        (true, _) => None,
+        (_, true) => Some("goes with the report".to_owned()),
+        _ => Some(sending(run, &run.note_report)),
+    }
+}
+
+/// What came of sending: one line for the report, and one for the note if that has a state of its
+/// own.
+pub fn sending_lines(run: &RunRecord) -> String {
+    let line = |what: &str, state| {
+        let state = continued(&sending(run, state));
+        format!("{what} of {} {state}\n", run.run)
+    };
+    let mut lines = line("report", &run.report);
+    if matches!(run.report, Sending::Sent { .. }) && run.note_report != Sending::Off {
+        lines.push_str(&line("note", &run.note_report));
+    }
+    lines
+}
+
+/// The same for all that were tried for one source. Many old notes can wait for one update.
+pub fn all_sending_lines(runs: &[RunRecord]) -> String {
+    let too_old = |run: &&RunRecord| matches!(run.note_report, Sending::ServerTooOld { .. });
+    let (old, others): (Vec<_>, Vec<_>) = runs.iter().partition(too_old);
+    let mut lines: String = others.into_iter().map(sending_lines).collect();
+    match &old[..] {
+        [] => {}
+        [one] => lines.push_str(&sending_lines(one)),
+        [first, ..] => {
+            let state = continued(&sending(first, &first.note_report));
+            lines.push_str(&format!(
+                "{} notes, one of them of {} {state}\n",
+                old.len(),
+                first.run
+            ));
+        }
+    }
+    lines
 }
 
 pub fn sent(store: &Store, runs: &[RunRecord]) -> Output {
     let text = match runs.is_empty() {
         true => "nothing is waiting to be sent\n".to_owned(),
-        false => runs.iter().map(sending_line).collect(),
+        false => runs.iter().map(sending_lines).collect(),
     };
     let json: Vec<_> = runs.iter().map(|r| run_json(store, r)).collect();
     Output::new(json!({"runs": json}), text)
@@ -628,11 +680,15 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
                 "received",
                 &format!("from {} {}", origin(run), time(received.at)),
             ]),
-            None => row(["report", &sending(run)]),
+            None => row(["report", &sending(run, &run.report)]),
         },
         row(["note", run.note.as_deref().unwrap_or("-")]),
         row(["output", &log.display().to_string()]),
     ]);
+    if let Some(state) = note_state(run) {
+        // Above the note, which can have any number of lines.
+        rows.insert(rows.len() - 2, row(["note state", &state]));
+    }
     for file in &run.files {
         let path = dir.join("files").join(&file.path);
         let shown = format!("{} ({})", path.display(), size(file.bytes));

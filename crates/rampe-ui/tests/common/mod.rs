@@ -3,6 +3,9 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[path = "../../../rampe-server/tests/common/front.rs"]
+pub mod front;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -15,7 +18,7 @@ use rampe_core::publish;
 use rampe_core::release::Release;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, Server};
-use rampe_ui::engine::{Engine, Event, Patience};
+use rampe_ui::engine::{Engine, Event};
 use rampe_ui::model::{Intent, Notice, Snapshot, State};
 
 pub fn id(text: &str) -> Id {
@@ -127,8 +130,12 @@ impl Machine {
 
     /// Serves the store until the test process ends, and says how a launcher knows it.
     pub fn serve(&self, name: &str) -> Linked {
+        self.serve_at(name, "127.0.0.1:0")
+    }
+
+    pub fn serve_at(&self, name: &str, address: &str) -> Linked {
         let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: address.parse().unwrap(),
             access: Access::Unauthenticated,
         };
         let store = Store::open(self.store.root()).unwrap();
@@ -153,11 +160,7 @@ pub struct Desk {
 
 impl Desk {
     pub fn at(root: PathBuf) -> Self {
-        Self::with_patience(root, Patience::default())
-    }
-
-    pub fn with_patience(root: PathBuf, patience: Patience) -> Self {
-        let (engine, events) = Engine::with_patience(root, patience);
+        let (engine, events) = Engine::start(root);
         Desk {
             engine,
             events,

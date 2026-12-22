@@ -3,12 +3,16 @@
 mod common;
 
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use common::front::{Front, TOO_OLD};
 use common::{Desk, Machine, id, state, there};
+use rampe_core::linked::Linked;
+use rampe_core::model::{Id, Target};
 use rampe_core::run::Outcome;
 use rampe_core::store::Store;
-use rampe_ui::engine::Patience;
 use rampe_ui::model::{Intent, Kept, Library, Place, Release, Sending, Snapshot, State, Where};
 
 fn kept<'a>(data: &'a Snapshot, at: &Where) -> Option<&'a Kept> {
@@ -158,14 +162,14 @@ fn storage_is_explained_and_cleaned() {
 }
 
 /// A computer that trusts `lab`, which has one release.
-fn linked() -> (Machine, Machine, rampe_core::linked::Linked) {
+fn linked() -> (Machine, Machine, Linked) {
     let (here, lab) = (Machine::new(), Machine::new());
     let linked = lab.serve("lab");
     (here, lab, linked)
 }
 
 #[test]
-fn a_release_comes_from_a_server_and_the_report_goes_back_with_the_note() {
+fn a_release_comes_from_a_server_and_report_and_note_go_back() {
     let (here, lab, linked) = linked();
     let first = there("lab", &lab.publish("Painted garden"));
     let mut desk = Desk::at(here.root());
@@ -190,21 +194,37 @@ fn a_release_comes_from_a_server_and_the_report_goes_back_with_the_note() {
 
     desk.play(&first, "play", Some("flat"));
     let sending = |d: &Snapshot| d.all_runs().first().and_then(|r| r.sending.clone());
-    let data = desk.until("waiting", |d| sending(d) == Some(Sending::Waiting));
-    // It waits for the note, because the server keeps only the first report.
-    assert!(desk.engine.has_reports() && lab.store.runs().unwrap().is_empty());
+    // Nobody has to do anything for the report, and nothing is said about a note.
+    let data = desk.until("sent", |d| sending(d) == Some(Sending::Sent));
     let run = data.all_runs()[0].id.clone();
-    desk.engine
-        .send(Intent::SaveNote(run.clone(), "The path reads well.".into()));
-    desk.until("sent", |d| sending(d) == Some(Sending::Sent));
-    let report = lab.store.run(run.as_str()).unwrap();
-    assert_eq!(report.note.as_deref(), Some("The path reads well."));
-    assert_eq!(report.release.release, first.release);
+    assert_eq!(data.all_runs()[0].note_sending, None);
+    let report = || lab.store.run(run.as_str()).unwrap();
+    assert_eq!(
+        (report().note, report().release.release),
+        (None, first.release.clone())
+    );
+    // The note follows whenever it is written.
+    for note in ["The path reads well.", "The path reads well. Too dark."] {
+        desk.engine.send(Intent::SaveNote(run.clone(), note.into()));
+        desk.until("the note is sent", |d| {
+            let run = d.run(&run).unwrap();
+            run.note == note && run.note_sending == Some(Sending::Sent)
+        });
+        assert_eq!(report().note.as_deref(), Some(note));
+    }
+    // Characters that turn the text around stay harmless there, and are nobody's business here.
+    let odd = "Fine \u{202e}krad oot";
+    desk.engine.send(Intent::SaveNote(run.clone(), odd.into()));
+    desk.until("the odd note is sent", |d| {
+        let run = d.run(&run).unwrap();
+        run.note == odd && run.note_sending == Some(Sending::Sent)
+    });
 
     // On the build server the same run is one from somewhere else, with a note to read.
     let mut there = Desk::at(lab.root());
     let data = there.until("received", |d| !d.all_runs().is_empty());
-    assert!(data.all_runs()[0].from.is_some());
+    assert!(data.all_runs()[0].from.is_some() && data.all_runs()[0].note_arrived.is_some());
+    assert_eq!(data.all_runs()[0].note, "Fine \u{fffd}krad oot");
     there.engine.send(Intent::SaveNote(run, "Not mine".into()));
     there.until_told("another computer");
 
@@ -220,35 +240,60 @@ fn a_release_comes_from_a_server_and_the_report_goes_back_with_the_note() {
 }
 
 #[test]
-fn a_report_without_a_note_goes_by_itself_or_when_the_window_closes() {
+fn nothing_is_lost_when_the_window_closes_or_the_server_is_away() {
     let (here, lab, linked) = linked();
     let release = there("lab", &lab.publish("Painted garden"));
     here.store.add_source(&linked).unwrap();
-    let short = Patience {
-        note: Duration::from_millis(50),
-        writing: Duration::from_secs(600),
-    };
-    let mut desk = Desk::with_patience(here.root(), short);
+    let mut desk = Desk::at(here.root());
     desk.until("available", |d| {
         state(d, &release) == Some(State::Available)
     });
     desk.engine.send(Intent::Download(release.clone()));
     desk.until("ready", |d| state(d, &release) == Some(State::Ready));
-    desk.play(&release, "fail", None);
-    desk.until("sent", |d| {
-        d.all_runs().first().and_then(|r| r.sending.clone()) == Some(Sending::Sent)
-    });
-    assert_eq!(lab.store.runs().unwrap().len(), 1);
-
-    let mut desk = Desk::at(here.root());
-    desk.until("ready", |d| state(d, &release) == Some(State::Ready));
-    desk.play(&release, "play", None);
-    desk.until("waiting", |d| {
-        d.all_runs()[0].sending == Some(Sending::Waiting)
-    });
+    // As when somebody closes the window while it runs, and has typed a note about it.
+    desk.play(&release, "wait", None);
+    desk.until("running", |d| d.all_runs().iter().any(|r| r.is_running()));
+    desk.engine.stop_all();
     desk.engine.finish();
-    assert!(!desk.engine.has_reports());
-    assert_eq!(lab.store.runs().unwrap().len(), 2);
+    assert!(!desk.engine.is_sending());
+    let run = lab.store.runs().unwrap().remove(0);
+    assert_eq!(run.note, None);
+    let save = |note: &str| Intent::SaveNote(run.run.clone(), note.into());
+    desk.engine.perform(save("typed before closing"));
+    assert!(desk.engine.is_sending());
+    desk.engine.finish();
+    let note = || lab.store.run(run.run.as_str()).unwrap().note;
+    assert_eq!(note().as_deref(), Some("typed before closing"));
+    drop(desk);
+
+    // The server is away, and comes back while the window is open, with nothing new to offer.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap().to_string();
+    drop(port);
+    let path = here.root().join("sources/lab.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let url = linked.url.as_str().trim_end_matches('/');
+    fs::write(&path, config.replace(url, &format!("http://{address}"))).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.until("away", |d| {
+        d.servers
+            .first()
+            .is_some_and(|s| matches!(s.answer, Some(Err(_))))
+    });
+    desk.engine.send(save("written while it was away"));
+    let data = desk.until("not sent", |d| {
+        matches!(
+            d.run(&run.run).and_then(|r| r.note_sending.clone()),
+            Some(Sending::Failed { .. })
+        )
+    });
+    assert!(data.run(&run.run).unwrap().is_unsent());
+    lab.serve_at("lab", &address);
+    desk.until("sent", |d| {
+        d.run(&run.run)
+            .is_some_and(|r| r.note_sending == Some(Sending::Sent))
+    });
+    assert_eq!(note().as_deref(), Some("written while it was away"));
 }
 
 #[test]
@@ -316,4 +361,150 @@ fn a_server_is_a_second_place_to_keep_things() {
     });
     desk.engine.send(Intent::Clean(at));
     desk.until_told("on lab");
+}
+
+/// Says that `lab` is somewhere else from now on, and whether it gets reports.
+fn change_source(here: &Machine, linked: &Linked, url: &str, reports: bool) {
+    let config = format!(
+        "url = \"{url}\"\nkeys = [\"{}\"]\nreports = {reports}\n",
+        linked.keys[0]
+    );
+    fs::write(here.root().join("sources/lab.toml"), config).unwrap();
+}
+
+/// A computer with `count` runs of a release of `lab`, none of them reported yet.
+fn with_runs(count: usize) -> (Machine, Machine, Linked, Vec<Id>) {
+    let (here, lab, linked) = linked();
+    lab.publish("Painted garden");
+    here.store.add_source(&linked).unwrap();
+    change_source(&here, &linked, "http://127.0.0.1:9", true);
+    rampe_core::sync::sync(&here.store, &linked).unwrap();
+    let release = here.store.trusted(&id("lab")).unwrap();
+    let release = release.releases().unwrap().releases.remove(0);
+    let build = || {
+        let build = here
+            .store
+            .prepare(&linked.online(), &release, &Target::current());
+        build.unwrap()
+    };
+    let runs = (0..count).map(|_| {
+        let running = rampe_core::run::start(&here.store, build(), Default::default(), None);
+        let ended = running.unwrap().wait(&AtomicBool::new(false)).unwrap();
+        ended.run
+    });
+    let runs = runs.collect();
+    (here, lab, linked, runs)
+}
+
+fn address(linked: &Linked) -> std::net::SocketAddr {
+    let url = linked.url.as_str().trim_end_matches('/');
+    url.trim_start_matches("http://").parse().unwrap()
+}
+
+#[test]
+fn a_build_server_gets_one_thing_at_a_time() {
+    let (here, lab, linked, runs) = with_runs(4);
+    let bad = runs[1].to_string();
+    let front = Front::start(address(&linked), Duration::from_millis(150), move |line| {
+        line.contains(&bad).then_some("500 Internal Server Error")
+    });
+    change_source(&here, &linked, &format!("http://{}", front.address), true);
+    let mut desk = Desk::at(here.root());
+    // All of it wants to go at once: what is left from earlier, and what is written now.
+    for run in &runs {
+        let note = format!("about {run}");
+        desk.engine.send(Intent::SaveNote(run.clone(), note));
+    }
+    let data = desk.until("all but one are sent", |d| {
+        let run = |run| d.run(run).unwrap();
+        let sent = |r: &rampe_ui::model::Run| {
+            (&r.sending, &r.note_sending) == (&Some(Sending::Sent), &Some(Sending::Sent))
+        };
+        let good = [0, 2, 3].map(|at| sent(run(&runs[at])));
+        let failed = matches!(run(&runs[1]).sending, Some(Sending::Failed { .. }));
+        good == [true; 3] && failed
+    });
+    assert!(data.run(&runs[1]).unwrap().is_unsent());
+    assert_eq!(front.most_at_once(), 1);
+    assert_eq!(lab.store.runs().unwrap().len(), 3);
+    for at in [0, 2, 3] {
+        let there = lab.store.run(runs[at].as_str()).unwrap();
+        assert_eq!(there.note, Some(format!("about {}", runs[at])));
+    }
+}
+
+#[test]
+fn notes_go_when_the_server_was_updated() {
+    let (here, lab, linked, runs) = with_runs(1);
+    let run = &runs[0];
+    let (old, away) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let front = {
+        let (old, away) = (old.clone(), away.clone());
+        Front::start(address(&linked), Duration::ZERO, move |line| {
+            if away.load(Ordering::SeqCst) {
+                return Some("503 Service Unavailable");
+            }
+            (line.contains("/note ") && old.load(Ordering::SeqCst)).then_some(TOO_OLD)
+        })
+    };
+    change_source(&here, &linked, &format!("http://{}", front.address), true);
+    let mut desk = Desk::at(here.root());
+    let state = |d: &Snapshot| d.run(run).and_then(|r| r.note_sending.clone());
+    let too_old = |d: &Snapshot| matches!(state(d), Some(Sending::ServerTooOld { .. }));
+    let there = || lab.store.run(run.as_str()).unwrap().note;
+    let save = |note: &str| Intent::SaveNote(run.clone(), note.into());
+    desk.until("reported", |d| {
+        d.run(run).is_some_and(|r| r.sending == Some(Sending::Sent))
+    });
+    desk.engine.send(save("too dark"));
+    let data = desk.until("too old", too_old);
+    let noted = data.run(run).unwrap();
+    assert!(noted.is_unsent() && noted.note_state(false).contains("updated"));
+    drop(desk);
+
+    // Updated while no window was open.
+    old.store(false, Ordering::SeqCst);
+    let mut desk = Desk::at(here.root());
+    desk.until("sent", |d| state(d) == Some(Sending::Sent));
+    assert_eq!(there().as_deref(), Some("too dark"));
+
+    // Updated while one is open, which it notices because the server is away for that.
+    old.store(true, Ordering::SeqCst);
+    desk.engine.send(save("too bright"));
+    desk.until("too old again", too_old);
+    drop(desk);
+    away.store(true, Ordering::SeqCst);
+    let mut desk = Desk::at(here.root());
+    desk.until("away", |d| {
+        d.servers.iter().any(|s| matches!(s.answer, Some(Err(_))))
+    });
+    old.store(false, Ordering::SeqCst);
+    away.store(false, Ordering::SeqCst);
+    desk.until("sent as well", |d| state(d) == Some(Sending::Sent));
+    assert_eq!(there().as_deref(), Some("too bright"));
+}
+
+#[test]
+fn nothing_is_counted_as_unsent_that_stays_here() {
+    let (here, _lab, linked, runs) = with_runs(2);
+    here.store.set_note(&runs[0], "too dark").unwrap();
+    let mut desk = Desk::at(here.root());
+    let unsent = |d: &Snapshot| d.all_runs().iter().filter(|r| r.is_unsent()).count();
+    desk.until("both wait", |d| d.all_runs().len() == 2 && unsent(d) == 2);
+    // Edited by hand while the window is open.
+    change_source(&here, &linked, "http://127.0.0.1:9", false);
+    let data = desk.until("nothing waits", |d| {
+        d.all_runs().len() == 2 && unsent(d) == 0
+    });
+    let state = data.run(&runs[0]).unwrap().note_state(false);
+    assert!(!state.contains("goes to"), "{state}");
+    change_source(&here, &linked, "http://127.0.0.1:9", true);
+    desk.until("both wait again", |d| unsent(d) == 2);
+    desk.engine.send(Intent::ForgetServer(id("lab")));
+    desk.until("the server is gone", |d| {
+        d.servers.is_empty() && d.all_runs().len() == 2 && unsent(d) == 0
+    });
 }

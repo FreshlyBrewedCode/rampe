@@ -100,13 +100,16 @@ Changing, with POST:
 | Path | Body |
 | --- | --- |
 | `/v1/releases/APP/RELEASE/runs/RUN` | A [report](architecture.md#reports), `application/x-rampe-report` |
+| `/v1/releases/APP/RELEASE/runs/RUN/note` | `{"note": "…", "written": "2026-12-22T10:40:12.345Z"}`, `application/x-rampe-note+json`. Changes the note of a report that is here, an empty one removes it. `written` orders the versions: one from before the note that is here is refused, and one from more than five minutes ahead counts as from now |
 | `/v1/releases/APP/RELEASE/pinned` | `{"pinned": true}` or `false` |
 | `/v1/releases/APP/RELEASE/remove` | `{}` |
 | `/v1/storage/clean` | `{"dry_run": true}` or `false`. Answers like `rampe storage clean --json` |
 
-There is room for 200 connections at once, others wait. A client that is silent for 30 seconds has to go. Four reports can arrive at the same time, more get 503 and are sent again later. Equal questions that arrive together for `/`, `/v1/storage` and the list of releases share one look at the store, and measuring the store doesn't lock it.
+There is room for 200 connections at once, others wait. A client that is silent for 30 seconds has to go. Four reports can arrive at the same time, more get 503 and are sent again later. The answer to a report has `new`, which is `false` if it was here already. Equal questions that arrive together for `/`, `/v1/storage` and the list of releases share one look at the store, and measuring the store doesn't lock it.
 
-A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
+A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. A JSON body must be an object, a list with the right values is refused. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
+
+The note has a content type of its own because of older servers: they refuse one they don't know before they look at anything else, so a launcher can say "that Rampe is older" instead of guessing. For a run whose report isn't here the answer is 404, for a run of this machine or of another release 400.
 
 What is served are the releases published into this store, not those synced from other servers. Whoever knows the hash of a payload gets it, whatever its source.
 
@@ -119,13 +122,14 @@ What is served are the releases published into this store, not those synced from
 {"time":"2026-12-22T10:20:01Z","login":"someone@example.com","state":"done","begun":"2026-12-22T10:20:00Z","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
 ```
 
-- `change` is `report`, `pin`, `unpin`, `remove` or `clean`. `login` is `null` in development mode.
+- `change` is `report`, `note`, `pin`, `unpin`, `remove` or `clean`. `login` is `null` in development mode.
 - `state` is `begun`, then `done` or `failed` with `error`. `begun` in the second line is the time of the first.
+- `note` has `run` and `bytes`, and never what the note says.
 - A report that made older ones go has their ids in `pushed_out`. `clean` has `expired`, a list of releases, and `freed` bytes in its second line, and no release.
 - If the first line can't be written, for example on a full disk, nothing is changed. If only the second can't, the change stands and the server prints an error. So a `begun` without a second line may have happened.
 - Lines from before this format have no `state`. They were written after the change.
 
-Dry runs, requests that are refused before they reach the store, repeated reports and everything that `rampe` does on the machine itself are not in it.
+Dry runs, requests that are refused before they reach the store, repeated reports and notes and everything that `rampe` does on the machine itself are not in it.
 
 ## Try it
 

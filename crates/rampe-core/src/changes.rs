@@ -15,6 +15,7 @@ pub struct Changes(Vec<(PathBuf, SystemTime)>);
 impl Store {
     /// Looks only at the times of directories, so it is cheap to ask every second. Everything in
     /// a store appears and disappears by a rename, which changes the directory it is in.
+    /// Only the policy and the sources may be edited in place, so those files are looked at too.
     ///
     /// The one thing it misses is a launcher that was killed. Read the runs that were running
     /// again to notice that.
@@ -23,7 +24,7 @@ impl Store {
         seen.look(&self.root().join("policy.toml"), 0)?;
         for (name, depth) in [
             ("keys", 0),
-            ("sources", 0),
+            ("sources", 1),
             ("blobs", 0),
             ("builds", 0),
             ("runs", 1),

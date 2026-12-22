@@ -285,7 +285,7 @@ impl Store {
         let lock = self.lock()?;
         if !dry_run {
             self.sweep(&lock)?;
-            self.settle_lost_runs()?;
+            self.settle_lost_runs(&lock)?;
         }
 
         // The signature doesn't matter for bookkeeping: a changed record can at worst change how

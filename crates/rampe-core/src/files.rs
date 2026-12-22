@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use jiff::Timestamp;
 
@@ -23,6 +24,12 @@ pub fn fill_random(bytes: &mut [u8]) -> Result<()> {
 pub fn now() -> Timestamp {
     let now = Timestamp::now();
     Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now)
+}
+
+/// The current time, but always later than `before`, also if the clock was set back.
+pub fn now_after(before: Option<Timestamp>) -> Timestamp {
+    let next = before.and_then(|t| t.checked_add(Duration::from_millis(1)).ok());
+    next.map_or_else(now, |next| next.max(now()))
 }
 
 /// An id for a release or a run. Sorts by time and is safe as a directory name.

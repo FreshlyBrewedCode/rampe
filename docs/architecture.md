@@ -150,7 +150,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Everything that a request can make expensive is bounded, see [server.md](server.md#routes). Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
+**Changes over the network** are reports and the notes about them, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
 
 ## Launcher
 
@@ -180,11 +180,25 @@ An app runs in its own process group. Stopping sends SIGTERM to the group and SI
 
 ### Reports
 
-The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. The window holds a report back for a while so that the note can go with it, see [ui.md](ui.md#behaviour-worth-knowing). A note can be changed once the run has ended, but the server keeps what it got first. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
+The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away or had an error of its own goes with the next run or sync. What the server doesn't want is not tried again by itself. If reports are switched off or the source is removed while something waits, that says `off` too, because nothing will send it. It waits again if they are switched on.
 
-On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, also one that is written later, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
+It takes the files as they are when the app ends. A child process that the app leaves behind and that goes on writing is cut off there: what it writes later is in none of the reports, and a file that it was in the middle of arrives half. An app whose helpers write files has to wait for them before it ends.
 
-The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`.
+**The note follows the report**, whenever it is written or changed and as often as that happens. The report waits for nobody: people write late, and in the first playtest four of five reports arrived without a note, because each went only once and nothing could follow it. So the note has a state of its own, `note_report`, with the same four words and a fifth: `server-too-old`.
+
+- While the report hasn't arrived, the note goes with it. After that, only the note is sent. An attempt that seemed to fail can have brought the report with an earlier note, so the server says whether a report was new, and if not, the note is sent once more.
+- The sender numbers the versions of a note by the time they were written, always later than the one before. The server refuses a version that is older than what it has, so two that overtake each other end with the right one. Of two with the same time the one that arrives last stays.
+- A time that is more than five minutes ahead of the server's clock counts as the time of arrival. It is not refused, because the note is as good as any other and its sender could never get it through: its next versions are numbered from there. And it is not believed, because then one wrong clock would keep every later note away for years.
+- A note from before this existed is sent once, because nobody knows whether its report took it along. The server ignores one that it has.
+- The server takes a note only for a report from another computer, under the release that this belongs to. The release itself may be gone. It changes the note, the time it was written and `received.note`, which says when it arrived and from which login, and replaces the record in one step.
+- A server from before notes could follow is a state and not a failure, because it ends with an update. Those notes are tried once with each `sync` and `runs send`, when a window opens, and when a window finds its server back after it was away, as it is for an update.
+- If the server has cleaned up the report, the note fails and says so. `rampe runs send RUN` sends both again.
+
+Whatever goes to one build server goes one after the other. A server that can't be reached ends the round for all of them. One that has an error with a single run doesn't: the others go, and the one that failed is the last of the next round.
+
+On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
+
+The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Only its note can change later. Agents read reports with `rampe runs list|show|wait --json`.
 
 A server that is older than the launcher leaves out what it doesn't know in the record and keeps the rest. So a report with extra arguments arrives there without them. A run that had none doesn't have the field `args` at all.
 
@@ -193,7 +207,7 @@ A server that is older than the launcher leaves out what it doesn't know in the 
 - No part of a file's path starts with a dot or is called `HEAD`. Git runs programs that the configuration of a repository names, and a directory is a repository if it has `.git`, or `HEAD` with a few others beside it. Editors, shells and agents look for dot files too. The launcher drops such files, the server refuses a report that has them.
 - Report files are never executable.
 - Other files that tools act on (a `Makefile`, `CLAUDE.md`, a page with scripts) are allowed, because no list of them would be complete. **So read the files by their path, and never make their directory a working directory.** Nothing in Rampe does.
-- Text is printed without characters that control the terminal or change the direction of writing. Each further line of a text with several is marked with `|`, so none can pass for a line of Rampe. With `--json` they are escaped.
+- Text is shown, in a terminal and in the window, without characters that control the terminal or change the direction of writing. In a terminal, each further line of a text with several is marked with `|`, so none can pass for a line of Rampe. With `--json` they are escaped.
 - The limits are checked again when a report is read. A stored one that breaks them, or can't be read, is left out with a warning that names it, and the others are shown.
 
 ## Storage
@@ -222,7 +236,7 @@ tmp/                                work in progress, each with its own lock
 
 Releases are kept per source, because a key is trusted per source. Payloads are shared, because their name proves their content.
 
-**Crashes.** Everything appears by renaming something finished into place, and disappears by renaming it into `tmp`. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
+**Crashes.** Everything appears by renaming something finished from `tmp` into place, also a new version of a file, and disappears by renaming it into `tmp`. Only `format` is older than `tmp`: a store that crashed while it was made can have a second one with letters behind its name. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
 
 **Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its reports is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
 

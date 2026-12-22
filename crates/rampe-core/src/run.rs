@@ -22,7 +22,7 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
-use crate::store::{Build, ReleaseRef, Store};
+use crate::store::{Build, ReleaseRef, Store, StoreLock};
 
 /// How long an app may take to end after it was asked to, before it is killed.
 const STOP_TIME: Duration = Duration::from_secs(5);
@@ -89,6 +89,10 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     pub note: Option<String>,
+    /// When the note was last changed, by the clock of the computer that it was written on. Orders
+    /// the versions of a note, also when they arrive out of order. Also set for a removed one.
+    #[serde(default)]
+    pub note_written: Option<Timestamp>,
     pub started: Timestamp,
     /// Absent while running, and for a lost run.
     pub ended: Option<Timestamp>,
@@ -103,6 +107,10 @@ pub struct RunRecord {
     /// Whether this went back to the build server.
     #[serde(default)]
     pub report: Sending,
+    /// Whether the build server has the note as it is now. While the report hasn't arrived, the
+    /// note goes with it and stays `unsent`. `off` if there never was one, or if it stays here.
+    #[serde(default)]
+    pub note_report: Sending,
     /// Set on a build server for a run on another computer.
     #[serde(default)]
     pub received: Option<Received>,
@@ -140,6 +148,7 @@ impl Outcome {
 
 /// An app that was started. Call [`wait`](Running::wait) to record how it ends.
 pub struct Running {
+    store: Store,
     record: RunRecord,
     dir: PathBuf,
     limits: Limits,
@@ -174,6 +183,11 @@ pub fn start(
     }
 
     let started = files::now();
+    let sends = sends_reports(store, build.release().source())? && !request.keep_report;
+    let sending = |sends| match sends {
+        true => Sending::Unsent,
+        false => Sending::Off,
+    };
     let record = RunRecord {
         run: files::timed_id(started)?,
         release: ReleaseRef::from(build.release()),
@@ -182,6 +196,8 @@ pub fn start(
         action: action.id.clone(),
         variant: variant.map(|v| v.id.clone()),
         args: request.args,
+        note_written: request.note.as_ref().map(|_| started),
+        note_report: sending(sends && request.note.is_some()),
         note: request.note,
         started,
         ended: None,
@@ -190,10 +206,7 @@ pub fn start(
         output_dropped: 0,
         files: Vec::new(),
         files_dropped: Vec::new(),
-        report: match sends_reports(store, build.release().source())? && !request.keep_report {
-            true => Sending::Unsent,
-            false => Sending::Off,
-        },
+        report: sending(sends),
         received: None,
     };
     let (dir, lock) = create_run(store, &record)?;
@@ -224,6 +237,7 @@ pub fn start(
     let log = Arc::new(Mutex::new(Log::new(log, request.limits.output)));
     match spawn(command, &lock, log.clone(), echo) {
         Ok((child, drained)) => Ok(Running {
+            store: store.clone(),
             record,
             dir,
             limits: request.limits,
@@ -239,7 +253,8 @@ pub fn start(
                 error: error.clone(),
             };
             let run = record.run.clone();
-            finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
+            let record = finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
+            store.write_run(&store.lock()?, &record)?;
             let message = format!("{error} (recorded as run {run})");
             Err(Error::unavailable(message))
         }
@@ -364,17 +379,17 @@ fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
     fs::create_dir_all(new.join("files")).at(&new)?;
     let lock = files::lock_file(&new.join("lock"))?;
     lock.lock().at(&new)?;
-    write_record(&new, record)?;
+    files::write_synced(&new.join("run.json"), &json(record)?)?;
     let dir = store.runs_dir().join(record.run.as_str());
     fs::rename(&new, &dir).at(&dir)?;
     files::sync_dir(&store.runs_dir())?;
     Ok((dir, lock))
 }
 
-pub(crate) fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
-    let json = serde_json::to_vec_pretty(record)
-        .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))?;
-    files::replace(&dir.join("run.json"), &json)
+/// What `run.json` says.
+pub(crate) fn json(record: &RunRecord) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(record)
+        .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))
 }
 
 fn spawn(
@@ -448,7 +463,9 @@ impl Running {
             },
         };
         let ended = Some(files::now());
-        finish(self.record, &self.dir, outcome, ended, &self.limits)
+        let record = finish(self.record, &self.dir, outcome, ended, &self.limits)?;
+        self.store.write_run(&self.store.lock()?, &record)?;
+        Ok(record)
     }
 
     fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<ExitStatus> {
@@ -476,7 +493,7 @@ impl Running {
     }
 }
 
-/// Records the end of a run, whoever notices it.
+/// The record of a run that has ended, whoever notices it. Drops the files that can't be kept.
 fn finish(
     mut record: RunRecord,
     dir: &Path,
@@ -490,7 +507,6 @@ fn finish(
     record.files_dropped = found.dropped;
     record.outcome = outcome;
     record.ended = ended;
-    write_record(dir, &record)?;
     Ok(record)
 }
 
@@ -631,6 +647,12 @@ impl Store {
         self.runs_dir().join(run.as_str())
     }
 
+    /// Replaces the record of a run that is here.
+    pub(crate) fn write_run(&self, lock: &StoreLock, record: &RunRecord) -> Result<()> {
+        let path = self.run_dir(&record.run).join("run.json");
+        self.replace(lock, &path, &json(record)?)
+    }
+
     fn run_ids(&self) -> Result<Vec<Id>> {
         let names = files::names(&self.runs_dir())?;
         Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
@@ -697,13 +719,13 @@ impl Store {
     }
 
     /// Changes what a person says about a run, once it has ended. Until then the launcher that
-    /// started it would overwrite the change.
+    /// started it would overwrite the change. The record says whether the note has to go to a
+    /// build server, [`send_waiting_run`](Store::send_waiting_run) sends it.
     pub fn set_note(&self, run: &Id, note: &str) -> Result<RunRecord> {
         let note = note.trim_end();
         check_text("the note", note, NOTE_LIMIT)?;
-        let _lock = self.lock()?;
-        let dir = self.run_dir(run);
-        if !dir.is_dir() {
+        let lock = self.lock()?;
+        if !self.run_dir(run).is_dir() {
             return Err(Error::not_found(format!("there is no run {run}")));
         }
         let mut record = self.read_run(run)?;
@@ -717,8 +739,25 @@ impl Store {
                 "it happened on another computer, and the note is what somebody there wrote",
             ));
         }
-        record.note = (!note.is_empty()).then(|| note.to_owned());
-        write_record(&dir, &record)?;
+        let note = (!note.is_empty()).then(|| note.to_owned());
+        let changed = note != record.note;
+        if changed {
+            record.note = note;
+            record.note_written = Some(files::now_after(record.note_written));
+        }
+        // Saving the same text again is a wish to try again.
+        let failed = matches!(
+            record.note_report,
+            Sending::Failed { .. } | Sending::ServerTooOld { .. }
+        );
+        if changed || failed {
+            let stays = record.report == Sending::Off || !self.wants_reports(&record);
+            record.note_report = match stays {
+                true => Sending::Off,
+                false => Sending::Unsent,
+            };
+        }
+        self.write_run(&lock, &record)?;
         Ok(record)
     }
 
@@ -756,6 +795,10 @@ impl Store {
                 record.outcome = Outcome::Lost;
             }
         }
+        record.complete_note();
+        if record.is_unsettled() && !self.wants_reports(&record) {
+            record.stay_here();
+        }
         if record.received.is_some() {
             record.check_texts().map_err(|e| {
                 Error::refused(format!(
@@ -784,7 +827,7 @@ impl Store {
     }
 
     /// Writes down what is known about lost runs and applies the limits to their files.
-    pub(crate) fn settle_lost_runs(&self) -> Result<()> {
+    pub(crate) fn settle_lost_runs(&self, lock: &StoreLock) -> Result<()> {
         for run in self.run_ids()? {
             if self.is_received(&run) {
                 continue;
@@ -796,7 +839,8 @@ impl Store {
             let dir = self.run_dir(&run.run);
             if run.outcome == Outcome::Lost {
                 run.output_bytes = files::size(&dir.join("output.log"));
-                finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
+                let run = finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
+                self.write_run(lock, &run)?;
             }
         }
         Ok(())

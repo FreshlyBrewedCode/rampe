@@ -633,13 +633,22 @@ fn is_unseen(c: char) -> bool {
         | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-/// At most `limit` characters of a text, in a form that `check_text` accepts.
-pub(crate) fn shortened(text: &str, limit: usize) -> String {
-    let harmless = |c| match c {
+fn harmless(c: char) -> char {
+    match c {
         '\n' | '\t' => c,
         c if is_deceptive(c) => char::REPLACEMENT_CHARACTER,
         c => c,
-    };
+    }
+}
+
+/// Text that is shown to somebody and may be from another computer. Deceptive characters in it are
+/// replaced, but not ends of lines and tabs.
+pub fn printable(text: &str) -> String {
+    text.chars().map(harmless).collect()
+}
+
+/// At most `limit` characters of a text, in a form that `check_text` accepts.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
     let mut chars = text.chars().map(harmless);
     let mut short: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {

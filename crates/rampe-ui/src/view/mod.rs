@@ -8,12 +8,14 @@ mod storage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, KeyBinding, Role, ScrollHandle, ScrollStrategy,
-    SharedString, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window, actions,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Role,
+    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, TestSupportExt,
+    UniformListScrollHandle, Window, actions,
     assets::IconName as Lucide,
+    canvas,
     component::{
         ActiveTheme, IconName, Sizable, TitleBar, VirtualListScrollHandle, WindowExt,
         button::{Button, ButtonVariants},
@@ -33,7 +35,7 @@ use rampe_core::linked::Linked;
 use rampe_core::model::Id;
 use rampe_core::store::ReleaseRef;
 
-use crate::model::{self, Intent, Library, Notice, Release, Run, Sending, Snapshot, Where};
+use crate::model::{self, Intent, Library, Notice, Release, Run, Snapshot, Where};
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -89,6 +91,13 @@ const SECTIONS: [(Section, &str); 3] = [
 
 const SIDEBAR: gpui_kit::Pixels = px(292.);
 
+/// A note that nobody goes on typing for this long is saved by itself, because somebody may be
+/// waiting for it.
+const NOTE_REST: Duration = Duration::from_secs(60);
+
+/// Somebody who did something in the window this short a time ago is still at it.
+const AT_IT: Duration = Duration::from_secs(5);
+
 /// Where intents go. The app passes the engine, tests pass a list.
 pub type Send = Rc<dyn Fn(Intent)>;
 
@@ -112,6 +121,18 @@ pub struct Launcher {
     note_of: Option<(Id, String)>,
     /// What was typed and isn't in the store.
     drafts: BTreeMap<Id, String>,
+    /// Saves the drafts when nobody types any more.
+    save_later: Task<()>,
+    /// Runs that ended and whose note was asked for, or left for later.
+    asked: BTreeSet<Id>,
+    /// The ones that were left for later.
+    later: BTreeSet<Id>,
+    /// Stays on the page of its release while somebody writes its note, also if another run of the
+    /// same release starts.
+    writing: Option<Id>,
+    /// The last key, click or scrolling.
+    touched: Option<Instant>,
+    closing: bool,
     rows_focus: FocusHandle,
     releases_scroll: VirtualListScrollHandle,
     runs_scroll: UniformListScrollHandle,
@@ -124,7 +145,11 @@ impl Launcher {
     pub fn new(send: Send, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a release"));
         let note = cx.new(|cx| TextareaState::new(window, cx).placeholder("What did you notice?"));
+        let this = cx.weak_entity();
         let subscriptions = vec![
+            cx.intercept_keystrokes(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.touch(cx));
+            }),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.arrange(cx);
@@ -133,7 +158,7 @@ impl Launcher {
             }),
             cx.subscribe(&note, |this, note, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.keep_draft(note.read(cx).value().to_string());
+                    this.keep_draft(note.read(cx).value().to_string(), cx);
                     cx.notify();
                 }
             }),
@@ -153,6 +178,12 @@ impl Launcher {
             note,
             note_of: None,
             drafts: BTreeMap::new(),
+            save_later: Task::ready(()),
+            asked: BTreeSet::new(),
+            later: BTreeSet::new(),
+            writing: None,
+            touched: None,
+            closing: false,
             rows_focus: cx.focus_handle(),
             releases_scroll: VirtualListScrollHandle::new(),
             runs_scroll: UniformListScrollHandle::new(),
@@ -182,24 +213,44 @@ impl Launcher {
 
     // What comes from outside
 
-    /// Shows new data. What is selected and typed stays.
+    /// Shows new data. What is selected and typed stays, unless a run from this window has just
+    /// ended and nobody is doing anything else: that comes to the front with its note.
     pub fn show(&mut self, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let log_changed = self.data.log != data.log;
+        let note = self.note_of.as_ref().map(|(run, _)| run.clone());
+        self.writing = note.filter(|_| self.is_note_focused(window, cx));
         self.data = data;
         self.arrange(cx);
         if let Some(link) = self.link.take() {
             self.open(link, window, cx);
+        }
+        if log_changed {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+        if !self.is_readable() {
+            // It says so, and what was selected and is being typed is still there afterwards.
+            return;
         }
         let known = |run: &Id| self.data.run(run).is_some();
         if !self.run.as_ref().is_some_and(known) {
             self.run = self.data.all_runs().first().map(|r| r.id.clone());
             self.follow_log();
         }
-        if log_changed {
-            self.log_scroll.scroll_to_bottom();
-        }
         self.sync_note(window, cx);
-        cx.notify();
+        let runs = self.data.all_runs().iter();
+        let ended = runs.filter(|r| r.here && !r.is_running() && !self.asked.contains(&r.id));
+        let ended: Vec<Id> = ended.map(|r| r.id.clone()).collect();
+        // The newest one is first, and gets the keyboard if any does.
+        for run in ended {
+            self.asked.insert(run.clone());
+            self.ask_for_note(run, window, cx);
+        }
+    }
+
+    /// Whether the store could be read, so that something that is missing is really gone.
+    fn is_readable(&self) -> bool {
+        matches!(self.data.library, Library::Open(_)) && self.data.runs.is_ok()
     }
 
     pub fn tell(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
@@ -300,6 +351,15 @@ impl Launcher {
             .collect()
     }
 
+    /// The window stays for a moment and then closes. Nothing comes to the front any more.
+    pub fn close_soon(&mut self) {
+        self.closing = true;
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
     /// Apps that only this window can stop, by title.
     pub fn running_here(&self) -> Vec<String> {
         let runs = self.data.all_runs().iter();
@@ -328,6 +388,7 @@ impl Launcher {
             self.ask(Intent::Measure);
         }
         self.section = section;
+        self.writing = None;
         self.follow_log();
         self.sync_note(window, cx);
         cx.notify();
@@ -414,8 +475,18 @@ impl Launcher {
             saved.is_none_or(|run| run.note != draft.trim_end())
         });
         let run = self.run_to_note().map(|r| (r.id.clone(), r.note.clone()));
+        if let Some((run, _)) = &run {
+            self.later.remove(run);
+        }
         if run == self.note_of {
             return;
+        }
+        let id = |note: &Option<(Id, String)>| note.as_ref().map(|(run, _)| run.clone());
+        if id(&run) != id(&self.note_of) {
+            // Whoever goes on typing doesn't mean this one.
+            if self.is_note_focused(window, cx) {
+                self.rows_focus.focus(window, cx);
+            }
         }
         let draft = run.as_ref().and_then(|(id, _)| self.drafts.get(id));
         let text = match (draft, &run) {
@@ -431,28 +502,125 @@ impl Launcher {
         }
     }
 
-    fn keep_draft(&mut self, text: String) {
+    /// Asks for the note of a run that has just ended. Whoever is typing, answering a question or
+    /// doing something in the window keeps the page and the keyboard. Then the run is only
+    /// mentioned in the bar.
+    fn ask_for_note(&mut self, run: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let at_it = |at: Instant| now.saturating_duration_since(at) < AT_IT;
+        let busy = self.touched.is_some_and(at_it)
+            || self.is_typing(window, cx)
+            || window.has_active_dialog(cx);
+        match busy {
+            false => self.show_note(run, window, cx),
+            true if self.is_noted(&run) => {}
+            true => {
+                self.later.insert(run);
+            }
+        }
+    }
+
+    /// Shows a run and puts the cursor into its note.
+    fn show_note(&mut self, run: Id, window: &mut Window, cx: &mut Context<Self>) {
+        // A filter that somebody typed stays. Then the run is shown on its own page.
+        let release = self.data.run(&run).map(|r| r.release.clone());
+        let release = release.filter(|id| {
+            let filtered = !self.search.read(cx).value().trim().is_empty();
+            let listed = self.rows.iter().any(|row| self.is_row(row, id));
+            self.data.release(id).is_some() && (listed || !filtered)
+        });
+        if !self.is_noted(&run)
+            && let Some(release) = release
+        {
+            self.show_release(release, window, cx);
+        }
+        if !self.is_noted(&run) {
+            self.show_run(run.clone(), window, cx);
+        }
+        if self.is_noted(&run) {
+            self.note.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// Whether the note of this run can be written on the page that is shown.
+    fn is_noted(&self, run: &Id) -> bool {
+        self.run_to_note().is_some_and(|r| r.id == *run)
+    }
+
+    fn touch(&mut self, cx: &mut Context<Self>) {
+        self.touched = Some(cx.background_executor().now());
+    }
+
+    /// Notices clicks and scrolling anywhere in the window, also in a dialog, and keeps none of it.
+    fn touches(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let that = this.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, _, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.touch(cx));
+                });
+                window.on_mouse_event(move |_: &ScrollEvent, _, _, cx| {
+                    let _ = that.update(cx, |this, cx| this.touch(cx));
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn is_note_focused(&self, window: &Window, cx: &App) -> bool {
+        self.note_of.is_some() && self.note.focus_handle(cx).is_focused(window)
+    }
+
+    /// Whether keys go into one of the text fields on the page.
+    fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        let searching =
+            self.section == Section::Releases && self.search.focus_handle(cx).is_focused(window);
+        searching || self.is_note_focused(window, cx)
+    }
+
+    fn leave_text(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_typing(window, cx) {
+            self.rows_focus.focus(window, cx);
+        }
+    }
+
+    /// Somebody starts or stops an app here, and is done with everything else in this window.
+    fn turn_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_text(window, cx);
+        self.touched = None;
+        self.writing = None;
+    }
+
+    fn keep_draft(&mut self, text: String, cx: &mut Context<Self>) {
         let Some((run, saved)) = &self.note_of else {
             return;
         };
-        match text.trim_end() == saved {
-            true => self.drafts.remove(run),
-            false => {
-                self.ask(Intent::Writing(run.clone()));
-                self.drafts.insert(run.clone(), text)
-            }
-        };
+        if text.trim_end() == saved {
+            self.drafts.remove(run);
+            return;
+        }
+        self.drafts.insert(run.clone(), text);
+        self.save_later = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_REST).await;
+            let _ = this.update(cx, |this, _| {
+                let unsaved = this.unsaved();
+                unsaved.into_iter().for_each(|note| this.ask(note));
+            });
+        });
     }
 
     fn save_note(&mut self) {
         let Some((run, _)) = &self.note_of else {
             return;
         };
-        let waiting = |run: &Run| run.sending == Some(Sending::Waiting);
         if let Some(text) = self.drafts.get(run) {
             self.ask(Intent::SaveNote(run.clone(), text.clone()));
-        } else if self.data.run(run).is_some_and(waiting) {
-            self.ask(Intent::Send(run.clone()));
         }
     }
 
@@ -460,11 +628,7 @@ impl Launcher {
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let unsent = self
-            .data
-            .all_runs()
-            .iter()
-            .filter(|r| matches!(r.sending, Some(Sending::Unsent | Sending::Failed { .. })));
+        let unsent = self.data.all_runs().iter().filter(|r| r.is_unsent());
         let unsent = unsent.count();
         let selected = SECTIONS.iter().position(|(s, _)| *s == self.section);
         let tabs = SECTIONS.map(|(section, label)| {
@@ -499,7 +663,47 @@ impl Launcher {
                     }))
                     .children(tabs),
             )
-            .child(h_flex().pr_4().children(self.running_chip(cx)))
+            .child(
+                h_flex()
+                    .pr_4()
+                    .gap_2()
+                    .children(self.later_chip(cx))
+                    .children(self.running_chip(cx)),
+            )
+    }
+
+    /// The way to a run that ended while somebody was doing something else.
+    fn later_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let wanting = |run: &&Run| self.later.contains(&run.id) && run.note.is_empty();
+        let mut later = self.data.all_runs().iter().filter(wanting);
+        let run = later.next()?;
+        let more = match later.count() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let label = format!("{}{more} ended", run.title);
+        let run = run.id.clone();
+        Some(
+            Button::new("later")
+                .ghost()
+                .small()
+                .accessibility_label(format!("{label}, write a note"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .max_w(px(340.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(parts::icon(
+                            Lucide::NotebookPen,
+                            cx.theme().muted_foreground,
+                        ))
+                        .child(div().truncate().child(label)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_note(run.clone(), window, cx);
+                }))
+                .into_any_element(),
+        )
     }
 
     /// What runs now, visible from every page.
@@ -674,42 +878,11 @@ impl Launcher {
             .note_of
             .as_ref()
             .is_some_and(|(run, _)| self.drafts.contains_key(run));
-        let empty = self
-            .note_of
-            .as_ref()
-            .is_none_or(|(_, note)| note.is_empty());
         let run = self
             .note_of
             .as_ref()
             .and_then(|(run, _)| self.data.run(run));
-        let sending = run.and_then(|r| r.sending.as_ref());
-        let server = run.map(|r| r.release.source.to_string());
-        let server = server.unwrap_or_default();
-        let status = match (sending, unsaved, empty) {
-            (Some(Sending::Waiting), true, _) => {
-                format!("Goes to {server} with the log and the files.")
-            }
-            (Some(Sending::Waiting), false, _) => {
-                format!(
-                    "Goes to {server} with the log. Without a note it goes by itself in 2 minutes."
-                )
-            }
-            (Some(Sending::Now), ..) => format!("Sending it to {server}."),
-            (Some(Sending::Sent), true, _) => {
-                format!("{server} has the report already. This change stays here.")
-            }
-            (Some(Sending::Sent), false, _) => format!("Sent to {server}."),
-            (_, true, _) => "Not saved yet.".into(),
-            (Some(_), false, _) => format!("Not sent to {server} yet."),
-            (None, false, true) => "Kept with the run.".into(),
-            (None, false, false) => "Saved with the run.".into(),
-        };
-        let (label, ready) = match sending {
-            Some(Sending::Waiting) if unsaved => ("Save and send", true),
-            Some(Sending::Waiting) => ("Send without a note", true),
-            Some(Sending::Now) => ("Sending", false),
-            _ => ("Save note", unsaved),
-        };
+        let status = run.map(|r| r.note_state(unsaved)).unwrap_or_default();
         v_flex()
             .w_full()
             .gap_2()
@@ -726,12 +899,16 @@ impl Launcher {
                     .child(
                         Button::new("save-note")
                             .outline()
-                            .label(label)
-                            .disabled(!ready)
+                            .label("Save note")
+                            .disabled(!unsaved)
                             .on_click(cx.listener(|this, _, _, _| this.save_note())),
                     )
                     .child(
-                        parts::muted(status, cx)
+                        parts::muted(status.clone(), cx)
+                            .id("note-state")
+                            .role(Role::Status)
+                            .aria_label(status)
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .text_size(px(13.)),
@@ -825,6 +1002,7 @@ impl Render for Launcher {
                 this.go(Section::Storage, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveNote, _, _| this.save_note()))
+            .child(self.touches(cx))
             .child(bar)
             .child(div().flex_1().min_h_0().w_full().child(content))
     }

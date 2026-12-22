@@ -16,6 +16,14 @@ use crate::store::{ReleaseRef, Store};
 /// Asked again at most this often, whatever the server answers.
 const PAUSE: Duration = Duration::from_millis(500);
 
+/// How long to leave a server alone after an error. Doubles with each one until it works again.
+const FIRST_REST: Duration = Duration::from_secs(1);
+const LONGEST_REST: Duration = Duration::from_secs(30);
+
+/// A question that was held this long before it failed is as good as an answer: asking again soon
+/// doesn't make it many questions.
+const A_WHILE: Duration = Duration::from_secs(10);
+
 /// How much one look at a build server may cost. A server that is broken or hostile could keep it
 /// busy for ever otherwise. What was learned until then stays, so the next look gets further.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +62,10 @@ pub struct Follow {
     source: TrustedSource,
     token: Option<String>,
     asked: Option<Instant>,
+    /// After an error: how long to wait before the next question.
+    due: Duration,
+    /// How long that is after the next error.
+    rest: Duration,
     bounds: Bounds,
 }
 
@@ -69,6 +81,8 @@ impl Follow {
             linked,
             token: None,
             asked: None,
+            due: Duration::ZERO,
+            rest: FIRST_REST,
             bounds,
         }
     }
@@ -78,18 +92,44 @@ impl Follow {
     }
 
     /// Waits until the server has something else than the last time, and keeps what is new. After
-    /// an error it can be called again. Waiting before that is up to the caller.
+    /// an error it can be called again at once: it leaves a server that fails alone for a while,
+    /// and says when it is back, also if that has nothing new.
     pub fn next(&mut self, store: &Store) -> Result<Synced> {
+        std::thread::sleep(std::mem::take(&mut self.due));
+        let start = Instant::now();
+        let held = self.token.is_some();
+        let result = self.wait(store);
+        if result.is_err() {
+            if held && start.elapsed() >= A_WHILE {
+                self.rest = FIRST_REST;
+            }
+            self.due = self.rest;
+            self.rest = (self.rest * 2).min(LONGEST_REST);
+        }
+        result
+    }
+
+    fn wait(&mut self, store: &Store) -> Result<Synced> {
         loop {
             if let Some(asked) = self.asked {
                 std::thread::sleep(PAUSE.saturating_sub(asked.elapsed()));
             }
             self.asked = Some(Instant::now());
-            let Some(offer) = self.server.offer(self.token.as_deref())? else {
+            // After an error the next question is for everything. The server holds any other one,
+            // and nobody would hear that it is back.
+            let token = self.token.take();
+            let offer = self.server.offer(token.as_deref())?;
+            let Some(offer) = offer else {
+                self.token = token;
+                self.rest = FIRST_REST;
                 continue;
             };
             let synced = self.keep(store, &offer)?;
-            // Not before everything was read: after an error the next call must read it again.
+            // That a server answers the short question says nothing about the long one, which
+            // comes next. Only when both work is it well again.
+            if token.is_some() {
+                self.rest = FIRST_REST;
+            }
             self.token = Some(offer.token);
             return Ok(synced);
         }

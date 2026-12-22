@@ -76,9 +76,22 @@ rampe runs wait --release 20261222-1015 --timeout 3600 --json
 
 It returns the first report for that release, also one that is there already. `--after RUN` gives the next one.
 
+The report comes as soon as the run ends, so its `note` is often still `null`. The person writes it a minute or a day later. Wait for it in a second step:
+
+```sh
+run=$(rampe runs wait --release 20261222-1015 --timeout 3600 --json | jq -r .run)
+rampe runs wait --note "$run" --timeout 86400 --json       # returns at once if the note is there
+```
+
+A note can be changed. `--since` with `received.note.at` from the last answer waits for the next change, also for its removal:
+
+```sh
+rampe runs wait --note "$run" --since 2026-12-22T10:40:12.345Z --timeout 86400 --json
+```
+
 Agents: use `--json`, open the files by the paths in it, and don't change into their directory. [They come from another computer](architecture.md#reports). In the text output, lines that start with `|` go on with a note, an error or a log, and are not from Rampe.
 
-The network is used by `sync`, `watch`, `fetch`, `run` for a release from a build server, `runs send`, and with `--source` or `--on-server`.
+The network is used by `sync`, `watch`, `fetch`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
 
 ## Commands
 
@@ -103,9 +116,10 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
 | `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report] [-- ARGS…]` | Starts it and waits for its end. Without `--variant` it uses the action's default, and if there is none and one is required, it lists them and ends with 2. `ARGS` go to the app after its own. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
 | `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers. `list` warns about each run that it can't read and leaves it out |
-| `runs note RUN TEXT` | Changes your note about a run that has ended here, an empty one removes it. A report that is already sent keeps the old one |
-| `runs send [RUN]` | Sends the reports that are waiting, or this one in any case |
+| `runs note RUN TEXT` | Changes your note about a run that has ended here, an empty one removes it. Also sends it to the build server that gets the report, at any time later. If that is away, the note goes with the next `run`, `sync` or `runs send`, and if the Rampe there is too old for it, with the first `sync` or `runs send` after the update |
+| `runs send [RUN]` | Sends the reports and notes that are waiting, also those that a server was too old for, or those of this run in any case |
 | `runs wait [--app A] [--release R] [--after RUN] [--timeout SECONDS]` | Waits for a report from another computer. With `--release` or `--after`, one that is here already counts too |
+| `runs wait --note RUN [--since TIME] [--timeout SECONDS]` | Waits for the note about a report that is here. One that is here already counts, with `--since` only one that changed after that time |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
 | `storage show\|clean --source NAME` | On a build server. `clean` shows what would go and asks, unless `--dry-run` or `--yes` is given |
 
@@ -127,7 +141,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use |
 | 9 | `unreachable` | A build server didn't answer, broke off or doesn't accept the login |
-| 10 | `timeout` | `runs wait` saw no report in time |
+| 10 | `timeout` | `runs wait` saw no report or note in time |
 
 ## JSON
 
@@ -171,6 +185,7 @@ A **run**:
   "output_bytes": 24, "output_dropped": 0,
   "files": [{ "path": "result.txt", "bytes": 5 }], "files_dropped": [],
   "report": { "state": "off" }, "received": null,
+  "note_report": { "state": "off" }, "note_written": "2026-12-22T10:15:30.120Z",
   "log": "/…/output.log", "files_dir": "/…/files"
 }
 ```
@@ -179,4 +194,4 @@ A **run**:
 
 `outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.
 
-`report.state` is `off`, `unsent`, `sent` with `at`, or `failed` with `at`, `reason` and `retry`, which says whether it is tried again by itself. On the build machine a report from another computer has `received: {at, login}`. A report that could not be sent doesn't change the exit code of `run`.
+`report.state` is `off`, `unsent`, `sent` with `at`, or `failed` with `at`, `reason` and `retry`, which says whether it is tried again by itself. `note_report` says the same about the note as it is now. It is `off` if there never was one or if it stays here, and `unsent` while the report itself hasn't arrived, because it goes with that. It has one more state, `server-too-old` with `at` and `reason`: the build server has the report and can't take the note until Rampe is updated there. Both are `off` as well when something would still have to go but the source gets no reports any more or is gone. On the build machine a report from another computer has `received: {at, login, note: {at, login}}`. `note` in it says when the note last changed there, and is `null` if there never was one. `note_written` is the time by the clock of the computer where it was written, or that of its arrival if that clock was far ahead. A report that could not be sent doesn't change the exit code of `run`.
