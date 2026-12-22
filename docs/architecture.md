@@ -123,7 +123,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-**Changes over the network** are reports, pinning, removing and cleaning up, only of what was published there. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login, and if that can't be written, nothing is changed.
+**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login, and if that can't be opened, nothing is changed.
 
 ## Launcher states
 
