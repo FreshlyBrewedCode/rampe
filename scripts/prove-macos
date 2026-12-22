@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Uses dist/Rampe.app like a person would, on a throwaway hosted runner, and writes what it saw to
+# proof/. Installs into /Applications and fills the default store: never run it on somebody's Mac.
+set -uo pipefail
+[ "${GITHUB_ACTIONS:-}" = true ] || { echo "only for a hosted runner" >&2; exit 1; }
+cd "$(dirname "$0")/.." || exit 1
+mkdir -p proof
+exec > >(tee proof/report.txt) 2>&1
+bin=/Applications/Rampe.app/Contents/MacOS/rampe
+store="$HOME/Library/Application Support/Rampe"
+log="$HOME/Library/Application Support/dev.rampe.Rampe/ui.log"
+failed=0
+
+say() { printf '\n== %s\n' "$*"; }
+check() { local what=$1; shift; if "$@"; then echo "PASS $what"; else echo "FAIL $what"; failed=1; fi; }
+eventually() { for _ in $(seq 40); do "$@" && return 0; sleep 0.5; done; return 1; }
+logged() { grep -qF -- "$1" "$log" 2>/dev/null; }
+# The window, not a command of the CLI that is running at the same time.
+count() { pgrep -f "^$bin( rampe://.*)?$" | wc -l | tr -d ' '; }
+is_count() { [ "$(count)" = "$1" ]; }
+is_front() { lsappinfo info -only name "$(lsappinfo front)" | grep -q '"Rampe"'; }
+shot() { screencapture -x "proof/$1.png" && echo "picture $1.png"; }
+away() { open -a TextEdit; sleep 3; }
+key() { osascript -e "tell application \"System Events\" to $1"; }
+# A real mouse event at a place in the window. System Events' "click at" presses the
+# accessibility element instead.
+click() {
+  local at
+  at=$(osascript -e 'tell application "System Events" to get position of window 1 of (first process whose name is "Rampe" or name is "rampe")')
+  echo "window at $at, clicking $1 $2 in it"
+  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+    const [left, top] = '$at'.split(',').map(Number);
+    const at = {x: left + $1, y: top + $2};
+    for (const type of [5, 1, 2]) { \$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, type, at, 0)); delay(0.1); }"
+}
+newest_run() { "$bin" --json runs list | python3 -c '
+import json, sys
+found = json.load(sys.stdin)
+print(json.dumps(found[0] if isinstance(found, list) else next(iter(found.values()))[0]))'; }
+run_says() { newest_run | grep -q "$1"; }
+
+say "machine"; sw_vers; system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal|Resolution'
+say "binary"; vtool -show-build dist/Rampe.app/Contents/MacOS/rampe; otool -L dist/Rampe.app/Contents/MacOS/rampe
+du -sh dist/Rampe.app dist/Rampe-macos-arm64.tar.gz; codesign -dv dist/Rampe.app
+
+say "install with curl and tar"
+(cd dist && exec python3 -m http.server 8931 --bind 127.0.0.1) >/dev/null 2>&1 & web=$!
+sleep 2
+curl -fsSL http://127.0.0.1:8931/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+kill $web
+check "no quarantine" [ -z "$(xattr -r /Applications/Rampe.app | grep quarantine)" ]
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Rampe.app
+
+say "a store made with the command in the app"
+check "the default store is empty" [ ! -e "$store" ]
+check "demo store" scripts/demo-store "$store" "$bin"
+"$bin" releases list
+key_id=$("$bin" key show | awk '/fingerprint/ { print $2 }')
+newest=$("$bin" releases list | awk '$1 == "sunward" { print $2; exit }')
+clock=$(ls "$store/releases/local/clock" | sort | head -1)
+link() { echo "rampe://release?key=$key_id&app=$1&release=$2"; }
+
+say "a link while Rampe is closed"
+check "not running before" is_count 0
+open "$(link clock "$clock")"
+check "cold link arrives" eventually logged "release=$clock"
+check "one process" is_count 1
+sleep 3; check "in front" is_front; shot cold-link
+
+say "a link while Rampe is open"
+away; open "$(link sunward "$newest")"
+check "warm link arrives" eventually logged "release=$newest"
+check "one process" is_count 1
+check "in front" eventually is_front; sleep 1; shot warm-link
+
+say "second launches"
+away; open -n -a Rampe
+check "open -n hands over" eventually logged "already running, handed over"
+check "open -n: one process" eventually is_count 1; check "open -n: in front" eventually is_front
+away; "$bin" "$(link clock "$clock")&direct=1"
+check "direct start hands its link over" eventually logged "direct=1"
+check "direct start: one process" is_count 1; check "direct start: in front" eventually is_front
+sleep 1; shot refused-link
+
+say "a link to a build server only asks"
+open "rampe://source?url=https://lab.example.com&key=$(cat "$store/keys/publish.pub")&name=lab"
+check "it arrives" eventually logged "lab.example.com"
+sleep 2; shot source-link
+key 'key code 36'; sleep 2
+check "Enter trusts nothing" [ -z "$(ls "$store/sources" 2>/dev/null)" ]
+
+say "Play"
+before=$("$bin" --json runs list | grep -c '"run":')
+open "$(link sunward "$newest")"; sleep 3
+check "links started nothing" [ "$("$bin" --json runs list | grep -c '"run":')" = "$before" ]
+click 395 262
+check "a click on Play starts it" eventually run_says '"running"'
+sleep 2; shot playing
+
+say "idle cost while it runs"
+pid=$(pgrep -f "^$bin" | head -1); ps -o rss=,%cpu=,time= -p "$pid"; sleep 10; ps -o rss=,%cpu=,time= -p "$pid"
+
+say "appearance changes while open"
+dark='tell appearance preferences to set dark mode to not dark mode'
+key "$dark"; sleep 3; shot appearance-flipped; key "$dark"
+
+say "cmd-q asks while something runs"
+key 'keystroke "q" using command down'; sleep 2; shot quit-asks
+check "still there" is_count 1
+key 'key code 36'; sleep 2
+check "Enter cancels" is_count 1
+key 'keystroke "q" using command down'; sleep 2
+click 652 174
+check "Stop and close ends it" eventually is_count 0
+check "and what it started" run_says '"signal": 15'
+newest_run
+pkill TextEdit
+
+cp "$log" proof/ui.log
+exit $failed

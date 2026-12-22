@@ -1,0 +1,852 @@
+//! Draws a [`Snapshot`] and sends [`Intent`]s. Holds only what belongs to looking: which page,
+//! what is selected, what is being typed.
+
+mod parts;
+mod releases;
+mod runs;
+mod storage;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FocusHandle, KeyBinding, Role, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window, actions,
+    assets::IconName as Lucide,
+    component::{
+        ActiveTheme, IconName, Sizable, TitleBar, VirtualListScrollHandle, WindowExt,
+        button::{Button, ButtonVariants},
+        h_flex,
+        input::{InputEvent, InputState, TextareaState},
+        notification::Notification,
+        tab::{Tab, TabBar},
+        v_flex,
+    },
+    div,
+    prelude::*,
+    px,
+};
+use jiff::Timestamp;
+use rampe_core::link::Link;
+use rampe_core::linked::Linked;
+use rampe_core::model::Id;
+use rampe_core::store::ReleaseRef;
+
+use crate::model::{self, Intent, Library, Notice, Release, Run, Sending, Snapshot, Where};
+use releases::Row;
+
+/// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
+macro_rules! shortcut {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+pub(crate) use shortcut;
+
+actions!(
+    rampe,
+    [
+        Next,
+        Previous,
+        FindRelease,
+        ShowReleases,
+        ShowRuns,
+        ShowStorage,
+        SaveNote,
+        CloseWindow
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("down", Next, Some("Rows")),
+        KeyBinding::new("up", Previous, Some("Rows")),
+        KeyBinding::new(shortcut!("f"), FindRelease, None),
+        KeyBinding::new(shortcut!("1"), ShowReleases, None),
+        KeyBinding::new(shortcut!("2"), ShowRuns, None),
+        KeyBinding::new(shortcut!("3"), ShowStorage, None),
+        KeyBinding::new(shortcut!("s"), SaveNote, None),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Releases,
+    Runs,
+    Storage,
+}
+
+const SECTIONS: [(Section, &str); 3] = [
+    (Section::Releases, "Releases"),
+    (Section::Runs, "Runs"),
+    (Section::Storage, "Storage"),
+];
+
+const SIDEBAR: gpui_kit::Pixels = px(292.);
+
+/// Where intents go. The app passes the engine, tests pass a list.
+pub type Send = Rc<dyn Fn(Intent)>;
+
+pub struct Launcher {
+    data: Snapshot,
+    send: Send,
+    clock: Rc<dyn Fn() -> Timestamp>,
+    section: Section,
+    release: Option<ReleaseRef>,
+    run: Option<Id>,
+    /// The variant chosen for a release, if any was.
+    variants: BTreeMap<ReleaseRef, Id>,
+    /// Apps whose releases are folded away.
+    folded: BTreeSet<(Id, Id)>,
+    rows: Vec<Row>,
+    /// A link that came before the releases were read, or before its build server answered.
+    link: Option<Link>,
+    search: Entity<InputState>,
+    note: Entity<TextareaState>,
+    /// The run whose note is in the editor, and that note as it is in the store.
+    note_of: Option<(Id, String)>,
+    /// What was typed and isn't in the store.
+    drafts: BTreeMap<Id, String>,
+    rows_focus: FocusHandle,
+    releases_scroll: VirtualListScrollHandle,
+    runs_scroll: UniformListScrollHandle,
+    log_scroll: ScrollHandle,
+    _tick: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Launcher {
+    pub fn new(send: Send, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a release"));
+        let note = cx.new(|cx| TextareaState::new(window, cx).placeholder("What did you notice?"));
+        let subscriptions = vec![
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.arrange(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&note, |this, note, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.keep_draft(note.read(cx).value().to_string());
+                    cx.notify();
+                }
+            }),
+        ];
+        Self {
+            data: Snapshot::default(),
+            send,
+            clock: Rc::new(Timestamp::now),
+            section: Section::Releases,
+            release: None,
+            run: None,
+            variants: BTreeMap::new(),
+            folded: BTreeSet::new(),
+            rows: Vec::new(),
+            link: None,
+            search,
+            note,
+            note_of: None,
+            drafts: BTreeMap::new(),
+            rows_focus: cx.focus_handle(),
+            releases_scroll: VirtualListScrollHandle::new(),
+            runs_scroll: UniformListScrollHandle::new(),
+            log_scroll: ScrollHandle::new(),
+            _tick: Self::tick(cx),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Ages and running times go on without anything else happening.
+    fn tick(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            for second in 1u64.. {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let running = this.data.all_runs().iter().any(Run::is_running);
+                    if running || second.is_multiple_of(30) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    // What comes from outside
+
+    /// Shows new data. What is selected and typed stays.
+    pub fn show(&mut self, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let log_changed = self.data.log != data.log;
+        self.data = data;
+        self.arrange(cx);
+        if let Some(link) = self.link.take() {
+            self.open(link, window, cx);
+        }
+        let known = |run: &Id| self.data.run(run).is_some();
+        if !self.run.as_ref().is_some_and(known) {
+            self.run = self.data.all_runs().first().map(|r| r.id.clone());
+            self.follow_log();
+        }
+        if log_changed {
+            self.log_scroll.scroll_to_bottom();
+        }
+        self.sync_note(window, cx);
+        cx.notify();
+    }
+
+    pub fn tell(&mut self, notice: Notice, window: &mut Window, cx: &mut Context<Self>) {
+        let text = notice.text;
+        window.push_notification(
+            match notice.bad {
+                true => Notification::error(text).autohide(false),
+                false => Notification::success(text),
+            },
+            cx,
+        );
+    }
+
+    /// Follows a link. It selects or asks, and never starts or adds anything by itself.
+    pub fn open(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        // What an earlier link or click ran into has nothing to do with this one.
+        window.clear_notifications(cx);
+        if matches!(self.data.library, Library::Opening) {
+            self.link = Some(link);
+            return;
+        }
+        let (key, app, release) = match link {
+            Link::Source { url, key, name } => {
+                let linked = Linked {
+                    name,
+                    url,
+                    keys: vec![key],
+                    reports: true,
+                };
+                return self.offer_server(linked, window, cx);
+            }
+            Link::Release { key, app, release } => (key, app, release),
+        };
+        let mut servers = self.data.servers.iter();
+        let server = servers.find(|server| server.keys.contains(&key));
+        let found = self.data.releases().iter().find(|r| {
+            let same_key = match &r.details {
+                Some(details) => details.key == key,
+                // Of a refused release only the source is known.
+                None => r.server() == server.map(|s| &s.name),
+            };
+            r.id.app == app && r.id.release == release && same_key
+        });
+        if let Some(id) = found.map(|r| r.id.clone()) {
+            return self.show_release(id, window, cx);
+        }
+        let text = match server.map(|s| (&s.name, &s.answer)) {
+            // It may be newer than what is here.
+            Some((_, None)) => {
+                self.link = Some(Link::Release { key, app, release });
+                return;
+            }
+            Some((name, Some(Ok(())))) => format!("{name} doesn't have the release {release}."),
+            Some((name, Some(Err(_)))) => {
+                format!("The release {release} isn't here, and {name} can't be reached.")
+            }
+            None => format!(
+                "The release {release} isn't here. If it is from another computer, open that one's invite link first."
+            ),
+        };
+        self.tell(Notice { text, bad: true }, window, cx);
+    }
+
+    /// Shows whose releases this computer would run, and adds the server only if that is agreed.
+    fn offer_server(&mut self, mut linked: Linked, window: &mut Window, cx: &mut Context<Self>) {
+        let same = |server: &&model::Server| {
+            server.url == linked.url.as_str()
+                && linked.keys.iter().all(|k| server.keys.contains(&k.id()))
+        };
+        if let Some(server) = self.data.servers.iter().find(same) {
+            let text = format!("{} is trusted already.", server.name);
+            return self.tell(Notice { text, bad: false }, window, cx);
+        }
+        let name = model::free_name(&linked.name, &self.data.servers);
+        let renamed = (name != linked.name).then(|| {
+            format!(
+                "It calls itself “{}”, which is taken on this computer.",
+                linked.name
+            )
+        });
+        linked.name = name;
+        let send = self.send.clone();
+        let agreed = linked.clone();
+        parts::confirm_server(
+            linked,
+            renamed,
+            move |_, _| send(Intent::AddServer(Box::new(agreed.clone()))),
+            window,
+            cx,
+        );
+    }
+
+    /// Notes that were typed and not saved, for whoever closes the window.
+    pub fn unsaved(&self) -> Vec<Intent> {
+        let drafts = self.drafts.iter();
+        drafts
+            .map(|(run, note)| Intent::SaveNote(run.clone(), note.clone()))
+            .collect()
+    }
+
+    /// Apps that only this window can stop, by title.
+    pub fn running_here(&self) -> Vec<String> {
+        let runs = self.data.all_runs().iter();
+        runs.filter(|r| r.here && r.is_running())
+            .map(|r| r.title.clone())
+            .collect()
+    }
+
+    /// For pictures and tests that must look the same every time.
+    pub fn set_clock(&mut self, clock: impl Fn() -> Timestamp + 'static) {
+        self.clock = Rc::new(clock);
+    }
+
+    pub fn selected_release(&self) -> Option<&ReleaseRef> {
+        self.release.as_ref()
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    // Moving around
+
+    pub fn go(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if section == Section::Storage && self.section != section {
+            self.ask(Intent::Measure);
+        }
+        self.section = section;
+        self.follow_log();
+        self.sync_note(window, cx);
+        cx.notify();
+    }
+
+    pub fn show_release(&mut self, id: ReleaseRef, window: &mut Window, cx: &mut Context<Self>) {
+        // It must not stay hidden behind a filter or a folded app.
+        let hidden = !self.rows.iter().any(|row| self.is_row(row, &id));
+        if hidden {
+            self.folded.remove(&(id.source.clone(), id.app.clone()));
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.arrange(cx);
+        }
+        if let Some(row) = self.rows.iter().position(|row| self.is_row(row, &id)) {
+            let strategy = ScrollStrategy::Nearest;
+            self.releases_scroll.scroll_to_item(row, strategy);
+        }
+        self.release = Some(id);
+        self.go(Section::Releases, window, cx);
+    }
+
+    pub fn show_run(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.data.all_runs().iter().position(|r| r.id == id) {
+            self.runs_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        self.run = Some(id);
+        self.go(Section::Runs, window, cx);
+    }
+
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        fn next<T: Clone + PartialEq>(all: &[T], now: Option<&T>, by: isize) -> Option<T> {
+            let at = all.iter().position(|one| Some(one) == now);
+            let to = at.map_or(0, |at| at.saturating_add_signed(by));
+            all.get(to.min(all.len().saturating_sub(1))).cloned()
+        }
+        match self.section {
+            Section::Releases => {
+                let all: Vec<_> = self.rows.iter().filter_map(|r| self.row_id(r)).collect();
+                if let Some(id) = next(&all, self.release.as_ref(), by) {
+                    self.show_release(id, window, cx);
+                }
+            }
+            Section::Runs => {
+                let all: Vec<_> = self.data.all_runs().iter().map(|r| r.id.clone()).collect();
+                if let Some(id) = next(&all, self.run.as_ref(), by) {
+                    self.show_run(id, window, cx);
+                }
+            }
+            Section::Storage => {}
+        }
+    }
+
+    /// Only the log that is on the screen is worth reading again and again.
+    fn follow_log(&self) {
+        let shown = (self.section == Section::Runs).then(|| self.run.clone());
+        self.ask(Intent::ShowLog(shown.flatten()));
+    }
+
+    fn ask(&self, intent: Intent) {
+        (self.send)(intent);
+    }
+
+    fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    // The note
+
+    /// The run that the page on the screen lets somebody write about.
+    fn run_to_note(&self) -> Option<&Run> {
+        let run = match self.section {
+            Section::Releases => self.latest_run(),
+            Section::Runs => self.data.run(self.run.as_ref()?),
+            Section::Storage => None,
+        };
+        run.filter(|r| !r.is_running() && r.from.is_none())
+    }
+
+    /// Puts the right note into the editor, without losing what is being typed.
+    fn sync_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drafts.retain(|run, draft| {
+            let saved = self.data.run(run);
+            saved.is_none_or(|run| run.note != draft.trim_end())
+        });
+        let run = self.run_to_note().map(|r| (r.id.clone(), r.note.clone()));
+        if run == self.note_of {
+            return;
+        }
+        let draft = run.as_ref().and_then(|(id, _)| self.drafts.get(id));
+        let text = match (draft, &run) {
+            (Some(draft), _) => draft.clone(),
+            (None, Some((_, saved))) => saved.clone(),
+            (None, None) => String::new(),
+        };
+        self.note_of = run;
+        let note = self.note.clone();
+        // Saving must not move the cursor of somebody who goes on typing.
+        if note.read(cx).value().trim_end() != text.trim_end() {
+            note.update(cx, |note, cx| note.set_value(text, window, cx));
+        }
+    }
+
+    fn keep_draft(&mut self, text: String) {
+        let Some((run, saved)) = &self.note_of else {
+            return;
+        };
+        match text.trim_end() == saved {
+            true => self.drafts.remove(run),
+            false => {
+                self.ask(Intent::Writing(run.clone()));
+                self.drafts.insert(run.clone(), text)
+            }
+        };
+    }
+
+    fn save_note(&mut self) {
+        let Some((run, _)) = &self.note_of else {
+            return;
+        };
+        let waiting = |run: &Run| run.sending == Some(Sending::Waiting);
+        if let Some(text) = self.drafts.get(run) {
+            self.ask(Intent::SaveNote(run.clone(), text.clone()));
+        } else if self.data.run(run).is_some_and(waiting) {
+            self.ask(Intent::Send(run.clone()));
+        }
+    }
+
+    // The frame
+
+    fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let unsent = self
+            .data
+            .all_runs()
+            .iter()
+            .filter(|r| matches!(r.sending, Some(Sending::Unsent | Sending::Failed { .. })));
+        let unsent = unsent.count();
+        let selected = SECTIONS.iter().position(|(s, _)| *s == self.section);
+        let tabs = SECTIONS.map(|(section, label)| {
+            let tab = Tab::new().label(label).px_4();
+            match section == Section::Runs && unsent > 0 {
+                true => tab.suffix(
+                    div()
+                        .mr_2()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .text_size(px(11.))
+                        .child(unsent.to_string()),
+                ),
+                false => tab,
+            }
+        });
+        TitleBar::new()
+            .h(px(50.))
+            .bg(theme.title_bar)
+            // Its own button would close the window without asking.
+            .on_close_window(|_, window, cx| window.dispatch_action(Box::new(CloseWindow), cx))
+            .child(
+                TabBar::new("sections")
+                    // Room beside the three buttons of a Mac window.
+                    .when(cfg!(target_os = "macos"), |tabs| tabs.ml_3())
+                    .segmented()
+                    .selected_index(selected.unwrap_or(0))
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.go(SECTIONS[*ix].0, window, cx);
+                    }))
+                    .children(tabs),
+            )
+            .child(h_flex().pr_4().children(self.running_chip(cx)))
+    }
+
+    /// What runs now, visible from every page.
+    fn running_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mut running = self.data.all_runs().iter().filter(|r| r.is_running());
+        let run = running.next()?;
+        let more = match running.count() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let label = format!("{}{more} · {}", run.title, run.lasted(self.now())?);
+        let id = run.release.clone();
+        let known = self.data.release(&id).is_some();
+        let run = run.id.clone();
+        Some(
+            Button::new("running")
+                .ghost()
+                .small()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .max_w(px(340.))
+                        .child(parts::busy(cx))
+                        .child(div().truncate().child(label)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| match known {
+                    true => this.show_release(id.clone(), window, cx),
+                    false => this.show_run(run.clone(), window, cx),
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// A list on the left and one thing from it on the right.
+    fn two_panes(
+        &self,
+        list: impl IntoElement,
+        detail: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .size_full()
+            .items_start()
+            .child(
+                v_flex()
+                    .w(SIDEBAR)
+                    .flex_none()
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .key_context("Rows")
+                    .track_focus(&self.rows_focus)
+                    .on_action(cx.listener(|this, _: &Next, window, cx| this.step(1, window, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &Previous, window, cx| this.step(-1, window, cx)),
+                    )
+                    .child(list),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(detail))
+            .into_any_element()
+    }
+
+    /// A line of a list: two lines of text and an icon.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        id: gpui_kit::ElementId,
+        texts: (SharedString, SharedString),
+        icon: AnyElement,
+        selected: bool,
+        dim: bool,
+        pick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (first, second) = texts;
+        let row = h_flex()
+            .id(id)
+            .role(Role::ListItem)
+            .aria_label(first.clone())
+            .aria_selected(selected)
+            .test_support()
+            .w_full()
+            .h(px(50.))
+            .px_3()
+            .gap_3()
+            .rounded(theme.radius)
+            .when(selected, |this| this.bg(theme.sidebar_accent))
+            .when(!selected, |this| this.hover(|s| s.bg(theme.list_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.rows_focus.focus(window, cx);
+                pick(this, window, cx);
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .when(dim, |this| this.text_color(theme.muted_foreground))
+                            .child(first),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(second),
+                    ),
+            )
+            .child(div().flex_none().child(icon));
+        // The list measures rows by their content, so the gutter sits outside.
+        div().w_full().px_2().child(row).into_any_element()
+    }
+
+    /// What to show instead of the pages when there is nothing for them.
+    fn nothing(&self, cx: &App) -> Option<AnyElement> {
+        let line = |text: String| parts::muted(text, cx).into_any_element();
+        let first_steps = || {
+            [
+                parts::command("rampe key create", cx),
+                line("Once per machine. Then, in the folder of an app with a rampe.toml:".into()),
+                parts::command("rampe publish", cx),
+            ]
+        };
+        match &self.data.library {
+            Library::Opening => Some(div().into_any_element()),
+            Library::Missing(path) => {
+                let place = format!(
+                    "Releases will be kept in {}. To get them from another computer, open the invite link of its build server. To publish the first one here, run:",
+                    path.display()
+                );
+                let lines = std::iter::once(line(place)).chain(first_steps());
+                Some(parts::empty(
+                    Lucide::PackageOpen,
+                    "Nothing here yet",
+                    lines,
+                    cx,
+                ))
+            }
+            Library::Broken { store, reason } => Some(parts::empty(
+                IconName::TriangleAlert,
+                "The store can't be read",
+                [
+                    line(reason.clone()),
+                    parts::command(store.display().to_string(), cx),
+                    line("As soon as that is fixed, this window shows it.".into()),
+                ],
+                cx,
+            )),
+            Library::Open(releases) if releases.is_empty() && self.section == Section::Releases => {
+                let text = "Releases appear here as soon as they are published, here or on a build server that this computer trusts. On this machine:";
+                let lines = std::iter::once(line(text.into())).chain(first_steps());
+                Some(parts::empty(
+                    Lucide::PackageOpen,
+                    "No releases yet",
+                    lines,
+                    cx,
+                ))
+            }
+            Library::Open(_) => None,
+        }
+    }
+
+    fn note_editor(&self, beside: Option<Button>, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::{Disableable, input::Textarea};
+        let unsaved = self
+            .note_of
+            .as_ref()
+            .is_some_and(|(run, _)| self.drafts.contains_key(run));
+        let empty = self
+            .note_of
+            .as_ref()
+            .is_none_or(|(_, note)| note.is_empty());
+        let run = self
+            .note_of
+            .as_ref()
+            .and_then(|(run, _)| self.data.run(run));
+        let sending = run.and_then(|r| r.sending.as_ref());
+        let server = run.map(|r| r.release.source.to_string());
+        let server = server.unwrap_or_default();
+        let status = match (sending, unsaved, empty) {
+            (Some(Sending::Waiting), true, _) => {
+                format!("Goes to {server} with the log and the files.")
+            }
+            (Some(Sending::Waiting), false, _) => {
+                format!(
+                    "Goes to {server} with the log. Without a note it goes by itself in 2 minutes."
+                )
+            }
+            (Some(Sending::Now), ..) => format!("Sending it to {server}."),
+            (Some(Sending::Sent), true, _) => {
+                format!("{server} has the report already. This change stays here.")
+            }
+            (Some(Sending::Sent), false, _) => format!("Sent to {server}."),
+            (_, true, _) => "Not saved yet.".into(),
+            (Some(_), false, _) => format!("Not sent to {server} yet."),
+            (None, false, true) => "Kept with the run.".into(),
+            (None, false, false) => "Saved with the run.".into(),
+        };
+        let (label, ready) = match sending {
+            Some(Sending::Waiting) if unsaved => ("Save and send", true),
+            Some(Sending::Waiting) => ("Send without a note", true),
+            Some(Sending::Now) => ("Sending", false),
+            _ => ("Save note", unsaved),
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .id("note-area")
+                    .test_support()
+                    .child(Textarea::new(&self.note).aria_label("Note").h(px(84.))),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        Button::new("save-note")
+                            .outline()
+                            .label(label)
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, _| this.save_note())),
+                    )
+                    .child(
+                        parts::muted(status, cx)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.)),
+                    )
+                    .children(beside),
+            )
+    }
+
+    /// Asks before a release is removed from this computer or from a build server.
+    fn remove(&self, at: Where, id: ReleaseRef, window: &mut Window, cx: &mut Context<Self>) {
+        let release = self.data.release(&id);
+        let named = release.filter(|r| r.details.is_some());
+        let what = match named {
+            Some(release) => format!("“{}”", release.title),
+            None => id.release.to_string(),
+        };
+        let size = match self.data.bytes_at(&at, &id) {
+            0 => String::new(),
+            size => format!(", up to {},", model::bytes(size)),
+        };
+        let comma = if size.is_empty() { "," } else { &size };
+        let runs = self.data.all_runs().iter().filter(|r| r.release == id);
+        let stays = match runs.count() {
+            0 => String::new(),
+            1 => " Its run stays, with the log and your note.".to_owned(),
+            n => format!(" Its {n} runs stay, with logs and your notes."),
+        };
+        let (heading, text) = match (&at, model::server_of(&id)) {
+            (Where::Server(server), _) => (
+                format!("Remove {what} from {server}?"),
+                format!(
+                    "This removes it for everybody: its files{size} and its description. It can't be undone. Reports stay there, and files that are on this computer stay here."
+                ),
+            ),
+            (Where::Here, Some(server)) => (
+                format!("Remove {what} from this computer?"),
+                format!(
+                    "This removes its files{size} from here. As long as {server} has them, they can be downloaded again.{stays}"
+                ),
+            ),
+            (Where::Here, None) => (
+                format!("Remove {what}?"),
+                format!(
+                    "This removes its files{comma} its description and its place in the list. It can't be undone.{stays}"
+                ),
+            ),
+        };
+        let send = self.send.clone();
+        parts::confirm(
+            heading,
+            text,
+            "Remove",
+            move |_, _| send(Intent::Remove(at.clone(), id.clone())),
+            window,
+            cx,
+        );
+    }
+}
+
+fn is_selected(release: &Release, selected: Option<&ReleaseRef>) -> bool {
+    Some(&release.id) == selected
+}
+
+impl Render for Launcher {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.bar(cx).into_any_element();
+        let content = match self.nothing(cx) {
+            Some(nothing) => nothing,
+            None => match self.section {
+                Section::Releases => self.releases_page(cx),
+                Section::Runs => self.runs_page(cx),
+                Section::Storage => self.storage_page(cx),
+            },
+        };
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &FindRelease, window, cx| {
+                this.go(Section::Releases, window, cx);
+                this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ShowReleases, window, cx| {
+                this.go(Section::Releases, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowRuns, window, cx| {
+                this.go(Section::Runs, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowStorage, window, cx| {
+                this.go(Section::Storage, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveNote, _, _| this.save_note()))
+            .child(bar)
+            .child(div().flex_1().min_h_0().w_full().child(content))
+    }
+}
+
+/// Asks whether to stop what runs and leave. `done` runs only if so.
+pub fn confirm_quit(
+    running: &[String],
+    window: &mut Window,
+    cx: &mut App,
+    done: impl Fn(&mut App) + 'static,
+) {
+    let what = match running {
+        [one] => format!("“{one}” is still running"),
+        many => format!("{} apps are still running", many.len()),
+    };
+    parts::confirm(
+        what,
+        "Closing Rampe stops it too, so that its log and how it ended are kept.".into(),
+        "Stop and close",
+        move |_, cx| done(cx),
+        window,
+        cx,
+    );
+}

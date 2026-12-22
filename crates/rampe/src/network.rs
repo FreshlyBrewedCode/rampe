@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -381,6 +382,7 @@ pub fn download(store: &Store, release: &Release) -> Result<bool> {
             last = Instant::now();
             eprintln!("{} of {}", size_text(have), size_text(size));
         }
+        ControlFlow::Continue(())
     })?;
     Ok(true)
 }

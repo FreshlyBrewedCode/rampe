@@ -1,0 +1,196 @@
+//! Computers with temporary stores: one to look at, and another one that serves what it publishes
+//! on loopback. Everything is made by `rampe-core` and `rampe-server`.
+
+#![allow(dead_code)] // Each test file uses a part of it.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use async_channel::Receiver;
+use rampe_core::linked::Linked;
+use rampe_core::model::{Id, Target};
+use rampe_core::publish;
+use rampe_core::release::Release;
+use rampe_core::store::{ReleaseRef, Store};
+use rampe_server::{Access, Config, Server};
+use rampe_ui::engine::{Engine, Event, Patience};
+use rampe_ui::model::{Intent, Notice, Snapshot, State};
+
+pub fn id(text: &str) -> Id {
+    text.parse().unwrap()
+}
+
+/// Publishes for this computer or for another kind.
+pub struct Machine {
+    pub dir: tempfile::TempDir,
+    pub store: Store,
+}
+
+const APP: &str = r#"#!/bin/sh
+echo "look: ${LOOK-none}"
+case "$1" in
+  wait) sleep 60 ;;
+  fail) exit 3 ;;
+esac
+"#;
+
+impl Machine {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store")).unwrap();
+        store.create_key().unwrap();
+        Machine { dir, store }
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.store.root().to_owned()
+    }
+
+    pub fn publish(&self, title: &str) -> ReleaseRef {
+        self.publish_for(title, Target::current().as_str())
+    }
+
+    pub fn publish_for(&self, title: &str, target: &str) -> ReleaseRef {
+        ReleaseRef::from(&self.publish_with(title, target, title.as_bytes()))
+    }
+
+    pub fn publish_with(&self, title: &str, target: &str, data: &[u8]) -> Release {
+        let project = self.dir.path().join("project");
+        let out = project.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("app"), APP).unwrap();
+        fs::set_permissions(out.join("app"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(out.join("data"), data).unwrap();
+        let action = |id: &str, label: &str| {
+            format!(
+                "[[action]]\nid = \"{id}\"\nlabel = \"{label}\"\nrun.{target}.command = [\"app\", \"{id}\"]\n"
+            )
+        };
+        let manifest = format!(
+            "[app]\nid = \"court\"\nname = \"Sunward Court\"\n[build.{target}]\noutput = \"out\"\n{}{}{}\
+             [[variant]]\nid = \"garden\"\nlabel = \"Painted garden\"\nenv = {{ LOOK = \"garden\" }}\n\
+             [[variant]]\nid = \"flat\"\nlabel = \"Flat colours\"\nenv = {{ LOOK = \"flat\" }}\n",
+            action("play", "Play"),
+            action("fail", "Fail"),
+            action("wait", "Wait"),
+        );
+        fs::write(project.join("rampe.toml"), manifest).unwrap();
+        let plan = publish::plan(publish::Request {
+            manifest: project.join("rampe.toml"),
+            title: Some(title.to_owned()),
+            notes: "Look at the **fountain**.".to_owned(),
+            ..publish::Request::default()
+        });
+        publish::publish(&self.store, &plan.unwrap(), &mut |_| {}).unwrap()
+    }
+
+    /// Changes a record after it was signed.
+    pub fn tamper(&self, release: &ReleaseRef) {
+        let dir = self
+            .store
+            .root()
+            .join("releases")
+            .join(release.source.as_str());
+        let dir = dir
+            .join(release.app.as_str())
+            .join(release.release.as_str());
+        let path = dir.join("release.json");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("Sunward", "Stolen")).unwrap();
+    }
+
+    /// Serves the store until the test process ends, and says how a launcher knows it.
+    pub fn serve(&self, name: &str) -> Linked {
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            access: Access::Unauthenticated,
+        };
+        let store = Store::open(self.store.root()).unwrap();
+        let server = Server::bind(store, config).unwrap();
+        let url = format!("http://{}", server.address().unwrap());
+        std::thread::spawn(move || server.run());
+        Linked {
+            name: id(name),
+            url: url.parse().unwrap(),
+            keys: vec![self.store.public_key().unwrap()],
+            reports: true,
+        }
+    }
+}
+
+/// An engine and what it says.
+pub struct Desk {
+    pub engine: Engine,
+    pub events: Receiver<Event>,
+    pub told: Vec<Notice>,
+}
+
+impl Desk {
+    pub fn at(root: PathBuf) -> Self {
+        Self::with_patience(root, Patience::default())
+    }
+
+    pub fn with_patience(root: PathBuf, patience: Patience) -> Self {
+        let (engine, events) = Engine::with_patience(root, patience);
+        Desk {
+            engine,
+            events,
+            told: Vec::new(),
+        }
+    }
+
+    /// The first data that fits.
+    #[track_caller]
+    pub fn until(&mut self, what: &str, fits: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let start = Instant::now();
+        let mut last = None;
+        while start.elapsed() < Duration::from_secs(30) {
+            match self.events.try_recv() {
+                Ok(Event::Changed(data)) if fits(&data) => return *data,
+                Ok(Event::Changed(data)) => last = Some(data),
+                Ok(Event::Notice(notice)) => self.told.push(notice),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("never: {what}\n{:?}\n{last:#?}", self.told);
+    }
+
+    #[track_caller]
+    pub fn until_told(&mut self, text: &str) {
+        let start = Instant::now();
+        while !self.told.iter().any(|notice| notice.text.contains(text)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "never: {text}\n{:?}",
+                self.told
+            );
+            match self.events.try_recv() {
+                Ok(Event::Notice(notice)) => self.told.push(notice),
+                Ok(Event::Changed(_)) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    pub fn play(&self, release: &ReleaseRef, action: &str, variant: Option<&str>) {
+        self.engine.send(Intent::Play {
+            release: release.clone(),
+            action: id(action),
+            variant: variant.map(id),
+        });
+    }
+}
+
+pub fn state(data: &Snapshot, release: &ReleaseRef) -> Option<State> {
+    data.release(release).map(|r| r.state.clone())
+}
+
+/// What a computer that added `machine` as `name` calls a release of it.
+pub fn there(name: &str, release: &ReleaseRef) -> ReleaseRef {
+    ReleaseRef {
+        source: id(name),
+        ..release.clone()
+    }
+}

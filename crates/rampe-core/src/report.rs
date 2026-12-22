@@ -48,7 +48,8 @@ pub enum Sending {
 }
 
 impl Sending {
-    fn is_waiting(&self) -> bool {
+    /// Whether it still has to go, and will by itself.
+    pub fn is_waiting(&self) -> bool {
         matches!(self, Sending::Unsent | Sending::Failed { retry: true, .. })
     }
 }

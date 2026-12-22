@@ -2,5 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+# A server has no graphics libraries, so `rampe` without the `ui` feature must not want any.
+if cargo tree --locked --prefix none -p rampe -e normal,build | grep -E '^(gpui|wgpu|wayland|x11|font)'; then
+  echo "rampe without the ui feature depends on these" >&2
+  exit 1
+fi
+cargo clippy --workspace --all-targets --features rampe/ui,rampe-ui/shot --locked -- -D warnings
 cargo test --workspace --locked

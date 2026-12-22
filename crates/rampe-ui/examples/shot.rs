@@ -1,0 +1,372 @@
+//! Draws the window offscreen: `shot STORE SERVED DIRECTORY`. No display server, only Vulkan or
+//! Metal. `scripts/shot` prepares the two stores. The second one is served on loopback, and what
+//! the first one shows of it went through the real build server and client.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_channel::Receiver;
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Context, HeadlessAppContext, Window,
+    base::Root,
+    component::{Theme, ThemeMode},
+    platform, px, size,
+    test::TestWindowExt,
+};
+use rampe_core::linked::Linked;
+use rampe_core::model::Id;
+use rampe_core::store::Store;
+use rampe_server::{Access, Config, Server};
+use rampe_ui::engine::{Engine, Event};
+use rampe_ui::model::{Intent, Library, Release, Run, Sending, Snapshot, State, Where};
+use rampe_ui::view::{Launcher, Section};
+use rampe_ui::{app, assets::Assets};
+
+type Look = Box<dyn Fn(&mut Launcher, &mut Window, &mut Context<Launcher>)>;
+type Press = fn(&mut Window, &mut gpui_kit::App);
+
+/// What the window knows, where it looks, and what is pressed then.
+struct Scene {
+    name: &'static str,
+    data: Snapshot,
+    look: Look,
+    press: Press,
+    size: (f32, f32),
+}
+
+const SIZE: (f32, f32) = (1080., 740.);
+/// Shown in place of the port on loopback.
+const URL: &str = "https://lab.example.com:8449";
+
+fn main() {
+    let mut args = std::env::args().skip(1).map(PathBuf::from);
+    let (Some(store), Some(served), Some(out)) = (args.next(), args.next(), args.next()) else {
+        eprintln!("usage: shot STORE SERVED DIRECTORY");
+        std::process::exit(2);
+    };
+    let key = serve(&served, &store);
+    std::fs::create_dir_all(&out).expect("create the output directory");
+    for scene in scenes(&store, &key) {
+        for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let path = out.join(format!("{}-{suffix}.png", scene.name));
+            render(&scene, mode).save(&path).expect("write the PNG");
+            println!("{}", path.display());
+        }
+    }
+}
+
+/// Serves a store, makes the other one trust it, and says its public key.
+fn serve(served: &Path, store: &Path) -> String {
+    let served = Store::open(served).expect("open the served store");
+    let key = served.public_key().expect("the key of the served store");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().expect("an address"),
+        access: Access::Unauthenticated,
+    };
+    let server = Server::bind(served, config).expect("listen on loopback");
+    let linked = Linked {
+        name: "lab".parse().expect("a name"),
+        url: format!("http://{}", server.address().expect("the port"))
+            .parse()
+            .expect("the URL"),
+        keys: vec![key.clone()],
+        reports: true,
+    };
+    std::thread::spawn(move || server.run());
+    let store = Store::open(store).expect("open the store");
+    store.add_source(&linked).expect("trust the server");
+    key.to_string()
+}
+
+/// Waits until the engine says something that fits.
+#[track_caller]
+fn until(events: &Receiver<Event>, fits: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end {
+        match events.try_recv() {
+            Ok(Event::Changed(data)) if fits(&data) => return *data,
+            Ok(Event::Changed(_)) => {}
+            Ok(Event::Notice(notice)) => println!("{}", notice.text),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    panic!("this state never came")
+}
+
+fn release<'a>(data: &'a Snapshot, title: &str) -> &'a Release {
+    let found = data.releases().iter().find(|r| r.title.starts_with(title));
+    found.unwrap_or_else(|| panic!("no release {title}"))
+}
+
+fn on_release(data: &Snapshot, title: &str) -> Look {
+    let id = release(data, title).id.clone();
+    Box::new(move |view, window, cx| view.show_release(id.clone(), window, cx))
+}
+
+fn on_section(section: Section) -> Look {
+    Box::new(move |view, window, cx| view.go(section, window, cx))
+}
+
+fn on_run(id: Id) -> Look {
+    Box::new(move |view, window, cx| view.show_run(id.clone(), window, cx))
+}
+
+fn scenes(root: &Path, key: &str) -> Vec<Scene> {
+    let (engine, events) = Engine::start(root.to_owned());
+    until(&events, |d| d.servers.iter().any(|s| s.answer.is_some()));
+    engine.send(Intent::Measure);
+    let data = until(&events, |d| {
+        d.storage.len() == 2 && d.storage.iter().all(|p| p.kept.is_some())
+    });
+    let scene = |name, data: &Snapshot, look: Look| Scene {
+        name,
+        data: data.clone(),
+        look,
+        press: |_, _| {},
+        size: SIZE,
+    };
+    // Reads the log of a run as the window would.
+    let with_log = |pick: &dyn Fn(&Run) -> bool| {
+        let run = data.all_runs().iter().find(|r| pick(r)).expect("the run");
+        engine.send(Intent::ShowLog(Some(run.id.clone())));
+        let data = until(&events, |d| {
+            d.log.as_ref().is_some_and(|(id, _)| *id == run.id)
+        });
+        (data, run.id.clone())
+    };
+    let nothing = |name, library| Scene {
+        name,
+        data: Snapshot {
+            library,
+            ..Snapshot::default()
+        },
+        look: Box::new(|_, _, _| {}),
+        press: |_, _| {},
+        size: SIZE,
+    };
+
+    let mut scenes = vec![
+        Scene {
+            press: |window, cx| window.click(("variant", 1usize), cx),
+            ..scene("01-release", &data, on_release(&data, "Painted garden"))
+        },
+        Scene {
+            size: (860., 520.),
+            ..scene(
+                "02-release-small",
+                &data,
+                on_release(&data, "Painted garden"),
+            )
+        },
+        scene("05-refused", &data, on_release(&data, "Refused")),
+        scene("06-expired", &data, on_release(&data, "Doors remember")),
+        scene("07-other-platform", &data, on_release(&data, "A clock for")),
+        Scene {
+            press: |window, cx| {
+                window.click("search", cx);
+                window.input("er", cx);
+            },
+            ..scene("08-search", &data, on_release(&data, "Camera"))
+        },
+        Scene {
+            press: |window, cx| window.click("more", cx),
+            ..scene("09-more", &data, on_release(&data, "Two players"))
+        },
+    ];
+    let (seen, run) = with_log(&|r| !r.note.is_empty());
+    scenes.push(scene("10-run", &seen, on_run(run)));
+    let (seen, run) = with_log(&|r| r.outcome().starts_with("Ended"));
+    scenes.push(scene("11-run-failed", &seen, on_run(run)));
+    scenes.push(Scene {
+        size: (1080., 1640.),
+        ..scene("12-storage", &data, on_section(Section::Storage))
+    });
+    scenes.push(Scene {
+        press: |window, cx| window.click(("remove", 1usize), cx),
+        ..scene("13-remove", &data, on_section(Section::Storage))
+    });
+
+    // An app that is running, and one that has just ended.
+    let garden = release(&data, "Painted garden").clone();
+    let play = |action: usize| {
+        let details = garden.details.as_ref().expect("a verified release");
+        engine.send(Intent::Play {
+            release: garden.id.clone(),
+            action: details.actions[action].id.clone(),
+            variant: Some(details.variants[0].id.clone()),
+        });
+    };
+    let last_run = |d: &Snapshot| d.all_runs().first().filter(|r| r.here).cloned();
+    play(0);
+    let running = until(&events, |d| last_run(d).is_some_and(|r| r.is_running()));
+    scenes.push(scene(
+        "03-running",
+        &running,
+        on_release(&running, "Painted"),
+    ));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.send(Intent::Stop(last_run(&running).expect("a run").id));
+    until(&events, |d| last_run(d).is_some_and(|r| !r.is_running()));
+    play(1);
+    let ended = until(&events, |d| {
+        d.release(&garden.id).is_some_and(Release::can_start)
+            && last_run(d).is_some_and(|r| !r.is_running() && r.outcome() == "Finished")
+    });
+    scenes.push(Scene {
+        press: |window, cx| {
+            window.click("note-area", cx);
+            window.input("Slower past the fountain, please.", cx);
+        },
+        ..scene("04-just-ended", &ended, on_release(&ended, "Painted"))
+    });
+
+    scenes.push(nothing(
+        "14-no-store",
+        Library::Missing("/home/demo/.local/share/rampe".into()),
+    ));
+    scenes.push(nothing("15-no-releases", Library::Open(Vec::new())));
+    scenes.push(nothing(
+        "16-broken-store",
+        Library::Broken {
+            store: "/home/demo/.local/share/rampe".into(),
+            reason: "It has format 2, this Rampe needs format 1. Update Rampe.".into(),
+        },
+    ));
+
+    // A release of the build server: there, on the way, and played.
+    let rain = release(&data, "Rain on").clone();
+    scenes.push(scene("17-available", &data, on_release(&data, "Rain on")));
+    let mut download = data.clone();
+    if let Library::Open(releases) = &mut download.library {
+        let found = releases.iter_mut().find(|r| r.id == rain.id);
+        // Loopback is too fast to see it for real.
+        found.expect("the release").state = State::Downloading {
+            have: 9_200_000,
+            size: 14_800_000,
+            stopping: false,
+        };
+    }
+    scenes.push(scene(
+        "18-downloading",
+        &download,
+        on_release(&download, "Rain on"),
+    ));
+    let trust = format!("rampe://source?url={URL}&key={key}&name=workshop");
+    let trust: rampe_core::link::Link = trust.parse().expect("a link");
+    let mut unknown = data.clone();
+    unknown.servers.clear();
+    scenes.push(scene(
+        "19-trust",
+        &unknown,
+        Box::new(move |view, window, cx| view.open(trust.clone(), window, cx)),
+    ));
+    engine.send(Intent::Download(rain.id.clone()));
+    until(&events, |d| {
+        d.release(&rain.id).is_some_and(Release::can_start)
+    });
+    engine.send(Intent::Play {
+        release: rain.id.clone(),
+        action: "play".parse().expect("an id"),
+        variant: None,
+    });
+    let running = until(&events, |d| last_run(d).is_some_and(|r| r.is_running()));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.send(Intent::Stop(last_run(&running).expect("a run").id));
+    let held = until(&events, |d| {
+        last_run(d).is_some_and(|r| !r.is_running() && r.sending == Some(Sending::Waiting))
+    });
+    scenes.push(scene(
+        "20-report-waits",
+        &held,
+        on_release(&held, "Rain on"),
+    ));
+    let run = last_run(&held).expect("a run").id;
+    engine.send(Intent::ShowLog(Some(run.clone())));
+    let mut failed = until(&events, |d| {
+        d.log.as_ref().is_some_and(|(id, _)| *id == run)
+    });
+    let runs = failed.runs.as_mut().expect("the runs");
+    runs.iter_mut()
+        .find(|r| r.id == run)
+        .expect("the run")
+        .sending = Some(Sending::Failed {
+        reason: "lab didn't answer within 10 seconds".into(),
+    });
+    scenes.push(scene("21-report-failed", &failed, on_run(run.clone())));
+    let mut away = data.clone();
+    let reason = "Can't reach lab.example.com. Is that computer on, and Tailscale connected here?";
+    away.servers[0].answer = Some(Err(reason.into()));
+    for place in &mut away.storage {
+        if place.at != Where::Here {
+            place.kept = Some(Err(reason.into()));
+        }
+    }
+    scenes.push(scene(
+        "22-server-away",
+        &away,
+        on_release(&away, "Swallows"),
+    ));
+    scenes.push(Scene {
+        size: (1080., 1300.),
+        ..scene("23-storage-away", &away, on_section(Section::Storage))
+    });
+
+    // Paths and ports of this computer have no place in a picture.
+    for scene in &mut scenes {
+        for server in &mut scene.data.servers {
+            server.url = URL.into();
+        }
+        for place in &mut scene.data.storage {
+            place.location = match place.at {
+                Where::Here => "/home/demo/.local/share/rampe".into(),
+                Where::Server(_) => URL.into(),
+            };
+        }
+    }
+    scenes
+}
+
+fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {
+    let mut cx = HeadlessAppContext::with_platform(
+        platform::current_platform(true).text_system(),
+        Arc::new(Assets),
+        platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        app::prepare(cx);
+        Theme::change(mode, None, cx);
+    });
+    let mut launcher = None;
+    let (width, height) = scene.size;
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(width), px(height)), |window, cx| {
+            let view = cx.new(|cx| Launcher::new(Rc::new(|_| {}), window, cx));
+            launcher = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("open the offscreen window")
+        .into();
+    let launcher = launcher.expect("the window was built");
+    cx.simulate_window_scale_factor_change(window, 2.);
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.show(scene.data.clone(), window, cx);
+            (scene.look)(view, window, cx);
+        });
+        window.render_frame(cx);
+        (scene.press)(window, cx);
+    })
+    .expect("run the scene");
+    // Animations run on the test clock. Give each one a frame to start and one to end.
+    for _ in 0..4 {
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("draw a frame");
+    }
+    cx.capture_screenshot(window)
+        .expect("a Vulkan or Metal renderer")
+}

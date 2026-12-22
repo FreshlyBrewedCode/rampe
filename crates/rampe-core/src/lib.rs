@@ -15,6 +15,7 @@
 //! ```
 
 pub mod archive;
+pub mod changes;
 pub mod cleanup;
 pub mod error;
 mod files;

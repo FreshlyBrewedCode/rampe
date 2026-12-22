@@ -3,6 +3,8 @@
 
 mod network;
 mod output;
+#[cfg(feature = "ui")]
+mod window;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -219,6 +221,10 @@ fn exit_code(kind: Kind) -> u8 {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "ui")]
+    if let Some(code) = window::open() {
+        return code;
+    }
     let cli = Cli::parse();
     let json = cli.json;
     let (output, code) = match execute(cli) {

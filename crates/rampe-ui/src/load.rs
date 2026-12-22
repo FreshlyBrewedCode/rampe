@@ -1,0 +1,238 @@
+//! The one place where the view model is made from `rampe-core`. No GPUI in here either.
+
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+use rampe_core::Result;
+use rampe_core::cleanup::{Cleaned, Usage};
+use rampe_core::linked::Linked;
+use rampe_core::model::{Id, ReleaseRecord, Target};
+use rampe_core::release::Release as Verified;
+use rampe_core::report::Sending;
+use rampe_core::source::{Listing, Refused};
+use rampe_core::store::{self, ReleaseRef, Store};
+
+use crate::model::{self, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where};
+
+/// All releases, newest first, with the refused ones among them. `offered` are those that build
+/// servers have and that were refused before anything of them was kept.
+pub fn releases(store: &Store, offered: Vec<Refused>) -> Result<Vec<Release>> {
+    let target = Target::current();
+    let Listing {
+        releases: verified,
+        refused,
+    } = Listing::merged(&store.all_trusted()?)?;
+    let names: BTreeMap<_, _> = verified
+        .iter()
+        .rev()
+        .map(|r| {
+            let app = &r.record().app;
+            ((r.source().clone(), app.id.clone()), app.name.clone())
+        })
+        .collect();
+    let mut releases: Vec<_> = verified
+        .iter()
+        .map(|r| release(store, r, &target))
+        .collect();
+    let stored = refused.into_iter().map(|r| (true, r));
+    for (stored, refused) in stored.chain(offered.into_iter().map(|r| (false, r))) {
+        let id = ReleaseRef {
+            source: refused.source,
+            app: refused.app,
+            release: refused.release,
+        };
+        if releases.iter().any(|r| r.id == id) {
+            continue;
+        }
+        // Its date can't be believed. Its id usually starts with one, which is good enough to
+        // find a place in the list.
+        let place = releases.iter().position(|r| r.id.release < id.release);
+        let name = names.get(&(id.source.clone(), id.app.clone()));
+        let release = Release {
+            app: name.cloned().unwrap_or(id.app.to_string()),
+            title: "Refused release".into(),
+            state: State::Refused {
+                reason: model::plain(&refused.reason),
+            },
+            pinned: store.is_pinned(&id),
+            details: None,
+            activity: None,
+            problem: None,
+            stored,
+            id,
+        };
+        releases.insert(place.unwrap_or(releases.len()), release);
+    }
+    Ok(releases)
+}
+
+fn release(store: &Store, release: &Verified, target: &Target) -> Release {
+    let record = release.record();
+    let id = ReleaseRef::from(release);
+    let runs_here = record.actions.iter().filter(|a| a.run.contains_key(target));
+    let choice = |id: &Id, label: &str| Choice {
+        id: id.clone(),
+        label: label.to_owned(),
+    };
+    Release {
+        app: record.app.name.clone(),
+        title: record.title.clone(),
+        state: match store.state(release, target) {
+            store::State::Ready => State::Ready,
+            store::State::Available => State::Available,
+            store::State::Expired => State::Expired,
+            store::State::NotForThisPlatform => State::OtherPlatform,
+        },
+        pinned: store.is_pinned(&id),
+        details: Some(Details {
+            version: record.version.clone(),
+            notes: record.notes.clone(),
+            created: record.created,
+            commit: record.commit.clone(),
+            key: release.key().id(),
+            size: size(record, target),
+            actions: runs_here.map(|a| choice(&a.id, &a.label)).collect(),
+            variants: record
+                .variants
+                .iter()
+                .map(|v| choice(&v.id, &v.label))
+                .collect(),
+            targets: record.targets().map(Target::to_string).collect(),
+        }),
+        activity: None,
+        problem: None,
+        stored: true,
+        id,
+    }
+}
+
+fn size(record: &ReleaseRecord, target: &Target) -> u64 {
+    match record.build(target) {
+        Some(payload) => payload.size,
+        None => record.payloads.iter().map(|p| p.size).sum(),
+    }
+}
+
+/// All runs, newest first, with the names from the releases that are still there.
+pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
+    let known: BTreeMap<_, _> = releases.iter().map(|r| (&r.id, r)).collect();
+    let runs = store.runs()?.into_iter().map(|record| {
+        let release = known.get(&record.release);
+        let details = release.and_then(|r| r.details.as_ref());
+        let label = |choices: Option<&Vec<Choice>>, id: &Id| {
+            let found = choices.into_iter().flatten().find(|c| c.id == *id);
+            found.map_or_else(|| id.to_string(), |c| c.label.clone())
+        };
+        Run {
+            app: app_name(releases, &record.release),
+            title: match (release, details) {
+                (Some(release), Some(_)) => release.title.clone(),
+                _ => record.release.release.to_string(),
+            },
+            action: label(details.map(|d| &d.actions), &record.action),
+            variant: record
+                .variant
+                .as_ref()
+                .map(|id| label(details.map(|d| &d.variants), id)),
+            note: record.note.unwrap_or_default(),
+            started: record.started,
+            ended: record.ended,
+            outcome: record.outcome,
+            files: record.files,
+            files_dropped: record.files_dropped.len(),
+            folder: store.run_dir(&record.run),
+            here: false,
+            stopping: false,
+            sending: match record.report {
+                Sending::Off => None,
+                Sending::Unsent => Some(model::Sending::Unsent),
+                Sending::Sent { .. } => Some(model::Sending::Sent),
+                Sending::Failed { reason, .. } => Some(model::Sending::Failed {
+                    reason: model::plain(&reason),
+                }),
+            },
+            from: record
+                .received
+                .map(|r| r.login.unwrap_or_else(|| "another computer".into())),
+            release: record.release,
+            id: record.run,
+        }
+    });
+    Ok(runs.collect())
+}
+
+fn app_name(releases: &[Release], id: &ReleaseRef) -> String {
+    let mut named = releases.iter();
+    let named = named.find(|r| r.id.source == id.source && r.id.app == id.app);
+    named.map_or_else(|| id.app.to_string(), |r| r.app.clone())
+}
+
+/// What the store holds and what its policy would do now.
+pub fn measure(store: &Store, now: Timestamp) -> Result<(Usage, Cleaned)> {
+    let usage = store.usage()?;
+    let cleaned = store.clean(&usage.policy, now, true)?;
+    Ok((usage, cleaned))
+}
+
+/// The same for a build server, which answers whatever it likes.
+pub fn measure_server(linked: &Linked) -> Result<(Usage, Cleaned)> {
+    let server = linked.server();
+    Ok((server.usage()?, server.clean(true)?))
+}
+
+/// What was measured, in words and with the titles that are known here.
+pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) -> Kept {
+    let policy = &usage.policy;
+    let decisions: BTreeMap<_, _> = cleaned.releases.iter().map(|d| (&d.release, d)).collect();
+    let mut expired = 0;
+    let mut items = Vec::new();
+    for used in &usage.releases {
+        // Cleanup has nothing to say about a release without files.
+        let Some(decision) = decisions.get(&used.release) else {
+            expired += 1;
+            continue;
+        };
+        let mut id = used.release.clone();
+        let published_there = model::server_of(&id).is_none();
+        if let (Where::Server(name), true) = (at, published_there) {
+            id.source = name.clone();
+        }
+        // What a server has from yet another one can't be looked up here.
+        let known = *at == Where::Here || published_there;
+        let release = releases.iter().find(|r| known && r.id == id);
+        items.push(Item {
+            app: app_name(releases, &id),
+            title: match release {
+                Some(release) => release.title.clone(),
+                None => id.release.to_string(),
+            },
+            refused: release.is_some_and(|r| r.details.is_none()),
+            bytes: used.bytes,
+            pinned: used.pinned,
+            in_use: used.in_use,
+            changeable: known,
+            keep: decision.keep,
+            why: model::why(decision.reason, policy),
+            release: id,
+        });
+    }
+    items.sort_by_key(|item| std::cmp::Reverse((item.bytes, item.release.release.clone())));
+    Kept {
+        total: usage.total,
+        parts: vec![
+            ("Unpacked", usage.builds),
+            ("Compressed", usage.payloads),
+            ("Runs", usage.runs),
+            ("Unfinished work", usage.temporary),
+        ],
+        policy: *policy,
+        items,
+        expired,
+        cleanup: Cleanup {
+            releases: cleaned.releases.iter().filter(|d| !d.keep).count(),
+            frees: cleaned.total_before.saturating_sub(cleaned.total_after),
+            leftovers: cleaned.unreferenced,
+            over_limit: cleaned.over_limit,
+        },
+    }
+}

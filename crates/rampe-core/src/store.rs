@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -79,6 +80,9 @@ impl Drop for StoreLock {
         let _ = self.file.unlock();
     }
 }
+
+/// Hears how many bytes of a download are there, and says whether to go on.
+pub type Progress<'a> = &'a mut dyn FnMut(u64) -> ControlFlow<()>;
 
 /// Keeps cleanup away from a release.
 struct Lease {
@@ -173,6 +177,11 @@ impl Store {
         } else {
             home.join(".local/share/rampe")
         })
+    }
+
+    /// Whether there is a store, without creating one.
+    pub fn exists(root: &Path) -> bool {
+        root.join("format").is_file()
     }
 
     /// Opens a store and creates it if there is none.
@@ -568,13 +577,13 @@ impl Store {
     }
 
     /// Downloads the build for `target` if it isn't here yet. `progress` hears how many bytes
-    /// are there, again and again.
+    /// are there, again and again, and can stop it. The next attempt goes on from there.
     pub fn download(
         &self,
         source: &TrustedSource,
         release: &Release,
         target: &Target,
-        progress: &mut dyn FnMut(u64),
+        progress: Progress<'_>,
     ) -> Result<()> {
         let payload = build_for(release, target)?;
         let _lease = self.lease(source, release)?;
@@ -596,7 +605,7 @@ impl Store {
         let lease = self.lease(source, release)?;
         let dir = self.build_path(&payload.sha256);
         if !dir.is_dir() {
-            self.fetch(source, &name, payload, &mut |_| {})?;
+            self.fetch(source, &name, payload, &mut |_| ControlFlow::Continue(()))?;
             self.unpack(&name, payload)?;
         }
         Ok(Build {
@@ -654,7 +663,7 @@ impl Store {
         source: &TrustedSource,
         name: &ReleaseRef,
         payload: &Payload,
-        progress: &mut dyn FnMut(u64),
+        progress: Progress<'_>,
     ) -> Result<()> {
         let Some(mut partial) = self.partial(&payload.sha256)? else {
             return Ok(());
@@ -722,7 +731,7 @@ fn complete(
     name: &ReleaseRef,
     payload: &Payload,
     start: u64,
-    progress: &mut dyn FnMut(u64),
+    progress: Progress<'_>,
 ) -> Result<()> {
     let refused = |e: Error| match e.kind {
         Kind::Refused => Error::refused(format!("{name} is refused: {e}")),
@@ -769,7 +778,12 @@ fn complete(
                 break;
             }
             file.write_all(&buffer[..read]).at(path)?;
-            progress(have);
+            if progress(have).is_break() {
+                file.sync_all().at(path)?;
+                return Err(Error::unreachable(format!(
+                    "the download of {name} was stopped after {have} of {size} bytes. Start it again to go on from there"
+                )));
+            }
         }
         file.sync_all().at(path)?;
     }

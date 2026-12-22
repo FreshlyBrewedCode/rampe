@@ -4,3 +4,5 @@ result-*
 .direnv/
 LOCAL.md
 dist/
+dist/
+proof/

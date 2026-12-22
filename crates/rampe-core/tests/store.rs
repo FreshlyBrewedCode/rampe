@@ -2,11 +2,13 @@
 
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rampe_core::cleanup::{Policy, Reason};
+use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
 use rampe_core::run::{self, Outcome};
@@ -305,6 +307,29 @@ fn a_truncated_download_is_refused_and_can_be_repeated() {
 }
 
 #[test]
+fn a_download_can_be_stopped_and_goes_on_from_there() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+    let release = source
+        .release(&id("demo"), &release.record().release)
+        .unwrap();
+    let here = Target::current();
+    let error = store
+        .download(&source, &release, &here, &mut |_| ControlFlow::Break(()))
+        .unwrap_err();
+    assert!(error.message.contains("was stopped after"), "{error}");
+    assert_ne!(store.state(&release, &here), State::Ready);
+    assert_eq!(names(&store.root().join("partial")).len(), 1);
+    store
+        .download(&source, &release, &here, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(store.state(&release, &here), State::Ready);
+    assert!(names(&store.root().join("partial")).is_empty());
+}
+
+#[test]
 fn a_source_cannot_replace_a_known_release() {
     let machine = Machine::new();
     let release = machine.publish();
@@ -550,4 +575,99 @@ fn background_children_do_not_block_the_end() {
     assert_eq!(record.outcome, Outcome::Exited { code: 0 });
     assert_eq!(record.output_bytes, 8);
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_note_can_be_written_once_the_run_has_ended() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let source = machine.local();
+    let start = |action: &str| {
+        let build = machine.store.prepare(&source, &release, &Target::current());
+        let request = run::Request {
+            action: Some(id(action)),
+            ..run::Request::default()
+        };
+        run::start(&machine.store, build.unwrap(), request, None).unwrap()
+    };
+    let ended = start("play").wait(&AtomicBool::new(false)).unwrap();
+    let note = |text: &str| machine.store.set_note(&ended.run, text);
+    let read = || machine.store.run(ended.run.as_str()).unwrap().note;
+    note("The path reads well.\n").unwrap();
+    assert_eq!(read().as_deref(), Some("The path reads well."));
+    assert_eq!(note("bell\u{7}").unwrap_err().kind, Kind::Invalid);
+    note(" ").unwrap();
+    assert_eq!(read(), None);
+
+    let running = start("wait");
+    let run = running.record().run.clone();
+    let error = machine.store.set_note(&run, "too early").unwrap_err();
+    assert_eq!(error.kind, Kind::Busy);
+    running.wait(&AtomicBool::new(true)).unwrap();
+    machine.store.set_note(&run, "now").unwrap();
+    let error = machine.store.set_note(&id("nothing"), "").unwrap_err();
+    assert_eq!(error.kind, Kind::NotFound);
+}
+
+#[test]
+fn the_end_of_a_log() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let build = machine
+        .store
+        .prepare(&machine.local(), &release, &Target::current());
+    let running = run::start(&machine.store, build.unwrap(), Default::default(), None).unwrap();
+    let run = running.wait(&AtomicBool::new(false)).unwrap().run;
+    let end = |lines| machine.store.log_end(&run, lines).unwrap();
+    assert_eq!(end(1), "variant: none look: none store: none");
+    assert_eq!(end(9).lines().count(), 2);
+    let log = machine.store.run_dir(&run).join("output.log");
+    fs::write(&log, "x\n".repeat(100_000)).unwrap();
+    assert_eq!(end(3), "x\nx\nx");
+    fs::remove_file(log).unwrap();
+    assert_eq!(end(3), "");
+}
+
+#[test]
+fn every_change_to_the_store_shows() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let mut last = store.changes().unwrap();
+    assert_eq!(last, store.changes().unwrap());
+    // Directory times are only as fine as the clock tick of the system.
+    let mut changed = |what: &str| {
+        let now = store.changes().unwrap();
+        assert_ne!(last, now, "{what}");
+        last = now;
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let release = machine.publish();
+    changed("published");
+    let name = ReleaseRef::from(&release);
+    store.set_pinned(&name, true).unwrap();
+    changed("pinned");
+    store.set_pinned(&name, false).unwrap();
+    changed("unpinned");
+    let build = store.prepare(&machine.local(), &release, &Target::current());
+    changed("prepared");
+    let running = run::start(store, build.unwrap(), Default::default(), None).unwrap();
+    changed("started");
+    let run = running.wait(&AtomicBool::new(false)).unwrap().run;
+    changed("ended");
+    store.set_note(&run, "fine").unwrap();
+    changed("noted");
+    fs::write(store.root().join("policy.toml"), "keep_days = 0").unwrap();
+    changed("policy");
+    let linked = Linked {
+        name: id("lab"),
+        url: "https://lab.example.com".parse().unwrap(),
+        keys: vec![store.public_key().unwrap()],
+        reports: true,
+    };
+    store.add_source(&linked).unwrap();
+    changed("a source");
+    store.clean(&STRICT, now(), false).unwrap();
+    changed("cleaned");
+    store.remove(&name).unwrap();
+    changed("removed");
 }

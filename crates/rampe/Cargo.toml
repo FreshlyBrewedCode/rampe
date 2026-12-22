@@ -8,11 +8,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The window. Without it `rampe` links no graphics libraries.
+ui = ["dep:rampe-ui"]
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 rampe-core = { path = "../rampe-core" }
 rampe-server = { path = "../rampe-server" }
+rampe-ui = { path = "../rampe-ui", optional = true }
 serde = "1.0.230"
 serde_json = "1.0.157"
 signal-hook = "=0.4.6"

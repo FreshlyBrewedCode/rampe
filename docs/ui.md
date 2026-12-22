@@ -1,0 +1,65 @@
+# The window
+
+`rampe` built with the feature `ui`, or `Rampe.app`. It shows the same store as the commands, and what a command changes appears by itself.
+
+```sh
+nix develop -c cargo run -p rampe --features ui                      # your store
+nix develop -c cargo run -p rampe --features ui -- --store /tmp/x    # another one, in its own window
+nix develop -c scripts/demo-store /tmp/x target/debug/rampe          # fills an empty directory to look at
+```
+
+## Structure
+
+`crates/rampe-ui` has no logic of its own about releases, trust or storage. That is in `rampe-core`.
+
+| File | Task |
+| --- | --- |
+| `model.rs` | What there is to show, as plain data and words (`Snapshot`), and what a person can ask for (`Intent`). Knows neither GPUI nor files |
+| `load.rs` | Makes the model from a store |
+| `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers, and sends a new `Snapshot` when something changed. Knows no GPUI either |
+| `view/` | Draws a `Snapshot` and sends `Intent`s. Holds only what belongs to looking: selection, search, typed notes |
+| `app.rs` | One instance, menus, links, appearance, closing |
+
+The window never waits for the engine. A release becomes something to start only through core's chain from `TrustedSource` to `Running`, and only the engine does that.
+
+**Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away.
+
+**State of the window** (lock, socket, `ui.log`) is in `~/.local/state/rampe`, on a Mac in `~/Library/Application Support/dev.rampe.Rampe`, never in the store. `ui.log` says which links arrived.
+
+## Behaviour worth knowing
+
+- **Links start nothing.** `rampe://release?…` selects a release, and waits for its build server if it isn't here yet. `rampe://source?…` shows address and fingerprint and asks. Enter only closes that question, because it can come up while somebody types. On a Mac the app registers for links. On Linux nothing is installed, `rampe 'rampe://…'` does the same.
+- **A refused release** shows its id and the reason, and nothing it says about itself.
+- **Download comes before Play**, and nothing starts by itself when a download ends. A stopped download goes on where it was.
+- **A report waits for the note.** The build server keeps only the first report of a run. So when a run ends in the window, its report goes when the note is saved, when somebody chooses to send it without one, after two minutes, or when the window closes. Typing gives it ten more minutes. A note that is changed after that stays on this computer.
+- **Closing** with something running asks first, because its log would end there.
+- **Removing and cleaning up** say what goes and what stays before they do it.
+
+## Tests
+
+All of them are in `scripts/check` and need no display.
+
+- `src/model.rs` tests words and decisions.
+- `tests/engine.rs` runs the engine on temporary stores and against a real build server on loopback.
+- `tests/window.rs` clicks and types in the real window on GPUI's test platform. Elements are found by the ids they are drawn with (`.test_support()`).
+
+## Pictures
+
+```sh
+nix develop -c scripts/shot dist/shots             # every state, light and dark, without a display
+nix develop -c scripts/shot --window dist/shots    # the real program in a virtual X server
+```
+
+`scripts/demo-store` fills two stores with the real command, one of them is served on loopback, and `examples/shot.rs` draws the window. A new state gets a scene there. Look at both modes before a visual change goes into a PR.
+
+## Mac app
+
+`scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures.
+
+The app is signed ad hoc and not notarised. Installed like this, macOS doesn't ask about it, because only browsers mark what they download:
+
+```sh
+curl -fsSL https://…/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+```
+
+After a download with a browser: `xattr -dr com.apple.quarantine /Applications/Rampe.app`. The command line is in the app too, at `/Applications/Rampe.app/Contents/MacOS/rampe`.
