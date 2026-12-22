@@ -2,10 +2,12 @@
 
 Each wave ends with something to try. The current one is specified, later ones are intentions.
 
-## Before wave 1 · two questions
+## Before wave 1 · two questions, answered
 
-- **UI on a Mac.** Does a GPUI app build on a hosted macOS runner, open, take `rampe://` links and run from an ad-hoc signed bundle without the user installing Xcode or Rust?
-- **Games from Linux.** Does a Godot project packaged on the Linux VM, including a Rust extension, run on an Apple Silicon Mac?
+- **UI on a Mac: yes.** A GPUI app builds on a hosted macOS runner, opens, takes `rampe://` links and runs from an ad-hoc signed bundle. The Mac needs neither Xcode nor Rust. A browser download of the bundle is blocked by macOS, so the build server hands it out and `curl … | tar -xz -C /Applications` installs it ([the server](server.md#hand-out-the-launcher)).
+- **Games from Linux: yes.** Godot projects exported on the Linux VM, including a Rust extension linked with zig, start on a hosted Apple Silicon Mac. Arguments reach an exported game only after `--`, so an action's command ends with it and variants append.
+
+Neither was checked on a person's own Mac before wave 1's playtest.
 
 ## Wave 1 · from an agent to Play
 
