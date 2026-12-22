@@ -209,3 +209,22 @@ fn a_publisher_killed_at_any_moment_leaves_a_sound_store() {
     assert_eq!(machine.json(0, &["storage", "show"])["temporary"], 0);
     machine.publish();
 }
+
+#[test]
+fn an_app_learns_nothing_of_rampes_own_settings() {
+    let machine = Machine::new();
+    let script = "#!/bin/sh\nenv | grep ^RAMPE_ | cut -d= -f1 | sort\n";
+    fs::write(machine.path("project/app.sh"), script).unwrap();
+    machine.text(0, &["key", "create"]);
+    machine.publish();
+    // `RAMPE_STORE` is set for every command here.
+    let mut run = machine.command(&["run", "hello", "--json"]);
+    let output = run.env("RAMPE_SURPRISE", "1").output().unwrap();
+    check(0, &["run"], &output);
+    let run: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let log = fs::read_to_string(run["log"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        log,
+        "RAMPE_APP\nRAMPE_RELEASE\nRAMPE_RUN_DIR\nRAMPE_RUN_ID\n"
+    );
+}

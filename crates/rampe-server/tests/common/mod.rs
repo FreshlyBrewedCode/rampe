@@ -76,12 +76,17 @@ impl Machine {
 
     /// Serves the store until the test process ends.
     pub fn serve(&self, access: Access) -> SocketAddr {
+        self.serve_as(access, |server| server)
+    }
+
+    /// The same with a server that is set up further.
+    pub fn serve_as(&self, access: Access, set_up: impl FnOnce(Server) -> Server) -> SocketAddr {
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             access,
         };
         let store = Store::open(self.store.root()).unwrap();
-        let server = Server::bind(store, config).unwrap();
+        let server = set_up(Server::bind(store, config).unwrap());
         let address = server.address().unwrap();
         std::thread::spawn(move || server.run());
         address
@@ -161,7 +166,8 @@ pub fn split(answer: &[u8]) -> Answer {
 
 /// A request with exactly these header lines besides the necessary ones.
 pub fn send(address: SocketAddr, method: &str, path: &str, headers: &[&str]) -> Answer {
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
     for header in headers {
         request.push_str(&format!("{header}\r\n"));
     }

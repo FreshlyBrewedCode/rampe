@@ -141,6 +141,8 @@ const STRICT: Policy = Policy {
     keep_newest: 0,
     keep_days: 0,
     max_total_mb: 1000,
+    max_reports: 1000,
+    max_reports_mb: 1000,
 };
 
 fn now() -> jiff::Timestamp {
@@ -578,6 +580,54 @@ fn background_children_do_not_block_the_end() {
 }
 
 #[test]
+fn measuring_the_store_blocks_nobody_and_reads_runs_once() {
+    let machine = Machine::new();
+    let releases = [machine.publish(), machine.publish(), machine.publish()];
+    let name = ReleaseRef::from(&releases[0]);
+    let store = &machine.store;
+    let build = store.prepare(&machine.local(), &releases[0], &Target::current());
+    let running = run::start(store, build.unwrap(), run::Request::default(), None).unwrap();
+    let run = running.wait(&AtomicBool::new(false)).unwrap().run;
+
+    // A run that counts as alive, and whose record can be read exactly once: the second reader
+    // would wait for ever.
+    let dir = store.run_dir(&run);
+    let lock = fs::File::open(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
+    let record = fs::read(dir.join("run.json")).unwrap();
+    fs::remove_file(dir.join("run.json")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join("run.json"))
+        .status();
+    assert!(made.unwrap().success());
+
+    let (send, measured) = std::sync::mpsc::channel();
+    let (locked, unlocked) = std::sync::mpsc::channel();
+    let root = store.root().to_owned();
+    std::thread::spawn(move || {
+        let _ = send.send(Store::open(&root).unwrap().usage().unwrap());
+    });
+    let root = store.root().to_owned();
+    std::thread::sleep(Duration::from_millis(300));
+    std::thread::spawn(move || {
+        let store = Store::open(&root).unwrap();
+        store.set_pinned(&name, true).unwrap();
+        let _ = locked.send(());
+    });
+    let soon = Duration::from_secs(10);
+    unlocked
+        .recv_timeout(soon)
+        .expect("the store is locked while it is measured");
+    assert!(measured.try_recv().is_err());
+    fs::write(dir.join("run.json"), record).unwrap();
+    let usage = measured
+        .recv_timeout(soon)
+        .expect("the record is read more than once");
+    let in_use = usage.releases.iter().filter(|r| r.in_use).count();
+    assert_eq!((usage.releases.len(), in_use), (3, 1));
+}
+
+#[test]
 fn a_note_can_be_written_once_the_run_has_ended() {
     let machine = Machine::new();
     let release = machine.publish();
@@ -596,6 +646,11 @@ fn a_note_can_be_written_once_the_run_has_ended() {
     note("The path reads well.\n").unwrap();
     assert_eq!(read().as_deref(), Some("The path reads well."));
     assert_eq!(note("bell\u{7}").unwrap_err().kind, Kind::Invalid);
+    // No longer than what a build server takes, or its report could never go there.
+    let long = "é".repeat(64 * 1024);
+    assert_eq!(note(&format!("{long}é")).unwrap_err().kind, Kind::Invalid);
+    assert_eq!(read().as_deref(), Some("The path reads well."));
+    note(&long).unwrap();
     note(" ").unwrap();
     assert_eq!(read(), None);
 

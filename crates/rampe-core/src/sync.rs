@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::error::{Kind, Result};
+use crate::error::{Error, Kind, Result};
 use crate::linked::Linked;
 use crate::model::{Id, Target};
 use crate::release::Release;
@@ -16,8 +16,23 @@ use crate::store::{ReleaseRef, Store};
 /// Asked again at most this often, whatever the server answers.
 const PAUSE: Duration = Duration::from_millis(500);
 
-/// More than anybody publishes. Each one costs two requests.
-const MOST_RELEASES: usize = 10_000;
+/// How much one look at a build server may cost. A server that is broken or hostile could keep it
+/// busy for ever otherwise. What was learned until then stays, so the next look gets further.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    pub time: Duration,
+    /// Releases that aren't known here yet. Each one costs two requests.
+    pub releases: usize,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds {
+            time: Duration::from_secs(600),
+            releases: 10_000,
+        }
+    }
+}
 
 /// What was learned.
 #[derive(Clone, Debug, Default)]
@@ -29,8 +44,7 @@ pub struct Synced {
 
 /// Asks a build server once and keeps what is new.
 pub fn sync(store: &Store, linked: &Linked) -> Result<Synced> {
-    let mut follow = Follow::new(linked.clone());
-    follow.next(store)
+    Follow::new(linked.clone()).next(store)
 }
 
 /// Follows a build server. The first [`next`](Follow::next) answers at once.
@@ -40,16 +54,22 @@ pub struct Follow {
     source: TrustedSource,
     token: Option<String>,
     asked: Option<Instant>,
+    bounds: Bounds,
 }
 
 impl Follow {
     pub fn new(linked: Linked) -> Self {
+        Self::with_bounds(linked, Bounds::default())
+    }
+
+    pub fn with_bounds(linked: Linked, bounds: Bounds) -> Self {
         Follow {
             server: linked.server(),
             source: linked.online(),
             linked,
             token: None,
             asked: None,
+            bounds,
         }
     }
 
@@ -79,11 +99,21 @@ impl Follow {
         let mut known = store.trusted(&self.linked.name)?.releases()?.releases;
         let have: BTreeSet<(Id, Id)> = known.iter().map(name).collect();
         let mut synced = Synced::default();
-        for offered in offer.releases.iter().take(MOST_RELEASES) {
+        let start = Instant::now();
+        let mut asked = 0;
+        for offered in &offer.releases {
             let (app, release) = (offered.app.clone(), offered.release.clone());
             if have.contains(&(app.clone(), release.clone())) {
                 continue;
             }
+            if asked == self.bounds.releases || start.elapsed() > self.bounds.time {
+                return Err(Error::unreachable(format!(
+                    "{}: it offers more than can be read at once. {} releases are new here, sync again for the rest",
+                    self.linked.url,
+                    synced.new.len()
+                )));
+            }
+            asked += 1;
             let kept = self.source.verified(&app, &release);
             match kept.and_then(|r| store.keep_record(&r).map(|()| r)) {
                 Ok(release) => synced.new.push(release),

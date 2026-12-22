@@ -26,6 +26,12 @@ fn a_file_is_offered_listed_and_withdrawn() {
     let text = machine.text(0, &["server", "offer", APP]);
     let line = format!("/downloads/{APP} | tar -xz -C /Applications\n");
     assert!(text.contains(&line) && text.contains(ABC), "{text}");
+    assert!(text.contains("https://BUILD-SERVER/"), "{text}");
+    let config = "public_url = \"https://build.example.com:8449\"\n";
+    fs::write(machine.path("store/server.toml"), config).unwrap();
+    let text = machine.text(0, &["server", "offer", APP]);
+    let line = format!("curl -fsSL https://build.example.com:8449{line}");
+    assert!(text.contains(&line), "{text}");
     let text = machine.text(0, &["server", "offer", APP, "--name", "other"]);
     assert!(!text.contains("curl"), "{text}");
 

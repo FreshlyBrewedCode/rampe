@@ -20,7 +20,7 @@ use rampe_core::release::Release;
 use rampe_core::server::{BuildServer, Patience};
 use rampe_core::source::TrustedSource;
 use rampe_core::store::{State, Store};
-use rampe_core::sync::{self, Synced};
+use rampe_core::sync::{self, Bounds, Follow, Synced};
 use rampe_core::{Error, Kind};
 
 /// What a relay does with a request (its head) once it has the honest answer.
@@ -73,6 +73,11 @@ impl Relay {
 }
 
 fn honest_answer(honest: SocketAddr, request: &str) -> Vec<u8> {
+    let lines = request.split("\r\n").map(|line| match line {
+        host if host.to_lowercase().starts_with("host:") => format!("Host: {honest}"),
+        other => other.to_owned(),
+    });
+    let request = lines.collect::<Vec<_>>().join("\r\n");
     let mut server = TcpStream::connect(honest).unwrap();
     server.write_all(request.as_bytes()).unwrap();
     let mut answer = Vec::new();
@@ -311,6 +316,7 @@ fn endless_and_unusable_lists_end() {
 const HURRY: Patience = Patience {
     answer: Duration::from_millis(700),
     silence: Duration::from_millis(700),
+    download: Duration::from_millis(1500),
 };
 
 fn hurried(machine: &Machine, address: SocketAddr) -> TrustedSource {
@@ -350,6 +356,81 @@ fn a_trickle_does_not_hold_the_launcher() {
     let error = download(&launcher, &source, &release_of(&source, &release)).unwrap_err();
     assert_eq!(error.kind, Kind::Unreachable);
     assert!(start.elapsed() < Duration::from_secs(10));
+
+    // A download that always goes on, but far too slowly.
+    let slow = |stream: &mut TcpStream| {
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        for _ in 0..400 {
+            if stream.write_all(b"x").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let large = machine.publish("demo", "Large", &noise(1, 10_000));
+    let relay = Relay::new(honest, answered("/v1/blobs/", slow));
+    let source = hurried(&machine, relay.address);
+    let start = Instant::now();
+    let error = download(&launcher, &source, &release_of(&source, &large)).unwrap_err();
+    assert_eq!(error.kind, Kind::Unreachable);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_sync_ends_whatever_the_server_does() {
+    let machine = Machine::new();
+    let nothing = |stream: &mut TcpStream| {
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+    };
+    // Asked directly, because a sync that takes this for an answer never comes back.
+    let relay = Relay::new(machine.serve_openly(), answered("/v1/releases", nothing));
+    let server = machine.linked("lab", relay.address).server();
+    let error = server.offer(None).unwrap_err();
+    assert_eq!(error.kind, Kind::Unreachable);
+    assert!(error.message.contains("nothing changed"), "{error}");
+    let (_, result) = synced(&machine, answered("/v1/releases", nothing));
+    assert_eq!(result.unwrap_err().kind, Kind::Unreachable);
+
+    // Every sync asks for a part, and the next one goes on from there.
+    for title in ["1", "2", "3", "4", "5"] {
+        machine.publish("demo", title, b"data");
+    }
+    let relay = Relay::new(machine.serve_openly(), changed("nothing", |_| {}));
+    let launcher = Launcher::new();
+    let linked = machine.linked("lab", relay.address);
+    launcher.add(&linked);
+    let sync = |bounds| Follow::with_bounds(linked.clone(), bounds).next(&launcher.store);
+    let known = || launcher.store.release_refs().unwrap().len();
+    let bounds = Bounds {
+        releases: 2,
+        ..Bounds::default()
+    };
+    for expected in [2, 4] {
+        assert_eq!(sync(bounds).unwrap_err().kind, Kind::Unreachable);
+        assert_eq!(known(), expected);
+    }
+    assert_eq!(relay.asked_for("release.json").len(), 4);
+    let no_time = Bounds {
+        time: Duration::ZERO,
+        ..Bounds::default()
+    };
+    let error = sync(no_time).unwrap_err();
+    assert!(error.message.contains("sync again"), "{error}");
+    assert_eq!(known(), 4);
+    assert_eq!(sync(bounds).unwrap().new.len(), 1);
+    // Nothing is new, so nothing takes time.
+    sync(no_time).unwrap();
+}
+
+#[test]
+fn a_server_under_an_unknown_name_says_what_to_do() {
+    let machine = Machine::new();
+    let named = |stream: &mut TcpStream| {
+        let _ = stream.write_all(b"HTTP/1.1 421 X\r\nContent-Length: 0\r\n\r\n");
+    };
+    let (_, result) = synced(&machine, answered("/v1/releases", named));
+    let error = result.unwrap_err();
+    assert!(error.message.contains("--public-url"), "{error}");
 }
 
 /// The release as this source offers it.

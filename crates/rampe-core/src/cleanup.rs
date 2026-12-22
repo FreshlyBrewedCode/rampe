@@ -22,7 +22,12 @@ pub struct Policy {
     /// Per app and source.
     pub keep_newest: usize,
     pub keep_days: u32,
+    /// Without reports from other computers. Those have limits of their own, or whoever sends
+    /// enough of them would decide which releases stay.
     pub max_total_mb: u64,
+    /// Reports from other computers. When a new one doesn't fit, the oldest go.
+    pub max_reports: usize,
+    pub max_reports_mb: u64,
 }
 
 impl Default for Policy {
@@ -31,6 +36,8 @@ impl Default for Policy {
             keep_newest: 5,
             keep_days: 14,
             max_total_mb: 20_000,
+            max_reports: 1000,
+            max_reports_mb: 5000,
         }
     }
 }
@@ -47,6 +54,10 @@ impl Policy {
 
     fn max_bytes(&self) -> u64 {
         self.max_total_mb.saturating_mul(1_000_000)
+    }
+
+    pub(crate) fn max_report_bytes(&self) -> u64 {
+        self.max_reports_mb.saturating_mul(1_000_000)
     }
 }
 
@@ -200,8 +211,11 @@ pub struct Usage {
     pub payloads: u64,
     /// Unpacked builds.
     pub builds: u64,
-    /// Output and files of runs.
+    /// Output and files of runs, with the reports from other computers.
     pub runs: u64,
+    /// The part of `runs` that is reports from other computers.
+    #[serde(default)]
+    pub reports: u64,
     /// Work in progress, unfinished downloads and what a crash left.
     pub temporary: u64,
     /// Files that are offered besides releases. Older servers don't say.
@@ -221,8 +235,10 @@ pub struct ReleaseUsage {
 }
 
 impl Store {
+    /// Measures without holding the store lock, because that takes a while and others can ask for
+    /// it over the network. So what changes meanwhile may be counted or not.
     pub fn usage(&self) -> Result<Usage> {
-        let lock = self.lock()?;
+        let live = self.live_releases()?;
         let part = |name: &str| files::size(&self.root().join(name));
         let mut releases = Vec::new();
         for release in self.release_refs()? {
@@ -232,21 +248,32 @@ impl Store {
             let blobs: BTreeSet<_> = payloads.iter().map(|p| &p.sha256).collect();
             releases.push(ReleaseUsage {
                 pinned: self.is_pinned(&release),
-                in_use: self.in_use(&lock, &release)?,
+                in_use: live.contains(&release),
                 bytes: blobs.iter().map(|blob| self.payload_bytes(blob)).sum(),
                 release,
             });
         }
+        let lock = self.lock()?;
+        for usage in &mut releases {
+            usage.in_use |= self.is_leased(&lock, &usage.release)?;
+        }
+        drop(lock);
         Ok(Usage {
             policy: Policy::read(self)?,
             total: files::size(self.root()),
             payloads: part("blobs"),
             builds: part("builds"),
             runs: part("runs"),
+            reports: self.report_bytes()?,
             temporary: part("tmp") + part("partial"),
             downloads: part("downloads"),
             releases,
         })
+    }
+
+    fn report_bytes(&self) -> Result<u64> {
+        let reports = self.received_runs()?;
+        Ok(reports.iter().map(|r| files::size(&self.run_dir(r))).sum())
     }
 
     fn payload_bytes(&self, blob: &BlobId) -> u64 {
@@ -273,6 +300,7 @@ impl Store {
             }
         }
         readable.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
+        let live = self.live_releases()?;
         let mut ranks: BTreeMap<_, usize> = BTreeMap::new();
         let mut items = Vec::new();
         let mut referenced = BTreeSet::new();
@@ -290,7 +318,7 @@ impl Store {
                     created: record.created,
                     rank,
                     pinned: self.is_pinned(&release),
-                    in_use: self.in_use(&lock, &release)?,
+                    in_use: live.contains(&release) || self.is_leased(&lock, &release)?,
                     release,
                     blobs,
                 });
@@ -310,7 +338,8 @@ impl Store {
             + unfinished.iter().map(|path| files::size(path)).sum::<u64>();
         let total_before = files::size(self.root());
         let known: u64 = sizes.values().sum();
-        let other = total_before.saturating_sub(known + unreferenced);
+        let reports = self.report_bytes()?;
+        let other = total_before.saturating_sub(known + unreferenced + reports);
         let mut releases = plan(policy, now, items.clone(), &sizes, other);
 
         let removed: BTreeSet<_> = releases
@@ -350,7 +379,7 @@ impl Store {
             unreferenced,
             total_before,
             total_after,
-            over_limit: total_after > policy.max_bytes(),
+            over_limit: total_after.saturating_sub(reports) > policy.max_bytes(),
         })
     }
 
@@ -416,6 +445,7 @@ mod tests {
             keep_newest,
             keep_days,
             max_total_mb,
+            ..Policy::default()
         }
     }
 

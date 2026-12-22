@@ -86,7 +86,7 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 - `rampe server invite` prints a link, `rampe://source?url=…&key=…&name=…`. The key travels in the link, not from the server it describes. The launcher shows name, address and fingerprint and asks before adding.
 - Sources without Rampe signatures (a plain git branch, GitHub releases made elsewhere) are possible, but the user picks *unsigned* explicitly and the UI keeps saying so.
 
-What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. An app that changes its own unpacked files changes them for later runs of that build.
+What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. **An app runs as the user, without a sandbox.** It can change whatever the user can: its own unpacked files, those of other releases and sources, the pinned keys in `sources/`, and on a build machine the publishing key. So the signature says who made what is started, not that it is harmless. Trust a source only as far as you would run its programs by hand.
 
 **Keys.** One publishing key per machine, in the store under `keys/` (directory 0700, `publish.key` 0600). Rampe refuses a key file that other users can read, and never replaces a key. Rotation is not solved yet.
 
@@ -105,6 +105,7 @@ A build server is added with its address and key and gets a name on this compute
 - **Syncing** asks for the names, fetches the records that aren't here yet, verifies them and keeps those that hold. Refused ones are reported each time and never kept. A release that is here is not asked for again, because it can't change. Everything else works offline from what was synced.
 - **Files stay on the server** until somebody fetches or runs the release. A download that breaks off goes on where it stopped. The whole file is checked before it counts, and if an earlier part was damaged, it is downloaded once more from the start.
 - **What the server lost** is `expired`. A release that is neither there nor here any more disappears from the list.
+- **It always ends.** One sync takes at most ten minutes and 10,000 new releases. What it has by then is kept, and the next one goes on. A server that says "nothing changed" to somebody who knows nothing is reported as broken.
 - **The client trusts nothing.** Everything it reads has a limit in size and time, redirects are never followed, proxies aren't used, and plain `http` is accepted only for this computer. Certificates are checked against the public roots.
 
 ### Links
@@ -117,15 +118,15 @@ A build server is added with its address and key and gets a name on this compute
 
 State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.** The server hands out names, signed records and payload files exactly as they are. It never reads the private key.
 
-It refuses to listen on anything but loopback. `tailscale serve` in front of it speaks TLS and adds `Tailscale-User-Login`. Every route, also an unknown one, needs exactly one such header with an allowed login. Without an allowed login the server refuses to start, except with `--unauthenticated-for-development`. The header is only as good as the machine: whoever has an account on it can reach the port and claim any login.
+It refuses to listen on anything but loopback. `tailscale serve` in front of it speaks TLS and adds `Tailscale-User-Login`. Every route, also an unknown one, needs exactly one such header with an allowed login. Before that, the request must be for a name that the server knows, which is this computer's own or `public_url`, so that no web page can reach it under another one. Without an allowed login the server refuses to start, except with `--unauthenticated-for-development`. The header is only as good as the machine: whoever has an account on it can reach the port and claim any login.
 
 **Downloads** are files besides the releases, such as the launcher's own app for a computer without Rampe. They are put there with a local command, have no signature, and are protected only by the tailnet and the login. [server.md](server.md#hand-out-the-launcher) says what that means.
 
 **Changes** are noticed by asking. The list of names has a token, and asking for the list *after* that token is answered when the list changes, or after 25 seconds. The server looks twice a second while somebody waits, so there is nothing to notify when something is published, removed or cleaned up.
 
-**In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
+**In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Everything that a request can make expensive is bounded, see [server.md](server.md#routes). Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login, and if that can't be opened, nothing is changed.
+**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
 
 ## Launcher
 
@@ -147,7 +148,7 @@ Preparing in the background is a per-app setting: nothing, the newest release, o
 
 A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and, with a variant, `RAMPE_VARIANT`. Other `RAMPE_*` variables are removed. Standard input is empty.
 
-Rampe records output, exit status and times. The log keeps the first and last 4 MiB of standard output and error together. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to 256 MiB and 1000 files in order of name. What goes over, and anything that isn't a plain file, is deleted when the run ends and listed as dropped.
+Rampe records output, exit status and times. The log keeps the first and last 4 MiB of standard output and error together. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to 256 MiB and 1000 files in order of name. What goes over, anything that isn't a plain file, and names that a report can't have (below) are deleted when the run ends and listed as dropped.
 
 An app runs in its own process group. Stopping sends SIGTERM to the group and SIGKILL after five seconds. **If the launcher is killed**, the app keeps running and its run still counts as running, because the app itself holds the run's lock as its standard input. When it ends, the run is `lost`: log and files are there, the exit status isn't.
 
@@ -155,9 +156,17 @@ An app runs in its own process group. Stopping sends SIGTERM to the group and SI
 
 The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. The window holds a report back for a while so that the note can go with it, see [ui.md](ui.md#behaviour-worth-knowing). A note can be changed once the run has ended, but the server keeps what it got first. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
 
-On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. Links are not followed, also not those that appear after the run ended.
+On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, also one that is written later, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
 
-The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`. Text from other computers is printed without control characters.
+The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`.
+
+**A report is data from another computer**, and whoever reads it is often an agent with a shell on the build machine.
+
+- No part of a file's path starts with a dot or is called `HEAD`. Git runs programs that the configuration of a repository names, and a directory is a repository if it has `.git`, or `HEAD` with a few others beside it. Editors, shells and agents look for dot files too. The launcher drops such files, the server refuses a report that has them.
+- Report files are never executable.
+- Other files that tools act on (a `Makefile`, `CLAUDE.md`, a page with scripts) are allowed, because no list of them would be complete. **So read the files by their path, and never make their directory a working directory.** Nothing in Rampe does.
+- Text is printed without characters that control the terminal or change the direction of writing. Each further line of a text with several is marked with `|`, so none can pass for a line of Rampe. With `--json` they are escaped.
+- The limits are checked again when a report is read. A stored one that breaks them, or can't be read, is left out with a warning that names it, and the others are shown.
 
 ## Storage
 
@@ -169,7 +178,7 @@ Both sides use the same store layout and the same policy.
 format                              layout version
 lock                                held while something is added or removed
 policy.toml                         optional, see below
-server.toml                         optional, whom `rampe serve` answers
+server.toml                         optional, whom `rampe serve` answers and under which name
 sources/<source>.toml               a build server: its address and pinned keys
 keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
@@ -187,8 +196,10 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Crashes.** Everything appears by renaming something finished into place, and disappears by renaming it into `tmp`. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
 
-**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
+**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its reports is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
 
-Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs have a size limit each but no lifetime yet, and that includes received reports.
+**Reports from other computers** have limits of their own, `max_reports` (1000) and `max_reports_mb` (5000) for the whole store, and never make a release go. When a new one arrives and there is no room, the oldest go, except those of pinned releases. If only such are left, the new one is refused. To keep the reports of a release, pin it. The oldest go rather than the new one, because the newest report is the one that somebody waits for. Two that arrive at the same moment can go over the limit until the next one.
+
+Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs of this computer have a size limit each but no lifetime yet.
 
 The storage view covers this computer and every linked server. Each keeps its own policy: a launcher can ask a server to show its usage, pin, remove or clean up, but not change how long it keeps things.

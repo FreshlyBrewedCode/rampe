@@ -11,11 +11,11 @@ use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
-use rampe_core::model::{Payload, ReleaseRecord, Target, size_text as size};
+use rampe_core::model::{Payload, ReleaseRecord, Target, is_deceptive, size_text as size};
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
 use rampe_core::report::Sending;
-use rampe_core::run::{Outcome, RunRecord};
+use rampe_core::run::{Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::sync::Synced;
@@ -40,7 +40,7 @@ impl Output {
     }
 
     pub fn json(&self) -> String {
-        format!("{:#}\n", self.json)
+        escaped(format!("{:#}\n", self.json))
     }
 }
 
@@ -49,10 +49,50 @@ impl Output {
 pub fn printable(text: &str) -> String {
     let visible = |c: char| match c {
         '\n' | '\t' => c,
-        c if c.is_control() => char::REPLACEMENT_CHARACTER,
+        c if is_deceptive(c) => char::REPLACEMENT_CHARACTER,
         c => c,
     };
     text.chars().map(visible).collect()
+}
+
+/// JSON may have such characters as they are inside of strings, and then a terminal obeys them.
+fn escaped(json: String) -> String {
+    match json.chars().any(|c| is_deceptive(c) && c != '\n') {
+        false => json,
+        true => json
+            .chars()
+            .map(|c| match is_deceptive(c) && c != '\n' {
+                true => format!("\\u{:04x}", u32::from(c)),
+                false => c.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// One document in one line.
+pub fn json_line(value: &Value) -> String {
+    escaped(format!("{value}\n"))
+}
+
+/// Text that may have several lines and may be somebody else's, after words of ours. The bar shows
+/// that the further lines belong to it. Otherwise they could pass for something that Rampe says.
+pub fn continued(text: &str) -> String {
+    text.trim_end().replace('\n', "\n  | ")
+}
+
+/// The same for a text that stands alone.
+fn quoted(text: &str) -> String {
+    text.lines().map(|line| format!("| {line}\n")).collect()
+}
+
+/// The start of a text, for one row of a list.
+fn brief(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("");
+    let mut short: String = line.chars().take(WIDEST).collect();
+    if short.len() < text.trim_end().len() {
+        short.push_str(" …");
+    }
+    short
 }
 
 fn to_json(value: &impl Serialize) -> Value {
@@ -68,22 +108,38 @@ fn with(value: &impl Serialize, more: Value) -> Value {
     value
 }
 
-/// Columns as wide as their longest cell.
+/// A longer cell doesn't push the next column further away for all rows.
+const WIDEST: usize = 100;
+
+/// Columns as wide as their longest cell. Further lines of a cell come below it, after a bar.
 fn table(rows: Vec<Vec<String>>) -> String {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let width = |column: usize| {
         let cells = rows.iter().filter_map(|row| row.get(column));
-        cells.map(|cell| cell.chars().count()).max().unwrap_or(0)
+        let widths = cells.flat_map(|cell| cell.lines().map(|line| line.chars().count()));
+        widths.max().unwrap_or(0).min(WIDEST)
     };
     let widths: Vec<_> = (0..columns).map(width).collect();
     let mut text = String::new();
     for row in &rows {
-        let cells = row.iter().zip(&widths);
-        let line: String = cells
-            .map(|(cell, width)| format!("{cell:width$}  "))
-            .collect();
-        text.push_str(line.trim_end());
+        let mut first = String::new();
+        let mut further = String::new();
+        let mut start = 0;
+        for (cell, width) in row.iter().zip(&widths) {
+            let mut lines = cell.lines();
+            let line = lines.next().unwrap_or("");
+            let gap = (width + 2).saturating_sub(line.chars().count()).max(2);
+            first.push_str(line);
+            // Not `{line:width$}`: that panics for widths over 65535.
+            first.push_str(&" ".repeat(gap));
+            for line in lines {
+                further.push_str(&format!("{}| {line}\n", " ".repeat(start)));
+            }
+            start += width + 2;
+        }
+        text.push_str(first.trim_end());
         text.push('\n');
+        text.push_str(&further);
     }
     text
 }
@@ -225,7 +281,7 @@ pub fn refused_line(refused: &Refused) -> String {
         app: refused.app.clone(),
         release: refused.release.clone(),
     };
-    format!("refused {name}: {}\n", refused.reason)
+    format!("refused {name}: {}\n", continued(&refused.reason))
 }
 
 /// One new release in the output of `sync` and `watch`.
@@ -246,7 +302,7 @@ pub fn synced(store: &Store, results: &[(Linked, Result<Synced, Error>)]) -> Out
             Err(e) => (&[][..], &[][..], Some(e)),
         };
         text.push_str(&match (error, new.len()) {
-            (Some(e), _) => format!("`{name}` failed: {e}\n"),
+            (Some(e), _) => format!("`{name}` failed: {}\n", continued(&e.message)),
             (None, 0) => format!("nothing new from `{name}`\n"),
             (None, count) => format!("{count} new from `{name}`\n"),
         });
@@ -344,7 +400,7 @@ pub fn release(store: &Store, release: &Release) -> Output {
         row(["signed by", &key]),
     ]));
     if !record.notes.is_empty() {
-        text.push_str(&format!("\n{}\n", record.notes.trim_end()));
+        text.push_str(&format!("\n{}", quoted(record.notes.trim_end())));
     }
     let list = |title: &str, rows: Vec<Vec<String>>| match rows.is_empty() {
         true => String::new(),
@@ -391,7 +447,7 @@ pub fn verified(results: &[Verified]) -> Output {
             .collect();
         let expired = result.files.iter().any(|(_, s)| *s == FileState::Expired);
         text.push_str(&match (&result.reason, expired) {
-            (Some(reason), _) => format!("REFUSED  {reason}\n"),
+            (Some(reason), _) => format!("REFUSED  {}\n", continued(reason)),
             (None, true) => format!("ok       {}, some files expired\n", result.release),
             (None, false) => format!("ok       {}\n", result.release),
         });
@@ -452,7 +508,7 @@ fn sending(run: &RunRecord) -> String {
 }
 
 pub fn sending_line(run: &RunRecord) -> String {
-    format!("report of {} {}\n", run.run, sending(run))
+    format!("report of {} {}\n", run.run, continued(&sending(run)))
 }
 
 pub fn sent(store: &Store, runs: &[RunRecord]) -> Output {
@@ -464,7 +520,8 @@ pub fn sent(store: &Store, runs: &[RunRecord]) -> Output {
     Output::new(json!({"runs": json}), text)
 }
 
-pub fn runs(store: &Store, runs: &[RunRecord]) -> Output {
+pub fn runs(store: &Store, listing: &RunListing) -> Output {
+    let runs = &listing.runs;
     let mut rows = vec![row([
         "RUN", "RELEASE", "ACTION", "VARIANT", "FROM", "OUTCOME", "NOTE",
     ])];
@@ -475,13 +532,8 @@ pub fn runs(store: &Store, runs: &[RunRecord]) -> Output {
             run.action.as_str(),
             run.variant.as_ref().map_or("-", |v| v.as_str()),
             &origin(run),
-            &outcome(run),
-            run.note
-                .as_deref()
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or(""),
+            &brief(&outcome(run)),
+            &brief(run.note.as_deref().unwrap_or("")),
         ]));
     }
     let text = match runs.is_empty() {
@@ -489,14 +541,15 @@ pub fn runs(store: &Store, runs: &[RunRecord]) -> Output {
         false => table(rows),
     };
     let json: Vec<_> = runs.iter().map(|r| run_json(store, r)).collect();
-    Output::new(json!({"runs": json}), text)
+    let unreadable = &listing.unreadable;
+    Output::new(json!({"runs": json, "unreadable": unreadable}), text)
 }
 
 pub fn run(store: &Store, run: &RunRecord) -> Output {
     let text = format!(
         "{} {}\nsee it with: rampe runs show {}\n",
         run.release,
-        outcome(run),
+        continued(&outcome(run)),
         run.run
     );
     Output::new(run_json(store, run), text)
@@ -529,7 +582,7 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
     }
     for file in &run.files_dropped {
         let shown = format!(
-            "{} ({}), over the limit or no plain file",
+            "{} ({}), over the limit, no plain file, or a name that a report can't have",
             file.path,
             size(file.bytes)
         );
@@ -550,26 +603,29 @@ fn last_lines(log: &Path) -> String {
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<_> = text.lines().collect();
     let last = &lines[lines.len().saturating_sub(40)..];
-    last.iter().map(|line| format!("{line}\n")).collect()
+    quoted(&last.join("\n"))
 }
 
 pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     let policy = &usage.policy;
     let mut text = format!(
-        "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n  downloads {}\n",
+        "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n  downloads {}\n  reports from other computers {}\n",
         size(usage.total),
         place,
         size(usage.payloads),
         size(usage.builds),
-        size(usage.runs),
+        size(usage.runs.saturating_sub(usage.reports)),
         size(usage.temporary),
-        size(usage.downloads)
+        size(usage.downloads),
+        size(usage.reports)
     );
     text.push_str(&format!(
-        "policy: keep the newest {} per app and everything younger than {} days, at most {}\n",
+        "policy: keep the newest {} per app and everything younger than {} days, at most {} without reports. At most {} reports with {}\n",
         policy.keep_newest,
         policy.keep_days,
-        size(policy.max_total_mb.saturating_mul(1_000_000))
+        size(policy.max_total_mb.saturating_mul(1_000_000)),
+        policy.max_reports,
+        size(policy.max_reports_mb.saturating_mul(1_000_000))
     ));
     let mut releases = usage.releases.clone();
     releases.sort_by_key(|r| std::cmp::Reverse(r.bytes));
@@ -618,7 +674,37 @@ pub fn cleaned(cleaned: &Cleaned) -> Output {
         },
     );
     if cleaned.over_limit {
-        text.push_str("still over the size limit: the rest is pinned, in use, the newest of its app, runs or downloads\n");
+        text.push_str("still over the size limit: the rest is pinned, in use, the newest of its app, runs of this computer or downloads\n");
     }
     Output::new(json, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_take_any_text() {
+        let long = "x".repeat(70_000);
+        let text = table(vec![
+            row(["a", &long, "end"]),
+            row(["bcd", "one\ntwo\n\nfour", "end"]),
+        ]);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], format!("a    {long}  end"));
+        assert_eq!(lines[1], format!("bcd  one{}end", " ".repeat(WIDEST - 1)));
+        assert_eq!(lines[2..], ["     | two", "     | ", "     | four"]);
+    }
+
+    #[test]
+    fn only_harmless_characters_are_printed() {
+        let text = "a\u{1b}[31m\r\u{7f}\u{9b}\u{2028}\u{202e}\u{2066}\tö\n";
+        let printed = printable(text);
+        assert_eq!(printed.matches('\u{fffd}').count(), 7, "{printed:?}");
+        assert!(printed.ends_with("\tö\n"));
+        let line = json_line(&json!({"note": text}));
+        assert!(line.chars().all(|c| c == '\n' || !is_deceptive(c)));
+        assert_eq!(line.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["note"], text);
+    }
 }

@@ -16,7 +16,7 @@ use rampe_core::release::Release;
 use rampe_core::report::Sending;
 use rampe_core::run::RunRecord;
 use rampe_core::server::BuildServer;
-use rampe_core::source::{Listing, Refused};
+use rampe_core::source::Listing;
 use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
@@ -28,6 +28,9 @@ use crate::output::{self, Output};
 
 const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7960);
+
+/// `watch` says no more about refused releases after this many.
+const MOST_REFUSED: usize = 10_000;
 
 #[derive(Subcommand)]
 pub enum Source {
@@ -70,6 +73,10 @@ pub struct Serve {
     /// `server.toml` in the store.
     #[arg(long, value_name = "LOGIN")]
     allow_login: Vec<String>,
+    /// How other computers reach this server, such as https://build.example.com:8449. Requests
+    /// for any other name are refused. Default: `public_url` in `server.toml` in the store.
+    #[arg(long, value_name = "URL")]
+    public_url: Option<ServerUrl>,
     /// For development only: answer everybody who can reach the port.
     #[arg(long, conflicts_with = "allow_login")]
     unauthenticated_for_development: bool,
@@ -79,9 +86,10 @@ pub struct Serve {
 pub enum Server {
     /// Print the link that makes a launcher trust this machine's releases.
     Invite {
-        /// How the other computers reach this server, such as https://build.example.com:8449
+        /// How the other computers reach this server, such as https://build.example.com:8449.
+        /// Default: `public_url` in `server.toml` in the store.
         #[arg(long)]
-        url: ServerUrl,
+        url: Option<ServerUrl>,
         /// What to suggest as its name. Default: the host name.
         #[arg(long)]
         name: Option<Id>,
@@ -102,10 +110,16 @@ pub fn serve(store: Store, args: Serve, json: bool) -> Result<(Output, u8)> {
     };
     let listen = args.listen.or(file.listen).unwrap_or(DEFAULT_LISTEN);
     let root = store.root().to_owned();
-    let server = rampe_server::Server::bind(store, Config { listen, access })?;
+    let mut server = rampe_server::Server::bind(store, Config { listen, access })?;
+    match args.public_url.or(file.public_url) {
+        Some(url) => server = server.known_as(&url),
+        None => eprintln!(
+            "warning: only programs on this computer get an answer, because nothing says how others reach it. Use --public-url, or `public_url` in `server.toml`"
+        ),
+    }
     let url = format!("http://{}", server.address()?);
     let text = match json {
-        true => format!("{}\n", serde_json::json!({"listening": url})),
+        true => output::json_line(&serde_json::json!({"listening": url})),
         false => format!("serving {} on {url}\n", root.display()),
     };
     print(&text)?;
@@ -118,6 +132,7 @@ pub fn server(store: &Store, command: Server) -> Result<Output> {
         Server::Downloads(command) => return downloads::run(store, command),
     };
     let key = store.public_key()?;
+    let url = public_url(store, url)?;
     let name = name_for(&url, name)?;
     let link = Link::Source {
         url,
@@ -125,6 +140,32 @@ pub fn server(store: &Store, command: Server) -> Result<Output> {
         name,
     };
     Ok(output::invite(&link, &key))
+}
+
+/// The address for an invitation. It must be one that the server answers to, so the one in
+/// `server.toml` counts for both.
+fn public_url(store: &Store, given: Option<ServerUrl>) -> Result<ServerUrl> {
+    let path = store.root().join("server.toml");
+    match (given, ConfigFile::read(store)?.public_url) {
+        (None, Some(known)) => Ok(known),
+        (None, None) => Err(Error::invalid(format!(
+            "how do other computers reach this server? Put `public_url` into {}, or use --url",
+            path.display()
+        ))),
+        // The server always answers to this computer's own names.
+        (Some(url), known) if known.as_ref() == Some(&url) || url.is_loopback() => Ok(url),
+        (Some(url), Some(known)) => Err(Error::invalid(format!(
+            "the server goes by {known} and wouldn't answer to {url}. Change `public_url` in {} if that is wrong",
+            path.display()
+        ))),
+        (Some(url), None) => {
+            eprintln!(
+                "warning: the server answers to this address only if it was started with `--public-url {url}`. With `public_url` in {} both always use the same",
+                path.display()
+            );
+            Ok(url)
+        }
+    }
 }
 
 fn name_for(url: &ServerUrl, name: Option<Id>) -> Result<Id> {
@@ -298,7 +339,8 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
     // What the store has counts and not only what this process learns: `rampe sync` or the
     // launcher may be faster to keep a new release.
     let mut seen: BTreeSet<ReleaseRef> = store.release_refs()?.into_iter().collect();
-    let mut told: BTreeSet<Refused> = BTreeSet::new();
+    // Names and not reasons: a hostile server could make up a new one each time.
+    let mut told: BTreeSet<ReleaseRef> = BTreeSet::new();
     let (send, news) = mpsc::channel();
     let store = Arc::new(store);
     for linked in sources {
@@ -307,10 +349,15 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
     }
     for synced in news {
         for refused in synced.refused {
-            if told.insert(refused.clone()) {
+            let name = ReleaseRef {
+                source: refused.source.clone(),
+                app: refused.app.clone(),
+                release: refused.release.clone(),
+            };
+            if told.len() < MOST_REFUSED && told.insert(name) {
                 print(&match json {
-                    true => format!("{}\n", serde_json::json!({"refused": refused})),
-                    false => output::refused_line(&refused),
+                    true => output::json_line(&serde_json::json!({"refused": refused})),
+                    false => output::printable(&output::refused_line(&refused)),
                 })?;
             }
         }
@@ -324,8 +371,8 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
         for release in listing.releases {
             if seen.insert((&release).into()) {
                 print(&match json {
-                    true => format!("{}\n", output::release_json(&store, &release)),
-                    false => output::release_line(&store, &release),
+                    true => output::json_line(&output::release_json(&store, &release)),
+                    false => output::printable(&output::release_line(&store, &release)),
                 })?;
             }
         }
@@ -352,7 +399,8 @@ fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
             }
             Err(e) => {
                 if !failing {
-                    eprintln!("warning: `{name}`: {e}. Trying again until it works");
+                    let why = output::printable(&output::continued(&e.message));
+                    eprintln!("warning: `{name}`: {why}. Trying again until it works");
                 }
                 failing = true;
                 std::thread::sleep(pause);

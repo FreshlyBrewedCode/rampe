@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use hyper::HeaderMap;
 use hyper::header::{self, HeaderValue};
 use rampe_core::Result;
 use rampe_core::downloads::{Download, DownloadName};
@@ -49,17 +48,8 @@ pub fn download(
     Ok(answer)
 }
 
-/// How the reader of a page reached this server. Only good for showing it to them again.
-/// `ServerUrl` lets nothing through that means something to a shell.
-fn address(headers: &HeaderMap) -> Option<ServerUrl> {
-    let host = headers.get(header::HOST)?.to_str().ok()?;
-    // Plain `http` is an address only on this computer.
-    let mut schemes = ["http", "https"].into_iter();
-    schemes.find_map(|scheme| format!("{scheme}://{host}").parse().ok())
-}
-
-/// The part of the first page about downloads. Trouble with them doesn't hide the releases.
-pub fn section(store: &Store, sums: &Sums, headers: &HeaderMap) -> String {
+/// The part of the first page about downloads, for a server that others reach at `address`. Trouble with them doesn't hide the releases.
+pub fn section(store: &Store, sums: &Sums, address: &ServerUrl) -> String {
     let read = || {
         let downloads = store.downloads()?;
         let sums = sums.of(&downloads)?;
@@ -72,10 +62,9 @@ pub fn section(store: &Store, sums: &Sums, headers: &HeaderMap) -> String {
     if downloads.is_empty() {
         return String::new();
     }
-    let address = address(headers);
     let items = downloads.iter().map(|(download, sum)| {
         let name = &download.name;
-        let install = address.as_ref().and_then(|a| name.install_line(a.as_str()));
+        let install = name.install_line(address.as_str());
         let install = install.map_or_else(String::new, |line| {
             let line = Escaped(line);
             format!("<small>Install it in a terminal on the Mac:</small><pre>{line}</pre>")

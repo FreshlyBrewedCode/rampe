@@ -25,10 +25,27 @@ impl ServerUrl {
         &self.0
     }
 
+    /// The host, and the port if one was given.
+    pub fn authority(&self) -> &str {
+        self.0.split_once("://").map_or("", |(_, rest)| rest)
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.0.starts_with("https:")
+    }
+
+    /// Whether it leads to the computer that asks, whichever that is.
+    pub fn is_loopback(&self) -> bool {
+        let authority = self.authority();
+        let port = authority
+            .rfind(':')
+            .filter(|at| !authority[*at..].contains(']'));
+        is_loopback(&authority[..port.unwrap_or(authority.len())])
+    }
+
     /// A name for the source: the first part of the host name, if that is one.
     pub fn suggested_name(&self) -> Option<Id> {
-        let (_, host) = self.0.split_once("://")?;
-        let label = host.split([':', '.']).next()?;
+        let label = self.authority().split([':', '.']).next()?;
         // An IP address starts with a number, and says nothing about whose it is.
         label.parse().ok().filter(|_| label.parse::<u8>().is_err())
     }
@@ -292,6 +309,25 @@ mod tests {
             "rampe://release?key=abc&app=demo&release=r1".into(),
         ] {
             assert!(bad.parse::<Link>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn addresses_of_this_computer() {
+        for (url, authority, loopback) in [
+            ("https://build.example.com", "build.example.com", false),
+            (
+                "https://build.example.com:8449",
+                "build.example.com:8449",
+                false,
+            ),
+            ("http://127.0.0.1:7960", "127.0.0.1:7960", true),
+            ("http://[::1]", "[::1]", true),
+            ("https://[::1]:1", "[::1]:1", true),
+            ("http://localhost", "localhost", true),
+        ] {
+            let url: ServerUrl = url.parse().unwrap();
+            assert_eq!((url.authority(), url.is_loopback()), (authority, loopback));
         }
     }
 }

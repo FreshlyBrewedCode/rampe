@@ -529,4 +529,24 @@ mod tests {
         let error = unpack(&b"not zstd"[..], 8, &dir.path().join("x")).unwrap_err();
         assert_eq!(error.kind, Kind::Refused);
     }
+
+    #[test]
+    fn special_permissions_are_dropped() {
+        let mut header = Header::new_gnu();
+        header.set_path("app").unwrap();
+        header.set_size(4);
+        // Set user and group id, sticky, and writable for everybody.
+        header.set_mode(0o7777);
+        header.set_cksum();
+        let mut tar = Builder::new(Vec::new());
+        tar.append(&header, &b"data"[..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let packed = zstd::encode_all(&tar[..], 1).unwrap();
+        let into = dir.path().join("build");
+        unpack(&packed[..], tar.len() as u64, &into).unwrap();
+        let mode = fs::metadata(into.join("app")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7022, 0, "{mode:o}");
+        assert_eq!(mode & 0o100, 0o100);
+    }
 }

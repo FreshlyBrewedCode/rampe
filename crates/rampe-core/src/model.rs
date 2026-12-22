@@ -424,6 +424,29 @@ pub(crate) fn check_variants(variants: &[Variant]) -> Result<()> {
     Ok(())
 }
 
+/// Characters that change how the text around them is shown: control characters, line ends that
+/// don't look like one, and those that turn the direction of reading.
+pub fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// At most `limit` characters of a text, in a form that `check_text` accepts.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    let harmless = |c| match c {
+        '\n' | '\t' => c,
+        c if is_deceptive(c) => char::REPLACEMENT_CHARACTER,
+        c => c,
+    };
+    let mut chars = text.chars().map(harmless);
+    let mut short: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        short.pop();
+        short.push('…');
+    }
+    short
+}
+
 /// A number of bytes for people.
 pub fn size_text(bytes: u64) -> String {
     match bytes {

@@ -528,17 +528,23 @@ impl Store {
     }
 
     /// Whether a run or a preparation needs the release's files now.
-    pub(crate) fn in_use(&self, _lock: &StoreLock, release: &ReleaseRef) -> Result<bool> {
-        let path = self.release_dir(release).join("lease");
-        if path.exists() {
-            match files::lock_file(&path)?.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(true),
-                Err(TryLockError::Error(e)) => return Err(e).at(&path),
-            }
-        }
+    pub(crate) fn in_use(&self, lock: &StoreLock, release: &ReleaseRef) -> Result<bool> {
         // A run whose launcher was killed has lost its lease, but the app may still be there.
-        self.has_live_run(release)
+        Ok(self.is_leased(lock, release)? || self.live_releases()?.contains(release))
+    }
+
+    /// Whether somebody prepares or runs a release. Quick, so it can be asked for many. The lock
+    /// keeps two that look at the same time from taking each other for that somebody.
+    pub(crate) fn is_leased(&self, _lock: &StoreLock, release: &ReleaseRef) -> Result<bool> {
+        let path = self.release_dir(release).join("lease");
+        if !path.exists() {
+            return Ok(false);
+        }
+        match files::lock_file(&path)?.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e).at(&path),
+        }
     }
 
     // Getting ready to run

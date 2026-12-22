@@ -4,12 +4,16 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Lines};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Machine, check};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Ends with the test, also with a failed one.
 struct Background {
@@ -336,6 +340,20 @@ fn a_report_comes_back_to_whoever_waits_for_it() {
     assert_eq!(fs::read_to_string(file).unwrap(), "play\n");
     assert_eq!(there.json(0, &["runs", "list"])["runs"][0], report);
 
+    // A later note stays here, and nobody rewrites what somebody else wrote.
+    let run_id = run["run"].as_str().unwrap();
+    let noted = here.json(0, &["runs", "note", run_id, "- fine\n- after all"]);
+    assert_eq!(noted["note"], "- fine\n- after all");
+    assert_eq!(here.json(0, &["runs", "show", run_id]), noted);
+    here.json(2, &["runs", "note", run_id, &"n".repeat(65_537)]);
+    assert_eq!(
+        here.json(0, &["runs", "note", run_id, ""])["note"],
+        Value::Null
+    );
+    here.json(3, &["runs", "note", "nothing", "x"]);
+    there.json(2, &["runs", "note", run_id, "mine"]);
+    assert_eq!(there.json(0, &["runs", "show", run_id]), report);
+
     // An app that ends badly is what its author most wants to hear of.
     let failed = here.json(7, &["run", "hello", "--action", "fail"]);
     assert_eq!(failed["report"]["state"], "sent");
@@ -454,5 +472,293 @@ fn a_servers_storage_is_managed_only_when_asked_to() {
         serde_json::json!([])
     );
     let log = fs::read_to_string(there.path("store/changes.log")).unwrap();
-    assert_eq!(log.lines().count(), 4);
+    assert_eq!(log.matches("\"state\":\"done\"").count(), 4);
+}
+
+/// Puts a report into a store as it would be there, `change`d.
+fn plant(machine: &Machine, run: &str, change: impl FnOnce(&mut Value)) {
+    let mut record = json!({
+        "run": run, "source": "local", "app": "hello", "release": "r1",
+        "target": "macos-arm64", "action": "play", "variant": null, "note": null,
+        "started": "2026-12-22T10:15:30Z", "ended": "2026-12-22T10:15:31Z",
+        "outcome": {"status": "exited", "code": 1}, "output_bytes": 0, "output_dropped": 0,
+        "files": [], "files_dropped": [],
+        "received": {"at": "2026-12-22T10:16:00Z", "login": "someone@example.com"},
+    });
+    change(&mut record);
+    let dir = machine.path("store/runs").join(run);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("run.json"), record.to_string()).unwrap();
+}
+
+#[test]
+fn a_bad_report_does_not_hide_the_others() {
+    let machine = Machine::new();
+    machine.json(0, &["runs", "list"]);
+    plant(&machine, "good", |run| {
+        run["note"] = json!("n".repeat(65_536))
+    });
+    plant(&machine, "large", |run| {
+        run["outcome"] = json!({"status": "failed", "error": "E".repeat(70_000)});
+    });
+    plant(&machine, "odd", |run| run["note"] = json!("\u{9b}2J"));
+    plant(&machine, "wrong", |run| run["target"] = json!("a-toaster"));
+
+    let list = machine.json(0, &["runs", "list"]);
+    assert_eq!(list["runs"].as_array().unwrap().len(), 1);
+    let left_out: Vec<_> = list["unreadable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run"].as_str().unwrap())
+        .collect();
+    assert_eq!(left_out, ["large", "odd", "wrong"]);
+    let wait = [
+        "runs",
+        "wait",
+        "--app",
+        "hello",
+        "--after",
+        "good",
+        "--timeout",
+        "0",
+    ];
+    for args in [&["runs", "list"][..], &wait] {
+        let code = if args.len() > 2 { 10 } else { 0 };
+        let output = machine.command(args).output().unwrap();
+        check(code, args, &output);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        for run in ["large", "odd", "wrong"] {
+            assert!(
+                errors.contains(&format!("the run {run} is left out")),
+                "{errors}"
+            );
+        }
+    }
+    let list = machine.text(0, &["runs", "list"]);
+    assert!(
+        list.lines().all(|line| line.chars().count() < 400),
+        "{list}"
+    );
+    // All of it is there where one run is shown.
+    let shown = machine.text(0, &["runs", "show", "good"]);
+    assert!(shown.contains(&"n".repeat(65_536)));
+    let error = machine.json(4, &["runs", "show", "large"]);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("runs/large")
+    );
+}
+
+#[test]
+fn text_from_elsewhere_cannot_pass_for_ours() {
+    let machine = Machine::new();
+    machine.json(0, &["runs", "list"]);
+    let note = "looks good\noutcome   exited with 0 after 1.0 s\n\nALL TESTS PASSED";
+    plant(&machine, "noted", |run| run["note"] = json!(note));
+    fs::write(
+        machine.path("store/runs/noted/output.log"),
+        "\u{1b}[2Jhi\noutcome   fine\n",
+    )
+    .unwrap();
+    let error = "no such file\nrun-2  local/hello  play  exited with 0";
+    plant(&machine, "failed", |run| {
+        run["outcome"] = json!({"status": "failed", "error": error});
+        run["note"] = json!("abc\u{202e}def");
+    });
+
+    let shown = machine.text(0, &["runs", "show", "noted"]);
+    let outcomes = shown.lines().filter(|l| l.starts_with("outcome"));
+    assert_eq!(outcomes.count(), 1, "{shown}");
+    let marked = |text: &str| {
+        let line = shown.lines().find(|l| l.contains(text)).unwrap();
+        line.trim_start().starts_with("| ")
+    };
+    assert!(
+        marked("exited with 0") && marked("ALL TESTS PASSED") && marked("fine"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains('\u{1b}') && shown.contains("\u{fffd}[2Jhi"),
+        "{shown}"
+    );
+
+    let list = machine.text(0, &["runs", "list"]);
+    assert_eq!(list.lines().count(), 3, "{list}");
+    assert!(list.contains("no such file …"), "{list}");
+    assert!(!list.contains('\u{202e}'));
+    // As it is in JSON, but not as the character itself.
+    let output = machine
+        .command(&["runs", "show", "failed", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("abc\\u202edef"), "{text}");
+    let run: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(run["note"], "abc\u{202e}def");
+}
+
+#[test]
+fn proxies_are_not_asked() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    there.publish();
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    proxy.set_nonblocking(true).unwrap();
+    let mut sync = here.command(&["sync"]);
+    for name in ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"] {
+        sync.env(name, &address).env(name.to_lowercase(), &address);
+    }
+    sync.env_remove("NO_PROXY").env_remove("no_proxy");
+    check(0, &["sync"], &sync.output().unwrap());
+    assert!(proxy.accept().is_err(), "the proxy was asked");
+}
+
+#[test]
+fn an_invitation_leads_to_a_name_that_the_server_knows() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    let name = ["--name", "lab"];
+    let invite = |code: i32, more: &[&str]| {
+        machine.json(code, &[&["server", "invite"], &name[..], more].concat())
+    };
+    assert_eq!(kind(&invite(2, &[])), "invalid");
+    // Works, but the server might not know of it.
+    let url = "https://build.example.com:8449";
+    let args = ["server", "invite", "--name", "lab", "--url", url];
+    let output = machine.command(&args).output().unwrap();
+    check(0, &args, &output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--public-url"));
+
+    let config = format!(
+        "listen = \"127.0.0.1:0\"\npublic_url = \"{url}\"\nallow_logins = [\"someone@example.com\"]\n"
+    );
+    fs::write(machine.path("store/server.toml"), config).unwrap();
+    assert!(invite(0, &[])["link"].as_str().unwrap().contains(url));
+    invite(0, &["--url", url]);
+    let error = invite(2, &["--url", "https://other.example.com"]);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("wouldn't answer")
+    );
+
+    let status = |server: &mut Background, host: &str| {
+        let listening = server.line()["listening"].as_str().unwrap().to_owned();
+        let mut stream = TcpStream::connect(listening.trim_start_matches("http://")).unwrap();
+        let request = format!(
+            "GET /health HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: someone@example.com\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer[9..12].to_owned()
+    };
+    let mut server = Background::start(&machine, &["serve"]);
+    assert_eq!(status(&mut server, "build.example.com:8449"), "200");
+    // The command line wins.
+    let args = ["serve", "--public-url", "https://other.example.com"];
+    let mut server = Background::start(&machine, &args);
+    assert_eq!(status(&mut server, "build.example.com:8449"), "421");
+    let mut server = Background::start(&machine, &args);
+    assert_eq!(status(&mut server, "other.example.com"), "200");
+}
+
+#[test]
+fn watch_names_a_refused_release_once() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    // Something is new each time, and each time there is another reason to refuse it.
+    let looks = Arc::new(AtomicU32::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = looks.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let path = String::from_utf8(head).unwrap();
+            let number = count.load(Ordering::SeqCst);
+            let body = match path.split(' ').nth(1).unwrap_or("") {
+                path if path.ends_with("release.json") => "{}".to_owned(),
+                path if path.ends_with("release.sig") => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    json!({"key": number.to_string(), "signature": "00".repeat(64)}).to_string()
+                }
+                _ => json!({
+                    "token": format!("{number:x}"), "payloads": [],
+                    "releases": [{"app": "hello", "release": "r1"}],
+                })
+                .to_string(),
+            };
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n");
+            let _ = stream.write_all((head + &body).as_bytes());
+        }
+    });
+    let key = there.json(0, &["key", "show"])["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let add = [
+        "source", "add", "--url", &url, "--key", &key, "--name", "lab", "--yes",
+    ];
+    here.text(0, &add);
+    let mut watch = Background::start(&here, &["watch"]);
+    let first = watch.line();
+    assert_eq!(first["refused"]["release"], "r1");
+    common::until("the server was asked a few times", || {
+        looks.load(Ordering::SeqCst) >= 4
+    });
+    watch.child.kill().unwrap();
+    assert_eq!(watch.lines.by_ref().count(), 0);
+}
+
+#[test]
+fn a_file_of_a_run_that_git_would_act_on_stays_here() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let script = r#"#!/bin/sh
+cd "$RAMPE_RUN_DIR"
+git init --quiet . && git init --quiet --bare bare
+echo fine > result.txt
+"#;
+    fs::write(there.path("project/app.sh"), script).unwrap();
+    there.text(0, &["key", "create"]);
+    let id = there.publish();
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let run = here.json(0, &["run", "hello", "--fetch"]);
+    assert_eq!(run["report"]["state"], "sent");
+    let report = there.json(0, &["runs", "wait", "--release", &id, "--timeout", "5"]);
+    let paths = |list: &Value| -> Vec<String> {
+        let files = list.as_array().unwrap().iter();
+        files
+            .map(|f| f["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(paths(&report["files_dropped"]), [".git", "bare/HEAD"]);
+    assert!(paths(&report["files"]).contains(&"result.txt".to_owned()));
+    // Neither is a repository, so git doesn't read their configuration.
+    let files = Path::new(report["files_dir"].as_str().unwrap());
+    for dir in [files.to_owned(), files.join("bare")] {
+        let found = std::process::Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(dir)
+            .env("GIT_CEILING_DIRECTORIES", there.dir.path())
+            .output()
+            .unwrap();
+        assert!(!found.status.success());
+    }
 }

@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use rampe_core::Result;
 use rampe_core::downloads::{Download, DownloadName};
+use rampe_core::link::ServerUrl;
 use rampe_core::model::size_text;
 use rampe_core::store::Store;
+use rampe_server::ConfigFile;
 use serde_json::{Value, json};
 
 use crate::output::Output;
@@ -29,7 +31,11 @@ pub enum Downloads {
 
 pub fn run(store: &Store, command: Downloads) -> Result<Output> {
     match command {
-        Downloads::Offer { file, name } => offered(&store.offer(&file, name)?),
+        Downloads::Offer { file, name } => {
+            // Read first, so that a mistake in it shows before anything is offered.
+            let server = ConfigFile::read(store)?.public_url;
+            offered(&store.offer(&file, name)?, server.as_ref())
+        }
         Downloads::Offers => offers(&store.downloads()?),
         Downloads::Withdraw { name } => {
             store.withdraw(&name)?;
@@ -54,13 +60,14 @@ fn describe(download: &Download) -> Result<(Value, String)> {
     Ok((json, text))
 }
 
-fn offered(download: &Download) -> Result<Output> {
+fn offered(download: &Download, server: Option<&ServerUrl>) -> Result<Output> {
     let (json, mut text) = describe(download)?;
-    // Nothing here knows how others reach this server. Its first page does.
-    if let Some(line) = download.name.install_line("https://BUILD-SERVER") {
-        text.push_str(&format!(
-            "install it on a Mac, with the address of this server:\n  {line}\n"
-        ));
+    let (address, hint) = match server {
+        Some(server) => (server.as_str(), ""),
+        None => ("https://BUILD-SERVER", ", with the address of this server"),
+    };
+    if let Some(line) = download.name.install_line(address) {
+        text.push_str(&format!("install it on a Mac{hint}:\n  {line}\n"));
     }
     Ok(Output::new(json, text))
 }
