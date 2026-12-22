@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use rampe_core::cleanup::{Pace, Policy, Reason, Settings};
+use rampe_core::cleanup::{Decision, Detail, Pace, Policy, Reason, Settings, explain_blocked};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
@@ -147,6 +147,11 @@ const STRICT: Policy = Policy {
 
 fn now() -> jiff::Timestamp {
     jiff::Timestamp::now()
+}
+
+/// When nothing counts any more as fetched or run lately.
+fn tomorrow() -> jiff::Timestamp {
+    now() + jiff::SignedDuration::from_hours(25)
 }
 
 #[test]
@@ -486,11 +491,11 @@ fn cleanup_keeps_the_record_and_says_expired() {
     let here = Target::current();
     drop(store.prepare(&machine.local(), &release, &here).unwrap());
 
-    let planned = store.clean(&STRICT, now(), true).unwrap();
+    let planned = store.clean(&STRICT, tomorrow(), true).unwrap();
     assert_eq!(planned.releases[0].reason, Reason::Old);
     assert_eq!(store.state(&release, &here), State::Ready);
 
-    let cleaned = store.clean(&STRICT, now(), false).unwrap();
+    let cleaned = store.clean(&STRICT, tomorrow(), false).unwrap();
     assert_eq!(cleaned.releases, planned.releases);
     assert!(cleaned.total_after < cleaned.total_before);
     assert_eq!(store.state(&release, &here), State::Expired);
@@ -527,8 +532,9 @@ fn nothing_goes_while_it_is_prepared_or_runs() {
     let name = ReleaseRef::from(&release);
     let store = &machine.store;
     let is_kept = || {
-        let cleaned = store.clean(&STRICT, now(), false).unwrap();
+        let cleaned = store.clean(&STRICT, tomorrow(), false).unwrap();
         assert_eq!(cleaned.releases[0].reason, Reason::InUse);
+        assert_eq!(cleaned.releases[0].detail, None);
         assert_eq!(store.remove(&name).unwrap_err().kind, Kind::Busy);
     };
     let build = store
@@ -550,7 +556,7 @@ fn nothing_goes_while_it_is_prepared_or_runs() {
     // The other tests start processes too, and one of them can hold a copy of the lock for an
     // instant. So it may take more than one look.
     let gone = || {
-        let cleaned = store.clean(&STRICT, now(), false).unwrap();
+        let cleaned = store.clean(&STRICT, tomorrow(), false).unwrap();
         cleaned.releases[0].reason == Reason::Old
     };
     assert!((0..100).any(|_| {
@@ -644,11 +650,15 @@ fn what_a_crash_leaves_is_cleaned_up() {
     fs::write(root.join("tmp/dead/.lock"), "").unwrap();
     fs::write(root.join("tmp/dead/half"), "half").unwrap();
     fs::write(root.join("blobs").join("ab".repeat(32)), "orphan").unwrap();
-    // One download was broken off, another one is under way.
-    fs::write(root.join("partial").join("cd".repeat(32)), "broken").unwrap();
+    // One download was broken off long ago, another one is under way, however slowly.
+    let broken = root.join("partial").join("cd".repeat(32));
+    fs::write(&broken, "broken").unwrap();
     let busy = root.join("partial").join("ef".repeat(32));
     let writer = fs::File::create(&busy).unwrap();
     writer.lock().unwrap();
+    for path in [&broken, &busy] {
+        set_age(path, Duration::from_secs(25 * 60 * 60));
+    }
     let clean = |dry_run| {
         let store = &machine.store;
         store.clean(&Policy::default(), now(), dry_run).unwrap()
@@ -663,13 +673,19 @@ fn what_a_crash_leaves_is_cleaned_up() {
     assert!(machine.blob(&release).exists());
 }
 
-/// Makes `policy.toml` as old as if it had been written long ago.
-fn write_settled(store: &Store, text: &str) {
-    let path = store.root().join("policy.toml");
-    fs::write(&path, text).unwrap();
-    let file = fs::File::options().append(true).open(&path).unwrap();
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
-    file.set_modified(long_ago).unwrap();
+fn set_policy(store: &Store, text: &str) {
+    fs::write(store.root().join("policy.toml"), text).unwrap();
+}
+
+/// Makes a file look as old as it says, as far as a program can. The system still knows better.
+fn set_age(path: &Path, age: Duration) {
+    let file = fs::File::options().append(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+fn minutes(minutes: i64) -> jiff::SignedDuration {
+    jiff::SignedDuration::from_mins(minutes)
 }
 
 #[test]
@@ -677,62 +693,59 @@ fn an_automatic_cleanup_is_due_when_something_came_in_or_time_has_passed() {
     let machine = Machine::new();
     let store = &machine.store;
     let pace = Pace::default();
-    let after = |minutes: i64| now() + jiff::SignedDuration::from_mins(minutes);
+    let after = |number: i64| now() + minutes(number);
+    // Whenever something is written into the policy, it takes ten minutes to count.
+    let soon = |number: i64| after(11 + number);
     let due = |at| store.cleanup_due(&pace, at).unwrap();
     machine.publish();
     // Nobody asked for it, whatever else the policy says.
-    assert!(!due(now()));
-    write_settled(store, "keep_newest = 1\nkeep_days = 0\n");
-    assert!(!due(now()));
+    assert!(!due(soon(0)));
+    set_policy(store, "keep_newest = 1\nkeep_days = 0\n");
+    assert!(!due(soon(0)));
 
     // Just written, so there is time to put a wrong number right.
-    let on = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
-    fs::write(store.root().join("policy.toml"), on).unwrap();
+    set_policy(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
     assert!(!due(now()) && !due(after(9)));
-    assert!(due(after(11)));
-    write_settled(store, on);
-    assert!(due(now()));
+    assert!(due(soon(0)));
     // Asking changes nothing, and a dry run is no cleanup.
     store.clean(&STRICT, now(), true).unwrap();
-    assert!(due(now()));
+    assert!(due(soon(0)));
     assert_eq!(store.last_cleanup(), None);
 
     let mut nothing = |_: &_| panic!("nothing goes");
-    let cleaned = store.clean_if_due(&pace, now(), &mut nothing).unwrap();
+    let cleaned = store.clean_if_due(&pace, soon(0), &mut nothing).unwrap();
     assert_eq!(cleaned.unwrap().freed(), 0);
     let last = store.last_cleanup().unwrap();
     assert!(last.automatic && last.expired == 0 && last.freed == 0);
-    assert!(!due(now()) && !due(after(59)) && due(after(61)));
+    assert!(!due(soon(0)) && !due(soon(59)) && due(soon(61)));
     // The clock was wrong then.
-    assert!(due(after(-61)));
+    assert!(due(soon(-61)));
 
     machine.set_data("2");
     machine.publish();
-    assert!(due(now()));
+    assert!(due(soon(0)));
     let mut planned = None;
     let mut hear = |cleaned: &rampe_core::cleanup::Cleaned| {
         planned = Some(cleaned.expired().count());
         Ok(())
     };
-    let cleaned = store.clean_if_due(&pace, now(), &mut hear).unwrap();
+    let cleaned = store.clean_if_due(&pace, soon(0), &mut hear).unwrap();
     let cleaned = cleaned.unwrap();
     assert_eq!((planned, cleaned.expired().count()), (Some(1), 1));
     let last = store.last_cleanup().unwrap();
     assert_eq!((last.expired, last.freed), (1, cleaned.freed()));
-    assert!(last.freed > 0 && !due(now()));
+    assert!(last.freed > 0 && !due(soon(0)));
     // The same files again, in a new release.
     machine.publish();
-    assert!(due(now()));
+    assert!(due(soon(0)));
     // One that somebody asked for counts too.
-    store
-        .clean(&Policy::read(store).unwrap(), now(), false)
-        .unwrap();
-    assert!(!store.last_cleanup().unwrap().automatic && !due(now()));
+    store.clean_by_policy(soon(0), false).unwrap();
+    assert!(!store.last_cleanup().unwrap().automatic && !due(soon(0)));
 
     // What can't be read is as good as none.
     fs::write(store.root().join("cleanup.json"), "{").unwrap();
-    assert!(due(now()));
-    write_settled(store, "automatic = 1\n");
+    assert!(due(soon(0)));
+    set_policy(store, "automatic = 1\n");
     assert_eq!(
         store.cleanup_due(&pace, now()).unwrap_err().kind,
         Kind::Invalid
@@ -746,25 +759,41 @@ fn an_automatic_cleanup_leaves_the_newest_whatever_the_policy_says() {
     let old = machine.publish();
     machine.set_data("2");
     let new = machine.publish();
-    write_settled(
+    set_policy(
         store,
         "automatic = true\nkeep_newest = 0\nkeep_days = 0\nmax_total_mb = 0\n",
     );
 
+    let pace = Pace {
+        settle: Duration::from_millis(400),
+        ..Pace::default()
+    };
+    let settle = || std::thread::sleep(pace.settle + Duration::from_millis(50));
+    settle();
     // Whoever writes it down can't, so nothing goes.
     let mut refuse = |_: &_| Err(rampe_core::Error::invalid("the log is full"));
-    let error = store.clean_if_due(&Pace::default(), now(), &mut refuse);
+    let error = store.clean_if_due(&pace, now(), &mut refuse);
     assert!(error.unwrap_err().message.contains("the log is full"));
     assert!(machine.blob(&old).exists() && store.last_cleanup().is_none());
+    // Whoever asks all the time doesn't read the whole store each time.
+    let mut never = |_: &_| panic!("it tries again at once");
+    for store in [store, &store.clone()] {
+        assert!(store.cleanup_due(&pace, now()).unwrap());
+        assert!(
+            store
+                .clean_if_due(&pace, now(), &mut never)
+                .unwrap()
+                .is_none()
+        );
+    }
 
-    let cleaned = store.clean_if_due(&Pace::default(), now(), &mut |_| Ok(()));
+    settle();
+    let cleaned = store.clean_if_due(&pace, now(), &mut |_| Ok(()));
     let cleaned = cleaned.unwrap().unwrap();
     assert_eq!(cleaned.releases[0].reason, Reason::Newest);
     assert!(!machine.blob(&old).exists() && machine.blob(&new).exists());
     // Who asks for it gets what the policy says.
-    store
-        .clean(&Policy::read(store).unwrap(), now(), false)
-        .unwrap();
+    store.clean_by_policy(now(), false).unwrap();
     assert!(!machine.blob(&new).exists());
 }
 
@@ -772,7 +801,7 @@ fn an_automatic_cleanup_leaves_the_newest_whatever_the_policy_says() {
 fn never_two_cleanups_at_once() {
     let machine = Machine::new();
     let store = &machine.store;
-    write_settled(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
+    set_policy(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
     let pace = Pace {
         interval: Duration::ZERO,
         settle: Duration::ZERO,
@@ -856,6 +885,13 @@ fn changing_the_policy_leaves_the_rest_of_the_file() {
         |change: &dyn Fn(&Settings) -> Result<Settings>| store.change_settings(change).unwrap_err();
     error(&|_| Err(rampe_core::Error::invalid("no")));
     assert!(read().starts_with("keep_newest = 2\n"));
+    // An older Rampe refuses a file with `automatic`, so without it there is no trace of it.
+    let off = |old: &Settings| Settings {
+        automatic: false,
+        ..*old
+    };
+    store.change_settings(|old| Ok(off(old))).unwrap();
+    assert_eq!(read(), "keep_newest = 2\nkeep_days = 3\nmax_reports = 7\n");
     // Whatever can be said can be read again.
     let most = Settings {
         policy: Policy {
@@ -881,6 +917,376 @@ fn changing_the_policy_leaves_the_rest_of_the_file() {
         assert_eq!(error(&|old| Ok(new(old))).kind, Kind::Invalid);
         assert_eq!(read(), bad);
     }
+}
+
+/// Four releases of an app, oldest first, of which one is kept by its number and none by its age.
+fn four(machine: &Machine) -> Vec<Release> {
+    let publish = |data: &str| {
+        machine.set_data(data);
+        machine.publish()
+    };
+    ["1", "2", "3", "4"].map(publish).into()
+}
+
+const HASTY: Pace = Pace {
+    interval: Duration::ZERO,
+    settle: Duration::ZERO,
+};
+
+#[test]
+fn work_in_progress_makes_no_release_go() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let releases = four(&machine);
+    set_policy(store, "automatic = true\nmax_total_mb = 2\n");
+    // A report on its way or a build being packed, what another cleanup is still deleting, a
+    // download under way, and one that was stopped.
+    let large = |path: PathBuf| {
+        let file = fs::File::create(path).unwrap();
+        file.set_len(5_000_000).unwrap();
+        file
+    };
+    let root = store.root();
+    fs::create_dir(root.join("tmp/busy")).unwrap();
+    let lock = fs::File::create(root.join("tmp/busy/.lock")).unwrap();
+    lock.lock().unwrap();
+    large(root.join("tmp/busy/body"));
+    let download = large(root.join("partial").join("ab".repeat(32)));
+    download.lock().unwrap();
+    large(root.join("partial").join("cd".repeat(32)));
+
+    let planned = store.clean_by_policy(now(), true).unwrap();
+    let mut never = |_: &_| panic!("nothing goes");
+    let cleaned = store.clean_if_due(&HASTY, now(), &mut never).unwrap();
+    let cleaned = cleaned.unwrap();
+    assert_eq!(cleaned.expired().count(), 0, "{:?}", cleaned.releases);
+    assert!(!cleaned.over_limit && !planned.over_limit);
+    assert_eq!(planned.releases, cleaned.releases);
+    assert_eq!(planned.total_before, cleaned.total_before);
+    assert!(releases.iter().all(|r| machine.blob(r).exists()));
+
+    // What is there for good counts.
+    fs::create_dir_all(root.join("downloads")).unwrap();
+    large(root.join("downloads/launcher"));
+    let planned = store.clean_by_policy(now(), true).unwrap();
+    assert!(planned.over_limit && planned.expired().count() == 3);
+}
+
+/// Runs `act` in another thread, which has to wait for the file `lock` of the store. `meanwhile`
+/// happens while it does.
+fn while_waiting<T: Send>(
+    store: &Store,
+    lock: &str,
+    act: impl FnOnce() -> T + Send,
+    meanwhile: impl FnOnce(),
+) -> T {
+    let path = store.root().join(lock);
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(act);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        meanwhile();
+        lock.unlock().unwrap();
+        waiting.join().unwrap()
+    })
+}
+
+#[test]
+fn a_policy_that_changes_while_a_cleanup_waits_counts() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let releases = four(&machine);
+    let all_are_here = || releases.iter().all(|r| machine.blob(r).exists());
+    let hasty = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
+    for lock in ["cleanup.lock", "lock"] {
+        set_policy(store, hasty);
+        let cleaned = while_waiting(
+            store,
+            lock,
+            || store.clean_by_policy(now(), false).unwrap(),
+            || set_policy(store, "keep_newest = 100\n"),
+        );
+        assert_eq!(cleaned.policy.keep_newest, 100);
+        assert!(all_are_here(), "{lock}");
+    }
+
+    // An automatic one doesn't wait for another, only for the lock of the store.
+    let automatic = |pace: Pace, new: &str| {
+        let clean = || store.clean_if_due(&pace, now(), &mut |_| Ok(())).unwrap();
+        while_waiting(store, "lock", clean, || set_policy(store, new))
+    };
+    set_policy(store, hasty);
+    assert!(automatic(HASTY, &hasty.replace("true", "false")).is_none());
+    assert!(all_are_here());
+    set_policy(store, hasty);
+    let cleaned = automatic(HASTY, &hasty.replace("= 1", "= 100"));
+    assert_eq!(cleaned.unwrap().policy.keep_newest, 100);
+    assert!(all_are_here());
+    // Not even if the new one lets the same go: it has the same time to be put right.
+    set_policy(store, hasty);
+    let pace = Pace {
+        settle: Duration::from_secs(3),
+        ..HASTY
+    };
+    std::thread::sleep(pace.settle);
+    assert!(automatic(pace, hasty).is_none());
+    assert!(all_are_here());
+}
+
+#[test]
+fn an_unreadable_record_keeps_the_files_that_it_may_need() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let [old, pinned] = [machine.publish(), machine.publish()];
+    assert_eq!(machine.blob(&old), machine.blob(&pinned));
+    machine.set_data("2");
+    let other = machine.publish();
+    machine.set_data("3");
+    machine.publish();
+    let name = ReleaseRef::from(&pinned);
+    store.set_pinned(&name, true).unwrap();
+    set_policy(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
+    // From a Rampe that isn't there yet.
+    let known = fs::read_to_string(machine.record(&pinned)).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&known).unwrap();
+    record["format"] = 99.into();
+    fs::write(machine.record(&pinned), record.to_string()).unwrap();
+
+    let planned = store.clean_by_policy(now(), true).unwrap();
+    let asked = store.clean_by_policy(now(), false).unwrap();
+    let mut never = |_: &_| panic!("nothing goes");
+    let automatic = store.clean_if_due(&HASTY, now(), &mut never).unwrap();
+    for cleaned in [planned, asked, automatic.unwrap()] {
+        assert_eq!(cleaned.blocked_by, std::slice::from_ref(&name));
+        assert!(cleaned.releases.iter().all(|d| d.keep && d.frees == 0));
+        assert_eq!((cleaned.freed(), cleaned.expired().count()), (0, 0));
+        let blocked = |d: &Decision| d.detail == Some(Detail::Blocked);
+        assert_eq!(cleaned.releases.iter().filter(|d| blocked(d)).count(), 2);
+    }
+    assert!(machine.blob(&old).exists() && machine.blob(&other).exists());
+    assert_eq!(store.last_cleanup().unwrap().expired, 0);
+    let usage = store.usage().unwrap();
+    assert_eq!(usage.blocked_by, std::slice::from_ref(&name));
+    let why = explain_blocked(&usage.blocked_by).unwrap();
+    assert!(
+        why.contains(&format!("rampe releases remove {name}")),
+        "{why}"
+    );
+
+    // As soon as it can be read, everything takes its course.
+    fs::write(machine.record(&pinned), known).unwrap();
+    let cleaned = store.clean_by_policy(now(), false).unwrap();
+    assert!(cleaned.blocked_by.is_empty() && !machine.blob(&other).exists());
+    assert!(machine.blob(&pinned).exists());
+}
+
+#[test]
+fn what_somebody_fetched_or_ran_stays_for_a_day() {
+    let machine = Machine::new();
+    let releases = four(&machine);
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+    let release = |release: &Release| {
+        source
+            .release(&id("demo"), &release.record().release)
+            .unwrap()
+    };
+    let fetch = |release: &Release| {
+        let mut go = |_| ControlFlow::Continue(());
+        store.download(&source, release, &Target::current(), &mut go)
+    };
+    // An old one that somebody wants to try again, and the newest.
+    let [old, new] = [release(&releases[0]), release(&releases[3])];
+    fetch(&old).unwrap();
+    fetch(&new).unwrap();
+    // Neither its age, its number nor its size counts.
+    set_policy(
+        &store,
+        "automatic = true\nkeep_newest = 1\nkeep_days = 0\nmax_total_mb = 0\n",
+    );
+    let is_here = || store.state(&old, &Target::current()) == State::Ready;
+    let hours = |hours: i64| now() + minutes(60 * hours);
+    for at in [now(), hours(23)] {
+        store.clean_if_due(&HASTY, at, &mut |_| Ok(())).unwrap();
+        assert!(is_here());
+        // One that is asked for does the same, and its dry run says so.
+        for dry_run in [true, false] {
+            let cleaned = store.clean_by_policy(at, dry_run).unwrap();
+            assert_eq!(cleaned.releases[1].detail, Some(Detail::UsedLately));
+            assert!(cleaned.releases[1].keep && is_here());
+        }
+    }
+    // Running it begins the day again.
+    let lease = store.root().join("releases/lab/demo");
+    let lease = lease.join(old.record().release.as_str()).join("lease");
+    set_age(&lease, Duration::from_secs(25 * 60 * 60));
+    assert!(store.clean_by_policy(now(), true).unwrap().freed() > 0);
+    drop(store.prepare(&source, &old, &Target::current()).unwrap());
+    assert_eq!(store.clean_by_policy(now(), true).unwrap().freed(), 0);
+    // It has a day from its end on, however long it took.
+    let build = store.prepare(&source, &old, &Target::current()).unwrap();
+    set_age(&lease, Duration::from_secs(25 * 60 * 60));
+    drop(build);
+    assert_eq!(store.clean_by_policy(now(), true).unwrap().freed(), 0);
+
+    store.clean_by_policy(hours(25), false).unwrap();
+    assert!(!is_here());
+    // Whoever wants the room now can still remove it.
+    store.remove(&ReleaseRef::from(&new)).unwrap();
+    assert!(names(&store.root().join("blobs")).is_empty());
+}
+
+#[test]
+fn a_stopped_download_keeps_what_it_has_for_a_day() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+    let release = source
+        .release(&id("demo"), &release.record().release)
+        .unwrap();
+    let mut stop = |_| ControlFlow::Break(());
+    store
+        .download(&source, &release, &Target::current(), &mut stop)
+        .unwrap_err();
+    let partial = || names(&store.root().join("partial")).len();
+    set_policy(&store, "automatic = true\n");
+    let hours = |hours: i64| now() + minutes(60 * hours);
+    for at in [now(), hours(23)] {
+        store.clean_if_due(&HASTY, at, &mut |_| Ok(())).unwrap();
+        let cleaned = store.clean_by_policy(at, false).unwrap();
+        assert_eq!((cleaned.unreferenced, partial()), (0, 1));
+    }
+    let cleaned = store.clean_by_policy(hours(25), false).unwrap();
+    assert!(cleaned.unreferenced > 0 && partial() == 0);
+}
+
+#[test]
+fn a_policy_that_brings_an_old_time_along_waits_too() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let pace = Pace::default();
+    let path = store.root().join("policy.toml");
+    let due = |minutes_from_now| {
+        let at = now() + minutes(minutes_from_now);
+        store.cleanup_due(&pace, at).unwrap()
+    };
+    let long = Duration::from_secs(20 * 365 * 86_400);
+    let new = machine.project.join("new.toml");
+    fs::write(&new, "automatic = true\n").unwrap();
+    set_age(&new, long);
+    // As `mv` and `cp -p` do it.
+    fs::rename(&new, &path).unwrap();
+    assert!(!due(0) && !due(9) && due(11));
+    // A time that is still to come says nothing about when it was put here either.
+    let file = fs::File::options().append(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + long)
+        .unwrap();
+    assert!(!due(0) && !due(9) && due(11));
+
+    // A link that is new, to a file that isn't, and the other way round.
+    let pace = Pace {
+        settle: Duration::from_millis(500),
+        ..pace
+    };
+    let due = || store.cleanup_due(&pace, now()).unwrap();
+    let settle = || std::thread::sleep(pace.settle + Duration::from_millis(50));
+    fs::rename(&path, &new).unwrap();
+    set_age(&new, long);
+    settle();
+    std::os::unix::fs::symlink(&new, &path).unwrap();
+    assert!(!due());
+    settle();
+    assert!(due());
+    fs::write(&new, "automatic = true\nkeep_newest = 1\n").unwrap();
+    set_age(&new, long);
+    assert!(!due());
+    settle();
+    assert!(due());
+}
+
+#[test]
+fn a_release_whose_files_stay_with_another_does_not_expire_again_and_again() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let [old, new] = [machine.publish(), machine.publish()];
+    assert_eq!(machine.blob(&old), machine.blob(&new));
+    set_policy(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
+    let mut never = |_: &_| panic!("nothing goes");
+    for _ in 0..2 {
+        let cleaned = store.clean_if_due(&HASTY, now(), &mut never).unwrap();
+        let cleaned = cleaned.unwrap();
+        assert_eq!(cleaned.releases[1].detail, Some(Detail::Shared));
+        assert_eq!(store.last_cleanup().unwrap().expired, 0);
+    }
+    let state = |release: &Release| store.state(release, &Target::current());
+    assert_eq!([state(&old), state(&new)], [State::Ready; 2]);
+    // Both go with the last that needs the files, and only then.
+    machine.set_data("2");
+    machine.publish();
+    let mut heard = 0;
+    let mut hear = |_: &_| {
+        heard += 1;
+        Ok(())
+    };
+    store.clean_if_due(&HASTY, now(), &mut hear).unwrap();
+    assert_eq!(store.last_cleanup().unwrap().expired, 2);
+    store.clean_if_due(&HASTY, now(), &mut hear).unwrap();
+    assert_eq!((store.last_cleanup().unwrap().expired, heard), (0, 1));
+    assert_eq!([state(&old), state(&new)], [State::Expired; 2]);
+}
+
+#[test]
+fn a_clock_that_jumps_is_asked_twice() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let releases = four(&machine);
+    let count = || releases.iter().filter(|r| machine.blob(r).exists()).count();
+    set_policy(store, "automatic = true\nkeep_newest = 1\n");
+    let pace = Pace {
+        settle: Duration::from_millis(500),
+        ..Pace::default()
+    };
+    let settle = || std::thread::sleep(pace.settle + Duration::from_millis(50));
+    let year = minutes(365 * 24 * 60);
+    let clean = |store: &Store, at| store.clean_if_due(&pace, at, &mut |_| Ok(()));
+    settle();
+    // Before the first cleanup, and after one.
+    let error = clean(store, now() + year).unwrap_err();
+    assert_eq!(error.kind, Kind::Busy);
+    assert!(error.message.contains("clock"), "{error}");
+    assert!(clean(store, now()).unwrap().is_none());
+    settle();
+    assert!(clean(store, now()).unwrap().is_some());
+    settle();
+    assert_eq!(clean(store, now() + year).unwrap_err().kind, Kind::Busy);
+    // Also for another process, or after a restart.
+    let other = Store::open(store.root()).unwrap();
+    assert!(clean(&other, now() + year).unwrap().is_none());
+    assert_eq!(count(), 4);
+    // Set right again in time, and nothing has happened.
+    settle();
+    machine.publish();
+    assert!(clean(store, now()).unwrap().is_some());
+    assert_eq!(count(), 4);
+
+    // But a computer that was off for a year isn't blocked, also if nobody stays for long: the
+    // one who comes next finds that somebody has looked before.
+    let next = Store::open(store.root()).unwrap();
+    assert_eq!(clean(&next, now() + year).unwrap_err().kind, Kind::Busy);
+    // A look from a time that is still to come was one by a wrong clock, and doesn't count.
+    let next = Store::open(store.root()).unwrap();
+    let error = clean(&next, now() + year - minutes(5000)).unwrap_err();
+    assert_eq!(error.kind, Kind::Busy);
+    let next = Store::open(store.root()).unwrap();
+    assert!(clean(&next, now() + year).unwrap().is_some());
+    assert_eq!(count(), 1);
 }
 
 #[test]
@@ -1070,7 +1476,7 @@ fn every_change_to_the_store_shows() {
     };
     store.add_source(&linked).unwrap();
     changed("a source");
-    store.clean(&STRICT, now(), false).unwrap();
+    store.clean(&STRICT, tomorrow(), false).unwrap();
     changed("cleaned");
     store.remove(&name).unwrap();
     changed("removed");

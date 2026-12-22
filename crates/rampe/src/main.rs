@@ -419,8 +419,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
             yes,
         }) => network::clean(&store, &source, dry_run, yes, cli.json)?,
         Command::Storage(Storage::Clean { dry_run, .. }) => {
-            let policy = Policy::read(&store)?;
-            output::cleaned(&store.clean(&policy, jiff::Timestamp::now(), dry_run)?)
+            output::cleaned(&store.clean_by_policy(jiff::Timestamp::now(), dry_run)?)
         }
         Command::Storage(Storage::Policy {
             change,

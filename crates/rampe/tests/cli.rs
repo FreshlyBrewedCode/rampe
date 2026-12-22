@@ -73,6 +73,12 @@ fn from_a_key_to_a_clean_store() {
     assert_eq!(clean["releases"][0]["reason"], "pinned");
     machine.json(8, &["releases", "remove", id]);
     machine.text(0, &["releases", "unpin", id]);
+    // It ran just now.
+    let clean = machine.json(0, &["storage", "clean", "--dry-run"]);
+    assert_eq!(clean["releases"][0]["detail"], "used-lately");
+    let explanation = clean["releases"][0]["explanation"].as_str().unwrap();
+    assert!(explanation.contains("24 hours"), "{explanation}");
+    machine.forget_use();
     let clean = machine.json(0, &["storage", "clean"]);
     assert_eq!(clean["releases"][0]["reason"], "old");
     assert_eq!(
@@ -173,6 +179,7 @@ fn a_killed_launcher_leaves_a_running_app_and_then_a_lost_run() {
 
     fs::write(machine.path("gate"), "").unwrap();
     until("the run is lost", || machine.status(&run) == "lost");
+    machine.forget_use();
     let clean = machine.json(0, &["storage", "clean"]);
     assert_eq!(clean["releases"][0]["reason"], "old");
     let settled = machine.json(0, &["runs", "show", &run]);
@@ -535,4 +542,32 @@ fn the_cleanup_policy_is_shown_and_changed() {
     ] {
         machine.text(2, &[&["storage", "policy"], bad].concat());
     }
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_named_where_it_blocks_cleanup() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    let old = machine.publish();
+    machine.change_app("newer");
+    let bad = machine.publish();
+    machine.change_app("newest");
+    machine.publish();
+    let policy = "keep_newest = 0\nkeep_days = 0\n";
+    fs::write(machine.path("store/policy.toml"), policy).unwrap();
+    fs::write(machine.record(&bad), "{\"format\": 99}").unwrap();
+
+    for args in [&["storage", "clean"][..], &["storage", "show"]] {
+        let text = machine.text(0, args);
+        assert!(text.contains("no release loses its files"), "{text}");
+        let remove = format!("rampe releases remove hello/{bad}");
+        assert!(text.contains(&remove), "{text}");
+        assert_eq!(machine.json(0, args)["blocked_by"][0]["release"], *bad);
+    }
+    // And doing that helps.
+    machine.text(0, &["releases", "remove", &bad]);
+    let clean = machine.json(0, &["storage", "clean"]);
+    assert_eq!(clean["blocked_by"], serde_json::json!([]));
+    let shown = machine.json(0, &["releases", "show", &old]);
+    assert_eq!(shown["state"], "expired");
 }

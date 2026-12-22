@@ -228,7 +228,8 @@ server.toml                         optional, whom `rampe serve` answers and und
 sources/<source>.toml               a build server: its address and pinned keys
 keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
-                                    `lease` and `expired` (the server lost the files)
+                                    `lease` (its time says when it was last fetched or run)
+                                    and `expired` (the server lost the files)
 blobs/<sha256>                      payloads as published or downloaded
 partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
@@ -241,14 +242,21 @@ tmp/                                work in progress, each with its own lock
 
 Releases are kept per source, because a key is trusted per source. Payloads are shared, because their name proves their content.
 
-**Crashes.** Everything appears by renaming something finished from `tmp` into place, also a new version of a file, and disappears by renaming it into `tmp`. Only `format` is older than `tmp`: a store that crashed while it was made can have a second one with letters behind its name. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it. Locks are file locks of the operating system, which end with their process.
+**Crashes.** Everything appears by renaming something finished from `tmp` into place, also a new version of a file, and disappears by renaming it into `tmp`. Only `format` is older than `tmp`: a store that crashed while it was made can have a second one with letters behind its name. Files are synced before that. A crash leaves garbage in `tmp`, an unfinished download or a payload without a release at worst, and the next command or cleanup removes it, an unfinished download after a day. Locks are file locks of the operating system, which end with their process.
 
-**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its reports is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
+**Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its reports is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody has worked on for a day.
+
+- **What was fetched or run in the last 24 hours stays too**, also over the size limit. Somebody wanted it, and an automatic cleanup would take it away again within seconds. This holds for every cleanup, so that a dry run tells the same as what happens. Whoever needs the room now can remove a release directly.
+- **Work in progress doesn't count towards the size**: what is in `tmp`, such as a report on its way or a build being packed, and unfinished downloads. It comes and goes, and must not make releases go.
+- **The policy that counts is the one at the moment in which a cleanup decides**, not the one when somebody asked for it. That can be a while before, if another cleanup is under way.
+- **An old release whose files all belong to one that stays** stays with it and isn't counted as expired.
 
 **Automatic cleanup.** With `automatic = true` in `policy.toml` nobody has to ask. It is off by default, so nothing changes for a store that never asked for it. Agents publish many releases a day, and a build machine shouldn't fill up because nobody thought of it.
 
-- **When** is decided in one place, `Store::cleanup_due` in `rampe-core`, for `rampe serve` and for a window alike: when a release or a file of one came in since the last cleanup, or an hour after that. The server looks every ten seconds. `cleanup.json` holds what was there at the end of the last cleanup, so this survives a restart.
-- **Not in the first ten minutes after `policy.toml` changed.** A wrong number deletes work, so there is time to put it right.
+- **When** is decided in one place, `Store::clean_if_due` in `rampe-core`, for `rampe serve` and for a window alike: when a release or a file of one came in since the last cleanup, or an hour after that. The server looks every ten seconds. `cleanup.json` holds what was there at the end of the last cleanup, so this survives a restart.
+- **Not in the first ten minutes after `policy.toml` changed.** A wrong number deletes work, so there is time to put it right. A file that was moved or copied here can bring an old time along, so the time counts too at which it came here, and both for a link and for what it leads to.
+- **A clock that looks wrong is asked twice.** If neither the last cleanup nor a change of the policy is within a day of now, the computer was off or its clock jumped. Then it says so, and nothing goes before another look ten minutes later, also after a restart. A clock that is still wrong then is believed, see [server.md](server.md#keep-it-from-filling-up).
+- **After an error it waits ten minutes**, because each attempt reads the whole store.
 - **What goes** is what `storage clean` would remove, with one difference: the newest release of each app stays even with `keep_newest = 0`. Otherwise a release would go right after it was published.
 - **One at a time**, also across processes. An automatic one that finds another under way does nothing.
 - **Nobody waits for it.** It has a thread of its own. Lists, records and downloads need no lock. A change, a report or `/v1/storage` can wait for the moment in which it decides, about half a second for 100,000 files. Deleting happens after that. A download that is under way from this server ends well, because its file is open already, but it can't go on in a second attempt.
@@ -257,13 +265,14 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Reports from other computers** have limits of their own, `max_reports` (1000) and `max_reports_mb` (5000) for the whole store, and never make a release go. When a new one arrives and there is no room, the oldest go, except those of pinned releases. If only such are left, the new one is refused. To keep the reports of a release, pin it. The oldest go rather than the new one, because the newest report is the one that somebody waits for. Two that arrive at the same moment can go over the limit until the next one.
 
-Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs of this computer have a size limit each but no lifetime yet.
+Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, and one from a newer Rampe may name them in a way that this one doesn't know. So as long as there is one, a cleanup removes no payload at all. Every cleanup, `storage show` and the server's output name the record and what to do about it. Runs of this computer have a size limit each but no lifetime yet.
 
 The storage view covers this computer and every linked server. Each keeps its own policy. A launcher can ask a server to show its usage, pin, remove or clean up.
 
 **Changing a server's policy from a launcher** needs `remote_policy = true` in the server's `server.toml`. The person who plays is often the one who knows what may go, and sits at another computer. But it decides what is deleted there later, for everybody, so whoever runs the server allows it first.
 
 - **There are limits**, because a wrong number deletes work: `keep_newest` 1 to 1000, `keep_days` 1 to 3650, `max_total_mb` 1000 to 10,000,000. The lower ones keep one request from emptying a server. 1000 MB also catches somebody who types 20 and means GB. The upper ones catch a few digits too many, with which nothing would ever go. On the machine itself they don't count.
+- **A value that stays as it is passes**, also beyond the limits. Whoever runs the server set it, and it is no reason to refuse a change of another one. What counts as unchanged is decided on the server, by what is there at that moment.
 - **It is always the whole policy**, never one value. So two changes at the same moment leave one of them and no mix.
 - **It removes nothing.** The answer has a dry run under the new policy, so a person sees what would go. The next cleanup does it, whoever asks for that. With `automatic` that is ten minutes later at the earliest.
 - **The limits for reports stay out of reach.** They protect the server from those who send.

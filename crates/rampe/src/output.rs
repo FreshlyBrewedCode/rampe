@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rampe_core::Error;
-use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage};
+use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage, explain_blocked};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
@@ -799,6 +799,7 @@ pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
         size(usage.reports)
     );
     text.push_str(&policy_text(&usage.settings(), usage.last_cleanup.as_ref()));
+    text.push_str(&blocked(&usage.blocked_by));
     let mut releases = usage.releases.clone();
     releases.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let rows: Vec<_> = releases
@@ -815,27 +816,33 @@ pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     Output::new(with(usage, more), text)
 }
 
+fn blocked(by: &[ReleaseRef]) -> String {
+    let why = explain_blocked(by).map(|why| format!("warning: {why}\n"));
+    why.unwrap_or_default()
+}
+
 pub fn cleaned(cleaned: &Cleaned) -> Output {
     let mut json = to_json(cleaned);
     if let Some(Value::Array(releases)) = json.get_mut("releases") {
         for (json, decision) in releases.iter_mut().zip(&cleaned.releases) {
-            *json = with(json, json!({"explanation": decision.reason.explain()}));
+            *json = with(json, json!({"explanation": decision.explain()}));
         }
     }
     let rows = cleaned.releases.iter().map(|decision| {
         let what = match (decision.keep, decision.frees) {
             (true, _) => "keep".to_owned(),
-            (false, 0) => "expire, its files are shared".to_owned(),
+            (false, 0) => "expire, with the files of another".to_owned(),
             (false, bytes) => format!("expire, frees {}", size(bytes)),
         };
         let release = decision.release.to_string();
-        row([&release, &what, decision.reason.explain()])
+        row([&release, &what, decision.explain()])
     });
     let mut text = table(rows.collect());
     if cleaned.unreferenced > 0 {
         let bytes = size(cleaned.unreferenced);
         text.push_str(&format!("{bytes} belong to no release and go too\n"));
     }
+    text.push_str(&blocked(&cleaned.blocked_by));
     let before = size(cleaned.total_before);
     let after = size(cleaned.total_after);
     text.push_str(
@@ -846,7 +853,7 @@ pub fn cleaned(cleaned: &Cleaned) -> Output {
         },
     );
     if cleaned.over_limit {
-        text.push_str("still over the size limit: the rest is pinned, in use, the newest of its app, runs of this computer or downloads\n");
+        text.push_str("still over the size limit: the rest is pinned, in use or was in the last 24 hours, the newest of its app, runs of this computer or downloads\n");
     }
     Output::new(json, text)
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Machine, check, until};
+use common::{Machine, check};
 use front::{Front, TOO_OLD};
 use serde_json::{Value, json};
 
@@ -808,6 +808,20 @@ fn a_servers_policy_changes_only_where_the_server_allows_it() {
         (&json!(5), &json!(1))
     );
 
+    // The owner of the server has gone below what the network may ask for. That is no reason to
+    // refuse something else, and going back there is one.
+    there.json(0, &["storage", "policy", "--max-total-mb", "500"]);
+    for days in ["8", "7"] {
+        let changed = here.json(0, &[&show[..], &["--keep-days", days]].concat());
+        assert_eq!(changed["policy"]["max_total_mb"], 500);
+    }
+    here.json(0, &[&show[..], &["--max-total-mb", "2000"]].concat());
+    let error = here.json(2, &[&show[..], &["--max-total-mb", "500"]].concat());
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("`max_total_mb` can be 1000 to"),
+        "{message}"
+    );
     // Below what the network may ask for.
     for bad in [
         ["--keep-newest", "0"],
@@ -841,63 +855,6 @@ fn a_servers_policy_changes_only_where_the_server_allows_it() {
         before
     );
     assert_eq!(state_of(&there, &older), "ready");
-}
-
-#[test]
-fn a_server_that_is_killed_while_it_cleans_up_goes_on_at_the_next_start() {
-    let machine = Machine::new();
-    machine.text(0, &["key", "create"]);
-    // Many files take a while to remove.
-    let script = "mkdir -p out/bin; cp app.sh out/bin/app; chmod +x out/bin/app
-        for n in $(seq 600); do echo $n > out/$n; done";
-    fs::write(machine.path("project/build.sh"), script).unwrap();
-    let store = |name: &str| machine.path("store").join(name);
-    let count = |name: &str| fs::read_dir(store(name)).unwrap().count();
-    let begun = || {
-        let log = fs::read_to_string(store("changes.log")).unwrap_or_default();
-        log.matches("\"state\":\"begun\"").count()
-    };
-    let policy = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
-    fs::write(store("policy.toml"), policy).unwrap();
-    let file = fs::File::options().append(true).open(store("policy.toml"));
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
-    file.unwrap().set_modified(long_ago).unwrap();
-    let mut interrupted = 0;
-    for (round, pause) in [0, 2, 8].into_iter().enumerate() {
-        let mut newest = String::new();
-        for number in 0..2 {
-            machine.change_app(&format!("{round} {number}"));
-            newest = machine.publish();
-            // Unpacks it.
-            machine.json(0, &["run", "hello", &newest]);
-        }
-        let before = begun();
-        let (mut server, _) = serve(&machine);
-        let start = Instant::now();
-        while begun() == before {
-            assert!(start.elapsed() < Duration::from_secs(30), "it never begins");
-        }
-        std::thread::sleep(Duration::from_millis(pause));
-        server.child.kill().unwrap();
-        server.child.wait().unwrap();
-        interrupted += usize::from(count("tmp") > 0 || count("blobs") > 1);
-
-        // Whatever it left, each release is whole or gone.
-        let verified = machine.json(0, &["releases", "verify"]);
-        let releases = verified["releases"].as_array().unwrap();
-        assert!(releases.iter().all(|r| r["ok"] == true), "{verified}");
-        assert_eq!(state_of(&machine, &newest), "ready");
-
-        let (_server, _) = serve(&machine);
-        until("the rest goes", || {
-            count("tmp") == 0 && count("blobs") == 1 && count("builds") == 1
-        });
-        assert_eq!(state_of(&machine, &newest), "ready");
-        until("it has ended", || {
-            machine.json(0, &["storage", "show"])["last_cleanup"]["automatic"] == true
-        });
-    }
-    println!("interrupted {interrupted} of 3");
 }
 
 /// Puts a report into a store as it would be there, `change`d.

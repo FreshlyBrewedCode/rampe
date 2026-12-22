@@ -11,7 +11,7 @@ use std::time::Duration;
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::{HeaderMap, Request, StatusCode, header};
 use jiff::Timestamp;
-use rampe_core::cleanup::{Cleaned, Policy, Settings};
+use rampe_core::cleanup::{Cleaned, Settings};
 use rampe_core::model::Id;
 use rampe_core::server::{
     CHANGE_HEADER, CHANGE_VALUE, CleanRequest, Done, NOTE_TYPE, NoteRequest, PinRequest,
@@ -184,10 +184,7 @@ fn apply(
         }
         ["v1", "storage", "clean"] => {
             let CleanRequest { dry_run } = read_json(body, JSON_LIMIT)?;
-            let clean = || {
-                let policy = Policy::read(store)?;
-                store.clean(&policy, Timestamp::now(), dry_run)
-            };
+            let clean = || store.clean_by_policy(Timestamp::now(), dry_run);
             if dry_run {
                 return json(&clean().map_err(failed)?);
             }
@@ -206,7 +203,6 @@ fn apply(
         )),
         ["v1", "storage", "policy"] => {
             let request: PolicyRequest = read_json(body, JSON_LIMIT)?;
-            request.check().map_err(failed)?;
             set_policy(store, login.as_deref(), &request)
         }
         _ => Err(Refusal::not_found()),
@@ -221,6 +217,7 @@ fn set_policy(
     let failed = |e: Error| Refusal::change(&e);
     // First, so that nothing is changed if this can't be answered.
     let planned = Settings::read(store).and_then(|old| {
+        request.check(&old)?;
         let policy = request.applied_to(&old).policy;
         store.clean(&policy, Timestamp::now(), true)
     });
@@ -233,6 +230,8 @@ fn set_policy(
     // Written down while nobody else can change the policy, so the old values are those that
     // really were there. Asking for what is there already is no change.
     let result = store.change_settings(|old| {
+        // Again, because a value that has changed since is no longer one that stays.
+        request.check(old)?;
         let new = request.applied_to(old);
         if new != *old {
             change.old = Some(old.into());

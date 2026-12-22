@@ -5,18 +5,19 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Answer, LOGIN, Machine, raw, send};
+use common::{Answer, LOGIN, Machine, id, raw, send};
 use rampe_core::Kind;
 use rampe_core::cleanup::{Pace, Policy, Settings};
 use rampe_core::model::Target;
 use rampe_core::release::Release;
 use rampe_core::server::{BuildServer, PolicyRequest};
-use rampe_core::store::{State, Store};
-use rampe_server::{Access, Server};
+use rampe_core::store::{ReleaseRef, State, Store};
+use rampe_server::{Access, Config, Server};
 use serde_json::{Value, json};
 
 const ROUTE: &str = "/v1/storage/policy";
@@ -387,6 +388,14 @@ fn until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Makes it look as if nobody had run a release since yesterday.
+fn forget_use(machine: &Machine, release: &Release) {
+    let lease = machine.record_dir(release).join("lease");
+    let lease = fs::File::options().write(true).open(lease).unwrap();
+    let yesterday = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+    lease.set_modified(yesterday).unwrap();
+}
+
 /// The server has looked again since now.
 fn next_cleanup(machine: &Machine) {
     let last = || machine.store.last_cleanup().map(|last| last.at);
@@ -443,6 +452,10 @@ fn a_server_cleans_up_by_itself_only_if_told_to() {
         |release: &Release| machine.store.state(release, &Target::current()) == State::Ready;
     assert!([&new, &used, &newest].into_iter().all(is_ready));
     drop(build);
+    next_cleanup(&machine);
+    next_cleanup(&machine);
+    assert!(is_ready(&used));
+    forget_use(&machine, &used);
     until("what nobody uses any more goes", || !is_ready(&used));
     assert!(is_ready(&new) && is_ready(&newest));
 }
@@ -515,6 +528,229 @@ fn nothing_happens_that_cannot_be_written_down() {
     // As soon as there is room again.
     fs::remove_file(&path).unwrap();
     until("the old one goes", || !machine.blob(&old).exists());
+}
+
+#[test]
+fn a_report_on_its_way_makes_no_release_go() {
+    let machine = Machine::new();
+    let releases =
+        [1, 2, 3, 4].map(|seed| machine.publish("demo", "Release", &common::noise(seed, 100_000)));
+    fs::write(
+        policy_file(&machine),
+        "automatic = true\nmax_total_mb = 2\n",
+    )
+    .unwrap();
+    let address = machine.serve_as(Access::Unauthenticated, hasty);
+    next_cleanup(&machine);
+    // One file of 5 MB, of which the last part takes its time.
+    let release = releases[3].record().release.as_str();
+    let run = json!({
+        "run": "run", "source": "local", "app": "demo", "release": release,
+        "target": "macos-arm64", "action": "play", "variant": null, "note": null,
+        "started": "2026-12-22T10:15:30Z", "ended": "2026-12-22T10:15:31Z",
+        "outcome": {"status": "exited", "code": 0}, "output_bytes": 0, "output_dropped": 0,
+        "files": [{"path": "video", "bytes": 5_000_000}], "files_dropped": [],
+    });
+    let head = format!("{}\n", json!({"log": 0, "run": run}));
+    let length = head.len() + 5_000_000;
+    let request = format!(
+        "POST /v1/releases/demo/{release}/runs/run HTTP/1.1\r\nHost: {address}\r\nRampe-Request: 1\r\nContent-Type: application/x-rampe-report\r\nContent-Length: {length}\r\n\r\n{head}"
+    );
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(&vec![b'x'; 4_900_000]).unwrap();
+    let temporary = || machine.store.usage().unwrap().temporary;
+    until("most of it is there", || temporary() > 4_800_000);
+    next_cleanup(&machine);
+    next_cleanup(&machine);
+    assert!(temporary() > 4_800_000);
+    assert!(releases.iter().all(|r| machine.blob(r).exists()));
+    // Nor when it is here.
+    stream.write_all(&vec![b'x'; 100_000]).unwrap();
+    until("it is here", || {
+        machine.store.usage().unwrap().reports > 5_000_000
+    });
+    next_cleanup(&machine);
+    assert!(releases.iter().all(|r| machine.blob(r).exists()));
+}
+
+#[test]
+fn a_cleanup_that_waits_takes_the_policy_that_counts_then() {
+    let machine = Machine::new();
+    let releases = [b"1", b"2", b"3"].map(|data| machine.publish("demo", "Release", data));
+    fs::write(policy_file(&machine), "keep_newest = 1\nkeep_days = 0\n").unwrap();
+    let address = allowing(&machine);
+    let turn = fs::File::create(machine.store.root().join("cleanup.lock")).unwrap();
+    turn.lock().unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| client(address).clean(false).unwrap());
+        until("it waits", || log(&machine).len() == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        let answer = client(address).set_policy(&PolicyRequest {
+            keep_newest: 100,
+            ..PolicyRequest::from(&Settings::default())
+        });
+        assert_eq!(answer.unwrap().settings.policy.keep_newest, 100);
+        turn.unlock().unwrap();
+        assert_eq!(waiting.join().unwrap().policy.keep_newest, 100);
+    });
+    assert!(releases.iter().all(|r| machine.blob(r).exists()));
+}
+
+#[test]
+fn only_a_value_that_stays_can_be_beyond_the_limits() {
+    let machine = Machine::new();
+    fs::write(
+        policy_file(&machine),
+        "keep_newest = 0\nkeep_days = 5000\nmax_total_mb = 20\n",
+    )
+    .unwrap();
+    let address = allowing(&machine);
+    let send = |newest: u64, days: u64, mb: u64| {
+        let body = json!({"keep_newest": newest, "keep_days": days, "max_total_mb": mb, "automatic": true});
+        change(address, &body.to_string()).status
+    };
+    // Also not in the direction of the limits, and not together with one that stays.
+    for bad in [
+        (0, 5000, 21),
+        (0, 4999, 20),
+        (0, 5001, 20),
+        (0, 0, 20),
+        (0, 5000, 0),
+    ] {
+        assert_eq!(send(bad.0, bad.1, bad.2), 400, "{bad:?}");
+    }
+    assert!(log(&machine).is_empty());
+    assert_eq!(send(0, 5000, 20), 200);
+    assert_eq!(send(2, 5000, 20), 200);
+    // It isn't what is there any more.
+    assert_eq!(send(0, 5000, 20), 400);
+    let settings = Settings::read(&machine.store).unwrap();
+    let policy = settings.policy;
+    assert!(settings.automatic);
+    assert_eq!(
+        (policy.keep_newest, policy.keep_days, policy.max_total_mb),
+        (2, 5000, 20)
+    );
+}
+
+const SERVE: &str = "RAMPE_TEST_SERVES";
+
+/// Not a test, but the process that [`own_process`] starts.
+#[test]
+fn serves_in_a_process_of_its_own() {
+    let Some(root) = std::env::var_os(SERVE) else {
+        return;
+    };
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        access: Access::Unauthenticated,
+    };
+    let store = Store::open(Path::new(&root)).unwrap();
+    let error = hasty(Server::bind(store, config).unwrap()).run();
+    panic!("{error:?}");
+}
+
+/// Serves in a process that can be killed. The real command would only clean up after minutes.
+fn own_process(machine: &Machine) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "serves_in_a_process_of_its_own", "--nocapture"])
+        .env(SERVE, machine.store.root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Ends it, and says what it told.
+fn end(mut server: Child) -> String {
+    server.kill().unwrap();
+    let output = server.wait_with_output().unwrap();
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn a_server_that_is_killed_while_it_cleans_up_goes_on_at_the_next_start() {
+    let machine = Machine::new();
+    // Many files take a while to remove.
+    let out = machine.dir.path().join("project-demo/out");
+    fs::create_dir_all(&out).unwrap();
+    for number in 0..600 {
+        fs::write(out.join(number.to_string()), number.to_string()).unwrap();
+    }
+    let count = |name: &str| {
+        let dir = machine.store.root().join(name);
+        fs::read_dir(dir).unwrap().count()
+    };
+    let begun = || {
+        let log = fs::read_to_string(machine.store.root().join("changes.log"));
+        let log = log.unwrap_or_default();
+        log.matches("\"state\":\"begun\"").count()
+    };
+    let policy = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
+    fs::write(policy_file(&machine), policy).unwrap();
+    let local = machine.store.trusted(&"local".parse().unwrap()).unwrap();
+    let mut interrupted = 0;
+    for (round, pause) in [0, 2, 8].into_iter().enumerate() {
+        let [old, new] = [0, 1].map(|number| {
+            let data = format!("{round} {number}");
+            let release = machine.publish("demo", "Release", data.as_bytes());
+            // Unpacks it.
+            let build = machine.store.prepare(&local, &release, &Target::current());
+            drop(build.unwrap());
+            forget_use(&machine, &release);
+            release
+        });
+        let before = begun();
+        let server = own_process(&machine);
+        let start = Instant::now();
+        while begun() == before {
+            assert!(start.elapsed() < Duration::from_secs(30), "it never begins");
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        end(server);
+        interrupted += usize::from(count("tmp") > 0 || count("blobs") > 1);
+
+        // Whatever it left, each release is whole or gone.
+        let state = |release: &Release| machine.store.state(release, &Target::current());
+        assert_eq!(state(&new), State::Ready);
+        let there = machine.store.has_file(&old.record().payloads[0].sha256);
+        assert!(there || state(&old) == State::Expired);
+        for release in [&old, &new] {
+            local
+                .release(&id("demo"), &release.record().release)
+                .unwrap();
+        }
+
+        let server = own_process(&machine);
+        until("the rest goes", || {
+            count("tmp") == 0 && count("blobs") == 1 && count("builds") == 1
+        });
+        next_cleanup(&machine);
+        end(server);
+        assert_eq!(state(&new), State::Ready);
+    }
+    println!("interrupted {interrupted} of 3");
+}
+
+#[test]
+fn a_server_says_once_why_it_does_not_clean_up() {
+    let machine = Machine::new();
+    let [old, bad] = [b"1", b"2"].map(|data| machine.publish("demo", "Release", data));
+    machine.publish("demo", "Release", b"3");
+    let policy = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
+    fs::write(policy_file(&machine), policy).unwrap();
+    let record = machine.record_dir(&bad).join("release.json");
+    fs::write(record, "{}").unwrap();
+    let server = own_process(&machine);
+    for _ in 0..3 {
+        next_cleanup(&machine);
+    }
+    let said = end(server);
+    let name = ReleaseRef::from(&bad).to_string();
+    assert_eq!(said.matches("can't do its work").count(), 1, "{said}");
+    assert!(said.contains(&name), "{said}");
+    assert!(machine.blob(&old).exists() && log(&machine).is_empty());
 }
 
 /// What a server from before all this answers.

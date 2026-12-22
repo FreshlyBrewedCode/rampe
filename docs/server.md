@@ -66,11 +66,19 @@ rampe storage policy --automatic on                        # and --keep-newest, 
 rampe storage show                                         # says when the last cleanup was and what it freed
 ```
 
-The running server notices this by itself. From then on it [cleans up by the policy](architecture.md#storage) after something was published and about every hour, but not in the first ten minutes after the policy was changed. What it removed is in [`changes.log`](#what-the-log-holds). It only writes into the store, so the unit above needs no change.
+The running server notices this by itself. From then on it [cleans up by the policy](architecture.md#storage) after something was published and about every hour, but not in the first ten minutes after the policy was changed. What it removed is in [`changes.log`](#what-the-log-holds). If it can't do its work, it prints why, once. It only writes into the store, so the unit above needs no change.
 
 With `remote_policy = true` in `server.toml`, and after a restart, launchers can change these four values too.
 
-After an update of Rampe, restart the server before you switch this on. An older one doesn't know `automatic` in `policy.toml` and refuses reports and cleanups because of it. It also doesn't start with `remote_policy` in `server.toml`.
+**A clock that is wrong by a year makes everything look old.** Then all goes that isn't pinned, running or among the `keep_newest` of its app, also what was fetched yesterday. If the clock seems to have jumped, the server prints a warning and waits ten minutes, which is enough for a computer that sets its clock from the network. It can't tell a clock that stays wrong from a computer that was off for a year, and cleans up then. Where the clock can't be trusted, leave `automatic` off, or set `keep_newest` to what you can't do without.
+
+**After an update of Rampe, restart the server before you switch this on.** An older `rampe` refuses what it doesn't know in these files:
+
+- With `automatic` in `policy.toml`, `storage show` and `storage clean` fail. A server that is still running answers `/v1/storage` with 500 and refuses reports.
+- **Reports refused that way are not sent again by themselves.** `rampe runs send RUN` on the computer where it ran sends one again.
+- With `remote_policy` in `server.toml`, `rampe serve` doesn't start.
+
+To go back to an older version, run `rampe storage policy --automatic off`, which takes the line out of `policy.toml`, and take `remote_policy` out of `server.toml` by hand.
 
 ## Hand out the launcher
 

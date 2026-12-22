@@ -171,11 +171,11 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
 | `runs send` | `{runs: [run]}`, those that it tried |
 | `quit` | `{closed: true}` |
-| `storage show` | `{store, policy, automatic, last_cleanup, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases |
+| `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean` |
 | `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
 | `storage policy` | `{store, policy, automatic, last_cleanup}`. After a change also `changed`, which is `false` if it was like that already, and `planned`, a document like that of `storage clean --dry-run` |
 | `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
-| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
+| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes |
 
 A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 

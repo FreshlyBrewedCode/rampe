@@ -115,6 +115,11 @@ pub fn names(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// When a file was last written, or nothing if that is no time that can be said.
+pub fn modified(meta: &fs::Metadata) -> Option<Timestamp> {
+    Timestamp::try_from(meta.modified().ok()?).ok()
+}
+
 /// The bytes in a file or directory tree. Links count as nothing and aren't followed. What
 /// disappears meanwhile counts as nothing too.
 pub fn size(path: &Path) -> u64 {

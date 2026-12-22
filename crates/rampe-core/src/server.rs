@@ -133,14 +133,17 @@ impl PolicyRequest {
     /// 1 GB to 10 TB. So 20 for somebody who meant GB is refused.
     pub const MAX_TOTAL_MB: RangeInclusive<u64> = 1000..=10_000_000;
 
-    /// Whether a server accepts these numbers.
-    pub fn check(&self) -> Result<()> {
+    /// Whether a server that has `now` accepts these numbers. One that stays as it is always
+    /// passes: whoever runs the server may have set it beyond the limits, and it says nothing
+    /// about the numbers that somebody wants to change.
+    pub fn check(&self, now: &Settings) -> Result<()> {
         fn within<T: PartialOrd + Display>(
             name: &str,
+            now: T,
             value: T,
             allowed: RangeInclusive<T>,
         ) -> Result<()> {
-            if allowed.contains(&value) {
+            if value == now || allowed.contains(&value) {
                 return Ok(());
             }
             let (least, most) = allowed.into_inner();
@@ -148,9 +151,11 @@ impl PolicyRequest {
                 "`{name}` can be {least} to {most} when it is changed from another computer, not {value}"
             )))
         }
-        within("keep_newest", self.keep_newest, Self::KEEP_NEWEST)?;
-        within("keep_days", self.keep_days, Self::KEEP_DAYS)?;
-        within("max_total_mb", self.max_total_mb, Self::MAX_TOTAL_MB)
+        let now = PolicyRequest::from(now);
+        let (newest, days, mb) = (now.keep_newest, now.keep_days, now.max_total_mb);
+        within("keep_newest", newest, self.keep_newest, Self::KEEP_NEWEST)?;
+        within("keep_days", days, self.keep_days, Self::KEEP_DAYS)?;
+        within("max_total_mb", mb, self.max_total_mb, Self::MAX_TOTAL_MB)
     }
 
     /// `settings` with this in it.
@@ -434,14 +439,7 @@ impl BuildServer {
     /// - `Unavailable` if its Rampe is too old to know this,
     /// - `Invalid` if a number is out of [range](PolicyRequest::check).
     pub fn set_policy(&self, policy: &PolicyRequest) -> Result<PolicyAnswer> {
-        let answer = self.change_json("/v1/storage/policy", policy);
-        answer.map_err(|e| match e.kind {
-            Kind::NotFound => Error::unavailable(format!(
-                "{}: the Rampe there is older and its cleanup can't be changed from here. Update it there first",
-                self.url
-            )),
-            _ => e,
-        })
+        self.change_json("/v1/storage/policy", policy)
     }
 
     pub fn set_pinned(&self, app: &Id, release: &Id, pinned: bool) -> Result<()> {
