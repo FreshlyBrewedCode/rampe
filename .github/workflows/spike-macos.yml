@@ -1,0 +1,49 @@
+name: spike-macos
+# Spends hosted macOS minutes: only for a commit on this branch that asks for it.
+on:
+  push:
+    branches: [spike/gpui-window]
+permissions:
+  contents: read
+concurrency:
+  group: spike-macos
+  cancel-in-progress: true
+jobs:
+  app:
+    if: contains(github.event.head_commit.message, '[macos]')
+    runs-on: macos-26
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: spike-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: build and bundle
+        run: |
+          time scripts/bundle-macos
+          du -sh target
+      - name: warm rebuild
+        run: |
+          touch crates/rampe-ui/src/view.rs
+          time cargo build --release --locked --target aarch64-apple-darwin -p rampe --features ui
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rampe-macos-arm64
+          path: dist/Rampe-macos-arm64.tar.gz
+          retention-days: 7
+      - name: prove
+        run: scripts/prove-macos
+        timeout-minutes: 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof
+          path: proof
+          retention-days: 7

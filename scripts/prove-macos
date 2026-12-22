@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Exercises dist/Rampe.app on a throwaway hosted runner and writes evidence to proof/.
+# Installs into /Applications and changes the system appearance: never run it on a person's Mac.
+set -uo pipefail
+[ "${GITHUB_ACTIONS:-}" = true ] || { echo "only for a hosted runner" >&2; exit 1; }
+cd "$(dirname "$0")/.." || exit 1
+mkdir -p proof
+exec > >(tee proof/report.txt) 2>&1
+bin=/Applications/Rampe.app/Contents/MacOS/rampe
+log="$HOME/Library/Application Support/Rampe/ui.log"
+failed=0
+
+say() { printf '\n== %s\n' "$*"; }
+check() { local what=$1; shift; if "$@"; then echo "PASS $what"; else echo "FAIL $what"; failed=1; fi; }
+wait_log() { for _ in $(seq 60); do grep -qF -- "$1" "$log" 2>/dev/null && return 0; sleep 0.5; done; return 1; }
+count() { pgrep -f "$bin" | wc -l | tr -d ' '; }
+one() { [ "$(count)" = 1 ]; }
+front() { lsappinfo info -only name "$(lsappinfo front)"; }
+is_front() { front | grep -q '"Rampe"'; }
+shot() { screencapture -x "proof/$1.png" && ls -l "proof/$1.png"; }
+stop() { pkill -f "$bin"; sleep 1; }
+
+say "machine"; sw_vers; sysctl -n machdep.cpu.brand_string; system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal|Resolution'
+say "binary"; vtool -show-build dist/Rampe.app/Contents/MacOS/rampe; otool -L dist/Rampe.app/Contents/MacOS/rampe
+du -sh dist/Rampe.app dist/Rampe-macos-arm64.tar.gz; codesign -dv dist/Rampe.app
+
+say "install without quarantine: curl and tar"
+(cd dist && exec python3 -m http.server 8931 --bind 127.0.0.1) >/dev/null 2>&1 & web=$!
+sleep 2
+curl -fsSL http://127.0.0.1:8931/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+echo "xattr: [$(xattr -r /Applications/Rampe.app)]"
+spctl --status; spctl --assess --type execute -vv /Applications/Rampe.app
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Rampe.app
+
+say "a link while Rampe is closed"
+check "not running before" [ "$(count)" = 0 ]
+open rampe://release/r-0150
+check "cold link arrives" wait_log 'showing Some("r-0150")'
+check "one process" one
+sleep 3; check "in front" is_front; shot cold-link
+
+say "a link while Rampe is open"
+open -a TextEdit; sleep 3; echo "front: $(front)"
+open rampe://release/r-0190
+check "warm link arrives" wait_log 'showing Some("r-0190")'
+check "one process" one
+sleep 2; check "in front" is_front; shot warm-link
+
+say "second launches"
+open -a TextEdit; sleep 2; open -a Rampe; sleep 2
+check "open -a: one process" one; check "open -a: in front" is_front
+open -a TextEdit; sleep 2; open -n -a Rampe
+check "open -n hands over" wait_log 'already running, handed over'; sleep 2
+check "open -n: one process" one; check "open -n: in front" is_front
+open -a TextEdit; sleep 2; "$bin" rampe://release/r-0170
+check "direct start hands its link over" wait_log 'showing Some("r-0170")'; sleep 2
+check "direct start: one process" one; check "direct start: in front" is_front
+
+say "appearance changes while open"
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to not dark mode'
+sleep 3; shot appearance-flipped
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to not dark mode'
+say "idle cost"; sleep 5; ps -o rss=,%cpu=,time= -p "$(pgrep -f "$bin" | head -1)"; sleep 10; ps -o rss=,%cpu=,time= -p "$(pgrep -f "$bin" | head -1)"
+stop; pkill TextEdit
+
+say "browser download: quarantine"
+q=$(mktemp -d); curl -fsSL -o "$q/Rampe.tar.gz" http://127.0.0.1:8931/Rampe-macos-arm64.tar.gz
+xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$q/Rampe.tar.gz"
+rm -rf /Applications/Rampe.app
+open -W -a "Archive Utility" "$q/Rampe.tar.gz" & sleep 8; pkill "Archive Utility"
+ls -l "$q"; app=$q/Rampe.app
+[ -d "$app" ] || { echo "Archive Utility did not unpack, using tar and xattr"; tar -xzf "$q/Rampe.tar.gz" -C "$q"; xattr -r -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$app"; }
+xattr -r "$app" | head; spctl --assess --type execute -vv "$app"
+mv "$app" /Applications/; lines=$(wc -l <"$log")
+open /Applications/Rampe.app & sleep 10; shot quarantined
+echo "processes: $(count)"; echo "new log lines: $(($(wc -l <"$log") - lines))"
+command log show --last 1m --style compact --predicate 'process == "syspolicyd"' 2>/dev/null | grep -iE 'rampe|deny|prompt|gatekeeper' | head -20
+pkill CoreServicesUIAgent; stop
+say "after xattr -dr com.apple.quarantine"
+xattr -dr com.apple.quarantine /Applications/Rampe.app; lines=$(wc -l <"$log"); open /Applications/Rampe.app; sleep 5
+echo "processes: $(count)"; tail -n +"$((lines + 1))" "$log"; stop
+
+kill $web; cp "$log" proof/ui.log
+exit $failed

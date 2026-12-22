@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Pictures of the UI in light and dark, without a Mac or a display.
+#
+#   nix develop .#ui -c scripts/shot [directory]            every scene, rendered offscreen
+#   nix develop .#ui -c scripts/shot --window [directory]   the real program in a virtual X server
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode=offscreen
+if [ "${1:-}" = --window ]; then mode=window; shift; fi
+out=${1:-target/shots}
+mkdir -p "$out"
+
+if [ "$mode" = offscreen ]; then
+  exec cargo run --quiet --locked -p rampe-ui --features shot --example shot -- "$out"
+fi
+
+cargo build --quiet --locked -p rampe --features ui
+bin=${CARGO_TARGET_DIR:-target}/debug/rampe
+state=$(mktemp -d)
+pids=()
+cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$state"; }
+trap cleanup EXIT
+
+# Xvfb picks a free display and writes its number.
+mkfifo "$state/display"
+Xvfb -displayfd 3 -screen 0 1080x720x24 -nolisten tcp 3>"$state/display" 2>"$state/xvfb.log" &
+pids+=($!)
+read -r number <"$state/display"
+export DISPLAY=:$number
+unset WAYLAND_DISPLAY
+
+for appearance in light dark; do
+  RAMPE_APPEARANCE=$appearance RAMPE_UI_DIR=$state/$appearance "$bin" 2>"$state/$appearance.log" &
+  app=$!
+  pids+=("$app")
+  for _ in $(seq 100); do
+    grep -q 'window open' "$state/$appearance.log" && break
+    kill -0 "$app" 2>/dev/null || { cat "$state/$appearance.log" >&2; exit 1; }
+    sleep 0.1
+  done
+  sleep 1.5
+  maim --hidecursor "$out/window-$appearance.png"
+  echo "$out/window-$appearance.png"
+  kill "$app"; wait "$app" 2>/dev/null || true
+done
