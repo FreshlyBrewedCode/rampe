@@ -1,0 +1,31 @@
+[package]
+name = "rampe-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Draws the window into PNG files (scripts/shot). Never in a release build.
+shot = ["gpui-kit/test-support", "dep:image"]
+
+[dependencies]
+async-channel = "=2.5.0"
+# One facade crate pins gpui, its platform crates and gpui-component to a matching set.
+# Without default features so that `web-threads` stays out.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+rampe-core = { path = "../rampe-core" }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
+tempfile = "3.27.0"
+
+[[example]]
+name = "shot"
+required-features = ["shot"]
+
+[lints]
+workspace = true

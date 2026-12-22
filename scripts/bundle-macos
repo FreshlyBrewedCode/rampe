@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Builds dist/Rampe.app and dist/Rampe-macos-arm64.tar.gz. Needs macOS and Rust, not full Xcode.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=13.0
+target=aarch64-apple-darwin
+
+cargo build --release --locked --target "$target" -p rampe --features ui
+binary=${CARGO_TARGET_DIR:-target}/$target/release/rampe
+version=$("$binary" --version | cut -d' ' -f2)
+
+app=dist/Rampe.app
+rm -rf dist
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/rampe"
+sed -e "s/@VERSION@/$version/" -e "s/@MINIMUM@/$MACOSX_DEPLOYMENT_TARGET/" \
+  packaging/macos/Info.plist >"$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+
+iconset=$(mktemp -d)/Rampe.iconset
+mkdir "$iconset"
+for size in 16 32 128 256; do
+  sips -z $size $size packaging/macos/icon.png --out "$iconset/icon_${size}x$size.png" >/dev/null
+  sips -z $((size * 2)) $((size * 2)) packaging/macos/icon.png --out "$iconset/icon_${size}x$size@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/Rampe.icns"
+
+# Ad hoc: enough for Apple Silicon to run it, not enough for Gatekeeper.
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict --verbose=2 "$app"
+tar -czf dist/Rampe-macos-arm64.tar.gz -C dist Rampe.app
+ls -l dist "$app/Contents/MacOS"

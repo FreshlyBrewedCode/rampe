@@ -151,6 +151,11 @@ impl Store {
         })
     }
 
+    /// Whether there is a store, without creating one.
+    pub fn exists(root: &Path) -> bool {
+        root.join("format").is_file()
+    }
+
     /// Opens a store and creates it if there is none.
     pub fn open(root: &Path) -> Result<Self> {
         let mut private = DirBuilder::new();

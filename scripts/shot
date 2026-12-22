@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Pictures of the window in light and dark, from a store made for them, without a display.
+#
+#   nix develop -c scripts/shot [directory]            every state, drawn offscreen
+#   nix develop -c scripts/shot --window [directory]   the real program in a virtual X server
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode=offscreen
+if [ "${1:-}" = --window ]; then mode=window; shift; fi
+out=$(realpath -m "${1:-dist/shots}")
+mkdir -p "$out"
+export TZ=UTC
+target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
+
+state=$(mktemp -d)
+pids=()
+cleanup() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$state"
+}
+trap cleanup EXIT
+
+if [ "$mode" = offscreen ]; then
+  cargo build --quiet --locked -p rampe
+  scripts/demo-store "$state/store" "$target/debug/rampe"
+  cargo run --quiet --locked -p rampe-ui --features shot --example shot -- "$state/store" "$out"
+  exit
+fi
+
+cargo build --quiet --locked -p rampe --features ui
+scripts/demo-store "$state/store" "$target/debug/rampe"
+# Xvfb picks a free display and writes its number.
+mkfifo "$state/display"
+Xvfb -displayfd 3 -screen 0 1080x740x24 -nolisten tcp 3>"$state/display" 2>"$state/xvfb.log" &
+pids+=($!)
+read -r number <"$state/display"
+export DISPLAY=:$number
+unset WAYLAND_DISPLAY
+
+for appearance in light dark; do
+  export RAMPE_APPEARANCE=$appearance RAMPE_UI_DIR=$state/$appearance
+  "$target/debug/rampe" --store "$state/store" 2>"$state/$appearance.err" &
+  app=$!
+  pids+=("$app")
+  for _ in $(seq 100); do
+    grep -qs 'window open' "$RAMPE_UI_DIR"/*/ui.log && break
+    kill -0 "$app" 2>/dev/null || { cat "$state/$appearance.err" >&2; exit 1; }
+    sleep 0.1
+  done
+  sleep 2
+  maim --hidecursor "$out/window-$appearance.png"
+  echo "$out/window-$appearance.png"
+  kill "$app"; wait "$app" 2>/dev/null || true
+done

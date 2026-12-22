@@ -10,3 +10,12 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+[profile.release]
+strip = true
+
+# Full debug info for the window's 500 crates makes an 870 MB binary and a minute of linking.
+[profile.dev.package."*"]
+debug = false
+[profile.dev]
+debug = "line-tables-only"

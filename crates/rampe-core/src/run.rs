@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
@@ -29,6 +29,9 @@ const STOP_TIME: Duration = Duration::from_secs(5);
 /// How long to wait for the rest of the output when the app has ended but something it started
 /// still holds the pipe.
 const DRAIN_TIME: Duration = Duration::from_secs(1);
+
+/// Characters in a note.
+const NOTE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
@@ -140,7 +143,7 @@ pub fn start(
     let action = pick_action(&build, request.action.as_ref())?;
     let variant = pick_variant(&build, request.variant.as_ref())?;
     if let Some(note) = &request.note {
-        check_text("the note", note, 64 * 1024)?;
+        check_text("the note", note, NOTE_LIMIT)?;
     }
     let launch = &action.run[build.target()].command;
     let root = fs::canonicalize(build.dir()).at(build.dir())?;
@@ -539,6 +542,45 @@ impl Store {
                 many.len()
             ))),
         }
+    }
+
+    /// Changes what a person says about a run, once it has ended. Until then the launcher that
+    /// started it would overwrite the change.
+    pub fn set_note(&self, run: &Id, note: &str) -> Result<RunRecord> {
+        let note = note.trim_end();
+        check_text("the note", note, NOTE_LIMIT)?;
+        let _lock = self.lock()?;
+        let dir = self.run_dir(run);
+        if !dir.is_dir() {
+            return Err(Error::not_found(format!("there is no run {run}")));
+        }
+        let mut record = self.read_run(run)?;
+        if record.outcome == Outcome::Running {
+            return Err(Error::busy(
+                "it is still running, write the note when it has ended",
+            ));
+        }
+        record.note = (!note.is_empty()).then(|| note.to_owned());
+        write_record(&dir, &record)?;
+        Ok(record)
+    }
+
+    /// The last lines of what a run printed, also while it runs.
+    pub fn log_end(&self, run: &Id, lines: usize) -> Result<String> {
+        /// As much as anybody reads in a window or a terminal.
+        const BYTES: u64 = 64 * 1024;
+        let path = self.run_dir(run).join("output.log");
+        let mut file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            other => other.at(&path)?,
+        };
+        let start = file.metadata().at(&path)?.len().saturating_sub(BYTES);
+        file.seek(SeekFrom::Start(start)).at(&path)?;
+        let mut bytes = Vec::new();
+        file.take(BYTES).read_to_end(&mut bytes).at(&path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let all: Vec<&str> = text.lines().collect();
+        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
 
     fn read_run(&self, id: &Id) -> Result<RunRecord> {
