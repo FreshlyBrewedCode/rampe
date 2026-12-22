@@ -118,7 +118,6 @@ if info.get("RampeRevision") != commit:
 print(info["CFBundleShortVersionString"])
 PY
 version=$(python3 -I "$work/unpack.py" "$artifact/$archive.tar.gz" "$output" "$commit")
-version="$version (${commit:0:10})"
 
 # What pull requests are called, because the subject of a merge only has a number and a branch.
 titles() {
@@ -137,7 +136,7 @@ if [ -z "$notes" ]; then
 import json, sys
 found = [r for r in json.load(sys.stdin)["releases"] if r["source"] == "local" and r["commit"]]
 print(found[0]["commit"]["id"] if found else "")')
-  notes="Installing it replaces Rampe in the Applications folder, closes this window and opens the new one."
+  notes="Installing it replaces Rampe in the Applications folder, closes this window and opens the new one. If the window stays open, quit Rampe and open it again."
   if [ "$last" ] && [ "$last" != "$commit" ] && git merge-base --is-ancestor "$last" "$commit" 2>/dev/null; then
     changes=$(titles -50 "$last..$commit" | sed 's/^/- /')
     notes="$changes"$'\n\n'"$notes"

@@ -176,6 +176,13 @@ check "and what it started" run_says '"signal": 15'
 newest_run
 "$bin" quit
 check "nothing to quit" [ $? = 3 ]
+
+say "a link opens the new version, not its copy in the store"
+open "$(link clock "$clock")"
+check "it arrives" eventually logged "release=$clock"
+check "at the installed one" is_count 1
+"$bin" quit
+check "and that closes when nothing runs" [ $? = 0 ]
 pkill TextEdit
 kill "$server"
 

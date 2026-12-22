@@ -90,8 +90,10 @@ is_rampe "$new" || fail "$new is another app. Nothing was changed"
 if there "$target"; then
   is_rampe "$target" || fail "$target is not Rampe. Nothing was changed"
   old=$(version_of "$target") || old="an unknown version"
+  # The first versions can't be closed from outside, and would complain about the attempt.
+  "$target/Contents/MacOS/rampe" quit --help </dev/null >/dev/null 2>&1 && closes=yes || closes=
 else
-  old=
+  old='' closes=yes
 fi
 
 # The launcher that started this may be another copy.
@@ -133,8 +135,8 @@ esac
 run=${RAMPE_RUN_ID:-}
 store=${RAMPE_RUN_DIR:-}
 store=${store%/runs/*}
-if [ -z "$run" ] || [ -z "$store" ]; then
-  say "Quit Rampe and open it again to use it."
+if [ -z "$run" ] || [ -z "$store" ] || [ -z "$closes" ]; then
+  say "Quit Rampe and open it again to use the new version."
   exit
 fi
 

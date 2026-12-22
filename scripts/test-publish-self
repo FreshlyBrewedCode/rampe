@@ -148,7 +148,7 @@ echo "ok $what"
 
 what="publishes a prepared directory"
 publish --artifact "$top/first" --commit "$first" || wrong "failed"
-releases | grep -qF "[\"Rampe publishes itself\", \"0.1.0 (${first:0:10})\", \"Installing it" || wrong "$(releases)"
+releases | grep -qF "[\"Rampe publishes itself\", \"0.1.0\", \"Installing it" || wrong "$(releases)"
 echo "ok $what"
 
 what="publishes the newest run on main, with what changed"
@@ -156,7 +156,7 @@ echo 9 >"$GH/newest"
 github 9 "$good $second true" "$second"
 publish || wrong "failed"
 newest=$(releases | head -1)
-[[ $newest == "[\"Warmer buttons\", \"0.1.0 (${second:0:10})\", \"- Warmer buttons\\n\\nInstalling it"* ]] || wrong "$newest"
+[[ $newest == "[\"Warmer buttons\", \"0.1.0\", \"- Warmer buttons\\n\\nInstalling it"* ]] || wrong "$newest"
 [[ $newest == *"{\"dirty\": false, \"id\": \"$second\"}"* ]] || wrong "$newest"
 [ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
 echo "ok $what"

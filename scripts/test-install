@@ -53,6 +53,7 @@ bundle() { # path, version
   cat >"$1/Contents/MacOS/rampe" <<SH
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "rampe $2"; exit; fi
+if [ "\$*" = "quit --help" ]; then [ ! -e "\${0%/*}/no-quit" ]; exit; fi
 echo "$2: \$*" >>"\$HOME/calls"
 case "\$*" in
   *"runs show"*) cat "\$HOME/run.json"; echo '"status": "exited"' >"\$HOME/run.json" ;;
@@ -153,6 +154,14 @@ passed
 what="without a run it only installs"
 computer
 install RAMPE_RUN_ID= || wrong "failed"
+says "Quit Rampe and open it again"
+! grep -q . "$home/calls" || wrong "did more"
+passed
+
+what="leaves a version alone that can't be closed from outside"
+computer; touch "$apps/Rampe.app/Contents/MacOS/no-quit"
+install || wrong "failed"
+says "in place of 1 (old)"
 says "Quit Rampe and open it again"
 ! grep -q . "$home/calls" || wrong "did more"
 passed
