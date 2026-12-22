@@ -123,6 +123,8 @@ pub struct ConfigFile {
     pub allow_logins: Vec<String>,
     /// How other computers reach this server. `rampe server invite` puts it into the link.
     pub public_url: Option<ServerUrl>,
+    /// Whether launchers may change how this server cleans up.
+    pub remote_policy: bool,
 }
 
 impl ConfigFile {

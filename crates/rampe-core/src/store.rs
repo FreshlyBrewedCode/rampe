@@ -11,8 +11,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::archive;
@@ -29,6 +31,8 @@ const FORMAT: &str = "1\n";
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    /// When an automatic cleanup failed, if the last one did.
+    pub(crate) failed: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Which release, among all sources that this store knows.
@@ -85,13 +89,15 @@ impl Drop for StoreLock {
 /// Hears how many bytes of a download are there, and says whether to go on.
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> ControlFlow<()>;
 
-/// Keeps cleanup away from a release.
+/// Keeps cleanup away from a release. The time of its file says when somebody last had one.
 struct Lease {
     file: File,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // It may have been held for days.
+        let _ = self.file.set_modified(SystemTime::now());
         let _ = self.file.unlock();
     }
 }
@@ -215,7 +221,10 @@ impl Store {
         for dir in ["releases", "blobs", "partial", "builds", "runs", "tmp"] {
             private.create(root.join(dir)).at(&root)?;
         }
-        Ok(Store { root })
+        Ok(Store {
+            root,
+            failed: Arc::default(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -646,7 +655,14 @@ impl Store {
         let path = self.release_dir(&name).join("lease");
         let file = files::lock_file(&path)?;
         file.lock_shared().at(&path)?;
+        file.set_modified(SystemTime::now()).at(&path)?;
         Ok(Lease { file })
+    }
+
+    /// When a release was last fetched or run, or was about to be.
+    pub(crate) fn last_used(&self, release: &ReleaseRef) -> Option<Timestamp> {
+        let meta = self.release_dir(release).join("lease").metadata().ok()?;
+        files::modified(&meta)
     }
 
     pub(crate) fn partial_dir(&self) -> PathBuf {

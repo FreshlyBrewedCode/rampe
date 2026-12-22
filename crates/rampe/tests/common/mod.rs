@@ -132,6 +132,19 @@ label = "Loud"
         release["release"].as_str().unwrap().to_owned()
     }
 
+    /// Makes it look as if nobody had fetched or run anything here since yesterday.
+    pub fn forget_use(&self) {
+        let releases = |dir: PathBuf| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        let yesterday = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        for source in releases(self.path("store/releases")) {
+            for release in releases(source).flat_map(releases) {
+                if let Ok(lease) = fs::File::options().write(true).open(release.join("lease")) {
+                    lease.set_modified(yesterday).unwrap();
+                }
+            }
+        }
+    }
+
     /// Replaces the manifest by one of format 2: `play` is started as `split` if nobody chooses,
     /// and the variant `long` is only for the hidden action `bench`.
     pub fn choose_variants(&self) {

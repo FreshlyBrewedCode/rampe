@@ -15,13 +15,14 @@ use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
 use rampe_core::report::{Effort, Sending};
 use rampe_core::run::RunRecord;
-use rampe_core::server::BuildServer;
+use rampe_core::server::{BuildServer, PolicyRequest};
 use rampe_core::source::Listing;
 use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
 use rampe_server::{Access, Config, ConfigFile};
 
+use crate::PolicyChange;
 use crate::downloads;
 use crate::exit_code;
 use crate::output::{self, Output};
@@ -110,7 +111,8 @@ pub fn serve(store: Store, args: Serve, json: bool) -> Result<(Output, u8)> {
     };
     let listen = args.listen.or(file.listen).unwrap_or(DEFAULT_LISTEN);
     let root = store.root().to_owned();
-    let mut server = rampe_server::Server::bind(store, Config { listen, access })?;
+    let server = rampe_server::Server::bind(store, Config { listen, access })?;
+    let mut server = server.with_remote_policy(file.remote_policy);
     match args.public_url.or(file.public_url) {
         Some(url) => server = server.known_as(&url),
         None => eprintln!(
@@ -259,6 +261,28 @@ pub fn clean(store: &Store, source: &Id, dry_run: bool, yes: bool, json: bool) -
         ask(&format!("Clean up on `{source}`?"), json)?;
     }
     Ok(output::cleaned(&server.clean(dry_run)?).and("source", source))
+}
+
+/// Shows how a build server cleans up, or changes the parts that are given.
+pub fn policy(store: &Store, source: &Id, change: &PolicyChange) -> Result<Output> {
+    let linked = store.source(source)?;
+    let server = linked.server();
+    let usage = server.usage()?;
+    let old = usage.settings();
+    let mut known = output::Known {
+        place: format!("`{source}`, {}", linked.url),
+        settings: old,
+        last: usage.last_cleanup,
+        remote: Some(usage.remote_policy),
+        planned: None,
+    };
+    if !change.is_empty() {
+        let answer = server.set_policy(&PolicyRequest::from(&change.applied_to(&old)))?;
+        known.settings = answer.settings;
+        known.planned = Some(answer.planned);
+    }
+    let changed = known.settings != old;
+    Ok(output::policy(&known, changed).and("source", source))
 }
 
 /// Sends what is waiting for a source and says so on standard error.

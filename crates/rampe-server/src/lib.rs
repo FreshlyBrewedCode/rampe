@@ -11,6 +11,7 @@ mod downloads;
 mod page;
 mod recent;
 mod routes;
+mod upkeep;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -22,7 +23,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rampe_core::cleanup::Usage;
+use rampe_core::cleanup::{Pace, Usage};
 use rampe_core::link::ServerUrl;
 use rampe_core::server::Offer;
 use rampe_core::store::Store;
@@ -75,6 +76,8 @@ struct Shared {
     /// How others reach it, for showing it to them.
     address: ServerUrl,
     silence: Duration,
+    /// Launchers may change the cleanup policy.
+    remote_policy: bool,
     reports: Arc<Semaphore>,
     offer: Recent<Offer>,
     usage: Recent<Usage>,
@@ -90,6 +93,9 @@ pub struct Server {
     names: Names,
     public: Option<ServerUrl>,
     limits: Limits,
+    remote_policy: bool,
+    look: Duration,
+    pace: Pace,
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -116,6 +122,9 @@ impl Server {
             names: Names::local(address),
             public: None,
             limits: Limits::default(),
+            remote_policy: false,
+            look: Duration::from_secs(10),
+            pace: Pace::default(),
         })
     }
 
@@ -129,6 +138,19 @@ impl Server {
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Whether launchers may change how this server cleans up. They may not unless this says so.
+    pub fn with_remote_policy(mut self, allowed: bool) -> Self {
+        self.remote_policy = allowed;
+        self
+    }
+
+    /// How often it looks whether an automatic cleanup is due, and when one is. For tests, which
+    /// can't wait for an hour.
+    pub fn with_pace(mut self, look: Duration, pace: Pace) -> Self {
+        (self.look, self.pace) = (look, pace);
         self
     }
 
@@ -163,12 +185,20 @@ impl Server {
             names: self.names,
             address,
             silence: limits.silence,
+            remote_policy: self.remote_policy,
             reports: Arc::new(Semaphore::new(limits.reports)),
             offer: Recent::default(),
             usage: Recent::default(),
             index: Recent::default(),
             sums: downloads::Sums::default(),
         });
+        let (own, look, pace) = (shared.clone(), self.look, self.pace);
+        // Not one of the threads that answer. It ends with the process, and at any moment of a
+        // cleanup that leaves nothing that the next one doesn't put right.
+        std::thread::Builder::new()
+            .name("upkeep".to_owned())
+            .spawn(move || upkeep::run(&own.store, look, &pace))
+            .map_err(io("can't start the server"))?;
         loop {
             // The semaphore is never closed.
             let place = places.clone().acquire_owned().await.ok();

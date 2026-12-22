@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
-use rampe_core::cleanup::Policy;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rampe_core::cleanup::{Policy, Settings};
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
@@ -236,6 +236,64 @@ enum Storage {
         #[arg(long)]
         yes: bool,
     },
+    /// Show the cleanup policy, or change the parts that are given. Removes nothing by itself, and
+    /// says what the next cleanup would remove.
+    Policy {
+        #[command(flatten)]
+        change: PolicyChange,
+        /// That of this build server, if it allows that.
+        #[arg(long, value_name = "NAME")]
+        source: Option<Id>,
+    },
+}
+
+#[derive(Args)]
+struct PolicyChange {
+    /// So many of the newest releases of each app keep their files.
+    #[arg(long, value_name = "N")]
+    keep_newest: Option<usize>,
+    /// Releases younger than this keep their files.
+    #[arg(long, value_name = "N")]
+    keep_days: Option<u32>,
+    /// The oldest go while the store is larger, without runs.
+    #[arg(long, value_name = "N")]
+    max_total_mb: Option<u64>,
+    /// Whether `rampe serve` and the window clean up without being asked.
+    #[arg(long)]
+    automatic: Option<Switch>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+impl PolicyChange {
+    fn is_empty(&self) -> bool {
+        let PolicyChange {
+            keep_newest,
+            keep_days,
+            max_total_mb,
+            automatic,
+        } = self;
+        keep_newest.is_none()
+            && keep_days.is_none()
+            && max_total_mb.is_none()
+            && automatic.is_none()
+    }
+
+    fn applied_to(&self, old: &Settings) -> Settings {
+        Settings {
+            policy: Policy {
+                keep_newest: self.keep_newest.unwrap_or(old.policy.keep_newest),
+                keep_days: self.keep_days.unwrap_or(old.policy.keep_days),
+                max_total_mb: self.max_total_mb.unwrap_or(old.policy.max_total_mb),
+                ..old.policy
+            },
+            automatic: self.automatic.map_or(old.automatic, |a| a == Switch::On),
+        }
+    }
 }
 
 /// An app that ended badly. Everything else worked, so this is no error of Rampe.
@@ -361,11 +419,33 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
             yes,
         }) => network::clean(&store, &source, dry_run, yes, cli.json)?,
         Command::Storage(Storage::Clean { dry_run, .. }) => {
-            let policy = Policy::read(&store)?;
-            output::cleaned(&store.clean(&policy, jiff::Timestamp::now(), dry_run)?)
+            output::cleaned(&store.clean_by_policy(jiff::Timestamp::now(), dry_run)?)
         }
+        Command::Storage(Storage::Policy {
+            change,
+            source: Some(source),
+        }) => network::policy(&store, &source, &change)?,
+        Command::Storage(Storage::Policy { change, .. }) => policy(&store, &change)?,
     };
     Ok((output, 0))
+}
+
+fn policy(store: &Store, change: &PolicyChange) -> Result<Output> {
+    let old = Settings::read(store)?;
+    let mut known = output::Known {
+        place: store.root().display().to_string(),
+        settings: old,
+        last: store.last_cleanup(),
+        remote: None,
+        planned: None,
+    };
+    if !change.is_empty() {
+        let policy = change.applied_to(&old).policy;
+        known.planned = Some(store.clean(&policy, jiff::Timestamp::now(), true)?);
+        known.settings = store.change_settings(|old| Ok(change.applied_to(old)))?;
+    }
+    let changed = known.settings != old;
+    Ok(output::policy(&known, changed).and("store", &store.root()))
 }
 
 /// All runs, with a warning for each that is left out.

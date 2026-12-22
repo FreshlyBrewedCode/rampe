@@ -712,6 +712,168 @@ fn a_servers_storage_is_managed_only_when_asked_to() {
     assert_eq!(log.matches("\"state\":\"done\"").count(), 4);
 }
 
+/// Publishes one release as if that had been `days` ago.
+fn publish_old(machine: &Machine, days: i64) -> String {
+    machine.change_app(&format!("{days} days old"));
+    let id = machine.publish();
+    let then = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+    machine.sign_changed(&id, |record| record["created"] = json!(then));
+    id
+}
+
+fn state_of(machine: &Machine, release: &str) -> Value {
+    machine.json(0, &["releases", "show", release])["state"].clone()
+}
+
+#[test]
+fn a_servers_policy_changes_only_where_the_server_allows_it() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    let [oldest, older, newest] = [9, 6, 0].map(|days| publish_old(&there, days));
+    let allow = |allowed: bool| {
+        let config = format!("remote_policy = {allowed}\n");
+        fs::write(there.path("store/server.toml"), config).unwrap();
+    };
+    allow(true);
+    let (server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let show = ["storage", "policy", "--source", "lab"];
+    let known = here.json(0, &show);
+    assert_eq!(known["source"], "lab");
+    assert_eq!(
+        (&known["policy"]["keep_newest"], &known["automatic"]),
+        (&json!(5), &json!(false))
+    );
+    assert_eq!(known["remote_policy"], true);
+    assert!(known.get("planned").is_none());
+    assert_eq!(
+        here.json(0, &["storage", "show", "--source", "lab"])["remote_policy"],
+        true
+    );
+
+    // Tighter. What isn't given stays, and nothing goes yet.
+    let tighten = ["--keep-newest", "1", "--keep-days", "7"];
+    let changed = here.json(0, &[&show[..], &tighten].concat());
+    assert_eq!(changed["changed"], true);
+    assert_eq!(
+        changed["policy"],
+        json!({"keep_newest": 1, "keep_days": 7, "max_total_mb": 20_000, "max_reports": 1000, "max_reports_mb": 5000})
+    );
+    let planned = changed["planned"]["releases"].as_array().unwrap();
+    let going: Vec<_> = planned.iter().filter(|r| r["keep"] == false).collect();
+    assert_eq!(going.len(), 1);
+    assert_eq!(going[0]["release"], *oldest);
+    assert_eq!(
+        there.json(0, &["storage", "policy"])["policy"],
+        changed["policy"]
+    );
+    assert_eq!(state_of(&there, &oldest), "ready");
+    here.json(0, &["storage", "clean", "--source", "lab", "--yes"]);
+    assert_eq!(state_of(&there, &oldest), "expired");
+    assert!(
+        [&older, &newest]
+            .iter()
+            .all(|r| state_of(&there, r) == "ready")
+    );
+    let last = here.json(0, &show)["last_cleanup"].clone();
+    assert_eq!(
+        (&last["expired"], &last["automatic"]),
+        (&json!(1), &json!(false))
+    );
+
+    let log = || {
+        let log = fs::read_to_string(there.path("store/changes.log")).unwrap();
+        let lines = log
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        lines.collect::<Vec<_>>()
+    };
+    let lines = log();
+    let words: Vec<_> = lines
+        .iter()
+        .map(|l| (l["change"].as_str().unwrap(), l["state"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        ("policy", "begun"),
+        ("policy", "done"),
+        ("clean", "begun"),
+        ("clean", "done"),
+    ];
+    assert_eq!(words, expected);
+    assert_eq!(
+        (
+            &lines[1]["old"]["keep_newest"],
+            &lines[1]["new"]["keep_newest"]
+        ),
+        (&json!(5), &json!(1))
+    );
+
+    // What is over the limit is said on both sides.
+    there.json(0, &["storage", "policy", "--max-total-mb", "0"]);
+    for (machine, args) in [
+        (&there, &["storage", "show"][..]),
+        (&here, &["storage", "show", "--source", "lab"]),
+    ] {
+        let text = machine.text(0, args);
+        assert!(text.contains("over its limit of 0 B"), "{text}");
+        assert!(text.contains("are the newest of their app"), "{text}");
+        let over = machine.json(0, args)["over"].clone();
+        assert!(over["by"].as_u64() > over["newest"].as_u64(), "{over}");
+        assert!(over["goes"].as_u64() > Some(0), "{over}");
+    }
+    there.json(0, &["storage", "policy", "--max-total-mb", "20000"]);
+    let shown = here.json(0, &["storage", "show", "--source", "lab"]);
+    assert_eq!(shown["over"], Value::Null);
+
+    // The owner of the server has gone below what the network may ask for. That is no reason to
+    // refuse something else, and going back there is one.
+    there.json(0, &["storage", "policy", "--max-total-mb", "500"]);
+    for days in ["8", "7"] {
+        let changed = here.json(0, &[&show[..], &["--keep-days", days]].concat());
+        assert_eq!(changed["policy"]["max_total_mb"], 500);
+    }
+    here.json(0, &[&show[..], &["--max-total-mb", "2000"]].concat());
+    let error = here.json(2, &[&show[..], &["--max-total-mb", "500"]].concat());
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("`max_total_mb` can be 1000 to"),
+        "{message}"
+    );
+    // Below what the network may ask for.
+    for bad in [
+        ["--keep-newest", "0"],
+        ["--keep-days", "0"],
+        ["--max-total-mb", "20"],
+    ] {
+        assert_eq!(kind(&here.json(2, &[&show[..], &bad].concat())), "invalid");
+    }
+    // The server is asked to do the rest by itself, and to stop doing that.
+    for (word, on) in [("on", true), ("off", false)] {
+        let changed = here.json(0, &[&show[..], &["--automatic", word]].concat());
+        assert_eq!(
+            (&changed["automatic"], &changed["policy"]["keep_days"]),
+            (&json!(on), &json!(7))
+        );
+    }
+    drop(server);
+
+    allow(false);
+    let before = (fs::read(there.path("store/policy.toml")).unwrap(), log());
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "remove", "lab"]);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    assert_eq!(here.json(0, &show)["remote_policy"], false);
+    let error = here.json(4, &[&show[..], &["--keep-newest", "2"]].concat());
+    assert_eq!(kind(&error), "refused");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("remote_policy"), "{message}");
+    assert_eq!(
+        (fs::read(there.path("store/policy.toml")).unwrap(), log()),
+        before
+    );
+    assert_eq!(state_of(&there, &older), "ready");
+}
+
 /// Puts a report into a store as it would be there, `change`d.
 fn plant(machine: &Machine, run: &str, change: impl FnOnce(&mut Value)) {
     let mut record = json!({
