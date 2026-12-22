@@ -1,0 +1,36 @@
+# Spike only. Starts games packaged on Linux on a hosted Apple Silicon Mac.
+# The packages come from a short-lived pre-release, see spikes/godot-package.
+name: spike-godot-package
+on:
+  push:
+    branches: [spike/godot-package]
+    paths: [".github/workflows/spike-godot-package.yml", "spikes/godot-package/trigger"]
+permissions:
+  contents: read
+concurrency:
+  group: spike-godot-package
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and unpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/pkg" evidence
+          time gh release download spike-godot-package -D "$RUNNER_TEMP/dl"
+          for f in "$RUNNER_TEMP"/dl/*.tar.zst; do
+            zstd -dc "$f" | tar -xf - -C "$RUNNER_TEMP/pkg"
+          done
+          ls "$RUNNER_TEMP/pkg"
+      - name: Test
+        run: spikes/godot-package/mac-check "$RUNNER_TEMP/pkg" evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence
+          path: evidence
+          retention-days: 5

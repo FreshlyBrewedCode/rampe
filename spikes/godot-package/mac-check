@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# mac-check PACKAGES EVIDENCE · every check that needs a Mac, in one hosted job
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+packages=$1 evidence=$2
+failed=0
+drive() { "$here/drive.py" "$@" | tee -a "$evidence/results.jsonl" || failed=1; }
+
+{
+    sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+    system_profiler SPDisplaysDataType
+    sysctl kern.hv_vmm_present
+} 2>&1 | tee "$evidence/machine.txt"
+
+for app in "$packages"/*/*.app; do
+    echo "== ${app#"$packages"/}"
+    codesign --verify --deep --strict --verbose=2 "$app" || failed=1
+    codesign -dv --entitlements - "$app"
+    for lib in "$app"/Contents/Frameworks/*.dylib; do
+        [[ -e $lib ]] && { codesign --verify --strict --verbose=2 "$lib" || failed=1; codesign -dv "$lib"; otool -L "$lib"; }
+    done
+    echo "attributes, quarantine must not appear:"
+    xattr -lr "$app" | sort | uniq -c | head
+    if xattr -lr "$app" | grep -q com.apple.quarantine; then failed=1; fi
+    spctl --assess -vv "$app"     # expected to reject: ad hoc is not notarized
+done > "$evidence/signatures.txt" 2>&1
+cat "$evidence/signatures.txt"
+
+climb=$packages/climb-macos-arm64/Climb.app/Contents/MacOS/Climb
+drive climb "$evidence" climb-headless --headless -- "$climb"
+drive climb "$evidence" climb-rcodesign --headless -- "$packages/climb-rcodesign/Climb.app/Contents/MacOS/Climb"
+drive climb "$evidence" climb-window --capture -- "$climb"
+drive climb "$evidence" climb-window-again --capture -- "$climb"
+
+for look in a:noon b:garden c:dusk; do
+    game=$packages/look-${look%:*}-macos-arm64/Sunward.app/Contents/MacOS/Sunward
+    drive sunward "$evidence" "sunward-${look#*:}" --capture --arg light_test --arg "look=${look#*:}" -- "$game"
+done
+game=$packages/look-b-macos-arm64/Sunward.app/Contents/MacOS/Sunward
+drive sunward "$evidence" sunward-plain --capture --arg light_test -- "$game"
+drive sunward "$evidence" sunward-headless --headless --arg look=garden --expect light=A -- "$game"
+# Can the older renderer stand in where Metal is missing?
+drive sunward "$evidence" sunward-compat --capture --arg light_test --arg look=garden -- "$game" --rendering-method gl_compatibility
+
+# The cruder option: the stock editor app plus the project folder.
+stock=$RUNNER_TEMP/stock
+mkdir -p "$stock"
+curl -sfL -o "$stock/godot.zip" https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_macos.arm64.zip
+ditto -x -k "$stock/godot.zip" "$stock"
+drive sunward "$evidence" stock-sunward --capture --arg light_test --arg look=garden -- \
+    "$stock/Godot.app/Contents/MacOS/Godot" --path "$packages/stock-sunward"
+exit $failed

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Package one of the co-op repo's Godot projects as a build that needs nothing installed.
+
+    tools/package climb|sunward macos-arm64|linux-x86_64 OUTPUT_DIR
+
+Run from the root of a game checkout on x86-64 Linux. Prints the phases with
+their times. The checkout is only read: the project is exported from a staging
+copy in the cache, so no .godot, .uid or export preset appears next to it.
+
+COOP_CACHE    the engines that `tools/islands setup` and `tools/islands sunward build` fetched
+PACKAGE_CACHE export templates, Rust with the Apple target, staging copies, cargo targets
+ZIG           zig 0.16, only for climb on macos-arm64
+"""
+import hashlib
+import io
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HOME_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+COOP = Path(os.environ.get("COOP_CACHE", HOME_CACHE / "coop-exploration"))
+CACHE = Path(os.environ.get("PACKAGE_CACHE", COOP / "package")).resolve()
+RUST = "1.91.1"
+TRIPLE = {"macos-arm64": "aarch64-apple-darwin", "linux-x86_64": "x86_64-unknown-linux-gnu"}
+APPS = {
+    "climb": dict(
+        name="Climb", bundle="local.coop.climb", engine="4.5.1", project="games/islands/project",
+        editor=COOP / "Godot_v4.5.1-stable_linux.x86_64"),
+    "sunward": dict(
+        name="Sunward", bundle="local.coop.sunward", engine="4.8", project="games/islands/sunward",
+        editor=COOP / "Godot_v4.8-stable/Godot_v4.8-stable_linux.x86_64"),
+}
+# Members of the official template archives, which were checked once against
+# Godot's SHA512-SUMS.txt before these were written down.
+TEMPLATES = {
+    ("4.5.1", "macos.zip"): "8da2ef1f33ca326fb8201d5b9a0548528fcd487b5115ded692a1c59c0b640fd0",
+    ("4.5.1", "linux_release.x86_64"): "54cc228405e5be61934192e3bc5461c91dcb4a3275578b29a869557a4322e79c",
+    ("4.8", "macos.zip"): "f96640cbbf5c126cd32f021459a08635e184aa04a7d98aabf10cbaec97946197",
+    ("4.8", "linux_release.x86_64"): "b82e14a8372e07ac58abf333459175bbe2c156e2c66258390dcc7adb4900a535",
+}
+
+
+class Remote(io.RawIOBase):
+    """Seekable HTTP file. Two members of a 1.35 GB archive are enough."""
+
+    def __init__(self, url):
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD")) as r:
+            self.url, self.size, self.at = r.url, int(r.headers["Content-Length"]), 0
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.at
+
+    def seek(self, offset, whence=0):
+        self.at = offset + (0, self.at, self.size)[whence]
+        return self.at
+
+    def readinto(self, buffer):
+        if self.at >= self.size or not len(buffer):
+            return 0
+        end = min(self.at + len(buffer), self.size) - 1
+        request = urllib.request.Request(self.url, headers={"Range": f"bytes={self.at}-{end}"})
+        with urllib.request.urlopen(request) as r:
+            if r.status != 206:
+                sys.exit("The server ignored the range request")
+            data = r.read()
+        buffer[:len(data)] = data
+        self.at += len(data)
+        return len(data)
+
+
+def template(version, name):
+    path = CACHE / "templates" / version / name
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        url = ("https://github.com/godotengine/godot/releases/download/"
+               f"{version}-stable/Godot_v{version}-stable_export_templates.tpz")
+        part = path.with_suffix(".part")
+        archive = zipfile.ZipFile(io.BufferedReader(Remote(url), 8 << 20))
+        with archive.open("templates/" + name) as source, part.open("wb") as target:
+            shutil.copyfileobj(source, target, 1 << 20)
+        digest = hashlib.sha256(part.read_bytes()).hexdigest()
+        if digest != TEMPLATES[version, name]:
+            part.unlink()
+            sys.exit(f"{name} {version} has the wrong hash: {digest}")
+        part.replace(path)
+    return path
+
+
+def arm64_slice(data):
+    """The arm64 part of a universal binary, or the data itself if it is thin."""
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        return data
+    for i in range(struct.unpack_from(">I", data, 4)[0]):
+        cpu, _, offset, size, _ = struct.unpack_from(">5I", data, 8 + 20 * i)
+        if cpu == 0x0100000C:
+            return data[offset:offset + size]
+    sys.exit("The template has no arm64 code")
+
+
+def arm64_template(version):
+    """The official template without Intel and debug code, which halves the package."""
+    path = CACHE / "templates" / version / "macos-arm64.zip"
+    if not path.exists():
+        part = path.with_suffix(".part")
+        with zipfile.ZipFile(template(version, "macos.zip")) as source, \
+                zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as target:
+            for item in source.infolist():
+                binary = item.filename.rpartition("/")[2]
+                data = source.read(item)
+                if binary.startswith("godot_macos_"):
+                    if binary not in ("godot_macos_release.arm64", "godot_macos_release.universal"):
+                        continue
+                    data = arm64_slice(data)
+                    item.filename = item.filename.replace(".universal", ".arm64")
+                item.compress_type = zipfile.ZIP_STORED
+                target.writestr(item, data)
+        part.replace(path)
+    return path
+
+
+def rust_env():
+    """A Rust of our own when the shared one lacks the Apple target. Never changes the shared one."""
+    env = dict(os.environ, RUSTUP_HOME=str(CACHE / "rustup"), CARGO_HOME=str(CACHE / "cargo"))
+    tools = CACHE / f"rustup/toolchains/{RUST}-x86_64-unknown-linux-gnu"
+    if not (tools / "lib/rustlib/aarch64-apple-darwin").exists():
+        subprocess.run([COOP / "cargo/bin/rustup", "toolchain", "install", RUST, "--profile", "minimal",
+                        "--no-self-update", "--target", TRIPLE["macos-arm64"]], env=env, check=True)
+    env["PATH"] = f"{tools / 'bin'}:{env['PATH']}"
+    # Neither the user's home nor the checkout path belongs in a library that travels.
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
+        f"--remap-path-prefix={CACHE}=/cache", f"--remap-path-prefix={Path.cwd()}=/src"])
+    return env
+
+
+def cargo(manifest, target, *command):
+    env = rust_env()
+    if target == "macos-arm64":
+        env["CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"] = str(HERE / "zig-macos-link")
+        env["CARGO_ENCODED_RUSTFLAGS"] += "\x1f-Clink-arg=-Wl,-install_name,@rpath/libislands.dylib"
+        env["CARGO_PROFILE_RELEASE_STRIP"] = "none"   # rust-objcopy does not start on NixOS
+    out = CACHE / "target" / Path(manifest).parent.name
+    subprocess.run(["cargo", *command, "--release", "--locked", "-j", "4", "--manifest-path", manifest,
+                    "--target", TRIPLE[target], "--target-dir", out], env=env, check=True)
+    return out / TRIPLE[target] / "release"
+
+
+def climb_parts(target, stage):
+    (stage / "bin").mkdir(exist_ok=True)
+    # The exporting editor runs here and loads the extension to compile the scripts
+    # that use its classes, so the Linux library is needed for the Mac as well.
+    for each in dict.fromkeys(["linux-x86_64", target]):
+        library = {"macos-arm64": "libislands.dylib", "linux-x86_64": "libislands.so"}[each]
+        shutil.copy(cargo("games/islands/rules/Cargo.toml", each, "build") / library, stage / "bin")
+    # The editor registers extensions on its first scan. Writing the list
+    # ourselves makes the first export load it as well.
+    (stage / ".godot").mkdir(exist_ok=True)
+    (stage / ".godot/extension_list.cfg").write_text("res://islands.gdextension\n")
+
+
+def sunward_parts(target, stage):
+    # Always generated on this machine: the file depends on the libm, not on the target.
+    # The generator writes next to its source, so it runs from a copy.
+    source = CACHE / "gen" / hashlib.sha256(str(Path.cwd()).encode()).hexdigest()[:12] / "games/islands"
+    shutil.rmtree(source, ignore_errors=True)
+    shutil.copytree("games/islands/sunward-gen", source / "sunward-gen", ignore=shutil.ignore_patterns("target"))
+    (source / "sunward/world").mkdir(parents=True)
+    cargo(str(source / "sunward-gen/Cargo.toml"), "linux-x86_64", "run")
+    shutil.copytree(source / "sunward/world/generated", stage / "world/generated", dirs_exist_ok=True)
+
+
+def preset(app, target):
+    lines = ["[preset.0]", "", f'name="{target}"', "runnable=true", 'export_filter="all_resources"',
+             # Read through FileAccess, so the exporter does not know them as resources.
+             'include_filter="*.bin,*.json"', 'exclude_filter=""', "script_export_mode=2"]
+    if target == "macos-arm64":
+        lines += ['platform="macOS"', "", "[preset.0.options]", "",
+                  f'custom_template/release="{arm64_template(app["engine"])}"',
+                  'binary_format/architecture="arm64"',
+                  f'application/bundle_identifier="{app["bundle"]}"',
+                  'application/short_version="0.1"', 'application/version="0.1"',
+                  "export/distribution_type=1",
+                  "codesign/codesign=1",        # Godot's own signer. No identity means ad hoc
+                  "notarization/notarization=0",
+                  # The library is ad hoc signed too, so it shares no team with the app.
+                  "codesign/entitlements/disable_library_validation=true"]
+    else:
+        lines += ['platform="Linux"', "", "[preset.0.options]", "",
+                  f'custom_template/release="{template(app["engine"], "linux_release.x86_64")}"',
+                  'binary_format/architecture="x86_64"', "binary_format/embed_pck=false"]
+    return "\n".join(lines) + "\n"
+
+
+def export(app, target, stage, output):
+    config = stage / "project.godot"
+    text = config.read_text()
+    # The Apple Silicon export refuses to run without this, even without any texture.
+    if "import_etc2_astc" not in text:
+        text = text.replace("[rendering]\n", "[rendering]\ntextures/vram_compression/import_etc2_astc=true\n", 1)
+    # It names the Mac executable. A name that changes with every study would
+    # change the command in rampe.toml and the user:// directory as well.
+    text = re.sub(r"(?m)^config/name=.*$", 'config/name="%s"' % app["name"], text)
+    config.write_text(text)
+    (stage / "export_presets.cfg").write_text(preset(app, target))
+    env = dict(os.environ)
+    for kind in ("DATA", "CONFIG", "CACHE"):   # not the user's editor settings
+        env[f"XDG_{kind}_HOME"] = str(CACHE / "godot" / kind.lower())
+    libs = COOP / "linux-libs"
+    if libs.exists():
+        env["LD_LIBRARY_PATH"] = libs.read_text().strip()
+    shutil.rmtree(output, ignore_errors=True)
+    output.mkdir(parents=True)
+    binary = output / (app["name"] + (".app" if target == "macos-arm64" else ""))
+    command = [app["editor"], "--headless", "--path", stage]
+    log = subprocess.run([*command, "--export-release", target, binary.resolve()],
+                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (CACHE / "export.log").write_text(log.stdout)
+    if log.returncode or "ERROR" in log.stdout or not binary.exists():
+        sys.exit(f"{log.stdout}\nThe export failed with {log.returncode}")
+
+
+def clear(path):
+    """Delete a tree but keep the .uid files in it."""
+    if not path.is_dir():
+        path.unlink()
+        return
+    for child in path.iterdir():
+        if child.suffix != ".uid":
+            clear(child)
+    if not any(path.iterdir()):
+        path.rmdir()
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] not in APPS or sys.argv[2] not in TRIPLE:
+        sys.exit(__doc__)
+    app, target, output = APPS[sys.argv[1]], sys.argv[2], Path(sys.argv[3]).resolve()
+    if not Path(app["project"], "project.godot").exists():
+        sys.exit("Run this from the root of a game checkout")
+    clock = [time.monotonic()]
+
+    def phase(name):
+        clock.append(time.monotonic())
+        print(f"{name}: {clock[-1] - clock[-2]:.1f} s", flush=True)
+
+    # Keyed by checkout: a warm run reuses the import cache of the same tree.
+    key = hashlib.sha256(str(Path.cwd()).encode()).hexdigest()[:12]
+    stage = CACHE / "stage" / f"{key}-{sys.argv[1]}-{target}"
+    stage.mkdir(parents=True, exist_ok=True)
+    for old in stage.iterdir():
+        # Godot invents .uid files for scripts that have none. New ones for every
+        # package would change the scenes in it, so they stay until the repo has its own.
+        if old.name != ".godot" and old.suffix != ".uid":
+            clear(old)
+    shutil.copytree(app["project"], stage, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".godot", "bin", "playtests", "captures", "generated"))
+    if target == "macos-arm64":
+        arm64_template(app["engine"])
+    else:
+        template(app["engine"], "linux_release.x86_64")
+    phase("templates and staging")
+    {"climb": climb_parts, "sunward": sunward_parts}[sys.argv[1]](target, stage)
+    phase("native parts")
+    export(app, target, stage, output)
+    phase("export")
+    print(f"total: {clock[-1] - clock[0]:.1f} s")
+    size = 0
+    for path in sorted(p for p in output.rglob("*") if p.is_file()):
+        size += path.stat().st_size
+        run = "x" if path.stat().st_mode & stat.S_IXUSR else " "
+        print(f"{path.stat().st_size:>12,} {run} {path.relative_to(output)}")
+    print(f"{size:>12,}   in all")
+
+
+main()

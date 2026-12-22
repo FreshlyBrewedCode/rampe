@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# rustc's linker for aarch64-apple-darwin on Linux: zig 0.16, no Apple SDK.
+# zig takes the target from -target and rejects rustc's `-arch arm64`.
+set -euo pipefail
+args=()
+while (($#)); do
+    if [[ $1 == -arch ]]; then shift 2; continue; fi
+    args+=("$1"); shift
+done
+exec "${ZIG:-zig}" cc -target aarch64-macos-none "${args[@]}"
