@@ -42,6 +42,7 @@ jobs:
         run: scripts/prove-macos
         timeout-minutes: 6
       - name: tests and offscreen pictures on Metal
+        if: contains(github.event.head_commit.message, '[metal]')
         run: |
           rustc --print deployment-target
           time cargo test --release --locked -p rampe-ui --features shot

@@ -13,3 +13,9 @@ unsafe_code = "deny"
 
 [profile.release]
 strip = true
+
+# Full debug info for 500 crates makes an 870 MB binary and a minute of linking per change.
+[profile.dev.package."*"]
+debug = false
+[profile.dev]
+debug = "line-tables-only"
