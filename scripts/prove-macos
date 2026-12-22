@@ -61,6 +61,13 @@ osascript -e 'tell application "System Events" to tell appearance preferences to
 sleep 3; shot appearance-flipped
 osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to not dark mode'
 say "idle cost"; sleep 5; ps -o rss=,%cpu=,time= -p "$(pgrep -f "$bin" | head -1)"; sleep 10; ps -o rss=,%cpu=,time= -p "$(pgrep -f "$bin" | head -1)"
+
+say "a click starts a download on its thread"
+open rampe://release/r-0190; sleep 2
+osascript -e 'tell application "System Events" to click at {393, 165}'; sleep 2; shot downloading
+say "cmd-q quits"
+osascript -e 'tell application "Rampe" to activate' -e 'delay 1' -e 'tell application "System Events" to keystroke "q" using command down'; sleep 2
+check "no process left" [ "$(count)" = 0 ]
 stop; pkill TextEdit
 
 say "browser download: quarantine"
@@ -75,10 +82,19 @@ mv "$app" /Applications/; lines=$(wc -l <"$log")
 open /Applications/Rampe.app & sleep 10; shot quarantined
 echo "processes: $(count)"; echo "new log lines: $(($(wc -l <"$log") - lines))"
 command log show --last 1m --style compact --predicate 'process == "syspolicyd"' 2>/dev/null | grep -iE 'rampe|deny|prompt|gatekeeper' | head -20
-pkill CoreServicesUIAgent; stop
-say "after xattr -dr com.apple.quarantine"
-xattr -dr com.apple.quarantine /Applications/Rampe.app; lines=$(wc -l <"$log"); open /Applications/Rampe.app; sleep 5
-echo "processes: $(count)"; tail -n +"$((lines + 1))" "$log"; stop
+
+say "the same app, then xattr -dr com.apple.quarantine"
+osascript -e 'tell application "System Events" to key code 53'; sleep 2; shot dialog-dismissed; pkill CoreServicesUIAgent; sleep 3
+xattr -dr com.apple.quarantine /Applications/Rampe.app; echo "xattr: [$(xattr -r /Applications/Rampe.app)]"
+for try in 1 2 3; do open /Applications/Rampe.app; sleep 5; echo "try $try: $(count) processes"; one && break; done
+shot after-xattr; stop
+
+say "a fresh quarantined copy, xattr before the first start"
+rm -rf /Applications/Rampe.app; tar -xzf "$q/Rampe.tar.gz" -C /Applications
+echo "tar alone passes quarantine on: [$(xattr -r /Applications/Rampe.app | head -2)]"
+xattr -r -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" /Applications/Rampe.app
+xattr -dr com.apple.quarantine /Applications/Rampe.app; open /Applications/Rampe.app; sleep 5
+check "starts" one; stop
 
 kill $web; cp "$log" proof/ui.log
 exit $failed

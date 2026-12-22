@@ -41,6 +41,12 @@ jobs:
       - name: prove
         run: scripts/prove-macos
         timeout-minutes: 6
+      - name: tests and offscreen pictures on Metal
+        run: |
+          rustc --print deployment-target
+          time cargo test --release --locked -p rampe-ui --features shot
+          time cargo run --release --locked -p rampe-ui --features shot --example shot -- proof/offscreen
+          du -sh target
       - uses: actions/upload-artifact@v4
         if: always()
         with:
