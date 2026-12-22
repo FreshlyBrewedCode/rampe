@@ -215,6 +215,8 @@ impl Launcher {
 
     /// Follows a link. It selects or asks, and never starts or adds anything by itself.
     pub fn open(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        // What an earlier link or click ran into has nothing to do with this one.
+        window.clear_notifications(cx);
         if matches!(self.data.library, Library::Opening) {
             self.link = Some(link);
             return;
@@ -488,6 +490,8 @@ impl Launcher {
             .on_close_window(|_, window, cx| window.dispatch_action(Box::new(CloseWindow), cx))
             .child(
                 TabBar::new("sections")
+                    // Room beside the three buttons of a Mac window.
+                    .when(cfg!(target_os = "macos"), |tabs| tabs.ml_3())
                     .segmented()
                     .selected_index(selected.unwrap_or(0))
                     .on_click(cx.listener(|this, ix: &usize, window, cx| {

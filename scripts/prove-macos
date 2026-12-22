@@ -56,7 +56,7 @@ check "the default store is empty" [ ! -e "$store" ]
 check "demo store" scripts/demo-store "$store" "$bin"
 "$bin" releases list
 key_id=$("$bin" key show | awk '/fingerprint/ { print $2 }')
-newest=$(ls "$store/releases/local/sunward" | sort | tail -1)
+newest=$("$bin" releases list | awk '$1 == "sunward" { print $2; exit }')
 clock=$(ls "$store/releases/local/clock" | sort | head -1)
 link() { echo "rampe://release?key=$key_id&app=$1&release=$2"; }
 

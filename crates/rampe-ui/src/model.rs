@@ -585,7 +585,16 @@ pub fn platform(target: &str) -> &str {
 pub fn sentence(text: &str) -> String {
     let mut chars = text.trim().chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
-    let text = first.unwrap_or_default() + chars.as_str();
+    let mut text = first.unwrap_or_default();
+    // Backticks are for terminals.
+    let mut open = false;
+    text.extend(chars.map(|c| match c {
+        '`' => {
+            open = !open;
+            if open { '“' } else { '”' }
+        }
+        c => c,
+    }));
     match text.ends_with(['.', '!', '?']) || text.is_empty() {
         true => text,
         false => text + ".",
@@ -655,6 +664,7 @@ mod tests {
     fn messages_become_sentences() {
         assert_eq!(sentence("it is pinned"), "It is pinned.");
         assert_eq!(sentence("Already fine."), "Already fine.");
+        assert_eq!(sentence("no `play` in `x`"), "No “play” in “x”.");
         assert_eq!(sentence(""), "");
     }
 

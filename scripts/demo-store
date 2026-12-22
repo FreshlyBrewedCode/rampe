@@ -106,7 +106,7 @@ TOML
 } >sunward.toml
 release -46d sunward 5200 "A first walk through the court" "Only the walls and the light." >/dev/null
 first=$(release -33d sunward 6100 "Doors remember who opened them" "Open a door, walk away, come back.")
-printf 'keep_newest = 0\nkeep_days = 1\n' >"$store/policy.toml"
+printf 'keep_newest = 0\nkeep_days = 0\n' >"$store/policy.toml"
 rampe_at -20d storage clean >/dev/null
 rm "$store/policy.toml"
 release -18d sunward 6900 "Quieter footsteps on grass" "Walk from stone to grass and back." >/dev/null
