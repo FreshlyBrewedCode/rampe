@@ -107,7 +107,10 @@ key "$dark"; sleep 3; shot appearance-flipped; key "$dark"
 say "cmd-q asks while something runs"
 key 'keystroke "q" using command down'; sleep 2; shot quit-asks
 check "still there" is_count 1
-key 'key code 36'
+key 'key code 36'; sleep 2
+check "Enter cancels" is_count 1
+key 'keystroke "q" using command down'; sleep 2
+click 652 174
 check "Stop and close ends it" eventually is_count 0
 check "and what it started" run_says '"signal": 15'
 newest_run
