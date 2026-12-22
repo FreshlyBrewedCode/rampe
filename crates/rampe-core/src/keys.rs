@@ -134,4 +134,21 @@ mod tests {
         let error = SecretKey::read(&path).err().unwrap();
         assert!(error.message.contains("chmod 600"), "{error}");
     }
+
+    #[test]
+    fn a_signature_that_fits_only_loosely_is_refused() {
+        // Made with the secret key, but its first half is the neutral point instead of a random
+        // one. The simple check accepts that, and other programs may not.
+        let key: PublicKey =
+            "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+                .parse()
+                .unwrap();
+        let signature = "0100000000000000000000000000000000000000000000000000000000000000\
+                         d4c5323131ff9683cfb3d30197c786c9043f1052d6c2d5293f19d6f36b911104";
+        let signature: [u8; 64] = hex::decode(signature).unwrap().try_into().unwrap();
+        let loose =
+            ed25519_dalek::Verifier::verify(&key.0, b"message", &Signature::from_bytes(&signature));
+        loose.unwrap();
+        assert!(!key.verifies(b"message", &signature));
+    }
 }

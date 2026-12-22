@@ -318,6 +318,8 @@ mod tests {
             keep_newest: 0,
             keep_days: 0,
             max_total_mb: 0,
+            max_reports: 0,
+            max_reports_mb: 0,
         };
         store.clean(&strict, files::now(), false).unwrap();
         let left: Vec<_> = store.downloads().unwrap();

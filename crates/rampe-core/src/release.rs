@@ -245,4 +245,33 @@ mod tests {
         let renamed = signed.verify(&id("lab"), &keys, &id("other"), &id("r1"));
         refused(renamed, "signed as demo/r1");
     }
+
+    #[test]
+    fn refuses_a_signed_record_that_breaks_the_rules() {
+        let key = SecretKey::generate().unwrap();
+        let good = record();
+        let mut titled = good.clone();
+        titled.title = "First\u{1b}[2J".into();
+        let mut empty = good.clone();
+        empty.payloads.clear();
+        let mut newer = good;
+        newer.format = 2;
+        for (bad, reason) in [
+            (titled, "control characters"),
+            (empty, "no payload"),
+            (newer, "update Rampe"),
+        ] {
+            // `sign` would refuse them too.
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            let signature = SignatureFile {
+                key: key.public().id(),
+                signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
+            };
+            let signed = Unverified {
+                signature: serde_json::to_vec(&signature).unwrap(),
+                record: bytes,
+            };
+            refused(verify(signed, &[key.public()]), reason);
+        }
+    }
 }

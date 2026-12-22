@@ -4,7 +4,7 @@
 //! the app itself. So the app counts as running for as long as it exists, also when the launcher
 //! was killed. A run that has no recorded end and whose lock is free is `lost`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Action, Id, Target, Variant, check_text};
-use crate::report::{Received, Sending};
+use crate::report::{Received, Sending, check_file_path, dropped_path};
 use crate::store::{Build, ReleaseRef, Store};
 
 /// How long an app may take to end after it was asked to, before it is killed.
@@ -31,8 +31,8 @@ const STOP_TIME: Duration = Duration::from_secs(5);
 /// still holds the pipe.
 const DRAIN_TIME: Duration = Duration::from_secs(1);
 
-/// Characters in a note.
-const NOTE_LIMIT: usize = 64 * 1024;
+/// Characters in a note, also in one from another computer.
+pub(crate) const NOTE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
@@ -434,13 +434,15 @@ struct Found {
 
 impl Found {
     /// Lists what the app left, in order of name, and deletes what can't be kept. Links are never
-    /// followed: a report must not carry files from elsewhere on this computer.
+    /// followed: a report must not carry files from elsewhere on this computer. A directory with a
+    /// name that no report can have goes as a whole.
     fn collect(&mut self, path: &Path, name: &str, limits: &Limits) -> Result<()> {
         let meta = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other.at(path)?,
         };
-        if meta.is_dir() {
+        let allowed = name.is_empty() || check_file_path(name).is_ok();
+        if meta.is_dir() && allowed {
             let mut entries = Vec::new();
             for entry in fs::read_dir(path).at(path)? {
                 entries.push(entry.at(path)?.file_name());
@@ -456,20 +458,23 @@ impl Found {
             }
             return Ok(());
         }
-        let bytes = if meta.is_file() { meta.len() } else { 0 };
-        let file = RunFile {
-            path: name.to_owned(),
-            bytes,
-        };
+        let bytes = files::size(path);
         let fits =
             self.kept.len() < limits.files && bytes <= limits.file_bytes.saturating_sub(self.bytes);
-        if meta.is_file() && fits {
+        if meta.is_file() && allowed && fits {
             self.bytes += bytes;
-            self.kept.push(file);
-        } else {
-            fs::remove_file(path).at(path)?;
-            self.dropped.push(file);
+            let path = name.to_owned();
+            self.kept.push(RunFile { path, bytes });
+            return Ok(());
         }
+        // A cache can have directories that nobody may write to. The run counts all the same, and
+        // what is left of them belongs to no report.
+        let _ = match meta.is_dir() {
+            true => fs::remove_dir_all(path),
+            false => fs::remove_file(path),
+        };
+        let path = dropped_path(name);
+        self.dropped.push(RunFile { path, bytes });
         Ok(())
     }
 }
@@ -533,6 +538,20 @@ impl Log {
     }
 }
 
+/// A run that is left out of a listing, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnreadableRun {
+    pub run: Id,
+    pub reason: String,
+}
+
+/// All runs of a store, newest first.
+#[derive(Clone, Debug, Default)]
+pub struct RunListing {
+    pub runs: Vec<RunRecord>,
+    pub unreadable: Vec<UnreadableRun>,
+}
+
 impl Store {
     pub(crate) fn runs_dir(&self) -> PathBuf {
         self.root().join("runs")
@@ -543,20 +562,57 @@ impl Store {
         self.runs_dir().join(run.as_str())
     }
 
-    /// All runs, newest first.
-    pub fn runs(&self) -> Result<Vec<RunRecord>> {
-        let mut runs = Vec::new();
-        for name in files::names(&self.runs_dir())? {
-            if let Ok(id) = name.parse() {
-                runs.push(self.read_run(&id)?);
-            }
-        }
-        runs.sort_by(|a, b| (b.started, &b.run).cmp(&(a.started, &a.run)));
+    fn run_ids(&self) -> Result<Vec<Id>> {
+        let names = files::names(&self.runs_dir())?;
+        Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
+    }
+
+    /// Whether this is a report from another computer. A run of this one has a lock file from its
+    /// first moment on, a report never has one. That is known without reading a record, of which
+    /// there can be many and large ones.
+    fn is_received(&self, run: &Id) -> bool {
+        !self.run_dir(run).join("lock").exists()
+    }
+
+    pub(crate) fn received_runs(&self) -> Result<Vec<Id>> {
+        let mut runs = self.run_ids()?;
+        runs.retain(|run| self.is_received(run));
         Ok(runs)
     }
 
-    /// Finds a run by its id or the start of it.
+    /// All runs, newest first. One that can't be read doesn't hide the others.
+    pub fn list_runs(&self) -> Result<RunListing> {
+        let mut listing = RunListing::default();
+        for run in self.run_ids()? {
+            match self.read_run(&run) {
+                Ok(record) => listing.runs.push(record),
+                // Pushed out by a newer report since the names were read.
+                Err(_) if !self.run_dir(&run).exists() => {}
+                Err(e) => {
+                    let reason = e.message;
+                    listing.unreadable.push(UnreadableRun { run, reason });
+                }
+            }
+        }
+        let newest_first =
+            |a: &RunRecord, b: &RunRecord| (b.started, &b.run).cmp(&(a.started, &a.run));
+        listing.runs.sort_by(newest_first);
+        Ok(listing)
+    }
+
+    /// All runs that can be read, newest first.
+    pub fn runs(&self) -> Result<Vec<RunRecord>> {
+        Ok(self.list_runs()?.runs)
+    }
+
+    /// Finds a run by its id or the start of it. A whole id always means that run: the ids of
+    /// reports are chosen on other computers, and one of them could start with another.
     pub fn run(&self, text: &str) -> Result<RunRecord> {
+        if let Ok(id) = text.parse()
+            && self.run_dir(&id).is_dir()
+        {
+            return self.read_run(&id);
+        }
         let mut found = files::names(&self.runs_dir())?;
         found.retain(|name| name.starts_with(text) && !text.is_empty());
         match found.as_slice() {
@@ -631,6 +687,13 @@ impl Store {
                 record.outcome = Outcome::Lost;
             }
         }
+        if record.received.is_some() {
+            record.check_texts().map_err(|e| {
+                Error::refused(format!(
+                    "{e}. Delete `runs/{id}` in the store to get rid of it"
+                ))
+            })?;
+        }
         Ok(record)
     }
 
@@ -640,21 +703,29 @@ impl Store {
         files::is_locked(&self.run_dir(run).join("lock"))
     }
 
-    pub(crate) fn has_live_run(&self, release: &ReleaseRef) -> Result<bool> {
-        for run in self.runs()? {
-            if run.release == *release && self.is_live(&run.run)? {
-                return Ok(true);
+    /// The releases that have a run with a process. Reads only the records of those runs.
+    pub(crate) fn live_releases(&self) -> Result<BTreeSet<ReleaseRef>> {
+        let mut live = BTreeSet::new();
+        for run in self.run_ids()? {
+            if self.is_live(&run)? {
+                live.insert(self.read_run(&run)?.release);
             }
         }
-        Ok(false)
+        Ok(live)
     }
 
     /// Writes down what is known about lost runs and applies the limits to their files.
     pub(crate) fn settle_lost_runs(&self) -> Result<()> {
-        for run in self.runs()? {
+        for run in self.run_ids()? {
+            if self.is_received(&run) {
+                continue;
+            }
+            // One that can't be read is named where runs are listed.
+            let Ok(mut run) = self.read_run(&run) else {
+                continue;
+            };
             let dir = self.run_dir(&run.run);
-            if run.outcome == Outcome::Lost && run.received.is_none() {
-                let mut run = run;
+            if run.outcome == Outcome::Lost {
                 run.output_bytes = files::size(&dir.join("output.log"));
                 finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
             }
@@ -718,5 +789,57 @@ mod tests {
         found.collect(&files, "", &limits).unwrap();
         assert!(found.kept.is_empty());
         assert_eq!(fs::read(secret.join("key")).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn names_that_tools_act_on_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        for made in [".git", "sub/.config/deep", "bare/objects"] {
+            fs::create_dir_all(files.join(made)).unwrap();
+        }
+        let long = "x".repeat(200);
+        let deep = format!("{long}/{long}/{long}");
+        fs::create_dir_all(files.join(&deep)).unwrap();
+        for (name, data) in [
+            (".envrc", "1"),
+            (".git/config", "123"),
+            ("bare/HEAD", "1"),
+            ("bare/config", "1"),
+            ("head", "1"),
+            ("line\nbreak", "1"),
+            ("sub/.config/deep/a", "12345"),
+            ("sub/HEADER.txt", "1"),
+            ("sub/a.b", "1"),
+            (&format!("{deep}/a"), "1"),
+        ] {
+            fs::write(files.join(name), data).unwrap();
+        }
+        let mut found = Found::default();
+        found.collect(&files, "", &Limits::default()).unwrap();
+        let kept: Vec<_> = found.kept.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(kept, ["bare/config", "sub/HEADER.txt", "sub/a.b"]);
+        let dropped: Vec<_> = found
+            .dropped
+            .iter()
+            .map(|f| (f.path.as_str(), f.bytes))
+            .collect();
+        let expected = [
+            (".envrc", 1),
+            (".git", 3),
+            ("bare/HEAD", 1),
+            ("head", 1),
+            ("line\u{fffd}break", 1),
+            ("sub/.config", 5),
+        ];
+        assert_eq!(dropped[..6], expected);
+        // Cut, so that a report can carry it.
+        assert_eq!(dropped[6].0.chars().count(), 512);
+        assert_eq!(dropped.len(), 7);
+        assert_eq!(files::names(&files).unwrap(), ["bare", "sub", &long]);
+        assert_eq!(
+            files::names(&files.join("sub")).unwrap(),
+            ["HEADER.txt", "a.b"]
+        );
     }
 }

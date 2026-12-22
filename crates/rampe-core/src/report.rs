@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::Policy;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{Id, RelativePath, check_text};
-use crate::run::{Limits, Outcome, RunFile, RunRecord};
+use crate::model::{Id, RelativePath, check_text, shortened};
+use crate::run::{Limits, NOTE_LIMIT, Outcome, RunFile, RunRecord};
 use crate::store::{ReleaseRef, Store};
 
 /// The first line: a record that names a thousand files with long paths.
@@ -24,6 +25,12 @@ const HEAD_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// A full log and the line that says what was left out of it.
 const LOG_LIMIT: u64 = 8 * 1024 * 1024 + 1024;
+
+/// Characters in the path of a file.
+const PATH_LIMIT: usize = 512;
+
+/// Characters in the reason why an app never started.
+const ERROR_LIMIT: usize = 4096;
 
 /// How often a waiting command looks for new reports.
 const LOOK: Duration = Duration::from_millis(300);
@@ -60,6 +67,14 @@ pub struct Received {
     pub at: Timestamp,
     /// Who sent it. Absent if the server doesn't ask for logins.
     pub login: Option<String>,
+}
+
+/// A report that arrived.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub run: RunRecord,
+    /// Older reports that had to go for it.
+    pub pushed_out: Vec<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +131,56 @@ fn write_part(from: &mut impl Read, path: &Path, length: u64) -> Result<()> {
     file.sync_all().at(path)
 }
 
+/// Whether a file with this path may be in a report. Files of a report lie on another computer, in
+/// the way of tools that people and agents use there, and some names make a tool do something by
+/// itself. git runs programs that a `.git/config` names, and takes any directory with a `HEAD` for
+/// a repository too. Shells, editors and direnv read files that start with a dot.
+pub(crate) fn check_file_path(path: &str) -> Result<()> {
+    path.parse::<RelativePath>()?;
+    check_text("a file's path", path, PATH_LIMIT)?;
+    let acts = |part: &str| part.starts_with('.') || part.eq_ignore_ascii_case("HEAD");
+    if path.split('/').any(acts) {
+        return Err(Error::invalid(format!(
+            "`{path}` can't be in a report: tools such as git act on names that start with a dot, and on `HEAD`"
+        )));
+    }
+    Ok(())
+}
+
+/// The path of a file that isn't kept, as text that a report can carry.
+pub(crate) fn dropped_path(path: &str) -> String {
+    let line = path.replace(['\n', '\t'], "\u{fffd}");
+    shortened(&line, PATH_LIMIT)
+}
+
+impl RunRecord {
+    /// The limits for what another computer wrote. They hold when a report arrives and each time
+    /// it is read, so that a bad one can't spoil the reading of the others.
+    pub(crate) fn check_texts(&self) -> Result<()> {
+        if let Some(note) = &self.note {
+            check_text("the note", note, NOTE_LIMIT)?;
+        }
+        if let Outcome::Failed { error } = &self.outcome {
+            check_text("the error", error, ERROR_LIMIT)?;
+        }
+        let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let is_key = |key: &String| key.len() == 32 && key.bytes().all(digit);
+        if !self.key.as_ref().is_none_or(is_key) {
+            return Err(Error::invalid("the key of the report is no fingerprint"));
+        }
+        let most = Limits::default().files;
+        if self.files.len() > most || self.files_dropped.len() > most {
+            let message = format!("the report is larger than allowed, it names over {most} files");
+            return Err(Error::invalid(message));
+        }
+        for file in self.files.iter().chain(&self.files_dropped) {
+            file.path.parse::<RelativePath>()?;
+            check_text("a file's path", &file.path, PATH_LIMIT)?;
+        }
+        Ok(())
+    }
+}
+
 impl Head {
     /// Everything that can be wrong with a report before its files are read.
     fn check(&self, run: &Id, body: u64) -> Result<()> {
@@ -127,18 +192,17 @@ impl Head {
         if record.outcome == Outcome::Running {
             return bad("is about a run that hasn't ended");
         }
-        if let Some(note) = &record.note {
-            check_text("the note", note, 64 * 1024)?;
-        }
+        record.check_texts()?;
         let limits = Limits::default();
-        if self.log > LOG_LIMIT || record.files.len() > limits.files {
+        if self.log > LOG_LIMIT {
             return bad("is larger than allowed");
         }
         let mut paths = BTreeSet::new();
         let mut bytes = 0u64;
         for file in &record.files {
-            let path: RelativePath = file.path.parse()?;
-            if !paths.insert(Path::new(path.as_str()).to_owned()) {
+            check_file_path(&file.path)?;
+            // As a path, because `a/b` and `a//b` are the same file.
+            if !paths.insert(Path::new(&file.path)) {
                 return bad("has two files with one path");
             }
             bytes = bytes.saturating_add(file.bytes);
@@ -171,10 +235,13 @@ impl Store {
             parts.push((root.join("output.log"), log));
         }
         run.files.clear();
+        if let Outcome::Failed { error } = &mut run.outcome {
+            *error = shortened(error, ERROR_LIMIT);
+        }
         for RunFile { path, bytes } in &record.files {
             let file = root.join("files").join(path);
             // Looked at again: something that the app left running may have put a link there.
-            let same = path.parse::<RelativePath>().is_ok()
+            let same = check_file_path(path).is_ok()
                 && fs::canonicalize(&file).is_ok_and(|real| real == file && real.is_file());
             let list = match same {
                 true => &mut run.files,
@@ -190,6 +257,9 @@ impl Store {
             }
         }
         run.files_dropped.truncate(Limits::default().files);
+        for file in &mut run.files_dropped {
+            file.path = dropped_path(&file.path);
+        }
         let release = record.release.clone();
         let mut head = serde_json::to_vec(&Head { log, run })
             .map_err(|e| Error::invalid(format!("can't write the report: {e}")))?;
@@ -217,6 +287,49 @@ impl Store {
         }
     }
 
+    /// Which reports have to go so that one of `length` bytes fits into the policy: the oldest,
+    /// but none of a pinned release. Fails if that isn't enough.
+    fn room_for_report(&self, length: u64) -> Result<Vec<Id>> {
+        let policy = Policy::read(self)?;
+        let mut reports = Vec::new();
+        for run in self.received_runs()? {
+            let bytes = files::size(&self.run_dir(&run));
+            reports.push((run, bytes));
+        }
+        let mut count = reports.len() + 1;
+        let mut total = length + reports.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let fits = |count: usize, total: u64| {
+            count <= policy.max_reports && total <= policy.max_report_bytes()
+        };
+        if fits(count, total) {
+            return Ok(Vec::new());
+        }
+        let mut old = Vec::new();
+        for (run, bytes) in reports {
+            // One that can't be read is of no use to anybody and goes first.
+            let record = self.read_run(&run).ok();
+            if !record.as_ref().is_some_and(|r| self.is_pinned(&r.release)) {
+                old.push((record.map(|r| r.arrival()), run, bytes));
+            }
+        }
+        old.sort();
+        let mut gone = Vec::new();
+        for (_, run, bytes) in old {
+            if fits(count, total) {
+                break;
+            }
+            count -= 1;
+            total -= bytes;
+            gone.push(run);
+        }
+        match fits(count, total) {
+            true => Ok(gone),
+            false => Err(Error::refused(
+                "there is no room for this report, see `max_reports` and `max_reports_mb` in policy.toml",
+            )),
+        }
+    }
+
     /// Keeps a report from another computer, `length` bytes of `body`, as a run of `release`.
     /// Nothing of it is ever run or unpacked. Receiving it again changes nothing.
     pub fn receive_report(
@@ -226,11 +339,18 @@ impl Store {
         login: Option<String>,
         length: u64,
         body: impl Read,
-    ) -> Result<RunRecord> {
+    ) -> Result<Kept> {
         self.existing_dir(release)?;
+        let known = || -> Result<Kept> {
+            let run = self.read_run(run)?;
+            let pushed_out = Vec::new();
+            Ok(Kept { run, pushed_out })
+        };
         if self.has_report(release, run)? {
-            return self.read_run(run);
+            return known();
         }
+        // Before anything of it is read.
+        self.room_for_report(length)?;
         let mut body = BufReader::new(body.take(length));
         let mut head = Vec::new();
         (&mut body)
@@ -238,8 +358,12 @@ impl Store {
             .read_until(b'\n', &mut head)
             .map_err(|e| Error::new(Kind::Io, format!("the report broke off: {e}")))?;
         let rest = length.saturating_sub(head.len() as u64);
-        let head: Head = serde_json::from_slice(&head)
-            .map_err(|e| Error::invalid(format!("the report can't be read: {e}")))?;
+        let head: Head = serde_json::from_slice(&head).map_err(|e| {
+            Error::invalid(format!(
+                "the report can't be read: {}",
+                shortened(&e.to_string(), 200)
+            ))
+        })?;
         head.check(run, rest)?;
 
         let workspace = self.workspace(&self.lock()?)?;
@@ -263,16 +387,25 @@ impl Store {
         });
         crate::run::write_record(&new, &record)?;
 
+        // Looks at many files, so not while everybody else waits for the lock. Two reports that
+        // arrive at the same time may go over the limit together. The next one makes up for it.
+        let pushed_out = self.room_for_report(length)?;
         let _lock = self.lock()?;
         // The same report may have come twice at once, and the release may be gone by now.
         self.existing_dir(release)?;
         if self.has_report(release, run)? {
-            return self.read_run(run);
+            return known();
         }
         let dir = self.run_dir(run);
         fs::rename(&new, &dir).at(&dir)?;
         files::sync_dir(&self.runs_dir())?;
-        Ok(record)
+        for run in &pushed_out {
+            workspace.discard(&self.run_dir(run))?;
+        }
+        Ok(Kept {
+            run: record,
+            pushed_out,
+        })
     }
 
     fn settle(&self) -> Result<()> {

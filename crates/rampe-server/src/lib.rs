@@ -9,6 +9,7 @@ mod change;
 mod config;
 mod downloads;
 mod page;
+mod recent;
 mod routes;
 
 use std::convert::Infallible;
@@ -21,17 +22,44 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rampe_core::cleanup::Usage;
+use rampe_core::link::ServerUrl;
+use rampe_core::server::Offer;
 use rampe_core::store::Store;
 use rampe_core::{Error, Kind, Result};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use config::Names;
+use recent::Recent;
+
 pub use config::{Access, Config, ConfigFile};
 
-/// How long a client may take to say what it wants. Longer than launchers keep an idle
-/// connection, so that they never send into one that is just being closed.
-const HEADER_TIME: Duration = Duration::from_secs(30);
+/// What a client may take up.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// How long it may take to say what it wants. Longer than launchers keep an idle connection,
+    /// so that they never send into one that is just being closed.
+    pub header: Duration,
+    /// Nothing arriving for this long ends a report.
+    pub silence: Duration,
+    /// More at once have to wait.
+    pub connections: usize,
+    /// Reports that arrive at once, each with up to 268 MB. More have to come back later.
+    pub reports: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            header: Duration::from_secs(30),
+            silence: Duration::from_secs(30),
+            connections: 200,
+            reports: 4,
+        }
+    }
+}
 
 /// Request line and headers.
 const HEADER_BYTES: usize = 64 * 1024;
@@ -39,20 +67,29 @@ const HEADER_BYTES: usize = 64 * 1024;
 /// No connection lives longer. A download that needs more goes on in another one.
 const CONNECTION_TIME: Duration = Duration::from_secs(60 * 60);
 
-/// More at once have to wait.
-const CONNECTIONS: usize = 200;
-
 /// What every request needs.
 struct Shared {
     store: Store,
     access: Access,
+    names: Names,
+    /// How others reach it, for showing it to them.
+    address: ServerUrl,
+    silence: Duration,
+    reports: Arc<Semaphore>,
+    offer: Recent<Offer>,
+    usage: Recent<Usage>,
+    index: Recent<String>,
     sums: downloads::Sums,
 }
 
 /// A server that has its port. [`run`](Server::run) answers.
 pub struct Server {
     listener: std::net::TcpListener,
-    shared: Arc<Shared>,
+    store: Store,
+    access: Access,
+    names: Names,
+    public: Option<ServerUrl>,
+    limits: Limits,
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -71,13 +108,28 @@ impl Server {
         let what = format!("can't listen on {address}");
         let listener = std::net::TcpListener::bind(address).map_err(io(&what))?;
         listener.set_nonblocking(true).map_err(io(&what))?;
-        let access = config.access;
-        let shared = Arc::new(Shared {
+        let address = listener.local_addr().map_err(io("no address"))?;
+        Ok(Server {
+            listener,
             store,
-            access,
-            sums: Default::default(),
-        });
-        Ok(Server { listener, shared })
+            access: config.access,
+            names: Names::local(address),
+            public: None,
+            limits: Limits::default(),
+        })
+    }
+
+    /// Also answers to the name by which other computers reach it. Without this only programs on
+    /// this machine get an answer.
+    pub fn known_as(mut self, url: &ServerUrl) -> Self {
+        self.names.add(url);
+        self.public = Some(url.clone());
+        self
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Where it listens. Tells the port if the system chose it.
@@ -96,9 +148,27 @@ impl Server {
     }
 
     async fn accept(self) -> Result<Infallible> {
+        let local = self.address()?;
+        let address = match self.public {
+            Some(url) => url,
+            None => format!("http://{local}").parse()?,
+        };
         let listener =
             TcpListener::from_std(self.listener).map_err(io("can't start the server"))?;
-        let places = Arc::new(Semaphore::new(CONNECTIONS));
+        let limits = self.limits;
+        let places = Arc::new(Semaphore::new(limits.connections));
+        let shared = Arc::new(Shared {
+            store: self.store,
+            access: self.access,
+            names: self.names,
+            address,
+            silence: limits.silence,
+            reports: Arc::new(Semaphore::new(limits.reports)),
+            offer: Recent::default(),
+            usage: Recent::default(),
+            index: Recent::default(),
+            sums: downloads::Sums::default(),
+        });
         loop {
             // The semaphore is never closed.
             let place = places.clone().acquire_owned().await.ok();
@@ -107,12 +177,12 @@ impl Server {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let shared = self.shared.clone();
+            let shared = shared.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |request| answer_to(shared.clone(), request));
                 let connection = http1::Builder::new()
                     .timer(TokioTimer::new())
-                    .header_read_timeout(HEADER_TIME)
+                    .header_read_timeout(limits.header)
                     .max_buf_size(HEADER_BYTES)
                     .serve_connection(TokioIo::new(stream), service);
                 // A connection that breaks is the client's business.
@@ -128,7 +198,11 @@ async fn answer_to(
     request: Request<Incoming>,
 ) -> std::result::Result<answer::Answer, Infallible> {
     // Before anything else, so that nobody else learns even which paths exist.
-    let answer = match shared.access.check(request.headers()) {
+    let allowed = match shared.names.check(&request) {
+        Ok(()) => shared.access.check(request.headers()),
+        Err(refusal) => return Ok(refusal.into_answer()),
+    };
+    let answer = match allowed {
         Ok(login) => routes::route(shared, login, request).await,
         Err(why) => Err(answer::Refusal::forbidden(why)),
     };

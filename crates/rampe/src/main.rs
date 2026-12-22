@@ -18,7 +18,8 @@ use clap::{Args, Parser, Subcommand};
 use rampe_core::cleanup::Policy;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
-use rampe_core::report::Wanted;
+use rampe_core::report::{Sending, Wanted};
+use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
 use rampe_core::store::{FileState, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
@@ -164,6 +165,12 @@ enum Runs {
     List { app: Option<Id> },
     /// Show one run with the end of its output. RUN is an id or the start of one.
     Show { run: String },
+    /// Change your note about a run that has ended. An empty TEXT removes it.
+    Note {
+        run: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Send reports to the build servers of their releases. Default: all that are waiting.
     Send { run: Option<String> },
     /// On a build server: wait until a report arrives from another computer, and show it.
@@ -232,7 +239,8 @@ fn main() -> ExitCode {
         Ok(done) => done,
         Err(e) => {
             if !json {
-                eprintln!("error: {}", output::printable(&e.message));
+                let message = output::continued(&e.message);
+                eprintln!("error: {}", output::printable(&message));
             }
             let error = json!({"error": {"kind": e.kind.name(), "message": e.message}});
             (Output::new(error, String::new()), exit_code(e.kind))
@@ -264,11 +272,19 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Server(command) => network::server(&store, command)?,
         Command::Run(args) => return run(&store, args, cli.json),
         Command::Runs(Runs::List { app }) => {
-            let mut runs = store.runs()?;
-            runs.retain(|r| app.as_ref().is_none_or(|app| r.release.app == *app));
-            output::runs(&store, &runs)
+            let mut listing = readable_runs(&store)?;
+            let wanted = |r: &RunRecord| app.as_ref().is_none_or(|app| r.release.app == *app);
+            listing.runs.retain(wanted);
+            output::runs(&store, &listing)
         }
         Command::Runs(Runs::Show { run }) => output::run_details(&store, &store.run(&run)?),
+        Command::Runs(Runs::Note { run, text }) => {
+            let run = store.set_note(&store.run(&run)?.run, &text)?;
+            if let Sending::Sent { .. } = run.report {
+                eprintln!("the build server keeps the note that it got with the report");
+            }
+            output::run_details(&store, &run)
+        }
         Command::Runs(Runs::Send { run }) => return network::send(&store, run),
         Command::Runs(Runs::Wait {
             app,
@@ -281,6 +297,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
                 release: release.map(|r| store.find(&r)).transpose()?,
                 after: after.map(|r| store.run(&r)).transpose()?,
             };
+            readable_runs(&store)?;
             let timeout = timeout.map(Duration::from_secs);
             output::run_details(&store, &store.wait_for_report(&wanted, timeout)?)
         }
@@ -302,6 +319,16 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         }
     };
     Ok((output, 0))
+}
+
+/// All runs, with a warning for each that is left out.
+fn readable_runs(store: &Store) -> Result<RunListing> {
+    let listing = store.list_runs()?;
+    for bad in &listing.unreadable {
+        let reason = output::printable(&output::continued(&bad.reason));
+        eprintln!("warning: the run {} is left out: {reason}", bad.run);
+    }
+    Ok(listing)
 }
 
 fn publish(store: &Store, args: Publish) -> Result<Output> {
@@ -494,7 +521,8 @@ fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Resu
     listing.releases.retain(|r| r.record().app.id == *app);
     for refused in listing.refused.iter().filter(|r| r.app == *app) {
         let id = &refused.release;
-        eprintln!("warning: {app}/{id} is refused: {}", refused.reason);
+        let reason = output::printable(&output::continued(&refused.reason));
+        eprintln!("warning: {app}/{id} is refused: {reason}");
     }
     let Some(newest) = listing.releases.first() else {
         return Err(Error::not_found(format!(

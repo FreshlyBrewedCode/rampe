@@ -8,17 +8,16 @@ It listens on this machine only. `tailscale serve` in front of it brings TLS and
 
 ```sh
 rampe key create                                           # once, if nothing was published yet
-rampe serve --allow-login someone@example.com              # 127.0.0.1:7960, or --listen
-tailscale serve --bg --https=8449 http://127.0.0.1:7960
-rampe server invite --url https://build.example.com:8449   # the link for `rampe source add`
-```
-
-For a service, put the logins into `server.toml` in the store. The command line wins over it.
-
-```toml
-listen = "127.0.0.1:7960"                                  # optional
+cat > ~/.local/share/rampe/server.toml <<'END'
+public_url = "https://build.example.com:8449"              # how other computers reach it
 allow_logins = ["someone@example.com"]
+END
+rampe serve                                                # 127.0.0.1:7960, or `listen`
+tailscale serve --bg --https=8449 http://127.0.0.1:7960
+rampe server invite                                        # the link for `rampe source add`
 ```
+
+`--public-url`, `--allow-login` and `--listen` do the same on the command line of `serve` and win over the file. Prefer the file: `server invite` reads it too, so the link can't name an address that the server doesn't answer to. `server invite --url` with another address than the file's is refused.
 
 ```ini
 # ~/.config/systemd/user/rampe.service
@@ -28,11 +27,26 @@ Description=Rampe build server
 [Service]
 ExecStart=%h/.local/bin/rampe serve
 Restart=on-failure
+UMask=0077
+# It never needs the key that signs releases, and writes nothing but the store.
+InaccessiblePaths=%h/.local/share/rampe/keys/publish.key
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/rampe
+PrivateTmp=yes
+PrivateDevices=yes
 NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=default.target
 ```
+
+The paths are those of the default store, and it must exist, with its key, before the service starts. In a user unit they need unprivileged user namespaces, which some distributions switch off. They are in force if this prints a line: `grep publish.key /proc/$(systemctl --user show rampe -P MainPID)/mountinfo`.
 
 It can be stopped at any time. Publishing needs no restart and works without it. It prints its address when it starts, and errors that are its own fault. It keeps no access log.
 
@@ -48,7 +62,7 @@ rampe server offers                                        # names, sizes, dates
 rampe server withdraw Rampe-macos-arm64.tar.gz
 ```
 
-The first page lists them. For a name that ends in `-macos-arm64.tar.gz` it shows the line that installs the app on a Mac, with the address that the page was opened with:
+The first page lists them. For a name that ends in `-macos-arm64.tar.gz` it shows the line that installs the app on a Mac. So does `server offer`. The address in it is `public_url`, never what a request says:
 
 ```sh
 curl -fsSL https://build.example.com:8449/downloads/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
@@ -56,11 +70,15 @@ curl -fsSL https://build.example.com:8449/downloads/Rampe-macos-arm64.tar.gz | t
 
 **Rampe's signatures don't cover these files.** Nothing on the other computer checks them, because nothing of Rampe is there yet. What protects this first download is the tailnet with its TLS and the allowed login, and whoever controls the build machine controls the file. To check one by hand, download it to a file first, and compare `shasum -a 256 FILE` with what `rampe server offers` says on the build machine. The page shows the same hash, but it comes from the same server as the file, so it only finds accidents.
 
-They lie in `downloads/` in the store. Only plain files there count, no links and no directories. Cleanup never removes them, but they count towards the size limit of the store.
+They lie in `downloads/` in the store. Only plain files there count, no links and no directories. Cleanup never removes them, but they count towards `max_total_mb`, because only somebody on this machine can add them. `rampe storage show` has a line for them.
 
 ## Routes
 
-All of them need exactly one `Tailscale-User-Login` header with an allowed login, otherwise the answer is 403.
+All of them are checked in this order:
+
+1. **The name.** `Host` must be that of `public_url`, or `127.0.0.1`, `[::1]` or `localhost` with the port that it listens on. Otherwise the answer is 421 and says nothing else. Without this, a web page could point a name of its own at this server (DNS rebinding) and read everything as if it were the page's own server.
+2. **The login.** Exactly one `Tailscale-User-Login` header with an allowed login, otherwise 403.
+3. **Where it comes from.** Under `/v1/`, the header `Sec-Fetch-Site` must be missing or `none`, otherwise 403. Browsers send this header and launchers don't. A page of another site can't read the answers, but its requests carry the user's login, and enough of them would keep the server busy or a download running. `/downloads/` also allows `same-origin`, so the link on the first page works in a browser, as do `curl` and a typed address. A page of another site can't start a download, but can link to the first page. The pages at `/` can be linked to from anywhere.
 
 Reading, with GET:
 
@@ -86,19 +104,28 @@ Changing, with POST:
 | `/v1/releases/APP/RELEASE/remove` | `{}` |
 | `/v1/storage/clean` | `{"dry_run": true}` or `false`. Answers like `rampe storage clean --json` |
 
+There is room for 200 connections at once, others wait. A client that is silent for 30 seconds has to go. Four reports can arrive at the same time, more get 503 and are sent again later. Equal questions that arrive together for `/`, `/v1/storage` and the list of releases share one look at the store, and measuring the store doesn't lock it.
+
 A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
 
 What is served are the releases published into this store, not those synced from other servers. Whoever knows the hash of a payload gets it, whatever its source.
 
 ## What the log holds
 
-`changes.log` in the store has one JSON line per change that was made over the network. Nothing removes old lines.
+`changes.log` in the store has two JSON lines per change over the network, one before it and one after it. Nothing removes old lines.
 
 ```json
-{"time":"2026-12-22T10:20:00Z","login":"someone@example.com","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
+{"time":"2026-12-22T10:20:00Z","login":"someone@example.com","state":"begun","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
+{"time":"2026-12-22T10:20:01Z","login":"someone@example.com","state":"done","begun":"2026-12-22T10:20:00Z","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
 ```
 
-`change` is `report`, `pin`, `unpin`, `remove` or `clean`. `clean` has `expired`, a list of releases, and `freed` bytes instead of one release. `login` is `null` in development mode. Dry runs, refused requests, repeated reports and everything that `rampe` does on the machine itself are not in it.
+- `change` is `report`, `pin`, `unpin`, `remove` or `clean`. `login` is `null` in development mode.
+- `state` is `begun`, then `done` or `failed` with `error`. `begun` in the second line is the time of the first.
+- A report that made older ones go has their ids in `pushed_out`. `clean` has `expired`, a list of releases, and `freed` bytes in its second line, and no release.
+- If the first line can't be written, for example on a full disk, nothing is changed. If only the second can't, the change stands and the server prints an error. So a `begun` without a second line may have happened.
+- Lines from before this format have no `state`. They were written after the change.
+
+Dry runs, requests that are refused before they reach the store, repeated reports and everything that `rampe` does on the machine itself are not in it.
 
 ## Try it
 

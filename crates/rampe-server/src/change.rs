@@ -1,7 +1,8 @@
 //! The few things that may be changed over the network: reports come in, and the owner of a login
-//! can pin, remove and clean up. Every change is written to `changes.log` in the store.
+//! can pin, remove and clean up. Every change is written to `changes.log` in the store, before and
+//! after it happens.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::{HeaderMap, Request, StatusCode, header};
+use jiff::Timestamp;
 use rampe_core::cleanup::Policy;
 use rampe_core::model::Id;
 use rampe_core::server::{
@@ -24,9 +26,6 @@ use tokio::time::timeout;
 use crate::Shared;
 use crate::answer::{Answer, Refusal, json};
 use crate::routes::parse;
-
-/// Nothing arriving for this long ends a report.
-const SILENCE: Duration = Duration::from_secs(30);
 
 const JSON_LIMIT: u64 = 4096;
 
@@ -83,12 +82,22 @@ pub async fn change(
             "{length} bytes are more than the {limit} that are allowed"
         ))));
     }
+    // Each one takes space before it is complete and counts. Launchers try again later.
+    let turn = match is_report {
+        false => None,
+        true => Some(shared.reports.clone().try_acquire_owned().map_err(|_| {
+            let why = "Too many reports arrive at once.";
+            Refusal::new(StatusCode::SERVICE_UNAVAILABLE, why)
+        })?),
+    };
     let body = BodyReader {
         body,
+        silence: shared.silence,
         handle: Handle::current(),
         piece: Bytes::new(),
     };
     let apply = move || {
+        let _turn = turn;
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
         apply(&shared.store, login, &path, length, body)
     };
@@ -118,50 +127,55 @@ fn apply(
             if store.has_report(&release, &run).map_err(failed)? {
                 return done;
             }
-            let log = ChangeLog::open(store, login.clone())?;
-            let received = store.receive_report(&release, &run, login, length, body);
-            received.map_err(failed)?;
-            log.write(Change::Report {
-                release: &release,
-                run: &run,
-                bytes: length,
-            })?;
+            let change = Change {
+                run: Some(run.clone()),
+                bytes: Some(length),
+                ..Change::new("report", &release)
+            };
+            let receive = |change: &mut Change| {
+                let kept = store.receive_report(&release, &run, login.clone(), length, body)?;
+                change.pushed_out = kept.pushed_out;
+                Ok(())
+            };
+            logged(store, login.as_deref(), change, receive)?;
             done
         }
         ["v1", "releases", app, id, "pinned"] => {
             let release = release(app, id)?;
             let PinRequest { pinned } = read_json(body)?;
-            let log = ChangeLog::open(store, login)?;
-            store.set_pinned(&release, pinned).map_err(failed)?;
-            log.write(match pinned {
-                true => Change::Pin { release: &release },
-                false => Change::Unpin { release: &release },
-            })?;
+            let change = Change::new(if pinned { "pin" } else { "unpin" }, &release);
+            let pin = |_: &mut Change| store.set_pinned(&release, pinned);
+            logged(store, login.as_deref(), change, pin)?;
             done
         }
         ["v1", "releases", app, id, "remove"] => {
             let release = release(app, id)?;
             let RemoveRequest {} = read_json(body)?;
-            let log = ChangeLog::open(store, login)?;
-            store.remove(&release).map_err(failed)?;
-            log.write(Change::Remove { release: &release })?;
+            let change = Change::new("remove", &release);
+            let remove = |_: &mut Change| store.remove(&release);
+            logged(store, login.as_deref(), change, remove)?;
             done
         }
         ["v1", "storage", "clean"] => {
             let CleanRequest { dry_run } = read_json(body)?;
-            let log = ChangeLog::open(store, login)?;
-            let policy = Policy::read(store).map_err(failed)?;
-            let cleaned = store
-                .clean(&policy, jiff::Timestamp::now(), dry_run)
-                .map_err(failed)?;
-            if !dry_run {
-                let expired = cleaned.releases.iter().filter(|d| !d.keep);
-                log.write(Change::Clean {
-                    expired: expired.map(|d| &d.release).collect(),
-                    freed: cleaned.total_before - cleaned.total_after,
-                })?;
+            let clean = || {
+                let policy = Policy::read(store)?;
+                store.clean(&policy, Timestamp::now(), dry_run)
+            };
+            if dry_run {
+                return json(&clean().map_err(failed)?);
             }
-            json(&cleaned)
+            let change = Change {
+                change: "clean",
+                ..Change::default()
+            };
+            json(&logged(store, login.as_deref(), change, |change| {
+                let cleaned = clean()?;
+                let expired = cleaned.releases.iter().filter(|d| !d.keep);
+                change.expired = Some(expired.map(|d| d.release.clone()).collect());
+                change.freed = Some(cleaned.total_before - cleaned.total_after);
+                Ok(cleaned)
+            })?)
         }
         _ => Err(Refusal::not_found()),
     }
@@ -178,6 +192,7 @@ fn read_json<T: DeserializeOwned>(body: BodyReader) -> Result<T, Refusal> {
 /// Reads a request's body where blocking is fine.
 struct BodyReader {
     body: Incoming,
+    silence: Duration,
     handle: Handle,
     piece: Bytes,
 }
@@ -187,7 +202,8 @@ impl Read for BodyReader {
         while self.piece.is_empty() {
             let body = &mut self.body;
             let next = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
-            match self.handle.block_on(async { timeout(SILENCE, next).await }) {
+            let silence = self.silence;
+            match self.handle.block_on(async { timeout(silence, next).await }) {
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
                 Ok(None) => return Ok(0),
                 Ok(Some(Err(e))) => return Err(io::Error::other(e)),
@@ -200,70 +216,99 @@ impl Read for BodyReader {
     }
 }
 
+/// What `changes.log` says about a change. What came out of it is only known at the end.
+#[derive(Default, Serialize)]
+struct Change {
+    change: &'static str,
+    #[serde(flatten)]
+    release: Option<ReleaseRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    /// Older reports that went for this one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pushed_out: Vec<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired: Option<Vec<ReleaseRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freed: Option<u64>,
+}
+
+impl Change {
+    fn new(change: &'static str, release: &ReleaseRef) -> Self {
+        Change {
+            change,
+            release: Some(release.clone()),
+            ..Change::default()
+        }
+    }
+}
+
 /// One line of `changes.log`.
 #[derive(Serialize)]
 struct Entry<'a> {
-    time: jiff::Timestamp,
+    time: Timestamp,
     login: Option<&'a str>,
+    state: &'static str,
+    /// In a second line: the time in the first one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    begun: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     #[serde(flatten)]
-    change: Change<'a>,
+    change: &'a Change,
 }
 
-#[derive(Serialize)]
-#[serde(tag = "change", rename_all = "kebab-case")]
-enum Change<'a> {
-    Report {
-        #[serde(flatten)]
-        release: &'a ReleaseRef,
-        run: &'a Id,
-        bytes: u64,
-    },
-    Pin {
-        #[serde(flatten)]
-        release: &'a ReleaseRef,
-    },
-    Unpin {
-        #[serde(flatten)]
-        release: &'a ReleaseRef,
-    },
-    Remove {
-        #[serde(flatten)]
-        release: &'a ReleaseRef,
-    },
-    Clean {
-        expired: Vec<&'a ReleaseRef>,
-        freed: u64,
-    },
-}
-
-/// Opened before a change, so that nothing changes if it can't be written down.
-struct ChangeLog {
-    file: File,
-    login: Option<String>,
-}
-
-impl ChangeLog {
-    fn open(store: &Store, login: Option<String>) -> Result<Self, Refusal> {
-        let path = store.root().join("changes.log");
-        let file = OpenOptions::new().append(true).create(true).open(&path);
-        let file = file.map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))?;
-        Ok(ChangeLog { file, login })
+/// Changes something between two lines in the log, one that says what is about to happen and one
+/// with the result. If the first can't be written, on a full disk for example, nothing changes.
+fn logged<T>(
+    store: &Store,
+    login: Option<&str>,
+    mut change: Change,
+    act: impl FnOnce(&mut Change) -> rampe_core::Result<T>,
+) -> Result<T, Refusal> {
+    let time = Timestamp::now();
+    let begin = Entry {
+        time,
+        login,
+        state: "begun",
+        begun: None,
+        error: None,
+        change: &change,
+    };
+    write_line(store, &begin)?;
+    let result = act(&mut change);
+    let error = result.as_ref().err();
+    let end = Entry {
+        time: Timestamp::now(),
+        login,
+        state: if error.is_some() { "failed" } else { "done" },
+        begun: Some(time),
+        // Can repeat a part of what the client sent.
+        error: error.map(|e| e.message.chars().take(1000).collect()),
+        change: &change,
+    };
+    // The change stands, and the first line tells of it.
+    if let Err(e) = write_line(store, &end) {
+        eprintln!("error: {e}");
     }
+    result.map_err(|e| Refusal::change(&e))
+}
 
-    fn write(mut self, change: Change) -> Result<(), Refusal> {
-        let entry = Entry {
-            time: jiff::Timestamp::now(),
-            login: self.login.as_deref(),
-            change,
-        };
-        let failed = |e: String| Error::new(Kind::Io, format!("changes.log: {e}"));
-        let mut line = serde_json::to_vec(&entry).map_err(|e| failed(e.to_string()))?;
-        line.push(b'\n');
-        // In one piece, so that lines of several requests don't mix.
-        let written = self
-            .file
-            .write_all(&line)
-            .and_then(|()| self.file.sync_all());
-        Ok(written.map_err(|e| failed(e.to_string()))?)
+fn write_line(store: &Store, entry: &Entry) -> rampe_core::Result<()> {
+    let path = store.root().join("changes.log");
+    let failed = |e: io::Error| Error::new(Kind::Io, format!("{}: {e}", path.display()));
+    let mut line = serde_json::to_vec(entry).map_err(|e| failed(e.into()))?;
+    line.push(b'\n');
+    let file = OpenOptions::new().append(true).create(true).open(&path);
+    let mut file = file.map_err(failed)?;
+    file.lock().map_err(failed)?;
+    let before = file.metadata().map_err(failed)?.len();
+    let written = file.write_all(&line).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Half a line would spoil the next one.
+        let _ = file.set_len(before);
     }
+    written.map_err(failed)
 }

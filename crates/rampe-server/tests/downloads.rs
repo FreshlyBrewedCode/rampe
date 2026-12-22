@@ -176,41 +176,65 @@ fn the_first_page_lists_them() {
     let machine = Machine::new();
     let sum = offer(&machine, APP, b"first");
     offer(&machine, "notes.txt", b"notes");
-    let address = machine.serve_openly();
+    let public = "https://build.example.com:8449".parse().unwrap();
+    let address = machine.serve_as(Access::Unauthenticated, |server| server.known_as(&public));
     let page = |host: &str| {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-        common::raw(address, request.as_bytes()).text()
+        common::raw(address, request.as_bytes())
     };
-    let text = page("build.example.com:8449");
-    assert!(text.contains(&format!("<a href=\"/downloads/{APP}\">{APP}</a>")));
-    assert!(text.contains("5 B · 20"), "{text}");
-    assert!(text.contains(&sum));
     let line = format!(
         "<pre>curl -fsSL https://build.example.com:8449/downloads/{APP} | tar -xz -C /Applications</pre>"
     );
-    assert!(text.contains(&line), "{text}");
-    // Not for the other file.
-    assert_eq!(text.matches("<pre>").count(), 1);
-    assert!(page("127.0.0.1:7960").contains("curl -fsSL http://127.0.0.1:7960/downloads/"));
-
-    // Somebody could paste this into a shell.
-    for odd in [
-        "x;reboot",
-        "$(reboot)",
-        "`reboot`",
-        "a|b",
-        "<script>",
-        "user@build.example.com",
-        "a.example/path",
-        "",
-    ] {
-        let text = page(odd);
-        assert!(!text.contains("curl"), "{odd}: {text}");
-        assert!(!text.contains("reboot") && !text.contains("<script"));
+    // The same for everybody, however they got here.
+    for host in ["build.example.com:8449", &address.to_string()] {
+        let text = page(host).text();
+        assert!(text.contains(&format!("<a href=\"/downloads/{APP}\">{APP}</a>")));
+        assert!(text.contains("5 B · 20"), "{text}");
+        assert!(text.contains(&sum));
+        assert!(text.contains(&line), "{text}");
+        // Not for the other file.
+        assert_eq!(text.matches("<pre>").count(), 1);
     }
+    // Somebody could paste what the page says into a shell, so no request has a say in it.
+    for odd in ["x;reboot", "$(reboot)", "other.example.com", ""] {
+        let answer = page(odd);
+        assert_eq!(answer.status, 421, "{odd}");
+        assert!(!answer.text().contains("curl") && !answer.text().contains("reboot"));
+    }
+    // Without a public address it is the one where the server listens.
+    let local = machine.serve_openly();
+    let line = format!("curl -fsSL http://{local}/downloads/{APP}");
+    assert!(get(local, "/").text().contains(&line));
 
     // The hash is remembered, but not beyond the file.
     let other = offer(&machine, APP, b"other");
-    let text = page("build.example.com");
+    let text = get(address, "/").text();
     assert!(text.contains(&other) && !text.contains(&sum));
+}
+
+#[test]
+fn only_the_servers_own_page_can_start_a_download() {
+    let machine = Machine::new();
+    offer(&machine, APP, b"data");
+    let address = machine.serve_openly();
+    let path = format!("/downloads/{APP}");
+    // curl, an address that somebody typed, and the link on the first page.
+    assert_eq!(get(address, &path).text(), "data");
+    for site in ["none", "same-origin"] {
+        let answer = send(address, "GET", &path, &[&format!("Sec-Fetch-Site: {site}")]);
+        assert_eq!(answer.text(), "data", "{site}");
+    }
+    let own = "Sec-Fetch-Site: same-origin";
+    let refused: [&[&str]; 4] = [
+        &["Sec-Fetch-Site: cross-site"],
+        &["Sec-Fetch-Site: same-site"],
+        &["Sec-Fetch-Site: "],
+        &[own, "Sec-Fetch-Site: cross-site"],
+    ];
+    for headers in refused {
+        for path in [&path, "/downloads/nothing"] {
+            let answer = send(address, "GET", path, headers);
+            assert_eq!(answer.status, 403, "{headers:?}");
+        }
+    }
 }

@@ -32,6 +32,8 @@ pub struct Patience {
     pub answer: Duration,
     /// Nothing at all arriving for this long ends a download. It can go on later.
     pub silence: Duration,
+    /// For a whole download, on top of what its size takes at [`SLOWEST`].
+    pub download: Duration,
 }
 
 impl Default for Patience {
@@ -39,6 +41,7 @@ impl Default for Patience {
         Patience {
             answer: Duration::from_secs(20),
             silence: Duration::from_secs(30),
+            download: Duration::from_secs(600),
         }
     }
 }
@@ -188,6 +191,9 @@ impl BuildServer {
             StatusCode::FORBIDDEN => self.failed(
                 "it doesn't accept your login. It must be one of those that `rampe serve` was started with",
             ),
+            StatusCode::MISDIRECTED_REQUEST => self.failed(
+                "it doesn't go by this name. Start `rampe serve` there with this address as --public-url",
+            ),
             s if s.is_redirection() => self.failed("it redirects elsewhere, which is not followed"),
             _ => self.failed(format!("it answered {status}")),
         })
@@ -311,7 +317,11 @@ impl BuildServer {
             .map_err(|e| self.failed(e))?;
         let mut response = self.expect(response, &[StatusCode::OK, StatusCode::NO_CONTENT])?;
         if response.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
+            return match known {
+                Some(_) => Ok(None),
+                // Asking again would go on for ever.
+                None => Err(self.failed("it says that nothing changed, and nothing was known")),
+            };
         }
         let offer = self.small(&mut response, OFFER_LIMIT)?;
         serde_json::from_slice(&offer)
@@ -343,7 +353,9 @@ impl Source for BuildServer {
         }
         let response = request
             .config()
-            .timeout_global(Some(Duration::from_secs(600 + size / SLOWEST)))
+            .timeout_global(Some(
+                self.patience.download + Duration::from_secs(size / SLOWEST),
+            ))
             .timeout_per_read(Some(self.patience.silence))
             .build()
             .call()

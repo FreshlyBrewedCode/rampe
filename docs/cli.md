@@ -52,7 +52,7 @@ rampe runs show 20261222-1015                              # the start of an id 
 On the build machine, with the [server](server.md) running:
 
 ```sh
-rampe server invite --url https://build.example.com:8449   # prints a link with the public key
+rampe server invite                                        # prints a link with the public key
 ```
 
 On the other computer:
@@ -72,6 +72,8 @@ rampe runs wait --release 20261222-1015 --timeout 3600 --json
 
 It returns the first report for that release, also one that is there already. `--after RUN` gives the next one.
 
+Agents: use `--json`, open the files by the paths in it, and don't change into their directory. [They come from another computer](architecture.md#reports). In the text output, lines that start with `|` go on with a note, an error or a log, and are not from Rampe.
+
 The network is used by `sync`, `watch`, `fetch`, `run` for a release from a build server, `runs send`, and with `--source` or `--on-server`.
 
 ## Commands
@@ -80,10 +82,10 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
 | `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
-| `server invite --url URL [--name NAME]` | Prints the link that adds this machine as a source |
+| `server invite [--url URL] [--name NAME]` | Prints the link that adds this machine as a source. The address is `public_url` in `server.toml`, or `--url` if there is none |
 | `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
-| `serve [--listen ADDR] [--allow-login LOGIN]…` | [The build server](server.md) |
+| `serve [--listen ADDR] [--allow-login LOGIN]… [--public-url URL]` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
 | `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
 | `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
@@ -96,13 +98,14 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
 | `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
 | `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report]` | Starts it and waits for its end. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
-| `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers |
+| `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers. `list` warns about each run that it can't read and leaves it out |
+| `runs note RUN TEXT` | Changes your note about a run that has ended here, an empty one removes it. A report that is already sent keeps the old one |
 | `runs send [RUN]` | Sends the reports that are waiting, or this one in any case |
 | `runs wait [--app A] [--release R] [--after RUN] [--timeout SECONDS]` | Waits for a report from another computer. With `--release` or `--after`, one that is here already counts too |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
 | `storage show\|clean --source NAME` | On a build server. `clean` shows what would go and asks, unless `--dry-run` or `--yes` is given |
 
-`RELEASE` and `RUN` are ids or the unique start of one. `APP/RELEASE` and `SOURCE/APP/RELEASE` work too. If several sources have an app, `run` without a release needs `--source`. What was published on this machine is the source `local`.
+`RELEASE` and `RUN` are ids or the unique start of one, and a whole id always means that one. `APP/RELEASE` and `SOURCE/APP/RELEASE` work too. If several sources have an app, `run` without a release needs `--source`. What was published on this machine is the source `local`.
 
 `--store DIR` or `RAMPE_STORE` chooses another store with its own key. **Use a temporary one for tests.** The default is `~/.local/share/rampe`, on a Mac `~/Library/Application Support/Rampe`.
 
@@ -114,7 +117,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 1 | `io` | The operating system refused something |
 | 2 | `invalid` | The command line or the manifest is wrong |
 | 3 | `not-found` | No such app, release, run, action, variant, key or download |
-| 4 | `refused` | A signature, hash or archive failed its check |
+| 4 | `refused` | A signature, hash, archive or stored report failed its check |
 | 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started |
 | 6 | `build-failed` | A build command failed, nothing was published |
 | 7 | | The app ran and ended badly. The result is printed as usual |
@@ -143,9 +146,10 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
 | `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
-| `run`, `runs show`, `runs wait` | A *run* |
-| `runs list`, `runs send` | `{runs: [run]}`. For `send` those that it tried |
-| `storage show` | `{store, policy, total, payloads, builds, runs, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}` |
+| `run`, `runs show`, `runs note`, `runs wait` | A *run* |
+| `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
+| `runs send` | `{runs: [run]}`, those that it tried |
+| `storage show` | `{store, policy, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there |
 | `storage show --source` | The same with `source` instead of `store` |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
 

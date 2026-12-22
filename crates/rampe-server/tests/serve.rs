@@ -4,14 +4,14 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use common::{LOGIN, Machine, get, id, noise, send};
+use common::{LOGIN, Machine, get, id, noise, raw, send};
 use rampe_core::Kind;
 use rampe_core::server::Offer;
 use rampe_core::store::{ReleaseRef, Store};
-use rampe_server::{Access, Config, ConfigFile, Server};
+use rampe_server::{Access, Config, ConfigFile, Limits, Server};
 
 fn offer(address: SocketAddr) -> Offer {
     serde_json::from_slice(&get(address, "/v1/releases").body).unwrap()
@@ -109,6 +109,19 @@ fn every_path_needs_one_allowed_login() {
     }
     let stranger = send(address, "GET", "/", refused[2]);
     assert!(stranger.text().contains("stranger@example.com"));
+    // Whoever reads that in a terminal or a log must not get more than text.
+    let odd = send(
+        address,
+        "GET",
+        "/",
+        &["Tailscale-User-Login: a\u{9b}2J\"\u{202e}b"],
+    );
+    assert_eq!(odd.status, 403);
+    assert!(
+        odd.text().contains(r#"`a\u{9b}2J\"\u{202e}b`"#),
+        "{}",
+        odd.text()
+    );
 }
 
 #[test]
@@ -206,12 +219,14 @@ fn paths_lead_nowhere_else() {
         );
         assert!(!answer.text().contains("script"), "{path}");
     }
-    // The host in an absolute address changes nothing.
-    let absolute = get(
-        address,
-        &format!("http://elsewhere.example/v1/blobs/{hash}"),
-    );
-    assert_eq!(absolute.status, 200);
+    // A whole address leads to the same file, if it is one of this server.
+    for (host, status) in [
+        (address.to_string(), 200),
+        ("elsewhere.example".into(), 421),
+    ] {
+        let absolute = get(address, &format!("http://{host}/v1/blobs/{hash}"));
+        assert_eq!(absolute.status, status);
+    }
     for query in [
         "after=../x",
         "after=%2e",
@@ -292,11 +307,16 @@ fn pages_show_what_a_release_says_as_text() {
     );
     assert!(text.contains(&link), "{text}");
     assert!(text.contains("&lt;script&gt;alert(&#39;notes&#39;)&lt;/script&gt;"));
-    assert!(
-        good.header("content-security-policy")
-            .unwrap()
-            .starts_with("default-src 'none'")
-    );
+    let policy = good.header("content-security-policy").unwrap();
+    for part in [
+        "default-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(policy.split("; ").any(|p| p == part), "{part}: {policy}");
+    }
+    assert_eq!(good.header("x-frame-options"), Some("DENY"));
 
     let refused = page(&changed);
     assert_eq!(refused.status, 500);
@@ -361,4 +381,161 @@ fn garbage_does_not_end_the_server() {
         assert!(!answer.starts_with(b"HTTP/1.1 2"), "{garbage:?}");
     }
     assert_eq!(get(address, "/health").text(), "{\"ok\":true}");
+}
+
+/// A request with these `Host` lines and an allowed login.
+fn with_hosts(address: SocketAddr, hosts: &[&str]) -> u16 {
+    let mut request = format!("GET /v1/releases HTTP/1.1\r\nTailscale-User-Login: {LOGIN}\r\n");
+    for host in hosts {
+        request.push_str(&format!("Host: {host}\r\n"));
+    }
+    raw(
+        address,
+        format!("{request}Connection: close\r\n\r\n").as_bytes(),
+    )
+    .status
+}
+
+#[test]
+fn only_known_names_are_answered() {
+    let machine = Machine::new();
+    let logins = || Access::logins(vec![LOGIN.into()]).unwrap();
+    let address = machine.serve(logins());
+    let port = address.port();
+    let own = ["127.0.0.1", "localhost", "LocalHost", "[::1]"].map(|h| format!("{h}:{port}"));
+    for host in &own {
+        assert_eq!(with_hosts(address, &[host]), 200, "{host}");
+    }
+    let public = "build.example.com:8449";
+    let bad: [&[&str]; 11] = [
+        &[],
+        &[""],
+        &["evil.example"],
+        &[&format!("evil.example:{port}")],
+        &[&format!("127.0.0.1.evil.example:{port}")],
+        &[&format!("localhost.:{port}")],
+        &["127.0.0.1"],
+        &["127.0.0.1:1"],
+        &[&own[0], "evil.example"],
+        &[&own[0], &own[0]],
+        &[public],
+    ];
+    for hosts in bad {
+        assert_eq!(with_hosts(address, hosts), 421, "{hosts:?}");
+    }
+    // Said before anything about logins or paths.
+    let request = "GET /nothing HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n";
+    let answer = raw(address, request.as_bytes());
+    assert_eq!(answer.status, 421);
+    assert!(!answer.text().contains("login"));
+
+    let named = |url: &str| {
+        let url = url.parse().unwrap();
+        machine.serve_as(logins(), |server| server.known_as(&url))
+    };
+    let address = named("https://Build.example.com:8449");
+    assert_eq!(with_hosts(address, &[public]), 200);
+    assert_eq!(with_hosts(address, &[&address.to_string()]), 200);
+    for host in [
+        "build.example.com",
+        "build.example.com:443",
+        "example.com:8449",
+    ] {
+        assert_eq!(with_hosts(address, &[host]), 421, "{host}");
+    }
+    // The usual port may be left out on either side.
+    for url in ["https://build.example.com", "https://build.example.com:443"] {
+        let address = named(url);
+        assert_eq!(with_hosts(address, &["build.example.com"]), 200);
+        assert_eq!(with_hosts(address, &["build.example.com:443"]), 200);
+        assert_eq!(with_hosts(address, &["build.example.com:80"]), 421);
+    }
+}
+
+#[test]
+fn web_pages_can_be_linked_to_but_cannot_use_the_rest() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let record = release.record();
+    let name = format!("demo/{}", record.release);
+    let ask = |path: &str, site: &str| {
+        send(address, "GET", path, &[&format!("Sec-Fetch-Site: {site}")]).status
+    };
+    for path in [
+        "/v1/storage".to_owned(),
+        "/v1/releases".to_owned(),
+        "/v1/releases?after=00".to_owned(),
+        format!("/v1/releases/{name}/release.json"),
+        format!("/v1/blobs/{}", record.payloads[0].sha256),
+    ] {
+        for site in ["cross-site", "same-site", "same-origin", "", "none, none"] {
+            assert_eq!(ask(&path, site), 403, "{path} {site}");
+        }
+        let both = ["Sec-Fetch-Site: none", "Sec-Fetch-Site: cross-site"];
+        assert_eq!(send(address, "GET", &path, &both).status, 403);
+        // Typed by the user, and a launcher.
+        assert_eq!(ask(&path, "none"), 200);
+        assert_eq!(get(address, &path).status, 200);
+    }
+    // A link in a chat leads to the pages.
+    for path in ["/".to_owned(), format!("/releases/{name}")] {
+        assert_eq!(ask(&path, "cross-site"), 200);
+    }
+}
+
+/// Reads until the server closes, and says how long that took.
+fn until_closed(mut stream: TcpStream) -> Duration {
+    let start = Instant::now();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let _ = stream.read_to_end(&mut Vec::new());
+    start.elapsed()
+}
+
+#[test]
+fn silent_clients_have_to_go() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let limits = Limits {
+        header: Duration::from_millis(300),
+        silence: Duration::from_millis(300),
+        connections: 1,
+        ..Limits::default()
+    };
+    let address = machine.serve_as(Access::Unauthenticated, |server| server.with_limits(limits));
+    let mut slow = TcpStream::connect(address).unwrap();
+    slow.write_all(b"GET /health HT").unwrap();
+    assert!(until_closed(slow) < Duration::from_secs(5));
+
+    let mut report = TcpStream::connect(address).unwrap();
+    let head = format!(
+        "POST /v1/releases/demo/{}/runs/r1 HTTP/1.1\r\nHost: {address}\r\nRampe-Request: 1\r\nContent-Type: application/x-rampe-report\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nbegin",
+        release.record().release
+    );
+    report.write_all(head.as_bytes()).unwrap();
+    assert!(until_closed(report) < Duration::from_secs(5));
+    assert!(machine.store.runs().unwrap().is_empty());
+    assert_eq!(get(address, "/health").status, 200);
+}
+
+#[test]
+fn more_connections_than_allowed_wait() {
+    let machine = Machine::new();
+    let limits = Limits {
+        connections: 2,
+        ..Limits::default()
+    };
+    let address = machine.serve_as(Access::Unauthenticated, |server| server.with_limits(limits));
+    let mut idle: Vec<_> = (0..2)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    std::thread::scope(|scope| {
+        let third = scope.spawn(|| get(address, "/health").status);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!third.is_finished());
+        idle.pop();
+        assert_eq!(third.join().unwrap(), 200);
+    });
 }

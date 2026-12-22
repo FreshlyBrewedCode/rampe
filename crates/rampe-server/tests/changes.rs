@@ -18,7 +18,7 @@ use rampe_core::report::{Sending, Wanted};
 use rampe_core::run::{self, RunRecord};
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::sync;
-use rampe_server::Access;
+use rampe_server::{Access, Limits};
 use serde_json::{Value, json};
 
 const REPORT: &str = "application/x-rampe-report";
@@ -32,7 +32,7 @@ fn change(address: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> A
 
 fn post(address: SocketAddr, path: &str, headers: &[&str], body: &[u8]) -> Answer {
     let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
     );
     for header in headers {
@@ -65,6 +65,21 @@ fn report(run: &Value, files: &[u8]) -> Vec<u8> {
 
 fn path_of(release: &Release) -> String {
     format!("/v1/releases/demo/{}/runs/{RUN}", release.record().release)
+}
+
+/// All lines of the log.
+fn log(machine: &Machine) -> Vec<Value> {
+    let log = fs::read_to_string(machine.store.root().join("changes.log")).unwrap();
+    log.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The lines about changes that were made.
+fn done(machine: &Machine) -> Vec<Value> {
+    let mut log = log(machine);
+    log.retain(|entry| entry["state"] == "done");
+    log
 }
 
 fn count(dir: &Path) -> usize {
@@ -155,11 +170,7 @@ fn other_sites_cannot_change_anything() {
         let expected = if path.ends_with("/remove") { 409 } else { 200 };
         assert_eq!(answer.status, expected, "{path}: {}", answer.text());
     }
-    let log = fs::read_to_string(machine.store.root().join("changes.log")).unwrap();
-    let log: Vec<Value> = log
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let log = done(&machine);
     let changes: Vec<_> = log
         .iter()
         .map(|entry| entry["change"].as_str().unwrap())
@@ -200,7 +211,10 @@ fn a_report_is_kept_once_as_what_it_says() {
     assert!(received.at > "2026-01-01T00:00:00Z".parse().unwrap());
     let dir = machine.store.run_dir(&kept.run);
     assert_eq!(fs::read(dir.join("output.log")).unwrap(), b"log");
-    assert_eq!(fs::read(dir.join("files/saves/one.txt")).unwrap(), b"file");
+    let file = dir.join("files/saves/one.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"file");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions());
+    assert_eq!(mode & 0o111, 0);
 
     // Once more, also with something else in it: the first one stays.
     run["note"] = json!("changed my mind");
@@ -210,8 +224,7 @@ fn a_report_is_kept_once_as_what_it_says() {
         Some("too dark")
     );
     assert_eq!(fs::read(dir.join("files/saves/one.txt")).unwrap(), b"file");
-    let log = fs::read_to_string(machine.store.root().join("changes.log")).unwrap();
-    assert_eq!(log.lines().count(), 1);
+    assert_eq!(log(&machine).len(), 2);
 
     // The same run for another release, or a run of this machine under that id.
     let other = machine.publish("demo", "Second", b"more");
@@ -249,6 +262,9 @@ fn bad_reports_leave_nothing() {
     let many: Vec<String> = (0..1001).map(|n| format!("f{n}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     let long = "x".repeat(300);
+    let deep = ["x".repeat(200), "y".repeat(200), "z".repeat(200)].join("/");
+    let failed = |error: String| json!({"status": "failed", "error": error});
+    let dropped = |path: &str, count: usize| json!(vec![json!({"path": path, "bytes": 1}); count]);
     let head = |head: Value| [format!("{head}\n").as_bytes(), b"logfile"].concat();
     let huge = json!([{"path": "a", "bytes": 300_000_000}]);
     let overflow = json!([{"path": "a", "bytes": u64::MAX}, {"path": "b", "bytes": 5}]);
@@ -298,6 +314,65 @@ fn bad_reports_leave_nothing() {
             report(&with("note", json!("\u{1b}[2J")), b"file"),
             "control characters",
         ),
+        (
+            report(&with("note", json!("n".repeat(65_537))), b"file"),
+            "the note is longer",
+        ),
+        (
+            report(&with("outcome", failed("E".repeat(4097))), b"file"),
+            "the error is longer",
+        ),
+        (
+            report(&with("outcome", failed("\u{9b}2J".into())), b"file"),
+            "control characters",
+        ),
+        (
+            report(&with("key", json!("abc")), b"file"),
+            "no fingerprint",
+        ),
+        (
+            report(&with("key", json!("K".repeat(32))), b"file"),
+            "no fingerprint",
+        ),
+        (
+            report(
+                &with("files_dropped", dropped("../../etc/passwd", 1)),
+                b"file",
+            ),
+            "stays inside",
+        ),
+        (
+            report(&with("files_dropped", dropped("a\u{9b}b", 1)), b"file"),
+            "stays inside",
+        ),
+        (
+            report(
+                &with("files_dropped", dropped(&"x".repeat(513), 1)),
+                b"file",
+            ),
+            "path is longer",
+        ),
+        (
+            report(&with("files_dropped", dropped("x", 1001)), b"file"),
+            "larger than allowed",
+        ),
+        // What git and other tools act on when somebody works in the directory.
+        (files(&[".git/config"]), "tools such as git"),
+        (files(&["sub/.GIT/config"]), "tools such as git"),
+        (files(&[".envrc"]), "tools such as git"),
+        (files(&["a//.b"]), "tools such as git"),
+        (files(&["HEAD", "config"]), "tools such as git"),
+        (files(&["repo/Head"]), "tools such as git"),
+        (files(&[&deep]), "path is longer"),
+        // Would be fine, but for its length.
+        (
+            format!(
+                "{{\"log\":3,{}\"run\":{good}}}\nlogfile",
+                " ".repeat(5 << 20)
+            )
+            .into_bytes(),
+            "can't be read",
+        ),
         (b"no newline".to_vec(), "can't be read"),
         (b"".to_vec(), "can't be read"),
         (vec![b' '; 5 << 20], "can't be read"),
@@ -316,7 +391,7 @@ fn bad_reports_leave_nothing() {
 
     // Too large, seen before anything of it is read.
     let headers = format!(
-        "POST {} HTTP/1.1\r\nHost: x\r\nRampe-Request: 1\r\nContent-Type: {REPORT}\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {address}\r\nRampe-Request: 1\r\nContent-Type: {REPORT}\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n",
         path_of(&release)
     );
     let answer = raw(address, headers.as_bytes());
@@ -624,11 +699,7 @@ fn storage_can_be_managed_from_afar() {
         Kind::NotFound
     );
 
-    let log = fs::read_to_string(machine.store.root().join("changes.log")).unwrap();
-    let log: Vec<Value> = log
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let log = done(&machine);
     let changes: Vec<_> = log
         .iter()
         .map(|entry| entry["change"].as_str().unwrap())
@@ -636,6 +707,19 @@ fn storage_can_be_managed_from_afar() {
     assert_eq!(changes, ["pin", "unpin", "clean", "remove"]);
     assert_eq!(log[2]["expired"][0]["release"], release(old).as_str());
     assert_eq!(log[3]["login"], Value::Null);
+    let all = self::log(&machine);
+    let removals: Vec<_> = all.iter().filter(|e| e["change"] == "remove").collect();
+    let states: Vec<_> = removals
+        .iter()
+        .map(|e| e["state"].as_str().unwrap())
+        .collect();
+    // Pinned, removed, and not there any more.
+    assert_eq!(
+        states,
+        ["begun", "failed", "begun", "done", "begun", "failed"]
+    );
+    assert!(removals[1]["error"].as_str().unwrap().contains("pinned"));
+    assert_eq!(removals[1]["begun"], removals[0]["time"]);
 
     // If it can't be written down, it doesn't happen.
     let path = machine.store.root().join("changes.log");
@@ -656,4 +740,191 @@ fn storage_can_be_managed_from_afar() {
             400
         );
     }
+}
+
+/// Sends a report with this id and a file of `bytes` bytes for a release.
+fn send_report(address: SocketAddr, release: &Release, run: &str, bytes: usize) -> Answer {
+    let mut record = run_json(release);
+    record["run"] = json!(run);
+    record["files"] = json!([{"path": "a", "bytes": bytes}]);
+    let path = path_of(release).replace(RUN, run);
+    let answer = change(address, &path, REPORT, &report(&record, &vec![b'x'; bytes]));
+    // So that the order in time is clear.
+    std::thread::sleep(Duration::from_millis(5));
+    answer
+}
+
+fn run_ids(store: &Store) -> Vec<String> {
+    let mut ids: Vec<_> = store
+        .runs()
+        .unwrap()
+        .iter()
+        .map(|r| r.run.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn the_oldest_reports_make_room_for_new_ones() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let [kept, other] = [b"a", b"b"].map(|data| machine.publish("demo", "Release", data));
+    let address = machine.serve_openly();
+    let policy = store.root().join("policy.toml");
+    fs::write(&policy, "max_reports = 2\n").unwrap();
+    store.set_pinned(&(&kept).into(), true).unwrap();
+    // The ids say nothing about the age.
+    for (release, run) in [(&kept, "z1"), (&other, "y2"), (&other, "x3")] {
+        assert_eq!(send_report(address, release, run, 10).status, 200);
+    }
+    assert_eq!(run_ids(store), ["x3", "z1"]);
+    let last = done(&machine).pop().unwrap();
+    assert_eq!(
+        (&last["run"], &last["pushed_out"]),
+        (&json!("x3"), &json!(["y2"]))
+    );
+
+    // Only those of pinned releases are left, so the new one has to stay away.
+    store.set_pinned(&(&other).into(), true).unwrap();
+    let answer = send_report(address, &other, "w4", 10);
+    assert_eq!(answer.status, 400);
+    assert!(answer.text().contains("max_reports"), "{}", answer.text());
+    assert_eq!(run_ids(store), ["x3", "z1"]);
+
+    // By size.
+    store.set_pinned(&(&other).into(), false).unwrap();
+    fs::write(&policy, "max_reports_mb = 1\n").unwrap();
+    for run in ["w4", "v5"] {
+        assert_eq!(send_report(address, &other, run, 600_000).status, 200);
+    }
+    assert_eq!(run_ids(store), ["v5", "z1"]);
+    // One that never fits is refused before it is sent.
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {address}\r\nRampe-Request: 1\r\nContent-Type: {REPORT}\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n",
+        path_of(&other)
+    );
+    let answer = raw(address, head.as_bytes());
+    assert_eq!(answer.status, 400);
+    assert!(answer.text().contains("no room"), "{}", answer.text());
+    assert_eq!(run_ids(store), ["v5", "z1"]);
+}
+
+#[test]
+fn reports_push_no_release_out() {
+    let machine = Machine::new();
+    for data in [b"a", b"b", b"c"] {
+        machine.publish("demo", "Release", data);
+    }
+    let address = machine.serve_openly();
+    let release = machine.publish("demo", "Release", b"d");
+    let before = machine.store.usage().unwrap();
+    assert_eq!((before.reports, before.runs), (0, 0));
+    assert_eq!(send_report(address, &release, "r1", 2_000_000).status, 200);
+    let usage = machine.store.usage().unwrap();
+    assert!(usage.reports > 2_000_000 && usage.runs == usage.reports);
+    assert!(usage.total > before.total + 2_000_000);
+
+    let policy = rampe_core::cleanup::Policy {
+        max_total_mb: 1,
+        ..Default::default()
+    };
+    let now = "2026-12-22T00:00:00Z".parse().unwrap();
+    let cleaned = machine.store.clean(&policy, now, true).unwrap();
+    assert!(
+        cleaned.releases.iter().all(|d| d.keep),
+        "{:?}",
+        cleaned.releases
+    );
+    assert!(!cleaned.over_limit);
+}
+
+#[test]
+fn only_a_few_reports_arrive_at_once() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let limits = Limits {
+        reports: 1,
+        ..Limits::default()
+    };
+    let address = machine.serve_as(Access::Unauthenticated, |server| server.with_limits(limits));
+    let mut slow = TcpStream::connect(address).unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {address}\r\nRampe-Request: 1\r\nContent-Type: {REPORT}\r\nContent-Length: 1000\r\n\r\n",
+        path_of(&release)
+    );
+    slow.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // Not a client error, so launchers try again later.
+    assert_eq!(send_report(address, &release, "r1", 1).status, 503);
+    drop(slow);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(send_report(address, &release, "r1", 1).status, 200);
+}
+
+#[test]
+#[cfg(target_os = "linux")] // Elsewhere no file is always full.
+fn a_full_disk_hides_no_change() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let path = machine.store.root().join("changes.log");
+    std::os::unix::fs::symlink("/dev/full", path).unwrap();
+    let base = format!("/v1/releases/demo/{}", release.record().release);
+    for (path, body) in [
+        (format!("{base}/remove"), "{}"),
+        (format!("{base}/pinned"), "{\"pinned\":true}"),
+        ("/v1/storage/clean".to_owned(), "{\"dry_run\":false}"),
+    ] {
+        assert_eq!(change(address, &path, JSON, body.as_bytes()).status, 500);
+    }
+    assert_eq!(send_report(address, &release, "r1", 1).status, 500);
+    assert!(machine.record_dir(&release).exists() && machine.blob(&release).exists());
+    assert!(!machine.store.is_pinned(&(&release).into()));
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_whole_id_means_that_run() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    for run in ["times", "times2"] {
+        assert_eq!(send_report(address, &release, run, 1).status, 200);
+    }
+    assert_eq!(machine.store.run("times").unwrap().run, id("times"));
+    assert_eq!(machine.store.run("times2").unwrap().run, id("times2"));
+    assert_eq!(machine.store.run("time").unwrap_err().kind, Kind::Invalid);
+}
+
+#[test]
+fn what_a_launcher_cannot_send_as_it_is_still_arrives() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let launcher = Launcher::new(&machine, machine.serve_openly());
+    let run = launcher.run(false).run;
+    // As a launcher left it that didn't have these limits.
+    let dir = launcher.store.run_dir(&run);
+    fs::create_dir(dir.join("files/.git")).unwrap();
+    fs::write(dir.join("files/.git/config"), "[core]").unwrap();
+    let path = dir.join("run.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["outcome"] = json!({"status": "failed", "error": "\u{1b}".repeat(5000)});
+    record["files"] = json!([{"path": ".git/config", "bytes": 6}]);
+    record["files_dropped"] = json!([{"path": "a\nb", "bytes": 1}]);
+    fs::write(&path, record.to_string()).unwrap();
+    let sent = launcher.store.send_report(&run).unwrap();
+    assert!(
+        matches!(sent.report, Sending::Sent { .. }),
+        "{:?}",
+        sent.report
+    );
+    let there = machine.store.run(run.as_str()).unwrap();
+    assert!(there.files.is_empty());
+    let dropped: Vec<_> = there
+        .files_dropped
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(dropped, ["a\u{fffd}b", ".git/config"]);
 }
