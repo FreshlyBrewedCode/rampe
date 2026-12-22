@@ -63,14 +63,16 @@ It can be stopped at any time. Publishing needs no restart and works without it.
 
 ```sh
 rampe storage policy --automatic on                        # and --keep-newest, --keep-days, --max-total-mb
-rampe storage show                                         # says when the last cleanup was and what it freed
+rampe storage show                                         # the last cleanup, and what keeps it over its limit
 ```
 
-The running server notices this by itself. From then on it [cleans up by the policy](architecture.md#storage) after something was published and about every hour, but not in the first ten minutes after the policy was changed. What it removed is in [`changes.log`](#what-the-log-holds). If it can't do its work, it prints why, once. It only writes into the store, so the unit above needs no change.
+The running server notices this by itself. From then on it [cleans up by the policy](architecture.md#storage) after something was published and about every hour, but not in the first ten minutes after the policy was changed. What it removed is in [`changes.log`](#what-the-log-holds). If it can't do its work, or the store stays larger than `max_total_mb`, it prints why, once. It only writes into the store, so the unit above needs no change.
 
-With `remote_policy = true` in `server.toml`, and after a restart, launchers can change these four values too.
+**What launchers download doesn't keep a release here.** "Fetched or run in the last 24 hours" is about this machine. A release that expires while a launcher downloads it still arrives, but if the download breaks off it can't be resumed. Pin what others should be able to get for longer.
 
-**A clock that is wrong by a year makes everything look old.** Then all goes that isn't pinned, running or among the `keep_newest` of its app, also what was fetched yesterday. If the clock seems to have jumped, the server prints a warning and waits ten minutes, which is enough for a computer that sets its clock from the network. It can't tell a clock that stays wrong from a computer that was off for a year, and cleans up then. Where the clock can't be trusted, leave `automatic` off, or set `keep_newest` to what you can't do without.
+With `remote_policy = true` in `server.toml`, and after a restart, launchers can change these four values too, within [limits](architecture.md#storage). A value that you set beyond them on this machine stays as long as nobody changes it. So a launcher can also switch `automatic` on while `max_total_mb` or another value is lower than a launcher could set it, and then the server cleans up by your value.
+
+**A clock that is wrong by a year makes everything look old.** Then all goes that isn't pinned, running or among the `keep_newest` of its app, also what was fetched yesterday. If the clock seems to have jumped, the server waits ten minutes, which is enough for a computer that sets its clock from the network. It can't tell a clock that stays wrong from a computer that was off for a year, and cleans up then. Only its output says that it waits, `storage show` doesn't. Where the clock can't be trusted, leave `automatic` off, or set `keep_newest` to what you can't do without.
 
 **After an update of Rampe, restart the server before you switch this on.** An older `rampe` refuses what it doesn't know in these files:
 

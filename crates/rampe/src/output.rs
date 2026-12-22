@@ -724,7 +724,7 @@ fn last_lines(log: &Path) -> String {
 fn policy_text(settings: &Settings, last: Option<&LastCleanup>) -> String {
     let policy = &settings.policy;
     let mut text = format!(
-        "policy: keep the newest {} per app and everything younger than {} days, at most {} without reports. At most {} reports with {}\n",
+        "policy: keep the newest {} per app and everything younger than {} days, at most {} without runs. At most {} reports with {}\n",
         policy.keep_newest,
         policy.keep_days,
         size(policy.max_total_mb.saturating_mul(1_000_000)),
@@ -800,6 +800,9 @@ pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     );
     text.push_str(&policy_text(&usage.settings(), usage.last_cleanup.as_ref()));
     text.push_str(&blocked(&usage.blocked_by));
+    if let Some(over) = &usage.over {
+        text.push_str(&format!("warning: {}\n", over.explain()));
+    }
     let mut releases = usage.releases.clone();
     releases.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let rows: Vec<_> = releases
@@ -852,8 +855,14 @@ pub fn cleaned(cleaned: &Cleaned) -> Output {
             (true, false) => format!("shrank the store from {before} to {after}\n"),
         },
     );
-    if cleaned.over_limit {
-        text.push_str("still over the size limit: the rest is pinned, in use or was in the last 24 hours, the newest of its app, runs of this computer or downloads\n");
+    match &cleaned.over {
+        Some(over) if cleaned.dry_run => {
+            text.push_str(&format!("after that {}\n", over.explain()));
+        }
+        Some(over) => text.push_str(&format!("now {}\n", over.explain())),
+        // A server from before that.
+        None if cleaned.over_limit => text.push_str("still over the size limit\n"),
+        None => {}
     }
     Output::new(json, text)
 }

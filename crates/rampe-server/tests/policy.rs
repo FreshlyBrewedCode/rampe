@@ -634,6 +634,35 @@ fn only_a_value_that_stays_can_be_beyond_the_limits() {
     );
 }
 
+#[test]
+fn a_value_that_changes_meanwhile_is_not_one_that_stays() {
+    let machine = Machine::new();
+    fs::write(policy_file(&machine), "max_total_mb = 20\n").unwrap();
+    let address = allowing(&machine);
+    let lock = fs::File::options()
+        .append(true)
+        .open(machine.store.root().join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let body = json!({"keep_newest": 5, "keep_days": 14, "max_total_mb": 20, "automatic": true});
+    let answer = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| change(address, &body.to_string()));
+        // It has seen the 20 by then, and can only go on with the lock.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished());
+        fs::write(policy_file(&machine), "max_total_mb = 5000\n").unwrap();
+        lock.unlock().unwrap();
+        waiting.join().unwrap()
+    });
+    assert_eq!(answer.status, 400, "{}", answer.text());
+    assert!(answer.text().contains("max_total_mb"));
+    assert_eq!(
+        fs::read_to_string(policy_file(&machine)).unwrap(),
+        "max_total_mb = 5000\n"
+    );
+    assert!(log(&machine).is_empty());
+}
+
 const SERVE: &str = "RAMPE_TEST_SERVES";
 
 /// Not a test, but the process that [`own_process`] starts.
@@ -753,6 +782,36 @@ fn a_server_says_once_why_it_does_not_clean_up() {
     assert!(machine.blob(&old).exists() && log(&machine).is_empty());
 }
 
+#[test]
+fn a_server_says_once_that_it_stays_over_its_limit() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "Release", &common::noise(1, 3_000_000));
+    machine.publish("demo", "Release", b"2");
+    machine.store.set_pinned(&(&release).into(), true).unwrap();
+    let policy = "automatic = true\nmax_total_mb = 1\n";
+    fs::write(policy_file(&machine), policy).unwrap();
+    let server = own_process(&machine);
+    next_cleanup(&machine);
+    // Other numbers are no news.
+    machine.publish("demo", "Release", b"3");
+    for _ in 0..2 {
+        next_cleanup(&machine);
+    }
+    let said = end(server);
+    assert_eq!(
+        said.matches("over its limit of 1.0 MB").count(),
+        1,
+        "{said}"
+    );
+    assert!(said.contains("3.0 MB are pinned"), "{said}");
+    let over = client(machine.serve_openly())
+        .usage()
+        .unwrap()
+        .over
+        .unwrap();
+    assert!(over.pinned > 3_000_000 && over.goes == 0, "{over:?}");
+}
+
 /// What a server from before all this answers.
 fn older_server() -> SocketAddr {
     let policy = json!({"keep_newest": 5, "keep_days": 14, "max_total_mb": 20_000, "max_reports": 1000, "max_reports_mb": 5000});
@@ -787,6 +846,7 @@ fn old_and_new_understand_each_other() {
     // An older server neither allows it nor forbids it.
     let older = client(older_server());
     let usage = older.usage().unwrap();
+    assert_eq!((usage.over, usage.blocked_by.len()), (None, 0));
     assert_eq!(
         (usage.remote_policy, usage.automatic, usage.last_cleanup),
         (None, false, None)

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::BlobId;
+use crate::model::{BlobId, size_text};
 use crate::store::{ReleaseRef, Store, StoreLock};
 
 /// A release stays if it is among the newest or young enough. If the store is still too large
@@ -31,8 +31,9 @@ pub struct Policy {
     /// Per app and source.
     pub keep_newest: usize,
     pub keep_days: u32,
-    /// Without work in progress and without reports from other computers. Those have limits of
-    /// their own, or whoever sends enough of them would decide which releases stay.
+    /// Without work in progress and without runs, those of this computer and the reports from
+    /// others. Releases don't have to make room for what no cleanup removes, or for what somebody
+    /// else sends.
     pub max_total_mb: u64,
     /// Reports from other computers. When a new one doesn't fit, the oldest go.
     pub max_reports: usize,
@@ -119,6 +120,12 @@ impl PolicyFile {
 }
 
 impl Settings {
+    /// What an automatic cleanup goes by.
+    fn unasked(mut self) -> Policy {
+        self.policy.keep_newest = self.policy.keep_newest.max(1);
+        self.policy
+    }
+
     pub fn read(store: &Store) -> Result<Self> {
         PolicyFile::read(store).map(|file| file.settings())
     }
@@ -250,8 +257,20 @@ struct Item {
     blobs: BTreeSet<BlobId>,
 }
 
+impl Item {
+    /// Whether something else than the policy keeps it. Those are no reason for another one to go,
+    /// or running an old release would remove newer ones that nobody has tried yet.
+    ///
+    /// The newest of an app isn't among them, unless the policy keeps none: that one stays anyway,
+    /// and has always counted.
+    fn is_held(&self, by_policy: Reason) -> bool {
+        (self.pinned || self.in_use || self.used_lately)
+            && (self.rank > 0 || by_policy == Reason::Old)
+    }
+}
+
 /// Decides about every release. `sizes` has the bytes behind each blob, packed and unpacked, and
-/// `other` what the store holds besides. If it is `blocked`, nothing goes. Sorts the items, newest
+/// `other` what else counts towards the size. If it is `blocked`, nothing goes. Sorts the items, newest
 /// first. Pure, so the rules can be tested alone.
 fn plan(
     policy: &Policy,
@@ -263,26 +282,32 @@ fn plan(
 ) -> Vec<Decision> {
     items.sort_by(|a, b| (b.created, &b.release).cmp(&(a.created, &a.release)));
     let young = SignedDuration::from_hours(24 * i64::from(policy.keep_days));
-    let used_lately = (Reason::InUse, Some(Detail::UsedLately));
+    let by_policy = |item: &Item| {
+        if item.rank < policy.keep_newest {
+            Reason::Newest
+        } else if now.duration_since(item.created) < young {
+            Reason::Recent
+        } else {
+            Reason::Old
+        }
+    };
     let mut verdicts: Vec<(Reason, Option<Detail>)> = items
         .iter()
-        .map(|item| {
-            if item.pinned {
-                (Reason::Pinned, None)
-            } else if item.in_use {
-                (Reason::InUse, None)
-            } else if item.rank < policy.keep_newest {
-                (Reason::Newest, None)
-            } else if now.duration_since(item.created) < young {
-                (Reason::Recent, None)
-            } else if item.used_lately {
-                used_lately
-            } else {
-                (Reason::Old, None)
-            }
+        .map(|item| match by_policy(item) {
+            _ if item.pinned => (Reason::Pinned, None),
+            _ if item.in_use => (Reason::InUse, None),
+            Reason::Old if item.used_lately => (Reason::InUse, Some(Detail::UsedLately)),
+            reason => (reason, None),
         })
         .collect();
 
+    let held: Vec<bool> = items.iter().map(|i| i.is_held(by_policy(i))).collect();
+    let held_blobs: BTreeSet<&BlobId> = items
+        .iter()
+        .zip(&held)
+        .filter(|(_, held)| **held)
+        .flat_map(|(item, _)| &item.blobs)
+        .collect();
     let kept_blobs = |verdicts: &[(Reason, Option<Detail>)]| -> BTreeSet<&BlobId> {
         let kept = items.iter().zip(verdicts).filter(|(_, v)| v.0.keeps());
         kept.flat_map(|(item, _)| &item.blobs).collect()
@@ -291,18 +316,29 @@ fn plan(
     // Oldest first. The newest of each app stays whatever its size, or publishing something
     // large would remove the very thing that was just published.
     for index in (0..items.len()).rev() {
-        if other + bytes(&kept_blobs(&verdicts)) <= policy.max_bytes() {
+        let mut counted = kept_blobs(&verdicts);
+        counted.retain(|blob| !held_blobs.contains(blob));
+        if other + bytes(&counted) <= policy.max_bytes() {
             break;
         }
-        if matches!(verdicts[index].0, Reason::Newest | Reason::Recent) && items[index].rank > 0 {
-            verdicts[index] = match items[index].used_lately {
-                true => used_lately,
-                false => (Reason::OverSize, None),
-            };
+        if matches!(verdicts[index].0, Reason::Newest | Reason::Recent)
+            && items[index].rank > 0
+            && !held[index]
+        {
+            verdicts[index] = (Reason::OverSize, None);
         }
     }
 
     let kept = kept_blobs(&verdicts);
+    if other + bytes(&kept) > policy.max_bytes() {
+        // These would have been asked to go too.
+        for (index, item) in items.iter().enumerate() {
+            let has_other_reason = item.pinned || item.in_use;
+            if held[index] && !has_other_reason {
+                verdicts[index] = (Reason::InUse, Some(Detail::UsedLately));
+            }
+        }
+    }
     // A file shared by several expired releases is counted once, for the first of them.
     let mut gone = kept.clone();
     let mut decisions = Vec::new();
@@ -336,6 +372,170 @@ fn plan(
     decisions
 }
 
+/// How far a store is over `max_total_mb`, and what keeps it there. All in bytes. Each file counts
+/// for the first of these that applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverLimit {
+    pub limit: u64,
+    /// So much more than that there is.
+    pub by: u64,
+    /// What a cleanup now would free. Zero after one.
+    pub goes: u64,
+    pub pinned: u64,
+    pub in_use: u64,
+    /// The newest release of each app.
+    pub newest: u64,
+    /// Fetched or run in the last 24 hours.
+    pub used_lately: u64,
+    /// Would go if there were no record that can't be read.
+    pub blocked: u64,
+    /// Files offered for download, records and whatever else isn't a release's file.
+    pub other: u64,
+}
+
+impl OverLimit {
+    /// How it is after a cleanup with these `decisions`, one for each of the `items`. `other` is
+    /// what counts besides their files.
+    fn measure(
+        policy: &Policy,
+        items: &[Item],
+        decisions: &[Decision],
+        sizes: &BTreeMap<BlobId, u64>,
+        other: u64,
+    ) -> Option<Self> {
+        // By the first that applies. The last is what the limit has room for.
+        let part = |item: &Item, decision: &Decision| match decision.detail {
+            _ if item.pinned => 0,
+            _ if item.in_use => 1,
+            Some(Detail::UsedLately) => 3,
+            Some(Detail::Blocked) => 4,
+            _ if item.rank == 0 => 2,
+            _ => 5,
+        };
+        let mut kept: Vec<_> = items
+            .iter()
+            .zip(decisions)
+            .filter(|(_, decision)| decision.keep)
+            .map(|(item, decision)| (part(item, decision), item))
+            .collect();
+        kept.sort_by_key(|(part, _)| *part);
+        let mut bytes = [0; 6];
+        let mut seen = BTreeSet::new();
+        for (part, item) in kept {
+            let new = item.blobs.iter().filter(|blob| seen.insert(*blob));
+            bytes[part] += new.map(|blob| sizes[blob]).sum::<u64>();
+        }
+        let limit = policy.max_bytes();
+        let by = (other + bytes.iter().sum::<u64>()).saturating_sub(limit);
+        let [pinned, in_use, newest, used_lately, blocked, _] = bytes;
+        (by > 0).then_some(OverLimit {
+            limit,
+            by,
+            goes: 0,
+            pinned,
+            in_use,
+            newest,
+            used_lately,
+            blocked,
+            other,
+        })
+    }
+
+    /// In a sentence or two, for somebody who wonders why it doesn't get smaller.
+    pub fn explain(&self) -> String {
+        let mut text = format!(
+            "the store is {} over its limit of {}",
+            size_text(self.by),
+            size_text(self.limit)
+        );
+        if self.goes > 0 {
+            text.push_str(&format!(". A cleanup frees {}", size_text(self.goes)));
+        }
+        if self.goes >= self.by {
+            return text;
+        }
+        let mut parts = vec![
+            (self.pinned, "are pinned"),
+            (self.in_use, "are running or being prepared"),
+            (self.used_lately, "were fetched or run in the last 24 hours"),
+            (self.blocked, "stay while a record can't be read"),
+        ];
+        parts.retain(|(bytes, _)| *bytes > 0);
+        // They have room inside the limit unless they are larger than all of it.
+        if parts.is_empty() || self.newest + self.other > self.limit {
+            parts.push((self.newest, "are the newest of their app"));
+            parts.push((self.other, "are downloads and other files besides releases"));
+            parts.retain(|(bytes, _)| *bytes > 0);
+        }
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(bytes, what)| format!("{} {what}", size_text(*bytes)))
+            .collect();
+        if !parts.is_empty() {
+            text.push_str(&format!(". Nothing more goes: {}", parts.join(", ")));
+        }
+        text
+    }
+}
+
+const RUNS: &str = "runs";
+
+/// What a store holds, as far as it matters for a cleanup.
+struct Survey {
+    /// Each whose record can be read, also without files.
+    releases: Vec<Item>,
+    unreadable: Vec<ReleaseRef>,
+    /// The bytes behind each blob of the releases, packed and unpacked.
+    sizes: BTreeMap<BlobId, u64>,
+    /// Payloads that belong to no release. None are known while a record can't be read.
+    orphans: BTreeSet<BlobId>,
+    orphaned: u64,
+    /// The bytes of everything in the store, by its name there. Without work in progress.
+    parts: BTreeMap<String, u64>,
+    /// What counts towards the size besides `sizes` and `orphaned`.
+    other: u64,
+}
+
+struct Planned {
+    /// The releases with files, newest first.
+    items: Vec<Item>,
+    /// One for each of them.
+    decisions: Vec<Decision>,
+    gone: BTreeSet<BlobId>,
+}
+
+impl Survey {
+    /// What `max_total_mb` is about. Nothing removes runs, so counting them would let releases go
+    /// for good.
+    fn counted(&self) -> u64 {
+        let counted = self.parts.iter().filter(|(name, _)| *name != RUNS);
+        counted.map(|(_, bytes)| bytes).sum()
+    }
+
+    fn plan(&self, policy: &Policy, now: Timestamp) -> Planned {
+        let with_files = self.releases.iter().filter(|item| !item.blobs.is_empty());
+        let mut items: Vec<Item> = with_files.cloned().collect();
+        let blocked = !self.unreadable.is_empty();
+        let decisions = plan(policy, now, &mut items, &self.sizes, self.other, blocked);
+        let mut gone = BTreeSet::new();
+        let mut kept = BTreeSet::new();
+        for (item, decision) in items.iter().zip(&decisions) {
+            let blobs = item.blobs.iter().cloned();
+            match decision.keep {
+                true => kept.extend(blobs),
+                false => gone.extend(blobs),
+            }
+        }
+        gone.retain(|blob| !kept.contains(blob));
+        Planned {
+            items,
+            decisions,
+            gone,
+        }
+    }
+}
+
 /// What cleanup did, or would do.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cleaned {
@@ -355,6 +555,9 @@ pub struct Cleaned {
     pub total_after: u64,
     /// What is kept needs more than the policy allows.
     pub over_limit: bool,
+    /// The same in detail. Older servers don't say.
+    #[serde(default)]
+    pub over: Option<OverLimit>,
 }
 
 /// When an automatic cleanup is due.
@@ -456,6 +659,9 @@ pub struct Usage {
     /// Like [`Cleaned::blocked_by`].
     #[serde(default)]
     pub blocked_by: Vec<ReleaseRef>,
+    /// Whether it is larger than its policy allows, and why. Older servers don't say.
+    #[serde(default)]
+    pub over: Option<OverLimit>,
     pub total: u64,
     /// Compressed payloads, as published or downloaded.
     pub payloads: u64,
@@ -514,7 +720,8 @@ impl Store {
         let mut file = PolicyFile::read(self)?;
         let old = file.settings();
         let new = change(&old)?;
-        if new != old {
+        // One that says that it is off means the same, but an older Rampe refuses it.
+        if new != old || (!new.automatic && file.automatic.is_some()) {
             file.set(&new);
             let text = toml::to_string(&file)
                 .map_err(|e| Error::invalid(format!("can't write the policy: {e}")))?;
@@ -526,49 +733,157 @@ impl Store {
     /// Measures without holding the store lock, because that takes a while and others can ask for
     /// it over the network. So what changes meanwhile may be counted or not.
     pub fn usage(&self) -> Result<Usage> {
-        let live = self.live_releases()?;
-        let part = |name: &str| files::size(&self.root().join(name));
+        let now = Timestamp::now();
+        let mut survey = self.survey(now)?;
+        let lock = self.lock()?;
+        self.add_leases(&lock, &mut survey)?;
         let mut releases = Vec::new();
-        let mut blocked_by = Vec::new();
-        for release in self.release_refs()? {
-            let payloads = match self.unchecked_record(&release) {
-                Ok(record) => record.payloads,
-                // It may have been removed just now.
-                Err(_) if !self.release_dir(&release).exists() => continue,
-                Err(_) => {
-                    blocked_by.push(release.clone());
-                    Vec::new()
-                }
-            };
-            let blobs: BTreeSet<_> = payloads.iter().map(|p| &p.sha256).collect();
+        for item in &survey.releases {
             releases.push(ReleaseUsage {
-                pinned: self.is_pinned(&release),
-                in_use: live.contains(&release),
-                bytes: blobs.iter().map(|blob| self.payload_bytes(blob)).sum(),
-                release,
+                release: item.release.clone(),
+                pinned: item.pinned,
+                in_use: item.in_use,
+                bytes: item.blobs.iter().map(|blob| survey.sizes[blob]).sum(),
             });
         }
-        let lock = self.lock()?;
-        for usage in &mut releases {
-            usage.in_use |= self.is_leased(&lock, &usage.release)?;
+        // They count as nothing, because nobody knows what they need.
+        for release in &survey.unreadable {
+            releases.push(ReleaseUsage {
+                pinned: self.is_pinned(release),
+                in_use: self.is_leased(&lock, release)?,
+                bytes: 0,
+                release: release.clone(),
+            });
         }
         drop(lock);
-        let Settings { policy, automatic } = Settings::read(self)?;
+        releases.sort_by(|a, b| a.release.cmp(&b.release));
+
+        let settings = Settings::read(self)?;
+        let policy = match settings.automatic {
+            true => settings.unasked(),
+            false => settings.policy,
+        };
+        let planned = survey.plan(&policy, now);
+        let over = OverLimit::measure(
+            &policy,
+            &planned.items,
+            &planned.decisions,
+            &survey.sizes,
+            survey.other,
+        );
+        let goes = planned.gone.iter().map(|b| survey.sizes[b]).sum::<u64>() + survey.orphaned;
+        // Over the limit now, whether or not it still is after the next cleanup.
+        let limit = policy.max_bytes();
+        let by = (survey.counted()).saturating_sub(limit);
+        let over = (by > 0).then(|| OverLimit {
+            limit,
+            by,
+            goes,
+            ..over.unwrap_or_default()
+        });
+        let size = |name: &str| survey.parts.get(name).copied().unwrap_or_default();
+        let part = |name: &str| files::size(&self.root().join(name));
+        let temporary = part("tmp") + part("partial");
         Ok(Usage {
-            policy,
-            automatic,
+            policy: settings.policy,
+            automatic: settings.automatic,
             remote_policy: None,
             last_cleanup: self.last_cleanup(),
-            blocked_by,
-            total: files::size(self.root()),
-            payloads: part("blobs"),
-            builds: part("builds"),
-            runs: part("runs"),
+            blocked_by: survey.unreadable.clone(),
+            over,
+            total: survey.parts.values().sum::<u64>() + temporary,
+            payloads: size("blobs"),
+            builds: size("builds"),
+            runs: size(RUNS),
             reports: self.report_bytes()?,
-            temporary: part("tmp") + part("partial"),
-            downloads: part("downloads"),
+            temporary,
+            downloads: size("downloads"),
             releases,
         })
+    }
+
+    /// Looks at everything that a cleanup decides by. Only leases need the store lock, see
+    /// [`add_leases`](Store::add_leases). Without it, what goes meanwhile may be counted or not.
+    fn survey(&self, now: Timestamp) -> Result<Survey> {
+        // The signature doesn't matter for bookkeeping: a changed record can at worst change how
+        // long files stay. An unreadable one hides which files it needs. It can be from a newer
+        // Rampe that names them in another way, so nothing in it is good for guessing either.
+        // Until it can be read or is gone, no payload is touched.
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        for release in self.release_refs()? {
+            match self.unchecked_record(&release) {
+                Ok(record) => readable.push((release, record)),
+                // Removed since the names were read.
+                Err(_) if !self.release_dir(&release).exists() => {}
+                Err(_) => unreadable.push(release),
+            }
+        }
+        readable.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
+        let live = self.live_releases()?;
+        let mut ranks: BTreeMap<_, usize> = BTreeMap::new();
+        let mut releases = Vec::new();
+        let mut referenced = BTreeSet::new();
+        for (release, record) in readable {
+            let next = ranks
+                .entry((release.source.clone(), release.app.clone()))
+                .or_default();
+            let rank = *next;
+            *next += 1;
+            let mut blobs: BTreeSet<_> = record.payloads.into_iter().map(|p| p.sha256).collect();
+            referenced.extend(blobs.iter().cloned());
+            blobs.retain(|blob| self.has_payload(blob));
+            releases.push(Item {
+                created: record.created,
+                rank,
+                pinned: self.is_pinned(&release),
+                in_use: live.contains(&release),
+                used_lately: self
+                    .last_used(&release)
+                    .is_some_and(|at| apart(now, at) < DAY),
+                release,
+                blobs,
+            });
+        }
+
+        let sizes: BTreeMap<BlobId, u64> = referenced
+            .iter()
+            .map(|blob| (blob.clone(), self.payload_bytes(blob)))
+            .collect();
+        let orphans = match unreadable.is_empty() {
+            true => self.payloads_except(&referenced)?,
+            false => BTreeSet::new(),
+        };
+        let orphaned: u64 = orphans.iter().map(|b| self.payload_bytes(b)).sum();
+        // Work in progress comes and goes, and what it leaves for good is counted then. If it
+        // counted, a report on its way or a build being packed would make releases go. The same
+        // for what another cleanup is still deleting.
+        let mut parts = BTreeMap::new();
+        for name in files::names(self.root())? {
+            if !matches!(name.as_str(), "tmp" | "partial") {
+                let bytes = files::size(&self.root().join(&name));
+                parts.insert(name, bytes);
+            }
+        }
+        let mut survey = Survey {
+            releases,
+            unreadable,
+            sizes,
+            orphans,
+            orphaned,
+            parts,
+            other: 0,
+        };
+        let known: u64 = survey.sizes.values().sum();
+        survey.other = survey.counted().saturating_sub(known + orphaned);
+        Ok(survey)
+    }
+
+    fn add_leases(&self, lock: &StoreLock, survey: &mut Survey) -> Result<()> {
+        for item in &mut survey.releases {
+            item.in_use = item.in_use || self.is_leased(lock, &item.release)?;
+        }
+        Ok(())
     }
 
     fn report_bytes(&self) -> Result<u64> {
@@ -647,14 +962,9 @@ impl Store {
     /// that somebody hears of it, and then says whether to go on waiting.
     fn doubts_clock(&self, lock: &StoreLock, pace: &Pace, now: Timestamp) -> Result<bool> {
         let file = self.cleanup_file();
-        let known = self.policy_times()?.into_iter();
-        let known = known.chain(file.last.as_ref().map(|last| last.at));
-        let Some(nearest) = known.min_by_key(|at| apart(now, *at)) else {
+        let Some(nearest) = self.clock_gap(now)? else {
             return Ok(false);
         };
-        if apart(now, nearest) < DAY {
-            return Ok(false);
-        }
         // A look from later than now was one by a clock that has been changed since.
         if let Some(looked) = file.looked
             && looked <= now
@@ -672,6 +982,35 @@ impl Store {
                 pace.settle.as_secs().div_ceil(60)
             ),
         ))
+    }
+
+    /// Forgets that the clock was doubted once it says something plausible again. Otherwise the
+    /// next time that it is wrong would be the second look.
+    fn trust_clock(&self, now: Timestamp) -> Result<()> {
+        let is_stale = || -> Result<bool> {
+            let doubted = self.cleanup_file().looked.is_some();
+            Ok(doubted && Settings::read(self)?.automatic && self.clock_gap(now)?.is_none())
+        };
+        // Looked at again with the lock, because a cleanup may just have written it.
+        if is_stale()? {
+            let lock = self.lock()?;
+            if is_stale()? {
+                let file = CleanupFile {
+                    looked: None,
+                    ..self.cleanup_file()
+                };
+                self.remember(&lock, &file)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last time that is known here, if it is more than a day away from now.
+    fn clock_gap(&self, now: Timestamp) -> Result<Option<Timestamp>> {
+        let known = self.policy_times()?.into_iter();
+        let known = known.chain(self.last_cleanup().map(|last| last.at));
+        let nearest = known.min_by_key(|at| apart(now, *at));
+        Ok(nearest.filter(|at| apart(now, *at) >= DAY))
     }
 
     /// Cleans up if that is [due](Store::cleanup_due), for whoever looks after the store while
@@ -692,6 +1031,7 @@ impl Store {
         now: Timestamp,
         before: &mut dyn FnMut(&Cleaned) -> Result<()>,
     ) -> Result<Option<Cleaned>> {
+        self.trust_clock(now)?;
         if !self.cleanup_due(pace, now)? {
             return Ok(None);
         }
@@ -776,15 +1116,14 @@ impl Store {
                 None => (Policy::read(self)?, dry_run),
             },
             How::Automatic(pace) => {
-                let Settings { mut policy, .. } = match Settings::read(self)? {
+                let settings = match Settings::read(self)? {
                     settings if self.is_due(&settings, pace, now)? => settings,
                     _ => return Ok(None),
                 };
                 if self.doubts_clock(&lock, pace, now)? {
                     return Ok(None);
                 }
-                policy.keep_newest = policy.keep_newest.max(1);
-                (policy, false)
+                (settings.unasked(), false)
             }
         };
         if !dry_run {
@@ -792,85 +1131,24 @@ impl Store {
             self.settle_lost_runs(&lock)?;
         }
 
-        // The signature doesn't matter for bookkeeping: a changed record can at worst change how
-        // long files stay. An unreadable one hides which files it needs. It can be from a newer
-        // Rampe that names them in another way, so nothing in it is good for guessing either.
-        // Until it can be read or is gone, no payload is touched.
-        let mut readable = Vec::new();
-        let mut unreadable = Vec::new();
-        for release in self.release_refs()? {
-            match self.unchecked_record(&release) {
-                Ok(record) => readable.push((release, record)),
-                Err(_) => unreadable.push(release),
-            }
-        }
-        readable.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
-        let live = self.live_releases()?;
-        let mut ranks: BTreeMap<_, usize> = BTreeMap::new();
-        let mut items = Vec::new();
-        let mut referenced = BTreeSet::new();
-        for (release, record) in readable {
-            let next = ranks
-                .entry((release.source.clone(), release.app.clone()))
-                .or_default();
-            let rank = *next;
-            *next += 1;
-            let mut blobs: BTreeSet<_> = record.payloads.into_iter().map(|p| p.sha256).collect();
-            referenced.extend(blobs.iter().cloned());
-            blobs.retain(|blob| self.has_payload(blob));
-            if !blobs.is_empty() {
-                items.push(Item {
-                    created: record.created,
-                    rank,
-                    pinned: self.is_pinned(&release),
-                    in_use: live.contains(&release) || self.is_leased(&lock, &release)?,
-                    used_lately: self
-                        .last_used(&release)
-                        .is_some_and(|at| apart(now, at) < DAY),
-                    release,
-                    blobs,
-                });
-            }
-        }
-
-        let sizes: BTreeMap<BlobId, u64> = referenced
-            .iter()
-            .map(|blob| (blob.clone(), self.payload_bytes(blob)))
-            .collect();
-        let orphans = match unreadable.is_empty() {
-            true => self.payloads_except(&referenced)?,
-            false => BTreeSet::new(),
-        };
+        let mut survey = self.survey(now)?;
+        self.add_leases(&lock, &mut survey)?;
+        let Planned {
+            items,
+            decisions: mut releases,
+            gone,
+        } = survey.plan(&policy, now);
+        let over = OverLimit::measure(&policy, &items, &releases, &survey.sizes, survey.other);
         let unfinished = self.abandoned_downloads(now)?;
-        let orphaned: u64 = orphans.iter().map(|b| self.payload_bytes(b)).sum();
         let broken_off: u64 = unfinished.iter().map(|path| files::size(path)).sum();
-        // Work in progress comes and goes, and what it leaves for good is counted then. If it
-        // counted here, a report on its way or a build being packed would make releases go. The
-        // same for what another cleanup is still deleting.
-        let names = files::names(self.root())?;
-        let lasting = names
-            .iter()
-            .filter(|n| !matches!(n.as_str(), "tmp" | "partial"));
-        let lasting: u64 = lasting.map(|n| files::size(&self.root().join(n))).sum();
-        let known: u64 = sizes.values().sum();
-        let reports = self.report_bytes()?;
-        let other = lasting.saturating_sub(known + orphaned + reports);
-        let blocked = !unreadable.is_empty();
-        let mut releases = plan(&policy, now, &mut items, &sizes, other, blocked);
-
-        let removed: BTreeSet<_> = releases
-            .iter()
-            .filter(|d| !d.keep)
-            .map(|d| &d.release)
-            .collect();
-        let (gone, kept): (Vec<&Item>, Vec<&Item>) =
-            items.iter().partition(|i| removed.contains(&i.release));
-        let mut gone: BTreeSet<&BlobId> = gone.iter().flat_map(|i| &i.blobs).collect();
-        for item in kept {
-            gone.retain(|blob| !item.blobs.contains(*blob));
-        }
-        let unreferenced = orphaned + broken_off;
-        let freed: u64 = gone.iter().map(|b| sizes[*b]).sum::<u64>() + unreferenced;
+        let unreferenced = survey.orphaned + broken_off;
+        let freed = gone.iter().map(|b| survey.sizes[b]).sum::<u64>() + unreferenced;
+        let Survey {
+            unreadable,
+            orphans,
+            parts,
+            ..
+        } = survey;
         releases.extend(unreadable.iter().map(|release| Decision {
             release: release.clone(),
             keep: true,
@@ -878,8 +1156,7 @@ impl Store {
             detail: None,
             frees: 0,
         }));
-        let total_before = lasting + broken_off;
-        let total_after = total_before.saturating_sub(freed);
+        let total_before = parts.values().sum::<u64>() + broken_off;
         let cleaned = Cleaned {
             dry_run,
             policy,
@@ -887,8 +1164,9 @@ impl Store {
             blocked_by: unreadable,
             unreferenced,
             total_before,
-            total_after,
-            over_limit: total_after.saturating_sub(reports) > policy.max_bytes(),
+            total_after: total_before.saturating_sub(freed),
+            over_limit: over.is_some(),
+            over,
         };
         if dry_run {
             return Ok(Some(cleaned));
@@ -898,7 +1176,7 @@ impl Store {
             before(&cleaned)?;
         }
         let workspace = self.workspace(&lock)?;
-        for blob in gone.iter().copied().chain(&orphans) {
+        for blob in gone.iter().chain(&orphans) {
             self.discard_payload(&lock, &workspace, blob)?;
         }
         for path in &unfinished {
@@ -1105,5 +1383,118 @@ mod tests {
         assert_eq!(read.detail, None);
         let plain = serde_json::to_value(&decided[0]).unwrap();
         assert!(plain.get("detail").is_none());
+    }
+
+    #[test]
+    fn what_is_held_makes_nothing_newer_go() {
+        type Hold = fn(&mut Item);
+        let holds: [(Hold, Reason, Option<Detail>); 3] = [
+            (|i| i.pinned = true, Pinned, None),
+            (|i| i.in_use = true, InUse, None),
+            (|i| i.used_lately = true, InUse, Some(Detail::UsedLately)),
+        ];
+        for (hold, reason, detail) in holds {
+            let mut items = items(10);
+            items[6..].iter_mut().for_each(hold);
+            // Without the 40 MB that are held there are 60.
+            let decided = plan_for(policy(10, 0, 50), items.clone(), false);
+            let reasons: Vec<_> = decided.iter().map(|d| (d.reason, d.detail)).collect();
+            assert_eq!(reasons[..5], [(Newest, None); 5]);
+            assert_eq!(reasons[5], (OverSize, None));
+            assert_eq!(reasons[6..], [(reason, detail); 4]);
+            // Also if the policy alone would let them go.
+            let decided = plan_for(policy(5, 0, 50), items, false);
+            assert!(decided[..5].iter().all(|d| d.reason == Newest));
+        }
+    }
+
+    #[test]
+    fn holding_a_release_never_costs_another_one() {
+        // Small numbers that look random, the same each time.
+        let mut state = 7_u32;
+        let mut pick = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        for _ in 0..3000 {
+            let mut items = items(8);
+            let mut ranks = [0; 2];
+            for item in &mut items {
+                let app = pick(2) as usize;
+                item.release.app = ["one", "two"][app].parse().unwrap();
+                item.rank = ranks[app];
+                ranks[app] += 1;
+                item.pinned = pick(6) == 0;
+                item.in_use = pick(6) == 0;
+                item.used_lately = pick(4) == 0;
+                // Some share a file.
+                item.blobs = (0..=pick(2)).map(|_| blob(pick(10) as u8)).collect();
+            }
+            let policy = policy(pick(6) as usize, pick(60), u64::from(pick(9)) * 10);
+            let before = plan_for(policy, items.clone(), false);
+            let chosen = pick(8) as usize;
+            match pick(3) {
+                0 => items[chosen].pinned = true,
+                1 => items[chosen].in_use = true,
+                _ => items[chosen].used_lately = true,
+            }
+            let after = plan_for(policy, items.clone(), false);
+            for (was, is) in before.iter().zip(&after) {
+                assert!(is.keep || !was.keep, "{chosen}: {policy:?} {items:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn being_over_the_limit_is_explained() {
+        let mut items = items(8);
+        items[1].pinned = true;
+        items[2].in_use = true;
+        items[3].used_lately = true;
+        items[4].used_lately = true;
+        // A file that is pinned already isn't counted again.
+        items[4].blobs.insert(blob(1));
+        let sizes = (0..20).map(|n| (blob(n), 10 * MB)).collect();
+        let measure = |mb: u64, blocked| {
+            let policy = policy(5, 0, mb);
+            let mut items = items.clone();
+            let decisions = plan(&policy, now(), &mut items, &sizes, 3 * MB, blocked);
+            OverLimit::measure(&policy, &items, &decisions, &sizes, 3 * MB)
+        };
+        let over = measure(20, false).unwrap();
+        let expected = OverLimit {
+            limit: 20 * MB,
+            by: 33 * MB,
+            goes: 0,
+            pinned: 10 * MB,
+            in_use: 10 * MB,
+            newest: 10 * MB,
+            used_lately: 20 * MB,
+            blocked: 0,
+            other: 3 * MB,
+        };
+        assert_eq!(over, expected);
+        assert_eq!(
+            over.explain(),
+            "the store is 33.0 MB over its limit of 20.0 MB. Nothing more goes: 10.0 MB are pinned, 10.0 MB are running or being prepared, 20.0 MB were fetched or run in the last 24 hours"
+        );
+        assert_eq!(measure(20, true).unwrap().blocked, 30 * MB);
+        assert_eq!(measure(53, false), None);
+        // Then these alone are too much.
+        let text = measure(10, false).unwrap().explain();
+        assert!(
+            text.contains("10.0 MB are the newest of their app"),
+            "{text}"
+        );
+        assert!(text.contains("3.0 MB are downloads"), "{text}");
+        // Before a cleanup, which is enough here and not there.
+        let text = OverLimit {
+            goes: 33 * MB,
+            ..over
+        }
+        .explain();
+        assert!(text.ends_with("A cleanup frees 33.0 MB"), "{text}");
+        let text = OverLimit { goes: MB, ..over }.explain();
+        assert!(text.contains("frees 1.0 MB. Nothing more goes"), "{text}");
     }
 }

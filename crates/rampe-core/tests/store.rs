@@ -892,6 +892,11 @@ fn changing_the_policy_leaves_the_rest_of_the_file() {
     };
     store.change_settings(|old| Ok(off(old))).unwrap();
     assert_eq!(read(), "keep_newest = 2\nkeep_days = 3\nmax_reports = 7\n");
+    // Also if somebody wrote by hand that it is off, so nothing changes.
+    fs::write(&path, "keep_days = 3\nautomatic = false\n").unwrap();
+    store.change_settings(|old| Ok(off(old))).unwrap();
+    assert_eq!(read(), "keep_days = 3\n");
+    fs::write(&path, "keep_newest = 2\nkeep_days = 3\nmax_reports = 7\n").unwrap();
     // Whatever can be said can be read again.
     let most = Settings {
         policy: Policy {
@@ -1142,6 +1147,101 @@ fn what_somebody_fetched_or_ran_stays_for_a_day() {
     assert!(names(&store.root().join("blobs")).is_empty());
 }
 
+/// Bytes that don't get smaller when they are packed.
+fn noise(seed: u64, length: usize) -> String {
+    let mut state = seed + 1;
+    let next = |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        format!("{state:016x}")
+    };
+    (0..length.div_ceil(16)).map(next).collect()
+}
+
+#[test]
+fn releases_that_were_tried_push_out_none_that_nobody_tried_yet() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let releases: Vec<_> = (0..10)
+        .map(|seed| {
+            machine.set_data(&noise(seed, 200_000));
+            machine.publish()
+        })
+        .collect();
+    let packed = fs::metadata(machine.blob(&releases[0])).unwrap().len();
+    // Room for six and what else there is.
+    let limit = (6 * packed).div_ceil(1_000_000);
+    let room = (limit * 1_000_000 / packed) as usize;
+    assert!((6..10).contains(&room), "{packed}");
+    set_policy(
+        store,
+        &format!("automatic = true\nkeep_newest = 10\nmax_total_mb = {limit}\n"),
+    );
+    for release in &releases[..4] {
+        let build = store.prepare(&machine.local(), release, &Target::current());
+        drop(build.unwrap());
+    }
+    let here = || -> Vec<bool> { releases.iter().map(|r| machine.blob(r).exists()).collect() };
+    let usage = store.usage().unwrap();
+    let cleaned = store.clean_if_due(&HASTY, now(), &mut |_| Ok(())).unwrap();
+    // Packed and unpacked, the four are more than the limit. The other six fit.
+    assert_eq!(here(), [true; 10]);
+    let over = cleaned.unwrap().over.unwrap();
+    assert!(over.used_lately > 8 * packed && over.by > 0, "{over:?}");
+    assert_eq!((over.goes, over.pinned, over.in_use), (0, 0, 0));
+    // Whoever only looks hears the same.
+    assert_eq!(usage.over.unwrap().used_lately, over.used_lately);
+    assert_eq!(usage.over.unwrap().goes, 0);
+
+    // The same if they are pinned instead.
+    for release in &releases[..4] {
+        store.set_pinned(&ReleaseRef::from(release), true).unwrap();
+    }
+    let cleaned = store.clean_by_policy(tomorrow(), false).unwrap();
+    assert_eq!(here(), [true; 10]);
+    assert_eq!(cleaned.over.unwrap().pinned, over.used_lately);
+    // A day later without pins the limit counts again, and then nothing is over it.
+    for release in &releases[..4] {
+        store.set_pinned(&ReleaseRef::from(release), false).unwrap();
+        let lease = machine.record(release).with_file_name("lease");
+        set_age(&lease, Duration::from_secs(25 * 60 * 60));
+    }
+    let usage = store.usage().unwrap().over.unwrap();
+    let cleaned = store.clean_by_policy(now(), false).unwrap();
+    assert_eq!((cleaned.over, cleaned.over_limit), (None, false));
+    assert_eq!((usage.goes, usage.used_lately), (cleaned.freed(), 0));
+    assert!(here()[4..].iter().all(|here| *here) && !here()[0]);
+    assert_eq!(store.usage().unwrap().over, None);
+}
+
+#[test]
+fn runs_make_no_release_go() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let releases = four(&machine);
+    set_policy(store, "automatic = true\nmax_total_mb = 2\n");
+    // One of this computer and a report from another.
+    for (run, lock) in [("mine", true), ("theirs", false)] {
+        let dir = store.root().join("runs").join(run);
+        fs::create_dir(&dir).unwrap();
+        if lock {
+            fs::write(dir.join("lock"), "").unwrap();
+        }
+        let video = fs::File::create(dir.join("video")).unwrap();
+        video.set_len(5_000_000).unwrap();
+    }
+    let mut never = |_: &_| panic!("nothing goes");
+    let cleaned = store.clean_if_due(&HASTY, now(), &mut never).unwrap();
+    assert_eq!(cleaned.unwrap().over, None);
+    assert!(releases.iter().all(|r| machine.blob(r).exists()));
+    let usage = store.usage().unwrap();
+    assert_eq!(usage.over, None);
+    // They are shown all the same.
+    assert_eq!((usage.runs, usage.reports), (10_000_000, 5_000_000));
+    assert!(usage.total > usage.runs);
+}
+
 #[test]
 fn a_stopped_download_keeps_what_it_has_for_a_day() {
     let machine = Machine::new();
@@ -1275,6 +1375,19 @@ fn a_clock_that_jumps_is_asked_twice() {
     machine.publish();
     assert!(clean(store, now()).unwrap().is_some());
     assert_eq!(count(), 4);
+
+    // Nor is a look by a wrong clock one that the next wrong one can go on from, also if no
+    // cleanup was due while it was right.
+    settle();
+    assert_eq!(clean(store, now() + year).unwrap_err().kind, Kind::Busy);
+    assert!(clean(store, now()).unwrap().is_none());
+    settle();
+    assert!(!store.cleanup_due(&pace, now()).unwrap());
+    let other = Store::open(store.root()).unwrap();
+    assert_eq!(clean(&other, now() + year).unwrap_err().kind, Kind::Busy);
+    assert_eq!(count(), 4);
+    // What the last cleanup was is still known.
+    assert!(clean(store, now()).unwrap().is_none() && store.last_cleanup().is_some());
 
     // But a computer that was off for a year isn't blocked, also if nobody stays for long: the
     // one who comes next finds that somebody has looked before.

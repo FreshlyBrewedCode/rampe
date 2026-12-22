@@ -12,29 +12,46 @@ use crate::change::{Change, begin, end};
 
 /// Looks every now and then whether a cleanup is due. One at a time, because it waits for each.
 pub fn run(store: &Store, look: Duration, pace: &Pace) -> ! {
-    // The same thing isn't said at every look.
-    let mut told = None;
+    // What was said last, each with what tells it from something new. The same isn't said again at
+    // every look, also if only its numbers differ.
+    let mut told: Vec<(String, String)> = Vec::new();
     loop {
         let tell = match clean_if_due(store, pace) {
             // Not its time, or it waits after an error.
-            Ok(None) => told.clone(),
-            Ok(Some(cleaned)) => explain_blocked(&cleaned.blocked_by)
-                .map(|why| format!("warning: the automatic cleanup can't do its work: {why}")),
-            Err(e) if e.kind == Kind::Busy => {
-                Some(format!("warning: the automatic cleanup waits: {e}"))
+            Ok(None) => None,
+            Ok(Some(cleaned)) => Some(left_over(&cleaned)),
+            Err(e) => {
+                let text = match e.kind {
+                    Kind::Busy => format!("warning: the automatic cleanup waits: {e}"),
+                    _ => format!("error: the automatic cleanup failed: {e}. It is tried again"),
+                };
+                Some(vec![(text.clone(), text)])
             }
-            Err(e) => Some(format!(
-                "error: the automatic cleanup failed: {e}. It is tried again"
-            )),
         };
-        if tell != told {
-            if let Some(text) = &tell {
-                eprintln!("{text}");
+        if let Some(tell) = tell {
+            for (what, text) in &tell {
+                if told.iter().all(|(said, _)| said != what) {
+                    eprintln!("{text}");
+                }
             }
             told = tell;
         }
         sleep(look);
     }
+}
+
+/// What somebody should know about a store after a cleanup.
+fn left_over(cleaned: &Cleaned) -> Vec<(String, String)> {
+    let mut tell = Vec::new();
+    if let Some(why) = explain_blocked(&cleaned.blocked_by) {
+        let text = format!("warning: the automatic cleanup can't do its work: {why}");
+        tell.push((text.clone(), text));
+    }
+    if let Some(over) = &cleaned.over {
+        let text = format!("warning: after the automatic cleanup {}", over.explain());
+        tell.push(("over".to_owned(), text));
+    }
+    tell
 }
 
 fn clean_if_due(store: &Store, pace: &Pace) -> Result<Option<Cleaned>> {

@@ -808,6 +808,23 @@ fn a_servers_policy_changes_only_where_the_server_allows_it() {
         (&json!(5), &json!(1))
     );
 
+    // What is over the limit is said on both sides.
+    there.json(0, &["storage", "policy", "--max-total-mb", "0"]);
+    for (machine, args) in [
+        (&there, &["storage", "show"][..]),
+        (&here, &["storage", "show", "--source", "lab"]),
+    ] {
+        let text = machine.text(0, args);
+        assert!(text.contains("over its limit of 0 B"), "{text}");
+        assert!(text.contains("are the newest of their app"), "{text}");
+        let over = machine.json(0, args)["over"].clone();
+        assert!(over["by"].as_u64() > over["newest"].as_u64(), "{over}");
+        assert!(over["goes"].as_u64() > Some(0), "{over}");
+    }
+    there.json(0, &["storage", "policy", "--max-total-mb", "20000"]);
+    let shown = here.json(0, &["storage", "show", "--source", "lab"]);
+    assert_eq!(shown["over"], Value::Null);
+
     // The owner of the server has gone below what the network may ask for. That is no reason to
     // refuse something else, and going back there is one.
     there.json(0, &["storage", "policy", "--max-total-mb", "500"]);

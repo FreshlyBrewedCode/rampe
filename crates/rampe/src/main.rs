@@ -255,7 +255,7 @@ struct PolicyChange {
     /// Releases younger than this keep their files.
     #[arg(long, value_name = "N")]
     keep_days: Option<u32>,
-    /// The oldest go while the store is larger, without reports from other computers.
+    /// The oldest go while the store is larger, without runs.
     #[arg(long, value_name = "N")]
     max_total_mb: Option<u64>,
     /// Whether `rampe serve` and the window clean up without being asked.
