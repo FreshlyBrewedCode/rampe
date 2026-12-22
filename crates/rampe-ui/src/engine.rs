@@ -92,6 +92,9 @@ struct Live {
     servers: BTreeMap<Id, Followed>,
     /// Changes of cleanup policies from this window.
     policies: BTreeMap<Where, Changing>,
+    /// Changes of build servers and of how they are used, one after the other in the order that
+    /// somebody asked for them. `None` while nobody works on them.
+    changes: Option<VecDeque<Intent>>,
     /// Somebody wants to know what every build server keeps, also one that is added later.
     measuring: bool,
     log: Option<Id>,
@@ -103,6 +106,9 @@ struct Live {
 struct Changing {
     queue: VecDeque<PolicyChange>,
     busy: bool,
+    /// The build server that they are for, unless it is this computer. Another one can get its
+    /// name, and has nothing to do with them.
+    server: Option<Linked>,
     /// What came of the ones since somebody last saw all of them end.
     result: Option<std::result::Result<(), String>>,
 }
@@ -141,8 +147,38 @@ struct Followed {
     answered: Option<Timestamp>,
     /// What it offers and what isn't accepted.
     refused: Vec<Refused>,
-    /// `None` until somebody wanted to know.
-    measured: Option<std::result::Result<(Usage, Cleaned), String>>,
+    /// What it kept when it last said so. `None` until somebody wanted to know.
+    measured: Option<(Usage, Cleaned)>,
+    /// Why it didn't say so the last time.
+    unmeasured: Option<String>,
+}
+
+impl Followed {
+    fn is_measured(&self) -> bool {
+        self.measured.is_some() || self.unmeasured.is_some()
+    }
+
+    /// What was known stays when the server can't be reached: somebody may be reading it, or
+    /// typing next to it.
+    fn measure(&mut self, measured: std::result::Result<(Usage, Cleaned), String>) {
+        match measured {
+            Ok(measured) => (self.measured, self.unmeasured) = (Some(measured), None),
+            Err(reason) => self.unmeasured = Some(reason),
+        }
+    }
+}
+
+impl Live {
+    /// The server that the thread with this flag follows. Another one may have its name by now.
+    fn followed(&mut self, name: &Id, gone: &Flag) -> Option<&mut Followed> {
+        let server = self.servers.get_mut(name)?;
+        Arc::ptr_eq(&server.gone, gone).then_some(server)
+    }
+
+    fn same_server(&mut self, linked: &Linked) -> Option<&mut Followed> {
+        let server = self.servers.get_mut(&linked.name)?;
+        server.linked.is_same_server(linked).then_some(server)
+    }
 }
 
 enum Wake {
@@ -240,15 +276,53 @@ impl Work {
             } => self.play(release, action, variant),
             Intent::Download(release) => self.download(release),
             Intent::ChangePolicy(at, change) => self.change_policy(at, change),
+            Intent::AddServer(_)
+            | Intent::ForgetServer(_)
+            | Intent::RenameServer(..)
+            | Intent::SetReports(..)
+            | Intent::Prepare(..)
+            | Intent::PrepareNewApps(..) => self.change_servers(intent),
             other => self.aside(move |work| work.perform(other)),
         }
     }
 
+    /// Whoever clicks quickly gets what they clicked last, so these go one after the other.
+    fn change_servers(&self, intent: Intent) {
+        {
+            let mut live = locked(&self.live);
+            if let Some(queue) = &mut live.changes {
+                queue.push_back(intent);
+                return;
+            }
+            live.changes = Some(VecDeque::from([intent]));
+        }
+        self.aside(|work| {
+            loop {
+                let next = {
+                    let mut live = locked(&work.live);
+                    let next = live.changes.as_mut().and_then(VecDeque::pop_front);
+                    if next.is_none() {
+                        live.changes = None;
+                    }
+                    next
+                };
+                let Some(intent) = next else { break };
+                work.perform(intent);
+            }
+        });
+    }
+
     /// Does one of the shorter things and waits for it.
     pub fn perform(&self, intent: Intent) {
+        // Nothing else says that these didn't work: the switch just goes back.
+        let is_setting = matches!(
+            intent,
+            Intent::SetReports(..) | Intent::Prepare(..) | Intent::PrepareNewApps(..)
+        );
         match self.try_perform(intent) {
             Ok(None) => {}
             Ok(Some(text)) => self.tell(text, false),
+            Err(e) if is_setting => self.tell(format!("That wasn't saved. {}", words(&e)), true),
             Err(e) => self.tell(words(&e), true),
         }
         self.wake(Wake::Read);
@@ -337,7 +411,13 @@ impl Work {
                 };
                 store.change_source(&name, &change)?;
             }
-            Intent::ChangePolicy(at, change) => self.save_policy(&at, change)?,
+            Intent::ChangePolicy(Where::Here, change) => {
+                self.save_policy(None, change)?;
+            }
+            Intent::ChangePolicy(Where::Server(name), change) => {
+                let linked = store.source(&name)?;
+                self.save_policy(Some(&linked), change)?;
+            }
             // `send` has done these.
             Intent::Play { .. }
             | Intent::Download(_)
@@ -502,7 +582,23 @@ impl Work {
     fn change_policy(&self, at: Where, change: PolicyChange) {
         {
             let mut live = locked(&self.live);
+            let server = match &at {
+                Where::Here => None,
+                Where::Server(name) => match live.servers.get(name) {
+                    Some(server) => Some(server.linked.clone()),
+                    None => {
+                        let text = format!("That wasn't saved. {name} isn't here any more.");
+                        return self.tell(text, true);
+                    }
+                },
+            };
             let changing = live.policies.entry(at.clone()).or_default();
+            if let (Some(old), Some(new)) = (&changing.server, &server)
+                && !old.is_same_server(new)
+            {
+                changing.queue.clear();
+            }
+            changing.server = server;
             changing.queue.push_back(change);
             if std::mem::replace(&mut changing.busy, true) {
                 return;
@@ -517,10 +613,11 @@ impl Work {
                     let changing = live.policies.entry(at.clone()).or_default();
                     let next = changing.queue.pop_front();
                     changing.busy = next.is_some();
-                    next
+                    next.map(|next| (changing.server.clone(), next))
                 };
-                let Some(change) = next else { break };
-                let result = work.save_policy(&at, change).map_err(|e| words(&e));
+                let Some((server, change)) = next else { break };
+                let result = work.save_policy(server.as_ref(), change);
+                let result = result.map_err(|e| words(&e));
                 let mut live = locked(&work.live);
                 let changing = live.policies.entry(at.clone()).or_default();
                 // One that worked doesn't hide that another one didn't.
@@ -532,30 +629,34 @@ impl Work {
         });
     }
 
-    fn save_policy(&self, at: &Where, change: PolicyChange) -> Result<()> {
+    /// On this computer, or on a build server.
+    fn save_policy(&self, linked: Option<&Linked>, change: PolicyChange) -> Result<()> {
         let store = Store::open(&self.root)?;
-        let name = match at {
-            Where::Here => {
-                store.change_settings(|old| Ok(change.applied_to(old)))?;
-                return Ok(());
-            }
-            Where::Server(name) => name,
+        let Some(linked) = linked else {
+            store.change_settings(|old| Ok(change.applied_to(old)))?;
+            return Ok(());
         };
-        let server = store.source(name)?.server();
+        if !store.still_has(linked) {
+            return Err(Error::not_found(format!(
+                "{} was removed, or has another name now",
+                linked.name
+            )));
+        }
+        let server = linked.server();
         let result = server.usage().and_then(|mut usage| {
             // What is there now, not what this window saw some time ago.
             let wanted = change.applied_to(&usage.settings());
             let answer = server.set_policy(&PolicyRequest::from(&wanted))?;
             usage.policy = answer.settings.policy;
             usage.automatic = answer.settings.automatic;
-            if let Some(server) = locked(&self.live).servers.get_mut(name) {
-                server.measured = Some(Ok((usage, answer.planned)));
+            if let Some(server) = locked(&self.live).same_server(linked) {
+                server.measure(Ok((usage, answer.planned)));
             }
             Ok(())
         });
         if result.is_err() {
             // It may not allow this any more.
-            self.measure(name);
+            self.measure(&linked.name);
         }
         result
     }
@@ -563,30 +664,43 @@ impl Work {
     // Build servers
 
     /// Learns what a build server has, and survives every interruption. Ends when the server is
-    /// `gone` from the store, or the window from the screen.
+    /// `gone` from the store or has another name there, or the window from the screen.
     fn follow(&self, linked: Linked, gone: &Flag, alive: &Weak<()>) {
         let name = linked.name.clone();
-        let mut follow = Follow::new(linked);
+        let mut follow = Follow::new(linked.clone());
         // When it is there again it may be a newer one that knows more.
         let mut away = true;
         loop {
-            let result = Store::open(&self.root).and_then(|store| follow.next(&store));
+            let store = Store::open(&self.root);
+            let result = match &store {
+                Ok(store) => follow.next(store),
+                Err(e) => Err(e.clone()),
+            };
             if gone.load(Ordering::Relaxed) || alive.strong_count() == 0 {
+                return;
+            }
+            if store.is_ok_and(|store| !store.still_has(&linked)) {
+                let mut live = locked(&self.live);
+                // Whoever finds it in the store again starts to follow it again.
+                if live.followed(&name, gone).is_some() {
+                    live.servers.remove(&name);
+                }
+                drop(live);
+                self.wake(Wake::Read);
                 return;
             }
             let changed = {
                 let mut live = locked(&self.live);
                 let measuring = live.measuring;
-                let Some(server) = live.servers.get_mut(&name) else {
+                let Some(server) = live.followed(&name, gone) else {
                     return;
                 };
                 let answer = result.as_ref().map(|_| ()).map_err(words);
                 let changed = server.answer.as_ref() != Some(&answer);
                 if let Err(reason) = &answer
-                    && measuring
-                    && server.measured.is_none()
+                    && (measuring || server.is_measured())
                 {
-                    server.measured = Some(Err(reason.clone()));
+                    server.measure(Err(reason.clone()));
                 }
                 server.answer = Some(answer);
                 server.answered = follow.answered();
@@ -598,7 +712,7 @@ impl Work {
                         true => Effort::TooOldToo,
                         false => Effort::Waiting,
                     };
-                    self.learned(&name, synced, effort);
+                    self.learned(&name, gone, synced, effort);
                 }
                 Err(_) => {
                     away = true;
@@ -610,15 +724,15 @@ impl Work {
         }
     }
 
-    fn learned(&self, name: &Id, synced: Synced, effort: Effort) {
+    fn learned(&self, name: &Id, gone: &Flag, synced: Synced, effort: Effort) {
         let measured = {
             let mut live = locked(&self.live);
             let measuring = live.measuring;
-            let Some(server) = live.servers.get_mut(name) else {
+            let Some(server) = live.followed(name, gone) else {
                 return;
             };
             server.refused = synced.refused;
-            measuring || server.measured.is_some()
+            measuring || server.is_measured()
         };
         self.wake(Wake::Read);
         match &synced.new[..] {
@@ -642,8 +756,8 @@ impl Work {
             None => return,
         };
         let measured = load::measure_server(&linked).map_err(|e| words(&e));
-        if let Some(server) = locked(&self.live).servers.get_mut(name) {
-            server.measured = Some(measured);
+        if let Some(server) = locked(&self.live).same_server(&linked) {
+            server.measure(measured);
         }
         self.wake(Wake::Show);
     }
@@ -731,7 +845,9 @@ impl Work {
     /// Whether [`finish`](Work::finish) has to wait for something that is being sent.
     pub fn is_sending(&self) -> bool {
         let live = locked(&self.live);
-        !live.outboxes.is_empty() || live.policies.values().any(|changing| changing.busy)
+        !live.outboxes.is_empty()
+            || live.changes.is_some()
+            || live.policies.values().any(|changing| changing.busy)
     }
 
     /// Before the window closes, after [`stop_all`](Work::stop_all): gives the last reports and
@@ -874,12 +990,11 @@ impl Watch {
             // How it is used can change without asking it everything again.
             same.map(|new| server.linked = new.clone()).is_some()
         });
-        let known = |at: &Where| match at {
-            Where::Here => true,
-            Where::Server(name) => linked.iter().any(|new| new.name == *name),
-        };
-        live.policies
-            .retain(|at, changing| changing.busy || known(at));
+        live.policies.retain(|_, changing| {
+            let server = changing.server.as_ref();
+            let is_known = |old: &Linked| linked.iter().any(|new| new.is_same_server(old));
+            changing.busy || server.is_none_or(is_known)
+        });
         for linked in linked {
             if live.servers.contains_key(&linked.name) {
                 continue;
@@ -892,6 +1007,7 @@ impl Watch {
                 answered: None,
                 refused: Vec::new(),
                 measured: None,
+                unmeasured: None,
             };
             live.servers.insert(linked.name.clone(), server);
             let alive = self.alive.clone();
@@ -935,6 +1051,7 @@ impl Watch {
                 name: "This computer".into(),
                 location: store.root().display().to_string(),
                 kept: None,
+                outdated: None,
                 saving: None,
             });
         }
@@ -1006,16 +1123,20 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
         };
         server.answered = followed.answered;
         let at = Where::Server(server.name.clone());
-        let kept = followed.measured.as_ref().map(|measured| {
-            let (usage, cleaned) = measured.as_ref().map_err(String::clone)?;
-            Ok(load::kept(&at, usage, cleaned, releases))
-        });
+        let (kept, outdated) = match (&followed.measured, &followed.unmeasured) {
+            (Some((usage, cleaned)), outdated) => {
+                let kept = load::kept(&at, usage, cleaned, releases);
+                (Some(Ok(kept)), outdated.clone())
+            }
+            (None, reason) => (reason.clone().map(Err), None),
+        };
         snapshot.storage.push(Place {
             saving: saving(&at),
             at,
             name: server.name.to_string(),
             location: server.url.clone(),
             kept,
+            outdated,
         });
     }
     if let Library::Open(releases) = &mut snapshot.library {

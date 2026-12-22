@@ -125,6 +125,13 @@ impl Launcher {
         Launcher { _dir: dir, store }
     }
 
+    /// One that trusts `machine`, wherever that is reached.
+    fn trusting(machine: &Machine, address: SocketAddr) -> Self {
+        let launcher = Self::new();
+        launcher.add(&machine.linked("lab", address));
+        launcher
+    }
+
     fn add(&self, linked: &Linked) {
         self.store.add_source(linked).unwrap();
     }
@@ -309,7 +316,8 @@ fn endless_and_unusable_lists_end() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let error = sync::sync(&Launcher::new().store, &machine.linked("lab", gone)).unwrap_err();
+    let launcher = Launcher::trusting(&machine, gone);
+    let error = sync::sync(&launcher.store, &machine.linked("lab", gone)).unwrap_err();
     assert_eq!(error.kind, Kind::Unreachable);
 }
 
@@ -352,7 +360,7 @@ fn a_trickle_does_not_hold_the_launcher() {
     };
     let relay = Relay::new(honest, answered("/v1/blobs/", silent));
     let source = hurried(&machine, relay.address);
-    let launcher = Launcher::new();
+    let launcher = Launcher::trusting(&machine, honest);
     let error = download(&launcher, &source, &release_of(&source, &release)).unwrap_err();
     assert_eq!(error.kind, Kind::Unreachable);
     assert!(start.elapsed() < Duration::from_secs(10));
@@ -476,7 +484,7 @@ fn payloads_that_differ_are_never_used() {
     for (lie, reason) in cases {
         let relay = Relay::new(honest, lie);
         let source = machine.linked("lab", relay.address).online();
-        let launcher = Launcher::new();
+        let launcher = Launcher::trusting(&machine, relay.address);
         let release = release_of(&source, &release);
         let error = download(&launcher, &source, &release).unwrap_err();
         assert_eq!(error.kind, Kind::Refused);
@@ -514,7 +522,7 @@ fn a_download_goes_on_where_it_stopped() {
     let honest = machine.serve_openly();
     let broken = Relay::new(honest, broken_off(400_000));
     let working = Relay::new(honest, changed("nothing", |_| {}));
-    let launcher = Launcher::new();
+    let launcher = Launcher::trusting(&machine, honest);
     let source = machine.linked("lab", broken.address).online();
     let release = release_of(&source, &release);
     let error = download(&launcher, &source, &release).unwrap_err();
@@ -577,7 +585,7 @@ fn a_damaged_first_half_is_downloaded_again() {
         (vec![0; payload.size as usize], 1),
         (fs::read(machine.blob(&release)).unwrap(), 0),
     ] {
-        let launcher = Launcher::new();
+        let launcher = Launcher::trusting(&machine, honest);
         let partial = launcher
             .store
             .root()
@@ -611,7 +619,7 @@ fn a_server_without_ranges_works_too() {
     );
     let source = machine.linked("lab", relay.address).online();
     let release = release_of(&source, &release);
-    let launcher = Launcher::new();
+    let launcher = Launcher::trusting(&machine, honest);
     let payload = &release.record().payloads[0];
     let partial = launcher
         .store
@@ -637,7 +645,7 @@ fn two_downloads_of_one_file_share_the_work() {
     let relay = Relay::new(machine.serve_openly(), changed("nothing", |_| {}));
     let source = || machine.linked("lab", relay.address).online();
     let release = release_of(&source(), &release);
-    let launcher = Launcher::new();
+    let launcher = Launcher::trusting(&machine, relay.address);
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| download(&launcher, &source(), &release).unwrap());
@@ -733,4 +741,60 @@ fn sources_are_added_and_forgotten_with_everything() {
     // A sync that was under way when the source went brings nothing back.
     assert_eq!(sync::sync(store, &linked).unwrap_err().kind, Kind::NotFound);
     assert!(store.release_refs().unwrap().is_empty());
+}
+
+fn titles(store: &Store, source: &str) -> Vec<String> {
+    let listing = store.trusted(&id(source)).unwrap().releases().unwrap();
+    assert!(listing.refused.is_empty(), "{:?}", listing.refused);
+    let titles = listing.releases.iter().map(|r| r.record().title.clone());
+    titles.collect()
+}
+
+/// A question can be open for minutes. What it brings is about the server that was asked, and that
+/// one may be called something else by then, or be gone.
+#[test]
+fn an_answer_for_an_old_name_changes_nothing() {
+    for is_renamed in [true, false] {
+        let [first, second] = [Machine::new(), Machine::new()];
+        first.publish("demo", "First", b"first");
+        second.publish("demo", "Second", b"second");
+        let launcher = Launcher::new();
+        let old = first.linked("lab", first.serve_openly());
+        launcher.add(&old);
+        let store = &launcher.store;
+        let mut follow = Follow::new(old.clone());
+        follow.next(store).unwrap();
+        assert_eq!(titles(store, "lab"), ["First"]);
+
+        let changed = Mutex::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                match is_renamed {
+                    true => drop(store.rename_source(&id("lab"), &id("attic")).unwrap()),
+                    false => store.remove_source(&id("lab")).unwrap(),
+                }
+                let new = second.linked("lab", second.serve_openly());
+                launcher.add(&new);
+                sync::sync(store, &new).unwrap();
+                *changed.lock().unwrap() = true;
+                first.publish("demo", "Third", b"third");
+            });
+            let result = follow.next(store);
+            assert!(*changed.lock().unwrap(), "it was asked before that");
+            result
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::NotFound, "{error}");
+        assert!(!store.still_has(&old));
+        assert_eq!(titles(store, "lab"), ["Second"]);
+        // Nor does it start again.
+        assert_eq!(follow.next(store).unwrap_err().kind, Kind::NotFound);
+        assert_eq!(sync::sync(store, &old).unwrap_err().kind, Kind::NotFound);
+        assert_eq!(titles(store, "lab"), ["Second"]);
+        if is_renamed {
+            sync::sync(store, &store.source(&id("attic")).unwrap()).unwrap();
+            assert_eq!(titles(store, "attic"), ["Third", "First"]);
+        }
+    }
 }

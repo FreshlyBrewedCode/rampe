@@ -126,12 +126,19 @@ Packing refuses links that leave the payload or lead nowhere, and anything that 
 
 A build server is added with its address and key and gets a name on this computer, in `sources/<name>.toml`. The name also names the directory of its releases, so a key never counts for anything but its own source. Removing a source removes its releases and keeps its runs.
 
-The same file says how the source is used: `reports`, and what is [prepared](#launcher) of its apps, `prepare_new_apps` and a table `[prepare]` with an entry per app. That belongs to one computer and one source, and goes when the source goes. What isn't used is left out, so an older Rampe, which refuses fields that it doesn't know, reads the file as long as nothing is prepared. `rampe source set` and the window change it. The address and the keys can't be changed, only removed and added again after the question.
+The same file says whether reports go there. What is [prepared](#launcher) of its apps is in a file of its own, `prepare/<name>.toml`, with `new_apps` and a table `[apps]` that has an entry for each app that differs. Both belong to one computer and one source, and go when the source goes. `rampe source set` and the window change them. The address and the keys can't be changed, only removed and added again after the question.
+
+- **`sources/<name>.toml` never gets another field.** Every version of Rampe reads it and refuses a field that it doesn't know, and with it the whole store. An older one doesn't look at `prepare/` and works as before. A few builds before this was decided wrote `prepare` and `prepare_new_apps` into the source file. They are moved when the store is opened.
+- **`prepare/<name>.toml` repeats the address and the keys.** An older Rampe can remove a source and give its name to another server without knowing this file. For any other server it counts as nothing.
+- **There is a file only while something is prepared.** One that can't be read prepares nothing and stops nothing else.
 
 **Renaming a source** takes its releases and runs along. The name is the directory of its releases and is recorded in each run, so the runs are rewritten: a run that kept the old name would lose its release, and its note would have nowhere to go. A run is only rewritten if the key in it is one of the source's, because an earlier source may have had the same name.
 
-- It is refused if the name is taken, is `local`, or still has releases of an earlier source: no key counts for those now, and this one must not start to. It is also refused while a release of the source runs or is being fetched, because whoever does that knows it by the old name.
+- It is refused if the name is taken, is `local`, or still has releases of an earlier source: no key counts for those now, and this one must not start to. It is also refused while a release of the source runs or is being fetched, because whoever does that knows it by the old name. And it is refused if anything else lies where the releases have to go, such as a `.DS_Store`, with the path of it.
 - It takes several steps, so `rename.json` says so before the first one. After a crash whoever next locks the store does the rest. The releases move before the source file does. In between they have no key and are refused, never trusted by a wrong one.
+- No step is left out. If one can't be done before the source file has moved, all of it is taken back and the rename fails. After that only the runs are left, and `rename.json` stays until they are done.
+
+**A name can belong to another server a moment later**, by a rename or by removing and adding. A question to a server can be open for minutes, and a download can be about to begin. So whoever keeps, marks or removes something because of what a server said looks under the store lock whether the source still has this name, address and keys, and otherwise changes nothing. Following it ends then, in the window and in `rampe watch`; the window follows it under its new name. A download checks the keys the same way before it writes a record, so an old name doesn't come back.
 
 - **Syncing** asks for the names, fetches the records that aren't here yet, verifies them and keeps those that hold. Refused ones are reported each time and never kept. A release that is here is not asked for again, because it can't change. Everything else works offline from what was synced.
 - **Files stay on the server** until somebody fetches or runs the release. A download that breaks off goes on where it stopped. The whole file is checked before it counts, and if an earlier part was damaged, it is downloaded once more from the start.
@@ -169,7 +176,7 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 **Rampe updates itself without knowing it.** Its own repository has a manifest, and the action of such a release is a program that replaces the app and restarts it ([how](ui.md#a-new-version)). No code in the crates knows that app, where it is installed or how. What they contribute is general: a release says what it is, a run reports what happened, and `rampe quit` lets any program close the window the way a person would. An Apple event or a signal would skip its question and the last reports, and an Apple event may need a permission.
 
-**Settings** has what a person decides for this computer: which build servers it trusts, what is prepared, and cleanup, here and on each server that allows it. Everything in it is saved as soon as it is changed and lies in files of the store that the commands change too, so the window has no settings of its own. A link that is pasted there goes the way of one from outside, with the same question and the same refusals.
+**Settings** has what a person decides for this computer: which build servers it trusts, what is prepared, and cleanup, here and on each server that allows it. Everything in it is saved as soon as it is changed and lies in files of the store that the commands change too, so the window has no settings of its own. Changes are made one after the other in the order of the clicks, so the last click counts. What couldn't be saved is said, with the reason, and stays in its field for another attempt. When a server can't be reached, its last known policy stays on the page. A link that is pasted there goes the way of one from outside, with the same question and the same refusals.
 
 ### States
 
@@ -234,8 +241,10 @@ cleanup.lock                        held during a whole cleanup, so that there i
 cleanup.json                        when the last cleanup ran, and what it freed
 policy.toml                         optional, see below
 server.toml                         optional, whom `rampe serve` answers and under which name
-sources/<source>.toml               a build server: its address and pinned keys, whether it gets
-                                    reports, and what is prepared of its apps
+sources/<source>.toml               a build server: its address and pinned keys, and whether it
+                                    gets reports
+prepare/<source>.toml               only while something is prepared of its apps: what, and for
+                                    which address and keys
 rename.json                         only while a source gets another name
 keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,

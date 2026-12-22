@@ -638,6 +638,35 @@ fn nothing_is_sent_that_should_stay() {
 }
 
 #[test]
+fn a_report_never_goes_to_another_server_with_the_old_name() {
+    let [first, second] = [Machine::new(), Machine::new()];
+    first.publish("demo", "First", b"data");
+    second.publish("demo", "Second", b"data");
+    let launcher = Launcher::new(&first, first.serve_openly());
+    let store = &launcher.store;
+    let run = launcher.run(false).run;
+    // One that a rename doesn't reach, as if an older Rampe had written it down meanwhile.
+    let stray = launcher.run(false).run;
+    store.rename_source(&lab(), &id("attic")).unwrap();
+    let path = store.run_dir(&stray).join("run.json");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("\"attic\"", "\"lab\"")).unwrap();
+    let new = second.linked("lab", second.serve_openly());
+    store.add_source(&new).unwrap();
+    sync::sync(store, &new).unwrap();
+
+    let tried = store.send_waiting(&lab()).unwrap();
+    assert!(!tried.iter().any(|r| is_sent(&r.report)));
+    let _ = store.send_run(&stray, Effort::Asked);
+    assert!(second.store.runs().unwrap().is_empty());
+    let sent = store.send_waiting(&id("attic")).unwrap();
+    assert!(sent.iter().any(|r| r.run == run));
+    let there = first.store.run(run.as_str()).unwrap();
+    assert_eq!(there.note.as_deref(), Some("fine"));
+    assert!(second.store.runs().unwrap().is_empty());
+}
+
+#[test]
 fn waiting_ends_with_the_right_report() {
     let machine = Machine::new();
     let release = machine.publish("demo", "First", b"data");
@@ -1667,7 +1696,7 @@ fn a_server_that_only_fails_to_hold_a_question_is_left_alone() {
     let machine = Machine::new();
     machine.publish("demo", "First", b"data");
     let address = machine.serve_openly();
-    let launcher = Launcher::new(&machine, address);
+    let mut launcher = Launcher::new(&machine, address);
     let works = Arc::new(AtomicBool::new(false));
     let front = {
         let works = works.clone();
@@ -1676,9 +1705,8 @@ fn a_server_that_only_fails_to_hold_a_question_is_left_alone() {
             fails.then_some("500 Internal Server Error")
         })
     };
-    let mut linked = launcher.linked.clone();
-    linked.url = format!("http://{}", front.address).parse().unwrap();
-    let mut follow = sync::Follow::new(linked);
+    launcher.move_source(front.address);
+    let mut follow = sync::Follow::new(launcher.linked.clone());
     let start = Instant::now();
     let mut results = Vec::new();
     for _ in 0..7 {

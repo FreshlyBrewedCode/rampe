@@ -169,6 +169,10 @@ impl TrustedSource {
         &self.id
     }
 
+    pub(crate) fn keys(&self) -> &[PublicKey] {
+        &self.keys
+    }
+
     /// Without the name in the error, for callers that say it themselves.
     pub(crate) fn verified(&self, app: &Id, release: &Id) -> Result<Release> {
         let signed = self.source.signed_record(app, release)?;

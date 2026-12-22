@@ -559,6 +559,8 @@ pub struct Place {
     pub location: String,
     /// `None` until it was measured.
     pub kept: Option<Result<Kept, String>>,
+    /// Why `kept` is from some time ago, if it is.
+    pub outdated: Option<String>,
     /// What became of the last change of its cleanup policy from this window.
     pub saving: Option<Saving>,
 }
@@ -780,18 +782,19 @@ pub fn platform(target: &str) -> &str {
 
 /// Messages from core start small and have no full stop, because they follow an `error:`.
 pub fn sentence(text: &str) -> String {
-    let mut chars = text.trim().chars();
-    let first = chars.next().map(|c| c.to_uppercase().to_string());
-    let mut text = first.unwrap_or_default();
     // Backticks are for terminals.
     let mut open = false;
-    text.extend(chars.map(|c| match c {
+    let quoted = text.trim().chars().map(|c| match c {
         '`' => {
             open = !open;
             if open { '“' } else { '”' }
         }
         c => c,
-    }));
+    });
+    let quoted: String = quoted.collect();
+    let mut chars = quoted.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    let text = first.unwrap_or_default() + chars.as_str();
     match text.ends_with(['.', '!', '?']) || text.is_empty() {
         true => text,
         false => text + ".",
@@ -864,6 +867,7 @@ mod tests {
         assert_eq!(sentence("it is pinned"), "It is pinned.");
         assert_eq!(sentence("Already fine."), "Already fine.");
         assert_eq!(sentence("no `play` in `x`"), "No “play” in “x”.");
+        assert_eq!(sentence("`play` isn't `x`"), "“play” isn't “x”.");
         assert_eq!(sentence(""), "");
     }
 

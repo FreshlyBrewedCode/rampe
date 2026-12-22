@@ -49,7 +49,7 @@ Cmd-4 or Cmd-comma, on Linux Ctrl. Each group says in a sentence what a setting 
 - **Cleanup**, once for this computer and once for each build server. A server that [doesn't allow changes](server.md) shows its numbers and says so, and so does one that is too old. Below is what a cleanup would remove now under the numbers that are saved. If the store stays over its limit, it says by how much and what keeps it there. If nothing can go because of a record that can't be read, it says that and what to do. Storage says the same and lists such a release first.
 - **This launcher.** Version, where the store is, and the links it opens.
 
-There is no button to save. Switches count at once. A number counts when nobody has typed for a second, with Enter, or when the field, the page or the window is left. One that isn't allowed says what is, and changes nothing. New data never replaces what somebody is typing, and a run that ends doesn't take the page away. What is asked of a build server can take a moment and can fail, and then the page says why.
+There is no button to save. Switches count at once. A number counts when nobody has typed for a second, with Enter, or when the field, the page or the window is left. One that isn't allowed says what is, and changes nothing. New data never replaces what somebody is typing, and a run that ends doesn't take the page away. What is asked of a build server can take a moment and can fail. Then the page says that it wasn't saved and why, keeps what was typed, and offers *Try again*. Whoever has left the page gets that as a message.
 
 On a computer without a store the page is there too. It is the way to the first build server.
 

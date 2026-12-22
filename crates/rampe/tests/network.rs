@@ -246,6 +246,40 @@ fn a_source_is_renamed_and_set() {
 }
 
 #[test]
+fn watching_ends_with_the_name_that_was_watched() {
+    let (first, second, here) = (Machine::new(), Machine::new(), Machine::new());
+    for there in [&first, &second] {
+        there.text(0, &["key", "create"]);
+        there.publish();
+    }
+    let ((_first, link), (_second, other)) = (serve(&first), serve(&second));
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let mut watch = Background::start(&here, &["watch"]);
+    std::thread::sleep(Duration::from_secs(1));
+    here.text(0, &["source", "rename", "lab", "attic"]);
+    here.text(0, &["source", "add", &other, "--name", "lab", "--yes"]);
+    here.json(0, &["sync", "lab"]);
+    let list = |source: &str| {
+        let list = here.json(0, &["releases", "list"]);
+        assert_eq!(list["refused"], json!([]), "{list}");
+        let releases = list["releases"].as_array().unwrap().iter();
+        releases.filter(|r| r["source"] == source).count()
+    };
+    first.publish();
+    assert!(!watch.child.wait().unwrap().success());
+    // Only that it ended. Nobody asked it to watch the new one.
+    let lines: Vec<String> = watch.lines.by_ref().map(Result::unwrap).collect();
+    assert!(
+        !lines.iter().any(|line| line.contains("release\":")),
+        "{lines:?}"
+    );
+    assert_eq!((list("lab"), list("attic")), (1, 1));
+    here.json(0, &["sync"]);
+    assert_eq!((list("lab"), list("attic")), (1, 2));
+}
+
+#[test]
 fn a_record_changed_on_the_server_is_refused() {
     let [here, there] = [Machine::new(), Machine::new()];
     there.text(0, &["key", "create"]);

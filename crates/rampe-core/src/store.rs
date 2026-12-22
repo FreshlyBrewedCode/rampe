@@ -229,6 +229,8 @@ impl Store {
         if store.is_renaming() {
             store.lock()?;
         }
+        // They are read where they were as well, so this one can wait for a disk with room.
+        let _ = store.move_preparing();
         Ok(store)
     }
 
@@ -434,17 +436,9 @@ impl Store {
     }
 
     /// Keeps the record of a verified release from a build server. Its files stay there.
-    pub(crate) fn keep_record(&self, release: &Release) -> Result<()> {
-        let lock = self.lock()?;
-        // It may have been removed while its releases were read.
-        if !self.has_source(release.source()) {
-            return Err(Error::not_found(format!(
-                "the source `{}` was removed",
-                release.source()
-            )));
-        }
-        let workspace = self.workspace(&lock)?;
-        self.add_record(&lock, &workspace, &release.into(), release.signed())
+    pub(crate) fn keep_record(&self, lock: &StoreLock, release: &Release) -> Result<()> {
+        let workspace = self.workspace(lock)?;
+        self.add_record(lock, &workspace, &release.into(), release.signed())
     }
 
     fn add_record(
@@ -479,23 +473,24 @@ impl Store {
     }
 
     pub fn set_pinned(&self, release: &ReleaseRef, pinned: bool) -> Result<()> {
-        self.mark(release, "pinned", pinned)
+        self.mark(&self.lock()?, release, "pinned", pinned)
     }
 
     /// Whether the build server had lost the files the last time it was asked.
-    fn is_expired_there(&self, release: &ReleaseRef) -> bool {
+    pub(crate) fn is_expired_there(&self, release: &ReleaseRef) -> bool {
         self.release_dir(release).join("expired").exists()
     }
 
-    pub(crate) fn set_expired_there(&self, release: &ReleaseRef, expired: bool) -> Result<()> {
-        match self.is_expired_there(release) == expired {
-            true => Ok(()),
-            false => self.mark(release, "expired", expired),
-        }
+    pub(crate) fn set_expired_there(
+        &self,
+        lock: &StoreLock,
+        release: &ReleaseRef,
+        expired: bool,
+    ) -> Result<()> {
+        self.mark(lock, release, "expired", expired)
     }
 
-    fn mark(&self, release: &ReleaseRef, marker: &str, set: bool) -> Result<()> {
-        let _lock = self.lock()?;
+    fn mark(&self, _lock: &StoreLock, release: &ReleaseRef, marker: &str, set: bool) -> Result<()> {
         let path = self.existing_dir(release)?.join(marker);
         if set {
             return files::write_synced(&path, b"");
@@ -522,15 +517,18 @@ impl Store {
 
     /// Removes a release with its record and the files that no other release uses. Its runs stay.
     pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
-        let lock = self.lock()?;
+        self.remove_release(&self.lock()?, release)
+    }
+
+    pub(crate) fn remove_release(&self, lock: &StoreLock, release: &ReleaseRef) -> Result<()> {
         let dir = self.existing_dir(release)?;
-        self.check_removable(&lock, release)?;
+        self.check_removable(lock, release)?;
         // An unreadable record has no known files. Cleanup finds them.
         let mut files: Vec<BlobId> = self
             .unchecked_record(release)
             .map(|r| r.payloads.into_iter().map(|p| p.sha256).collect())
             .unwrap_or_default();
-        let workspace = self.workspace(&lock)?;
+        let workspace = self.workspace(lock)?;
         workspace.discard(&dir)?;
         for other in self.release_refs()? {
             match self.unchecked_record(&other) {
@@ -540,7 +538,7 @@ impl Store {
             }
         }
         for blob in &files {
-            self.discard_payload(&lock, &workspace, blob)?;
+            self.discard_payload(lock, &workspace, blob)?;
         }
         Ok(())
     }
@@ -659,6 +657,10 @@ impl Store {
             return Err(Error::invalid(message));
         }
         let lock = self.lock()?;
+        self.finish_rename(&lock)?;
+        // It may have been removed or renamed since somebody read it. Its release would come back
+        // under the old name, where no key counts for it or that of another server.
+        self.check_trusted(source.id(), source.keys())?;
         let workspace = self.workspace(&lock)?;
         self.add_record(&lock, &workspace, &name, release.signed())?;
         let path = self.release_dir(&name).join("lease");

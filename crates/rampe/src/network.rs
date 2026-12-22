@@ -410,7 +410,6 @@ fn print(line: &str) -> Result<()> {
 /// Never returns without an error.
 pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8)> {
     let sources = chosen(&store, source)?;
-    let names: BTreeSet<Id> = sources.iter().map(|s| s.name.clone()).collect();
     // What the store has counts and not only what this process learns: `rampe sync` or the
     // launcher may be faster to keep a new release.
     let mut seen: BTreeSet<ReleaseRef> = store.release_refs()?.into_iter().collect();
@@ -418,10 +417,12 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
     let mut told: BTreeSet<ReleaseRef> = BTreeSet::new();
     let (send, news) = mpsc::channel();
     let store = Arc::new(store);
-    for linked in sources {
+    for linked in sources.clone() {
         let (send, store) = (send.clone(), store.clone());
         std::thread::spawn(move || follow(&store, linked, &send));
     }
+    // So that it ends with the last of them.
+    drop(send);
     for synced in news {
         for refused in synced.refused {
             let name = ReleaseRef {
@@ -437,10 +438,10 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
             }
         }
         let mut listing = Listing::default();
-        for name in &names {
-            listing
-                .releases
-                .extend(store.trusted(name)?.releases()?.releases);
+        // Another server may have the name of one that isn't followed any more.
+        for linked in sources.iter().filter(|linked| store.still_has(linked)) {
+            let releases = store.trusted(&linked.name)?.releases()?.releases;
+            listing.releases.extend(releases);
         }
         listing.releases.sort_by_key(|r| r.record().created);
         for release in listing.releases {
@@ -455,10 +456,11 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
     Err(Error::unreachable("no source is left to watch"))
 }
 
-/// Follows one source and survives every interruption.
+/// Follows one source and survives every interruption. Ends when it is removed or gets another
+/// name, because what it has is not this source's any more.
 fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
     let name = linked.name.clone();
-    let mut follow = Follow::new(linked);
+    let mut follow = Follow::new(linked.clone());
     let mut failing = false;
     loop {
         match follow.next(store) {
@@ -470,6 +472,12 @@ fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
                 if news.send(synced).is_err() {
                     return;
                 }
+            }
+            Err(_) if !store.still_has(&linked) => {
+                eprintln!(
+                    "warning: `{name}` was removed, or has another name now. It is not watched any more"
+                );
+                return;
             }
             Err(e) => {
                 if !failing {

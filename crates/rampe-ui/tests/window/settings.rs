@@ -120,6 +120,26 @@ fn a_pasted_link_is_asked_about_like_any_other(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_doesnt_agree_to_a_pasted_link(cx: &mut TestAppContext) {
+    let here = Machine::new();
+    let key = Machine::new().store.public_key().unwrap();
+    let mut page = Page::open(cx, &here, |_| true);
+    let screen = &mut page.screen;
+    screen.click("link");
+    screen.type_text(&format!(
+        "rampe://source?url=https://lab.example.com&key={key}&name=lab"
+    ));
+    // Enter opens the question. Whoever holds it down or presses it again hasn't read that.
+    screen.with(|window, cx| window.press("enter", cx));
+    assert!(screen.has("trust"));
+    for key in ["enter", "enter", "enter", "ctrl-enter", "space", "enter"] {
+        screen.with(|window, cx| window.press(key, cx));
+        assert_eq!(screen.asked(), [], "nobody agreed");
+    }
+    assert_eq!(here.store.sources().unwrap(), []);
+}
+
+#[gpui_kit::test]
 fn a_new_computer_gets_its_first_server_here(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lab = Machine::new();
@@ -409,4 +429,75 @@ fn the_cleanup_of_a_server_is_set_where_it_allows_that(cx: &mut TestAppContext) 
     for machine in [&here, &closed] {
         assert_eq!(Settings::read(&machine.store).unwrap(), Settings::default());
     }
+}
+
+#[gpui_kit::test]
+fn what_wasnt_saved_stays_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let lab = Machine::new();
+    let here = trusting(lab.serve_open("lab"));
+    let mut page = Page::open(cx, &here, |_| true);
+    let at = Where::Server(id("lab"));
+    let good = page.data.clone();
+    let with = |change: &dyn Fn(&mut rampe_ui::model::Place)| {
+        let mut data = good.clone();
+        change(&mut data.storage[1]);
+        data
+    };
+    let reason = "Can't reach lab.".to_owned();
+    // It goes away while somebody types.
+    page.retype("keep-days-lab", "3");
+    let outdated = Some(reason.clone());
+    page.screen
+        .show(&with(&|place| place.outdated = outdated.clone()));
+    let days = Intent::ChangePolicy(at.clone(), PolicyChange::KeepDays(3));
+    let unsaved = page.screen.unsaved();
+    assert_eq!(unsaved, std::slice::from_ref(&days), "it is still there");
+    assert!(page.screen.label("saving-lab").contains("before"));
+    page.press("enter");
+    page.screen.click("automatic-lab");
+    let on = Intent::ChangePolicy(at.clone(), PolicyChange::Automatic(true));
+    assert_eq!(page.screen.asked(), [days.clone(), on.clone()]);
+    let failed = with(&|place| {
+        place.outdated = outdated.clone();
+        place.saving = Some(Saving::Failed(reason.clone()));
+    });
+    for _ in 0..2 {
+        page.screen.show(&failed);
+        let said = page.screen.label("saving-lab");
+        assert_eq!(said, "That wasn't saved. Can't reach lab.");
+    }
+    page.screen.click("save-again-lab");
+    assert_eq!(page.screen.asked(), [days.clone(), on]);
+    page.screen
+        .show(&with(&|place| place.saving = Some(Saving::Now)));
+    assert!(!page.screen.has("save-again-lab"));
+    page.screen.show(&failed);
+    assert!(page.screen.has("save-again-lab"));
+    // Another number takes the place of the one that wasn't saved.
+    page.retype("keep-days-lab", "4");
+    page.press("enter");
+    let four = Intent::ChangePolicy(at.clone(), PolicyChange::KeepDays(4));
+    assert_eq!(page.screen.asked(), [four]);
+    let saved = with(&|place| {
+        place.saving = Some(Saving::Saved);
+        if let Some(Ok(kept)) = &mut place.kept {
+            kept.settings.policy.keep_days = 4;
+            kept.settings.automatic = true;
+        }
+    });
+    page.screen.show(&saved);
+    assert_eq!(page.screen.label("saving-lab"), "Saved.");
+    assert!(!page.screen.has("save-again-lab"));
+
+    // Whoever has left the page hears it too.
+    page.retype("keep-days-lab", "3");
+    page.screen
+        .view(|view, window, cx| view.go(Section::Runs, window, cx));
+    assert!(page.screen.asked().contains(&days));
+    page.screen
+        .show(&with(&|place| place.saving = Some(Saving::Now)));
+    assert_eq!(page.screen.notices(), 0);
+    page.screen.show(&failed);
+    page.screen.show(&failed);
+    assert_eq!(page.screen.notices(), 1);
 }

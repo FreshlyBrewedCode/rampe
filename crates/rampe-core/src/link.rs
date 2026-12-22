@@ -21,6 +21,9 @@ use crate::model::Id;
 pub struct ServerUrl(String);
 
 impl ServerUrl {
+    /// No host name is longer, see RFC 1035.
+    pub const LONGEST_HOST: usize = 253;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -63,6 +66,17 @@ impl FromStr for ServerUrl {
             let text = text.escape_debug();
             Error::invalid(format!("`{text}` is not the address of a server: {why}"))
         };
+        // Nor is an address with one, its scheme and its port. The error leaves it out: it would
+        // fill the screen of whoever has to decide about it.
+        let too_long = || {
+            let most = Self::LONGEST_HOST;
+            Error::invalid(format!(
+                "the address of the server is too long: a host name has at most {most} characters"
+            ))
+        };
+        if text.len() > Self::LONGEST_HOST + "https://:65535/".len() {
+            return Err(too_long());
+        }
         let plain = |c: char| c.is_ascii_alphanumeric() || ".-:[]/".contains(c);
         let uri: Uri = match text.chars().all(plain) {
             true => text.parse().map_err(|_| bad("it can't be read"))?,
@@ -75,6 +89,9 @@ impl FromStr for ServerUrl {
             return Err(bad("expected https://host or https://host:port"));
         }
         let (host, port) = authority.as_str().split_at(authority.host().len());
+        if host.len() > Self::LONGEST_HOST {
+            return Err(too_long());
+        }
         let host = host.to_ascii_lowercase();
         let is_port = |port: &str| port.parse::<u16>().is_ok_and(|port| port > 0);
         if !port.is_empty() && !port.strip_prefix(':').is_some_and(is_port) {
@@ -122,6 +139,9 @@ pub enum Link {
     /// source it is from, because every launcher names its sources itself.
     Release { key: String, app: Id, release: Id },
 }
+
+/// Room for the longest host name, a key and a name, even if each character is encoded.
+const LONGEST_LINK: usize = 2000;
 
 /// Leaves `:` and `/` alone, so that people can still read an address.
 const ENCODED: &AsciiSet = &CONTROLS
@@ -182,6 +202,12 @@ fn parameters<const N: usize>(query: &str, names: [&str; N]) -> Result<[String; 
 impl FromStr for Link {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
+        // The error would repeat what is wrong with it, in front of somebody who has to decide.
+        if text.len() > LONGEST_LINK {
+            return Err(Error::invalid(format!(
+                "the link is too long, no Rampe link has more than {LONGEST_LINK} characters"
+            )));
+        }
         let unknown = || {
             Error::invalid("not a Rampe link, expected `rampe://source?…` or `rampe://release?…`")
         };
@@ -252,6 +278,33 @@ mod tests {
             "https://bücher.example",
         ] {
             assert!(bad.parse::<ServerUrl>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_name_has_a_limit() {
+        let host = |length: usize| "a.".repeat(length / 2) + &"b".repeat(length % 2);
+        for url in [
+            format!("https://{}", host(253)),
+            format!("https://{}:65535/", host(253)),
+        ] {
+            assert!(url.parse::<ServerUrl>().is_ok(), "{url}");
+        }
+        for (length, end) in [(254, ""), (255, ":8449"), (10_000, ""), (10_000, "/path")] {
+            let url = format!("https://{}{end}", host(length));
+            let error = url.parse::<ServerUrl>().unwrap_err();
+            assert!(error.message.contains("too long"), "{length}: {error}");
+            assert!(error.message.len() < 200);
+            let key = SecretKey::generate().unwrap().public();
+            let link = format!("rampe://source?url={url}&key={key}&name=lab");
+            let error = link.parse::<Link>().unwrap_err();
+            assert!(error.message.contains("too long"), "{length}: {error}");
+            let link = format!(
+                "rampe://source?url=https://lab&key={key}&name={}",
+                host(length)
+            );
+            let error = link.parse::<Link>().unwrap_err();
+            assert!(error.message.len() < 500, "{length}: {error}");
         }
     }
 

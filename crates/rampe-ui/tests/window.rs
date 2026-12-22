@@ -12,7 +12,7 @@ use common::{Desk, Machine, action, id, state, there, variant};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, TestAppContext, Window, WindowHandle,
     base::Root,
-    component::{ActiveTheme, Theme, ThemeMode},
+    component::{ActiveTheme, Theme, ThemeMode, WindowExt},
     px, size,
     test::TestWindowExt,
 };
@@ -114,6 +114,11 @@ impl<'a> Screen<'a> {
 
     fn unsaved(&mut self) -> Vec<Intent> {
         self.launcher.read_with(self.cx, |view, _| view.unsaved())
+    }
+
+    /// How many messages are in the corner.
+    fn notices(&mut self) -> usize {
+        self.with(|window, cx| window.notifications(cx).len())
     }
 
     /// Where somebody is: the page, the release, and whether a question is open.

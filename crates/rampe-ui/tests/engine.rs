@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::front::{Front, TOO_OLD};
 use common::{Desk, Machine, id, state, there};
 use rampe_core::cleanup::Settings;
-use rampe_core::linked::Linked;
+use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{Id, Target};
 use rampe_core::run::Outcome;
 use rampe_core::store::Store;
@@ -508,6 +508,122 @@ fn a_server_in_use_keeps_its_name_and_its_trust() {
     );
 }
 
+#[test]
+fn another_server_with_the_old_name_is_not_mixed_up() {
+    let (here, first, linked) = linked();
+    let second = Machine::new();
+    let old = first.publish("Painted garden");
+    let theirs = there("lab", &second.publish("Softer shadows"));
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.engine.send(Intent::Measure);
+    desk.until("synced", |d| state(d, &there("lab", &old)).is_some());
+    // The question to the first one is open now. All of this is done in this order.
+    std::thread::sleep(Duration::from_secs(1));
+    let new = second.serve("lab");
+    for intent in [
+        Intent::RenameServer(id("lab"), id("attic")),
+        Intent::AddServer(Box::new(new.clone())),
+    ] {
+        desk.engine.send(intent);
+    }
+    desk.until("both", |d| {
+        state(d, &theirs).is_some() && state(d, &there("attic", &old)).is_some()
+    });
+    let newer = there("attic", &first.publish("Taller trees"));
+    desk.until("the newer one", |d| state(d, &newer).is_some());
+    std::thread::sleep(Duration::from_secs(2));
+    let look = PolicyChange::KeepNewest(9);
+    desk.engine.send(Intent::ChangePolicy(Where::Here, look));
+    let data = desk.until("some time later", |d| {
+        assert!(state(d, &theirs).is_some(), "{:#?}", d.releases());
+        assert_eq!(titles(d).len(), 3);
+        d.storage[0].saving == Some(Saving::Saved)
+    });
+    let addresses: Vec<_> = data.servers.iter().map(|s| s.url.clone()).collect();
+    assert_eq!(addresses, [linked.url.to_string(), new.url.to_string()]);
+    assert!(data.servers.iter().all(|s| s.answer == Some(Ok(()))));
+
+    // Nor by a removal, in which the name comes back at once.
+    desk.engine.send(Intent::ForgetServer(id("attic")));
+    desk.engine
+        .send(Intent::RenameServer(id("lab"), id("attic")));
+    let theirs = there("attic", &theirs);
+    desk.until("the other one", |d| {
+        d.servers.len() == 1 && state(d, &theirs).is_some() && titles(d).len() == 1
+    });
+    first.publish("Longer shade");
+    let newest = there("attic", &second.publish("Longer days"));
+    desk.until("theirs", |d| state(d, &newest).is_some());
+    let refused = here.store.trusted(&id("attic")).unwrap();
+    assert!(refused.releases().unwrap().refused.is_empty());
+}
+
+#[test]
+fn quick_changes_end_with_the_last_one() {
+    let (here, lab, linked) = linked();
+    let release = there("lab", &lab.publish("Painted garden"));
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.until("synced", |d| state(d, &release).is_some());
+    use Preparation::{All, Newest, Nothing};
+    for (last, reports) in [(All, true), (Newest, false), (Nothing, true)] {
+        for what in [Nothing, All, Newest, All, Nothing, last] {
+            let app = release.app.clone();
+            desk.engine.send(Intent::Prepare(id("lab"), app, what));
+            desk.engine.send(Intent::PrepareNewApps(id("lab"), what));
+        }
+        for on in [!reports, reports, !reports, reports] {
+            desk.engine.send(Intent::SetReports(id("lab"), on));
+        }
+        assert!(desk.engine.is_sending(), "a window that closes waits");
+        desk.engine.finish();
+        let source = here.store.source(&id("lab")).unwrap();
+        assert_eq!(source.preparing.of(&release.app), last);
+        assert_eq!((source.preparing.new_apps, source.reports), (last, reports));
+    }
+    desk.engine
+        .send(Intent::Prepare(id("lab"), id("clock"), All));
+    desk.until_told("That wasn't saved. “lab” has no app “clock”");
+}
+
+#[test]
+fn what_a_server_kept_stays_when_it_cant_be_reached() {
+    let (here, lab, _) = linked();
+    lab.publish("Painted garden");
+    let linked = lab.serve_open("lab");
+    let away = Arc::new(AtomicBool::new(false));
+    let front = {
+        let away = away.clone();
+        Front::start(address(&linked), Duration::ZERO, move |_| {
+            away.load(Ordering::SeqCst)
+                .then_some("503 Service Unavailable")
+        })
+    };
+    here.store.add_source(&linked).unwrap();
+    change_source(&here, &linked, &format!("http://{}", front.address), true);
+    let mut desk = Desk::at(here.root());
+    let at = Where::Server(id("lab"));
+    desk.engine.send(Intent::Measure);
+    desk.until("measured", |d| kept(d, &at).is_some());
+    let place = |d: &Snapshot| d.storage.iter().find(|p| p.at == at).cloned();
+    away.store(true, Ordering::SeqCst);
+    let change = PolicyChange::KeepNewest(3);
+    desk.engine.send(Intent::ChangePolicy(at.clone(), change));
+    let data = desk.until("not saved", |d| {
+        place(d)
+            .is_some_and(|p| matches!(p.saving, Some(Saving::Failed(_))) && p.outdated.is_some())
+    });
+    let settings = kept(&data, &at).unwrap().settings;
+    assert_eq!(settings, Settings::default());
+    away.store(false, Ordering::SeqCst);
+    desk.engine.send(Intent::ChangePolicy(at.clone(), change));
+    desk.until("saved", |d| {
+        place(d).is_some_and(|p| p.saving == Some(Saving::Saved) && p.outdated.is_none())
+            && kept(d, &at).is_some_and(|k| k.settings.policy.keep_newest == 3)
+    });
+}
+
 /// Says that `lab` is somewhere else from now on, and whether it gets reports.
 fn change_source(here: &Machine, linked: &Linked, url: &str, reports: bool) {
     let config = format!(
@@ -522,8 +638,8 @@ fn with_runs(count: usize) -> (Machine, Machine, Linked, Vec<Id>) {
     let (here, lab, linked) = linked();
     lab.publish("Painted garden");
     here.store.add_source(&linked).unwrap();
-    change_source(&here, &linked, "http://127.0.0.1:9", true);
     rampe_core::sync::sync(&here.store, &linked).unwrap();
+    change_source(&here, &linked, "http://127.0.0.1:9", true);
     let release = here.store.trusted(&id("lab")).unwrap();
     let release = release.releases().unwrap().releases.remove(0);
     let build = || {

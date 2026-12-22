@@ -108,7 +108,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
 | `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later |
 | `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
-| `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away |
+| `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
 | `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
 | `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, and variants |

@@ -470,6 +470,13 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     }
     let mut saved = usual.clone();
     saved.storage[0].saving = Some(Saving::Saved);
+    // It went away while somebody was changing something.
+    let mut unsaved = usual.clone();
+    let reason = "Can't reach lab.example.com. Is that computer on, and Tailscale connected here?";
+    unsaved.servers[0].answer = Some(Err(reason.into()));
+    unsaved.storage[1].outdated = Some(reason.into());
+    let outdated = unsaved.clone();
+    unsaved.storage[1].saving = Some(Saving::Failed(reason.into()));
     let mut trusting = data.clone();
     trusting.servers.clear();
     trusting.storage.truncate(1);
@@ -553,6 +560,21 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             look: on_section(Section::Storage),
             ..scene("53-storage-stuck", &stuck, |_, _| {}, (1080., 1700.))
         },
+        scene(
+            "54-settings-not-saved",
+            &unsaved,
+            |window, cx| {
+                window.click("keep-newest-lab", cx);
+                window.press("ctrl-a", cx);
+                window.input("8", cx);
+                window.press("enter", cx);
+            },
+            (1080., 1620.),
+        ),
+        Scene {
+            look: on_section(Section::Storage),
+            ..scene("55-storage-outdated", &outdated, |_, _| {}, (1080., 1700.))
+        },
     ]
 }
 
@@ -597,6 +619,12 @@ fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {
         (scene.press)(window, cx);
     })
     .expect("run the scene");
+    cx.run_until_parked();
+    // What was pressed is answered by now.
+    cx.update_window(window, |_, window, cx| {
+        launcher.update(cx, |view, cx| view.show(scene.data.clone(), window, cx));
+    })
+    .expect("show the answer");
     // Animations run on the test clock. Give each one a frame to start and one to end.
     for _ in 0..4 {
         cx.advance_clock(Duration::from_secs(1));

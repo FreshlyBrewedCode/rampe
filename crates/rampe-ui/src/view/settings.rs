@@ -51,8 +51,12 @@ pub(super) struct Form {
     fields: BTreeMap<(Where, Number), Field>,
     /// Switches that were pressed, until the data has it.
     automatic: BTreeMap<Where, bool>,
+    /// Switches that were pressed for nothing: that wasn't saved.
+    automatic_failed: BTreeMap<Where, bool>,
     /// Where something was changed since this page was opened.
     changed: BTreeSet<Where>,
+    /// Where something was still being saved when this page was left.
+    left: BTreeSet<Where>,
     save_later: Task<()>,
     _subscriptions: [Subscription; 2],
 }
@@ -63,6 +67,8 @@ struct Field {
     typed: Option<String>,
     /// What was asked for and isn't in the data yet.
     asked: Option<PolicyChange>,
+    /// What was asked for and wasn't saved. It stays in the field, for another attempt.
+    failed: Option<PolicyChange>,
     problem: Option<&'static str>,
     _events: Subscription,
 }
@@ -98,7 +104,9 @@ impl Form {
             renamed: None,
             fields: BTreeMap::new(),
             automatic: BTreeMap::new(),
+            automatic_failed: BTreeMap::new(),
             changed: BTreeSet::new(),
+            left: BTreeSet::new(),
             save_later: Task::ready(()),
             _subscriptions: subscriptions,
         }
@@ -108,6 +116,13 @@ impl Form {
         let numbers = self.fields.values().map(|field| &field.input);
         let mut inputs = numbers.chain([&self.link, &self.name]);
         inputs.any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    /// Whether something at this place wasn't saved and is still on the page.
+    fn has_failed(&self, at: &Where) -> bool {
+        let mut fields = self.fields.iter();
+        self.automatic_failed.contains_key(at)
+            || fields.any(|((place, _), field)| place == at && field.failed.is_some())
     }
 
     /// Numbers that were typed a moment ago, for whoever closes the window.
@@ -142,9 +157,15 @@ impl Launcher {
             };
             editable.insert(place.at.clone());
             let failed = matches!(place.saving, Some(Saving::Failed(_)));
-            let pressed = self.form.automatic.get(&place.at);
-            if failed || pressed == Some(&kept.settings.automatic) {
+            let is_so = |on: &bool| *on == kept.settings.automatic;
+            if let Some(on) = self.form.automatic.get(&place.at).copied()
+                && (failed || is_so(&on))
+            {
                 self.form.automatic.remove(&place.at);
+                self.form.automatic_failed.insert(place.at.clone(), on);
+            }
+            if self.form.automatic_failed.get(&place.at).is_some_and(is_so) {
+                self.form.automatic_failed.remove(&place.at);
             }
             for number in Number::ALL {
                 let text = number.text(&kept.settings);
@@ -154,12 +175,15 @@ impl Launcher {
                     self.form.fields.insert(key, field);
                     continue;
                 };
-                if let Some(asked) = field.asked
-                    && (failed || asked.applied_to(&kept.settings) == kept.settings)
-                {
-                    field.asked = None;
+                let is_so =
+                    |change: &PolicyChange| change.applied_to(&kept.settings) == kept.settings;
+                if failed {
+                    field.failed = field.asked.take().or(field.failed);
                 }
-                if field.typed.is_some() || field.asked.is_some() || field.problem.is_some() {
+                field.asked = field.asked.filter(|asked| !is_so(asked));
+                field.failed = field.failed.filter(|failed| !is_so(failed));
+                let is_free = field.typed.is_none() && field.problem.is_none();
+                if !is_free || field.asked.is_some() || field.failed.is_some() {
                     continue;
                 }
                 let shown = field.input.read(cx).value();
@@ -177,13 +201,41 @@ impl Launcher {
         let gone = |at: &Where| !editable.contains(at);
         self.form.fields.retain(|(at, _), _| !gone(at));
         self.form.automatic.retain(|at, _| !gone(at));
+        self.form.automatic_failed.retain(|at, _| !gone(at));
+    }
+
+    /// Somebody who left the page while something was being saved has to hear that it wasn't.
+    pub(super) fn tell_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut failed = Vec::new();
+        self.form.left.retain(|at| {
+            let place = self.data.storage.iter().find(|place| place.at == *at);
+            match place.map(|place| (place, &place.saving)) {
+                Some((_, Some(Saving::Now))) => return true,
+                Some((place, Some(Saving::Failed(reason)))) => {
+                    let of = format!("The cleanup of {} wasn't saved. {reason}", place.name);
+                    failed.push(match at {
+                        Where::Here => format!("That cleanup wasn't saved. {reason}"),
+                        Where::Server(_) => of,
+                    });
+                }
+                _ => {}
+            }
+            false
+        });
+        for text in failed {
+            self.tell(Notice { text, bad: true }, window, cx);
+        }
     }
 
     /// Whoever leaves the page is done with everything on it. Valid numbers count, others don't.
     pub(super) fn leave_settings(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
+        let asked = self.form.fields.iter().filter(|(_, f)| f.asked.is_some());
+        let asked = asked.map(|((at, _), _)| at.clone());
+        self.form.left = asked.chain(self.form.automatic.keys().cloned()).collect();
         self.form.fields.clear();
         self.form.automatic.clear();
+        self.form.automatic_failed.clear();
         self.form.changed.clear();
         self.form.renaming = None;
         self.form.link_problem = None;
@@ -214,6 +266,27 @@ impl Launcher {
         }
         for (at, change) in changes {
             self.change_policy(at, change);
+        }
+        cx.notify();
+    }
+
+    /// Asks once more for everything that wasn't saved there.
+    fn save_again(&mut self, at: &Where, cx: &mut Context<Self>) {
+        let mut changes = Vec::new();
+        for ((place, _), field) in &mut self.form.fields {
+            if place == at
+                && let Some(change) = field.failed.take()
+            {
+                field.asked = Some(change);
+                changes.push(change);
+            }
+        }
+        if let Some(on) = self.form.automatic_failed.remove(at) {
+            self.form.automatic.insert(at.clone(), on);
+            changes.push(PolicyChange::Automatic(on));
+        }
+        for change in changes {
+            self.change_policy(at.clone(), change);
         }
         cx.notify();
     }
@@ -378,6 +451,7 @@ fn new_field(
             };
             field.typed = Some(input.read(cx).value().to_string());
             field.problem = None;
+            field.failed = None;
             this.form.save_later = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REST).await;
                 let _ = this.update(cx, |this, cx| this.settle(cx));
@@ -391,6 +465,7 @@ fn new_field(
         input,
         typed: None,
         asked: None,
+        failed: None,
         problem: None,
         _events: events,
     }
@@ -698,10 +773,19 @@ impl Launcher {
             false => "It cleans up only when somebody asks for it.",
         };
         let text = format!("{} {when}", settings::policy(&kept.settings));
+        // It was allowed when somebody changed it here.
+        let failed = match &place.saving {
+            Some(Saving::Failed(reason)) if self.form.changed.contains(&place.at) => {
+                let text = format!("That wasn't saved. {reason}");
+                Some(wrong(named(&place.at, "saving"), text, cx))
+            }
+            _ => None,
+        };
         v_flex()
             .w_full()
             .gap_2()
             .child(text)
+            .children(failed)
             .child(
                 muted(not_here.clone(), cx)
                     .id(named(&place.at, "read-only"))
@@ -742,19 +826,36 @@ impl Launcher {
                 .children(after.split(' '));
         }
         let changed = self.form.changed.contains(at);
-        let state = match (problem, &place.saving) {
-            (Some(problem), _) => Err(problem.to_owned()),
-            (None, Some(Saving::Failed(reason))) if changed => {
+        let failed = self.form.has_failed(at);
+        let state = match (problem, &place.saving, &place.outdated) {
+            (Some(problem), ..) => Err(problem.to_owned()),
+            (None, Some(Saving::Failed(reason)), _) if failed => {
                 Err(format!("That wasn't saved. {reason}"))
             }
-            (None, Some(Saving::Now)) => Ok("Saving."),
-            (None, Some(Saving::Saved)) if changed => Ok("Saved."),
-            _ => Ok("Pinned releases always stay. Runs don't count towards the size."),
+            (None, Some(Saving::Now), _) => Ok("Saving.".to_owned()),
+            (None, _, Some(reason)) => Ok(format!("{reason} This is how it was before.")),
+            (None, Some(Saving::Saved), _) if changed => Ok("Saved.".into()),
+            _ => Ok("Pinned releases always stay. Runs don't count towards the size.".into()),
         };
         let state = match state {
             Ok(text) => said(named(at, "saving"), text, cx),
             Err(text) => wrong(named(at, "saving"), text, cx),
         };
+        let again = at.clone();
+        let can_retry = failed && problem.is_none() && place.saving != Some(Saving::Now);
+        let again = can_retry.then(|| {
+            Button::new(named(at, "save-again"))
+                .outline()
+                .small()
+                .label("Try again")
+                .on_click(cx.listener(move |this, _, _, cx| this.save_again(&again, cx)))
+        });
+        let state = h_flex()
+            .w_full()
+            .items_start()
+            .gap_4()
+            .child(div().flex_1().min_w_0().child(state))
+            .children(again);
         let automatic = self.form.automatic.get(at).copied();
         let automatic = automatic.unwrap_or(kept.settings.automatic);
         let pressed = at.clone();
@@ -769,6 +870,7 @@ impl Launcher {
                     .accessibility_label("Clean up automatically")
                     .on_change(cx.listener(move |this, on: &bool, _, cx| {
                         this.form.automatic.insert(pressed.clone(), *on);
+                        this.form.automatic_failed.remove(&pressed);
                         this.change_policy(pressed.clone(), PolicyChange::Automatic(*on));
                         cx.notify();
                     })),
@@ -920,8 +1022,8 @@ fn choice(
         .on_change(cx.listener(move |this, at: &usize, _, _| pick(this, PREPARATIONS[*at].0)))
 }
 
-fn said(id: impl Into<SharedString>, text: &'static str, cx: &App) -> AnyElement {
-    muted(text, cx)
+fn said(id: impl Into<SharedString>, text: String, cx: &App) -> AnyElement {
+    muted(text.clone(), cx)
         .id(id.into())
         .role(Role::Status)
         .aria_label(text)

@@ -67,6 +67,10 @@ impl Launcher {
                 page.child(parts::trouble("It can't be measured", reason.clone(), cx))
             }
             Some(Ok(kept)) => page
+                .children(place.outdated.as_ref().map(|reason| {
+                    let text = format!("{reason} What is below is from before that.");
+                    parts::trouble("It can't be measured now", text, cx)
+                }))
                 .child(self.shares(kept, cx))
                 .child(self.cleanup(place, kept, cx))
                 .when(!kept.items.is_empty(), |this| {

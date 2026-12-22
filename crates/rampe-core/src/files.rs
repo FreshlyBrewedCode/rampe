@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -127,6 +127,18 @@ pub fn remove_empty(dir: &Path) {
     }
     // The system refuses it for a file, and for a directory that isn't empty.
     let _ = fs::remove_dir(dir);
+}
+
+/// The first thing at this path that isn't a directory, or the path itself if it is an empty one.
+/// Nothing if nothing is there.
+pub fn first_in(path: &Path) -> Option<PathBuf> {
+    let is_dir = fs::symlink_metadata(path).ok()?.is_dir();
+    let inside = match is_dir {
+        true => fs::read_dir(path).ok().into_iter().flatten().flatten(),
+        false => return Some(path.to_owned()),
+    };
+    let found = inside.filter_map(|entry| first_in(&entry.path())).min();
+    Some(found.unwrap_or_else(|| path.to_owned()))
 }
 
 /// The bytes in a file or directory tree. Links count as nothing and aren't followed. What

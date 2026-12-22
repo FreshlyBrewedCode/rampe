@@ -259,6 +259,7 @@ impl Launcher {
         }
         self.sync_note(window, cx);
         self.sync_settings(window, cx);
+        self.tell_failed(window, cx);
         let runs = self.data.all_runs().iter();
         let ended = runs.filter(|r| r.here && !r.is_running() && !self.asked.contains(&r.id));
         let ended: Vec<Id> = ended.map(|r| r.id.clone()).collect();
