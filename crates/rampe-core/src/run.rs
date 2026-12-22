@@ -1,0 +1,648 @@
+//! Starting an app and keeping what it leaves: its output, exit status and files.
+//!
+//! A run lives in `runs/<id>`. Its `lock` file is held by the launcher and, as standard input, by
+//! the app itself. So the app counts as running for as long as it exists, also when the launcher
+//! was killed. A run that has no recorded end and whose lock is free is `lost`.
+
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{At, Error, Kind, Result};
+use crate::files;
+use crate::model::{Action, Id, Target, Variant, check_text};
+use crate::store::{Build, ReleaseRef, Store};
+
+/// How long an app may take to end after it was asked to, before it is killed.
+const STOP_TIME: Duration = Duration::from_secs(5);
+
+/// How long to wait for the rest of the output when the app has ended but something it started
+/// still holds the pipe.
+const DRAIN_TIME: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    /// The first action that runs on this target if not given.
+    pub action: Option<Id>,
+    pub variant: Option<Id>,
+    pub note: Option<String>,
+    pub limits: Limits,
+}
+
+/// How much of a run is kept.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Bytes of output. The beginning and the end survive, the middle goes.
+    pub output: usize,
+    /// Bytes of files from `RAMPE_RUN_DIR`.
+    pub file_bytes: u64,
+    pub files: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            output: 8 * 1024 * 1024,
+            file_bytes: 256 * 1024 * 1024,
+            files: 1000,
+        }
+    }
+}
+
+/// `run.json`, and what `rampe runs show --json` prints.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub run: Id,
+    #[serde(flatten)]
+    pub release: ReleaseRef,
+    pub target: Target,
+    pub action: Id,
+    pub variant: Option<Id>,
+    pub note: Option<String>,
+    pub started: Timestamp,
+    /// Absent while running, and for a lost run.
+    pub ended: Option<Timestamp>,
+    pub outcome: Outcome,
+    /// Bytes the app wrote, also those that were left out of the log.
+    pub output_bytes: u64,
+    pub output_dropped: u64,
+    /// What the app left in `RAMPE_RUN_DIR`.
+    pub files: Vec<RunFile>,
+    /// What it left there too, but went over a limit or was not a plain file. Not kept.
+    pub files_dropped: Vec<RunFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum Outcome {
+    Running,
+    Exited {
+        code: i32,
+    },
+    Killed {
+        signal: i32,
+    },
+    /// It never started.
+    Failed {
+        error: String,
+    },
+    /// The launcher was killed, so nobody saw how it ended.
+    Lost,
+}
+
+impl Outcome {
+    pub fn is_success(&self) -> bool {
+        *self == Outcome::Exited { code: 0 }
+    }
+}
+
+/// An app that was started. Call [`wait`](Running::wait) to record how it ends.
+pub struct Running {
+    record: RunRecord,
+    dir: PathBuf,
+    limits: Limits,
+    child: Child,
+    log: Arc<Mutex<Log>>,
+    drained: mpsc::Receiver<()>,
+    // Held until the end is recorded.
+    _build: Build,
+    _lock: File,
+}
+
+/// Starts an action. `echo` gets the app's output as it comes.
+pub fn start(
+    store: &Store,
+    build: Build,
+    request: Request,
+    echo: Option<Box<dyn Write + Send>>,
+) -> Result<Running> {
+    let current = Target::current();
+    if *build.target() != current {
+        let message = format!("this is {current}, the build is for {}", build.target());
+        return Err(Error::unavailable(message));
+    }
+    let action = pick_action(&build, request.action.as_ref())?;
+    let variant = pick_variant(&build, request.variant.as_ref())?;
+    if let Some(note) = &request.note {
+        check_text("the note", note, 64 * 1024)?;
+    }
+    let launch = &action.run[build.target()].command;
+    let root = fs::canonicalize(build.dir()).at(build.dir())?;
+    let program = root.join(launch.program.as_str());
+    let inside = fs::canonicalize(&program).is_ok_and(|p| p.starts_with(&root) && p.is_file());
+    if !inside {
+        let message = format!("the build has no program {}", launch.program);
+        return Err(Error::unavailable(message));
+    }
+
+    let started = files::now();
+    let record = RunRecord {
+        run: files::timed_id(started)?,
+        release: ReleaseRef::from(build.release()),
+        target: build.target().clone(),
+        action: action.id.clone(),
+        variant: variant.map(|v| v.id.clone()),
+        note: request.note,
+        started,
+        ended: None,
+        outcome: Outcome::Running,
+        output_bytes: 0,
+        output_dropped: 0,
+        files: Vec::new(),
+        files_dropped: Vec::new(),
+    };
+    let (dir, lock) = create_run(store, &record)?;
+
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(&launch.args)
+        .args(variant.iter().flat_map(|v| &v.args))
+        .current_dir(&root);
+    // Rampe's own settings, such as RAMPE_STORE, are none of the app's business.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("RAMPE_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .envs(variant.iter().flat_map(|v| &v.env))
+        .env("RAMPE_RUN_DIR", dir.join("files"))
+        .env("RAMPE_RUN_ID", record.run.as_str())
+        .env("RAMPE_APP", record.release.app.as_str())
+        .env("RAMPE_RELEASE", record.release.release.as_str())
+        .envs(variant.map(|v| ("RAMPE_VARIANT", v.id.as_str())))
+        // Its own group, so that stopping it also stops what it started.
+        .process_group(0);
+    let log_path = dir.join("output.log");
+    let log = File::create(&log_path).at(&log_path)?;
+    let log = Arc::new(Mutex::new(Log::new(log, request.limits.output)));
+    match spawn(command, &lock, log.clone(), echo) {
+        Ok((child, drained)) => Ok(Running {
+            record,
+            dir,
+            limits: request.limits,
+            child,
+            log,
+            drained,
+            _build: build,
+            _lock: lock,
+        }),
+        Err(e) => {
+            let error = format!("{} could not be started: {e}", launch.program);
+            let outcome = Outcome::Failed {
+                error: error.clone(),
+            };
+            let run = record.run.clone();
+            finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
+            let message = format!("{error} (recorded as run {run})");
+            Err(Error::unavailable(message))
+        }
+    }
+}
+
+fn pick_action<'a>(build: &'a Build, id: Option<&Id>) -> Result<&'a Action> {
+    let actions = &build.release().record().actions;
+    let runs_here = |a: &&Action| a.run.contains_key(build.target());
+    let Some(id) = id else {
+        return actions
+            .iter()
+            .find(runs_here)
+            .ok_or_else(|| Error::unavailable(format!("no action runs on {}", build.target())));
+    };
+    let action = actions
+        .iter()
+        .find(|a| a.id == *id)
+        .ok_or_else(|| unknown("action", id, actions.iter().map(|a| &a.id)))?;
+    if !runs_here(&action) {
+        let target = build.target();
+        let message = format!("the action `{id}` doesn't run on {target}");
+        return Err(Error::unavailable(message));
+    }
+    Ok(action)
+}
+
+fn pick_variant<'a>(build: &'a Build, id: Option<&Id>) -> Result<Option<&'a Variant>> {
+    let variants = &build.release().record().variants;
+    let find = |id: &Id| {
+        variants
+            .iter()
+            .find(|v| v.id == *id)
+            .ok_or_else(|| unknown("variant", id, variants.iter().map(|v| &v.id)))
+    };
+    id.map(find).transpose()
+}
+
+fn unknown<'a>(what: &str, id: &Id, known: impl Iterator<Item = &'a Id>) -> Error {
+    let known: Vec<_> = known.map(Id::as_str).collect();
+    let known = match known.as_slice() {
+        [] => "it has none".to_owned(),
+        some => format!("it has {}", some.join(", ")),
+    };
+    Error::not_found(format!("the release has no {what} `{id}`, {known}"))
+}
+
+/// Makes the run's directory with its lock held before anybody else can see it.
+fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
+    let guard = store.lock()?;
+    let workspace = store.workspace(&guard)?;
+    let new = workspace.path("run");
+    fs::create_dir_all(new.join("files")).at(&new)?;
+    let lock = files::lock_file(&new.join("lock"))?;
+    lock.lock().at(&new)?;
+    write_record(&new, record)?;
+    let dir = store.runs_dir().join(record.run.as_str());
+    fs::rename(&new, &dir).at(&dir)?;
+    files::sync_dir(&store.runs_dir())?;
+    Ok((dir, lock))
+}
+
+fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
+    let json = serde_json::to_vec_pretty(record)
+        .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))?;
+    files::replace(&dir.join("run.json"), &json)
+}
+
+fn spawn(
+    mut command: std::process::Command,
+    lock: &File,
+    log: Arc<Mutex<Log>>,
+    mut echo: Option<Box<dyn Write + Send>>,
+) -> io::Result<(Child, mpsc::Receiver<()>)> {
+    let (mut output, input) = io::pipe()?;
+    command
+        .stdin(Stdio::from(lock.try_clone()?))
+        .stdout(input.try_clone()?)
+        .stderr(input);
+    let mut attempts = 0;
+    let child = loop {
+        match command.spawn() {
+            // The program was written a moment ago. A process that this one forked at that time
+            // may hold it open for writing until its own program starts.
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => break other?,
+        }
+    };
+    // Closes this process's copies of the pipe, or its end would never be seen.
+    drop(command);
+    let (done, drained) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            match output.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    locked(&log).write(&buffer[..read]);
+                    if let Some(echo) = &mut echo {
+                        let _ = echo.write_all(&buffer[..read]).and_then(|()| echo.flush());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    Ok((child, drained))
+}
+
+fn locked(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Running {
+    pub fn record(&self) -> &RunRecord {
+        &self.record
+    }
+
+    /// Waits for the app to end and records the result. Setting `stop` asks it to end, and kills
+    /// it if it doesn't within a few seconds.
+    pub fn wait(mut self, stop: &AtomicBool) -> Result<RunRecord> {
+        let status = self.wait_for_exit(stop)?;
+        let _ = self.drained.recv_timeout(DRAIN_TIME);
+        let path = self.dir.join("output.log");
+        let (bytes, dropped) = locked(&self.log).finish().at(&path)?;
+        self.record.output_bytes = bytes;
+        self.record.output_dropped = dropped;
+        let outcome = match (status.code(), status.signal()) {
+            (Some(code), _) => Outcome::Exited { code },
+            (None, signal) => Outcome::Killed {
+                signal: signal.unwrap_or_default(),
+            },
+        };
+        let ended = Some(files::now());
+        finish(self.record, &self.dir, outcome, ended, &self.limits)
+    }
+
+    fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<ExitStatus> {
+        let mut asked: Option<Instant> = None;
+        let failed = |e| Error::new(Kind::Io, format!("lost track of the app: {e}"));
+        loop {
+            // Signals are sent only between this check and the next, when the process id can't
+            // have been given to another process yet.
+            if let Some(status) = self.child.try_wait().map_err(failed)? {
+                return Ok(status);
+            }
+            let group = Pid::from_child(&self.child);
+            match asked {
+                None if stop.load(Ordering::Relaxed) => {
+                    let _ = kill_process_group(group, Signal::TERM);
+                    asked = Some(Instant::now());
+                }
+                Some(since) if since.elapsed() > STOP_TIME => {
+                    let _ = kill_process_group(group, Signal::KILL);
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Records the end of a run, whoever notices it.
+fn finish(
+    mut record: RunRecord,
+    dir: &Path,
+    outcome: Outcome,
+    ended: Option<Timestamp>,
+    limits: &Limits,
+) -> Result<RunRecord> {
+    let mut found = Found::default();
+    found.collect(&dir.join("files"), "", limits)?;
+    record.files = found.kept;
+    record.files_dropped = found.dropped;
+    record.outcome = outcome;
+    record.ended = ended;
+    write_record(dir, &record)?;
+    Ok(record)
+}
+
+#[derive(Default)]
+struct Found {
+    kept: Vec<RunFile>,
+    dropped: Vec<RunFile>,
+    bytes: u64,
+}
+
+impl Found {
+    /// Lists what the app left, in order of name, and deletes what can't be kept. Links are never
+    /// followed: a report must not carry files from elsewhere on this computer.
+    fn collect(&mut self, path: &Path, name: &str, limits: &Limits) -> Result<()> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other.at(path)?,
+        };
+        if meta.is_dir() {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(path).at(path)? {
+                entries.push(entry.at(path)?.file_name());
+            }
+            entries.sort();
+            for entry in entries {
+                let shown = entry.to_string_lossy();
+                let name = match name {
+                    "" => shown.into_owned(),
+                    _ => format!("{name}/{shown}"),
+                };
+                self.collect(&path.join(&entry), &name, limits)?;
+            }
+            return Ok(());
+        }
+        let bytes = if meta.is_file() { meta.len() } else { 0 };
+        let file = RunFile {
+            path: name.to_owned(),
+            bytes,
+        };
+        let fits =
+            self.kept.len() < limits.files && bytes <= limits.file_bytes.saturating_sub(self.bytes);
+        if meta.is_file() && fits {
+            self.bytes += bytes;
+            self.kept.push(file);
+        } else {
+            fs::remove_file(path).at(path)?;
+            self.dropped.push(file);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the first and the last part of the output within a limit. The start says what ran, the
+/// end says how it died.
+struct Log {
+    file: File,
+    head_left: usize,
+    tail: VecDeque<u8>,
+    tail_limit: usize,
+    bytes: u64,
+    error: Option<io::Error>,
+    finished: bool,
+}
+
+impl Log {
+    fn new(file: File, limit: usize) -> Self {
+        Log {
+            file,
+            head_left: limit / 2,
+            tail: VecDeque::new(),
+            tail_limit: limit - limit / 2,
+            bytes: 0,
+            error: None,
+            finished: false,
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        if self.finished {
+            return;
+        }
+        self.bytes += data.len() as u64;
+        let (head, rest) = data.split_at(data.len().min(self.head_left));
+        self.head_left -= head.len();
+        // A full disk must not stop the app. The error is reported at the end.
+        if let Err(e) = self.file.write_all(head) {
+            self.error.get_or_insert(e);
+        }
+        self.tail.extend(rest);
+        let excess = self.tail.len().saturating_sub(self.tail_limit);
+        self.tail.drain(..excess);
+    }
+
+    /// Writes the tail. Returns the bytes seen and the bytes left out.
+    fn finish(&mut self) -> io::Result<(u64, u64)> {
+        self.finished = true;
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let head = self.file.metadata()?.len();
+        let dropped = self.bytes - head - self.tail.len() as u64;
+        if dropped > 0 {
+            let note = format!("\n[rampe: {dropped} bytes of output left out here]\n");
+            self.file.write_all(note.as_bytes())?;
+        }
+        self.file.write_all(self.tail.make_contiguous())?;
+        self.file.sync_all()?;
+        Ok((self.bytes, dropped))
+    }
+}
+
+impl Store {
+    pub(crate) fn runs_dir(&self) -> PathBuf {
+        self.root().join("runs")
+    }
+
+    /// Where a run keeps `output.log` and the app's `files`.
+    pub fn run_dir(&self, run: &Id) -> PathBuf {
+        self.runs_dir().join(run.as_str())
+    }
+
+    /// All runs, newest first.
+    pub fn runs(&self) -> Result<Vec<RunRecord>> {
+        let mut runs = Vec::new();
+        for name in files::names(&self.runs_dir())? {
+            if let Ok(id) = name.parse() {
+                runs.push(self.read_run(&id)?);
+            }
+        }
+        runs.sort_by(|a, b| (b.started, &b.run).cmp(&(a.started, &a.run)));
+        Ok(runs)
+    }
+
+    /// Finds a run by its id or the start of it.
+    pub fn run(&self, text: &str) -> Result<RunRecord> {
+        let mut found = files::names(&self.runs_dir())?;
+        found.retain(|name| name.starts_with(text) && !text.is_empty());
+        match found.as_slice() {
+            [one] => self.read_run(&one.parse()?),
+            [] => Err(Error::not_found(format!(
+                "no run matches `{text}`, see `rampe runs list`"
+            ))),
+            many => Err(Error::invalid(format!(
+                "`{text}` matches {} runs, type more of the id",
+                many.len()
+            ))),
+        }
+    }
+
+    fn read_run(&self, id: &Id) -> Result<RunRecord> {
+        let dir = self.run_dir(id);
+        let read = || -> Result<RunRecord> {
+            let path = dir.join("run.json");
+            let bytes = fs::read(&path).at(&path)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))
+        };
+        let mut record = read()?;
+        if record.outcome == Outcome::Running && !files::is_locked(&dir.join("lock"))? {
+            // It may have ended properly since the first look.
+            record = read()?;
+            if record.outcome == Outcome::Running {
+                record.outcome = Outcome::Lost;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Whether a process of the run still exists. True for a while longer than its outcome says
+    /// if the app left something running.
+    pub(crate) fn is_live(&self, run: &Id) -> Result<bool> {
+        files::is_locked(&self.run_dir(run).join("lock"))
+    }
+
+    pub(crate) fn has_live_run(&self, release: &ReleaseRef) -> Result<bool> {
+        for run in self.runs()? {
+            if run.release == *release && self.is_live(&run.run)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes down what is known about lost runs and applies the limits to their files.
+    pub(crate) fn settle_lost_runs(&self) -> Result<()> {
+        for run in self.runs()? {
+            let dir = self.run_dir(&run.run);
+            if run.outcome == Outcome::Lost {
+                let mut run = run;
+                run.output_bytes = files::size(&dir.join("output.log"));
+                finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log(limit: usize, chunks: &[&str]) -> (String, u64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = Log::new(File::create(&path).unwrap(), limit);
+        for chunk in chunks {
+            log.write(chunk.as_bytes());
+        }
+        let (bytes, dropped) = log.finish().unwrap();
+        (fs::read_to_string(path).unwrap(), bytes, dropped)
+    }
+
+    #[test]
+    fn the_log_keeps_both_ends() {
+        assert_eq!(log(10, &["01234", "56789"]), ("0123456789".into(), 10, 0));
+        let (text, bytes, dropped) = log(10, &["0123456", "789abcdef"]);
+        assert!(text.starts_with("01234\n[rampe: 6 bytes"), "{text}");
+        assert!(text.ends_with("]\nbcdef"), "{text}");
+        assert_eq!((bytes, dropped), (16, 6));
+    }
+
+    #[test]
+    fn files_have_limits_and_links_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        fs::create_dir(&secret).unwrap();
+        fs::write(secret.join("key"), "secret").unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(files.join("sub")).unwrap();
+        fs::write(files.join("a"), "12345").unwrap();
+        fs::write(files.join("b"), "123456789").unwrap();
+        fs::write(files.join("sub/c"), "12345").unwrap();
+        std::os::unix::fs::symlink(&secret, files.join("link")).unwrap();
+        let limits = Limits {
+            file_bytes: 10,
+            ..Limits::default()
+        };
+        let paths =
+            |files: &[RunFile]| -> Vec<String> { files.iter().map(|f| f.path.clone()).collect() };
+        let mut found = Found::default();
+        found.collect(&files, "", &limits).unwrap();
+        assert_eq!(paths(&found.kept), ["a", "sub/c"]);
+        assert_eq!(paths(&found.dropped), ["b", "link"]);
+        assert!(!files.join("b").exists());
+
+        // The whole directory swapped for a link to somewhere else.
+        fs::remove_dir_all(&files).unwrap();
+        std::os::unix::fs::symlink(&secret, &files).unwrap();
+        let mut found = Found::default();
+        found.collect(&files, "", &limits).unwrap();
+        assert!(found.kept.is_empty());
+        assert_eq!(fs::read(secret.join("key")).unwrap(), b"secret");
+    }
+}

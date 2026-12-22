@@ -4,4 +4,4 @@ A launcher for things that are still being made. Agents or people publish releas
 
 One Rust codebase and one command, `rampe`. With the UI it is a desktop launcher. Without it, it is a CLI and a build server.
 
-Early prototype. Read [the concept](docs/concept.md), then [the architecture](docs/architecture.md) and [the roadmap](docs/roadmap.md).
+Early prototype. Read [the concept](docs/concept.md), then [the architecture](docs/architecture.md) and [the roadmap](docs/roadmap.md). [The CLI](docs/cli.md) works on one machine: publish, verify, run, clean up. There is no server and no UI yet.

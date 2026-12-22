@@ -1,0 +1,121 @@
+//! Small file helpers: locks, durable writes, sizes, random names.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use jiff::Timestamp;
+
+use crate::error::{At, Error, Kind, Result};
+
+pub fn random_hex<const N: usize>() -> Result<String> {
+    let mut bytes = [0; N];
+    fill_random(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+pub fn fill_random(bytes: &mut [u8]) -> Result<()> {
+    getrandom::fill(bytes)
+        .map_err(|e| Error::new(Kind::Io, format!("no random numbers from the system: {e}")))
+}
+
+/// The current time, in whole milliseconds so that it reads well in JSON.
+pub fn now() -> Timestamp {
+    let now = Timestamp::now();
+    Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now)
+}
+
+/// An id for a release or a run. Sorts by time and is safe as a directory name.
+pub fn timed_id(at: Timestamp) -> Result<crate::model::Id> {
+    let id = format!("{}-{}", at.strftime("%Y%m%d-%H%M%S"), random_hex::<3>()?);
+    id.parse()
+}
+
+/// Opens a lock file, creating it if needed. The lock itself is taken on the returned file and
+/// ends when the last copy of it is closed, also when its process is killed.
+pub fn lock_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .at(path)
+}
+
+/// Whether somebody holds an exclusive lock on this file. Probes with a shared lock, so two
+/// probes never mistake each other for the holder.
+pub fn is_locked(path: &Path) -> Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).at(path),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e).at(path),
+    }
+}
+
+/// Makes renames and new names inside a directory survive a power cut.
+pub fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path).and_then(|dir| dir.sync_all()).at(path)
+}
+
+pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = File::create(path).at(path)?;
+    file.write_all(bytes).at(path)?;
+    file.sync_all().at(path)
+}
+
+/// Replaces a file so that readers see the old or the new content, never a part.
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}", random_hex::<4>()?));
+    let new = path.with_file_name(name);
+    write_synced(&new, bytes)?;
+    fs::rename(&new, path).at(path)?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+/// Reads a small file, and refuses a large one instead of filling memory.
+pub fn read_small(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = File::open(path).at(path)?;
+    file.take(limit + 1).read_to_end(&mut bytes).at(path)?;
+    if bytes.len() as u64 > limit {
+        let message = format!("{}: larger than {limit} bytes", path.display());
+        return Err(Error::refused(message));
+    }
+    Ok(bytes)
+}
+
+/// The names in a directory, sorted. Empty when it doesn't exist.
+pub fn names(dir: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).at(dir),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry.at(dir)?.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The bytes in a file or directory tree. Links count as nothing and aren't followed. What
+/// disappears meanwhile counts as nothing too.
+pub fn size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path)
+            .map(|entries| entries.flatten().map(|e| size(&e.path())).sum())
+            .unwrap_or(0),
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => 0,
+    }
+}
