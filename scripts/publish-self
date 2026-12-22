@@ -10,7 +10,8 @@
 #
 # --title and --notes replace what the commits say, --store DIR chooses another store,
 # --rampe PATH another command than the `rampe` in PATH. --dry-run checks everything and publishes
-# nothing.
+# nothing. --no-revision leaves out the revision, which is the commit anyway. The release then has
+# record format 1, and launchers from before format 2 can install it.
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0
 unset GH_REPO CDPATH
@@ -22,10 +23,10 @@ fail() { echo "error: $*" >&2; exit 1; }
 git() { command git -C "$repo" "$@"; }
 gh() { (cd "$repo" && command gh "$@"); }
 
-run='' artifact='' commit='' title='' notes='' rampe=rampe store=() dry=()
+run='' artifact='' commit='' title='' notes='' rampe=rampe store=() dry=() revision=yes
 while [ $# -gt 0 ]; do
   # An empty value is a variable that somebody forgot to set.
-  [ "$1" = --dry-run ] || [ "${2:-}" ] || fail "$1 needs a value"
+  case $1 in --dry-run | --no-revision) ;; *) [ "${2:-}" ] || fail "$1 needs a value" ;; esac
   case $1 in
     --run) run=$2; shift ;;
     --artifact) artifact=$2; shift ;;
@@ -35,6 +36,7 @@ while [ $# -gt 0 ]; do
     --rampe) rampe=$2; shift ;;
     --store) store=(--store "$2"); shift ;;
     --dry-run) dry=(--dry-run) ;;
+    --no-revision) revision='' ;;
     *) fail "unknown argument $1, see the top of this script" ;;
   esac
   shift
@@ -144,4 +146,4 @@ print(found[0]["commit"]["id"] if found else "")')
 fi
 
 rampe publish --manifest "$work/source/rampe.toml" --version="$version" --title="$title" \
-  --notes="$notes" ${dry[@]+"${dry[@]}"}
+  --notes="$notes" ${revision:+"--revision=$commit"} ${dry[@]+"${dry[@]}"}

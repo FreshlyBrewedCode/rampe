@@ -83,7 +83,7 @@ releases() {
   "$rampe" --store "${1:-$store}" --json releases list | python3 -c '
 import json, sys
 for r in json.load(sys.stdin)["releases"]:
-    print(json.dumps([r[k] for k in ("title", "version", "notes", "state")] + [r["commit"], r["actions"]], sort_keys=True))'
+    print(json.dumps([r[k] for k in ("title", "version", "notes", "format", "state")] + [r.get("revision")] + [r["commit"], r["actions"]], sort_keys=True))'
 }
 wrong() { echo "FAIL $what: $*" >&2; cat "$top/output" >&2; exit 1; }
 refused() { # what it says, arguments
@@ -157,8 +157,13 @@ github 9 "$good $second true" "$second"
 publish || wrong "failed"
 newest=$(releases | head -1)
 [[ $newest == "[\"Warmer buttons\", \"0.1.0\", \"- Warmer buttons\\n\\nInstalling it"* ]] || wrong "$newest"
-[[ $newest == *"{\"dirty\": false, \"id\": \"$second\"}"* ]] || wrong "$newest"
+[[ $newest == *", 2, "*", \"$second\", {\"dirty\": false, \"id\": \"$second\"}"* ]] || wrong "$newest"
 [ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+echo "ok $what"
+
+what="publishes for launchers from before record format 2"
+publish --no-revision || wrong "failed"
+[[ $(releases | head -1) == *", 1, "*", null, {"* ]] || wrong "$(releases | head -1)"
 echo "ok $what"
 
 what="publishes a commit that isn't on main if it is named"
@@ -178,7 +183,7 @@ link=$("$rampe" --store "$store" --json server invite --url "$url" --name lab 2>
 other="$top/other"
 "$rampe" --store "$other" source add "$link" --yes >/dev/null
 "$rampe" --store "$other" sync >/dev/null
-[ "$(releases "$other" | wc -l)" = 3 ] || wrong "not all there"
+[ "$(releases "$other" | wc -l)" = 4 ] || wrong "not all there"
 action='[{"id": "install", "label": "Install and restart", "run": {"macos-arm64": {"command": ["install-rampe"]}}}]'
 releases "$other" | tail -1 | grep -qF "$action" || wrong "$(releases "$other")"
 newest=$("$rampe" --store "$other" --json releases list | python3 -c 'import json, sys; print(json.load(sys.stdin)["releases"][0]["release"])')
