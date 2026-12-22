@@ -204,6 +204,9 @@ pub struct Usage {
     pub runs: u64,
     /// Work in progress, unfinished downloads and what a crash left.
     pub temporary: u64,
+    /// Files that are offered besides releases. Older servers don't say.
+    #[serde(default)]
+    pub downloads: u64,
     pub releases: Vec<ReleaseUsage>,
 }
 
@@ -241,6 +244,7 @@ impl Store {
             builds: part("builds"),
             runs: part("runs"),
             temporary: part("tmp") + part("partial"),
+            downloads: part("downloads"),
             releases,
         })
     }

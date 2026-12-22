@@ -81,6 +81,8 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `key create`, `key show` | The key that signs releases on this machine |
 | `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
 | `server invite --url URL [--name NAME]` | Prints the link that adds this machine as a source |
+| `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
+| `server offers`, `server withdraw NAME` | What is handed out, and ending that |
 | `serve [--listen ADDR] [--allow-login LOGIN]…` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
 | `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
@@ -111,7 +113,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 0 | | Done. For `run`: the app exited with 0 |
 | 1 | `io` | The operating system refused something |
 | 2 | `invalid` | The command line or the manifest is wrong |
-| 3 | `not-found` | No such app, release, run, action, variant or key |
+| 3 | `not-found` | No such app, release, run, action, variant, key or download |
 | 4 | `refused` | A signature, hash or archive failed its check |
 | 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started |
 | 6 | `build-failed` | A build command failed, nothing was published |
@@ -129,6 +131,9 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
 | `publish`, `releases show`, `fetch` | A *release* |
 | `server invite` | `{link, key, id}` |
+| `server offer` | A *download*: `{name, path, size, offered, sha256}`. `path` comes after the address of the server |
+| `server offers` | `{downloads: [download]}` |
+| `server withdraw` | `{name, done}` |
 | `serve` | `{listening}`, then nothing more |
 | `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports}` |
 | `source add\|remove` | `{source: source, done}` |
@@ -140,7 +145,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
 | `run`, `runs show`, `runs wait` | A *run* |
 | `runs list`, `runs send` | `{runs: [run]}`. For `send` those that it tried |
-| `storage show` | `{store, policy, total, payloads, builds, runs, temporary, releases: [{source, app, release, pinned, in_use, bytes}]}` |
+| `storage show` | `{store, policy, total, payloads, builds, runs, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}` |
 | `storage show --source` | The same with `source` instead of `store` |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
 

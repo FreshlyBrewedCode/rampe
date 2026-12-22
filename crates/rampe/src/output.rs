@@ -556,13 +556,14 @@ fn last_lines(log: &Path) -> String {
 pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     let policy = &usage.policy;
     let mut text = format!(
-        "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n",
+        "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n  downloads {}\n",
         size(usage.total),
         place,
         size(usage.payloads),
         size(usage.builds),
         size(usage.runs),
-        size(usage.temporary)
+        size(usage.temporary),
+        size(usage.downloads)
     );
     text.push_str(&format!(
         "policy: keep the newest {} per app and everything younger than {} days, at most {}\n",
@@ -617,7 +618,7 @@ pub fn cleaned(cleaned: &Cleaned) -> Output {
         },
     );
     if cleaned.over_limit {
-        text.push_str("still over the size limit: the rest is pinned, in use, the newest of its app, or runs\n");
+        text.push_str("still over the size limit: the rest is pinned, in use, the newest of its app, runs or downloads\n");
     }
     Output::new(json, text)
 }

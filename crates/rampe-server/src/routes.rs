@@ -14,6 +14,7 @@ use tokio::time::{Instant, sleep};
 use crate::Shared;
 use crate::answer::{Answer, Body, Refusal, answer, file, json, ok};
 use crate::change::change;
+use crate::downloads;
 use crate::page;
 
 const HTML: &str = "text/html; charset=utf-8";
@@ -39,7 +40,7 @@ pub async fn route(
         return offer(shared, request.uri().query()).await;
     }
     // Everything else reads files and is done quickly.
-    let read = move || read(&shared.store, &request);
+    let read = move || read(&shared, &request);
     let done = tokio::task::spawn_blocking(read).await;
     done.unwrap_or_else(|_| Err(Refusal::broken()))
 }
@@ -49,7 +50,8 @@ pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, Refusal> {
     text.parse().map_err(|_| Refusal::not_found())
 }
 
-fn read(store: &Store, request: &Request<Incoming>) -> Result<Answer, Refusal> {
+fn read(shared: &Shared, request: &Request<Incoming>) -> Result<Answer, Refusal> {
+    let store = &shared.store;
     let local: Id = Store::LOCAL.parse()?;
     let published = Directory::new(store.root(), local);
     let path: Vec<&str> = request.uri().path().split('/').skip(1).collect();
@@ -75,8 +77,14 @@ fn read(store: &Store, request: &Request<Incoming>) -> Result<Answer, Refusal> {
         }
         [""] => Ok(ok(
             HTML,
-            page::index(&TrustedSource::local(store)?.releases()?),
+            page::index(
+                &TrustedSource::local(store)?.releases()?,
+                &downloads::section(store, &shared.sums, request.headers()),
+            ),
         )),
+        ["downloads", name] => {
+            downloads::download(store, name, request.headers().get(header::RANGE))
+        }
         ["releases", app, release] => {
             let (app, release) = (parse(app)?, parse(release)?);
             let release = TrustedSource::local(store)?.release(&app, &release);
