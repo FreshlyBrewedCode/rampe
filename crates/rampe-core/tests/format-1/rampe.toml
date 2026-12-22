@@ -1,0 +1,37 @@
+[app]
+id = "sunward"
+name = "Sunward Court"
+
+[build.linux-x86_64]
+output = "dist"
+[build.macos-arm64]
+output = "dist"
+
+[[action]]
+id = "play"
+label = "Play"
+[action.run.linux-x86_64]
+command = ["sunward", "--fullscreen"]
+[action.run.macos-arm64]
+command = ["sunward"]
+
+[[action]]
+id = "tour"
+label = "Camera tour"
+[action.run.macos-arm64]
+command = ["sunward", "tour"]
+
+[[variant]]
+id = "garden"
+label = "Painted garden"
+args = ["look=garden", ""]
+env = { LOOK_QUALITY = "high", LOOK = "garden" }
+
+[[variant]]
+id = "flat"
+label = "Flat colours"
+
+[source]
+build = ["tools/islands", "build"]
+[source.run]
+play = ["tools/islands", "solo"]

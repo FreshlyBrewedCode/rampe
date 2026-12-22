@@ -1,0 +1,83 @@
+{
+  "format": 1,
+  "app": {
+    "id": "sunward",
+    "name": "Sunward Court"
+  },
+  "release": "20261222-174634-cbaa60",
+  "version": "a1647eedfd",
+  "title": "Warmer light",
+  "notes": "Look at the **fountain**.\n\nIs it wärmer?",
+  "created": "2026-12-22T17:46:34.4Z",
+  "commit": {
+    "id": "a1647eedfd8f81c1936d4e932f7d40c1249275de",
+    "dirty": false
+  },
+  "actions": [
+    {
+      "id": "play",
+      "label": "Play",
+      "run": {
+        "linux-x86_64": {
+          "command": [
+            "sunward",
+            "--fullscreen"
+          ]
+        },
+        "macos-arm64": {
+          "command": [
+            "sunward"
+          ]
+        }
+      }
+    },
+    {
+      "id": "tour",
+      "label": "Camera tour",
+      "run": {
+        "macos-arm64": {
+          "command": [
+            "sunward",
+            "tour"
+          ]
+        }
+      }
+    }
+  ],
+  "variants": [
+    {
+      "id": "garden",
+      "label": "Painted garden",
+      "args": [
+        "look=garden",
+        ""
+      ],
+      "env": {
+        "LOOK": "garden",
+        "LOOK_QUALITY": "high"
+      }
+    },
+    {
+      "id": "flat",
+      "label": "Flat colours",
+      "args": [],
+      "env": {}
+    }
+  ],
+  "payloads": [
+    {
+      "kind": "build",
+      "target": "linux-x86_64",
+      "sha256": "b7a923aed91e6ca3fb9f2c313be5fc0407c532980a2b01c46913bb061d03bcad",
+      "size": 91,
+      "unpacked_size": 2048
+    },
+    {
+      "kind": "build",
+      "target": "macos-arm64",
+      "sha256": "b7a923aed91e6ca3fb9f2c313be5fc0407c532980a2b01c46913bb061d03bcad",
+      "size": 91,
+      "unpacked_size": 2048
+    }
+  ]
+}

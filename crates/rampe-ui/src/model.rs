@@ -115,11 +115,62 @@ pub enum Library {
     Open(Vec<Release>),
 }
 
-/// Something to choose in a release: an action or a variant.
+/// Something in a release that has a name for people.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub id: Id,
     pub label: String,
+}
+
+/// A button, and what there is to choose before it is pressed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub id: Id,
+    pub label: String,
+    /// Only those that are for it.
+    pub variants: Vec<Choice>,
+    pub default_variant: Option<Id>,
+    pub requires_variant: bool,
+}
+
+impl Action {
+    /// The variant it starts with after somebody `picked` one, or nobody did.
+    pub fn variant<'a>(&'a self, picked: Option<&'a Id>) -> Option<&'a Id> {
+        let fits = |id: &&Id| self.variants.iter().any(|v| v.id == **id);
+        picked.filter(fits).or(self.default_variant.as_ref())
+    }
+
+    pub fn can_start(&self, picked: Option<&Id>) -> bool {
+        !self.requires_variant || self.variant(picked).is_some()
+    }
+
+    /// Whether it can also start without any variant.
+    pub fn is_plain(&self) -> bool {
+        self.default_variant.is_none() && !self.requires_variant
+    }
+
+    fn chooses_like(&self, other: &Action) -> bool {
+        self.variants == other.variants
+            && self.default_variant == other.default_variant
+            && self.requires_variant == other.requires_variant
+    }
+}
+
+/// The buttons that share a choice of variants, the main one first. A button without variants
+/// needs no choice, so it stays with the main one.
+pub fn groups(actions: &[Action]) -> Vec<Vec<&Action>> {
+    let mut groups: Vec<Vec<&Action>> = Vec::new();
+    for action in actions {
+        let place = match action.variants.is_empty() && !groups.is_empty() {
+            true => Some(0),
+            false => groups.iter().position(|g| g[0].chooses_like(action)),
+        };
+        match place {
+            Some(at) => groups[at].push(action),
+            None => groups.push(vec![action]),
+        }
+    }
+    groups
 }
 
 #[derive(Clone, Debug)]
@@ -151,12 +202,15 @@ pub struct Details {
     pub notes: String,
     pub created: Timestamp,
     pub commit: Option<Commit>,
+    /// What people call the state of the app, if its publisher said so.
+    pub revision: Option<String>,
     /// The fingerprint of the key that signed it.
     pub key: String,
     /// Bytes to download for this computer, or for all others if there is nothing for this one.
     pub size: u64,
-    /// The actions that run on this computer. The first is the main one.
-    pub actions: Vec<Choice>,
+    /// The actions for people that run on this computer. The first is the main one.
+    pub actions: Vec<Action>,
+    /// All of them, for the names in runs.
     pub variants: Vec<Choice>,
     pub targets: Vec<String>,
 }
@@ -261,17 +315,41 @@ impl Release {
     }
 }
 
-/// The version and the commit, which are often the same.
-pub fn origin(details: &Details) -> String {
-    let Some(commit) = &details.commit else {
-        return details.version.clone();
-    };
-    let short = &commit.id[..commit.id.len().min(10)];
+/// What a release was made from: names and ids, each with a word where it needs one. The version
+/// and the commit are often the same.
+pub fn origin(details: &Details) -> Vec<(Option<&'static str>, String)> {
+    let commit = details.commit.as_ref();
+    let short = commit.map(|c| c.id[..c.id.len().min(10)].to_owned());
     // Without a version of its own an app is named by its commit, and `+changes` has its own mark.
-    let version = details.version.split('+').next().unwrap_or_default();
-    match commit.id.starts_with(version) {
-        true => short.to_owned(),
-        false => format!("{} ({short})", details.version),
+    let named = details.version.split('+').next().unwrap_or_default();
+    let version =
+        (!commit.is_some_and(|c| c.id.starts_with(named))).then(|| details.version.clone());
+    if let Some(revision) = &details.revision {
+        let version = version.map(|version| (Some("version"), version));
+        let commit = short.map(|commit| (Some("packaging"), commit));
+        let revision = (None, short_revision(revision));
+        return [Some(revision), version, commit]
+            .into_iter()
+            .flatten()
+            .collect();
+    }
+    let text = match (version, short) {
+        (Some(version), Some(short)) => format!("{version} ({short})"),
+        (Some(text), None) | (None, Some(text)) => text,
+        (None, None) => return Vec::new(),
+    };
+    vec![(None, text)]
+}
+
+/// A revision for a line that has other things in it. The whole one is in the details.
+pub fn short_revision(revision: &str) -> String {
+    const MOST: usize = 32;
+    let count = revision.chars().count();
+    let is_commit = count >= 40 && revision.chars().all(|c| c.is_ascii_hexdigit());
+    match (is_commit, count > MOST) {
+        (true, _) => revision[..10].to_owned(),
+        (_, true) => revision.chars().take(MOST - 1).chain(['…']).collect(),
+        _ => revision.to_owned(),
     }
 }
 
@@ -672,6 +750,104 @@ mod tests {
     fn logs_lose_their_colours() {
         assert_eq!(plain("\u{1b}[1;31mred\u{1b}[0m\r\n\tok\u{7}"), "red\n\tok");
         assert_eq!(plain("cut \u{1b}[3"), "cut ");
+    }
+
+    fn action(id: &str, variants: &[&str], default: Option<&str>, required: bool) -> Action {
+        let choice = |id: &&str| Choice {
+            id: id.parse().unwrap(),
+            label: id.to_string(),
+        };
+        Action {
+            id: id.parse().unwrap(),
+            label: id.to_owned(),
+            variants: variants.iter().map(choice).collect(),
+            default_variant: default.map(|id| id.parse().unwrap()),
+            requires_variant: required,
+        }
+    }
+
+    #[test]
+    fn a_pick_counts_only_where_it_applies() {
+        let (split, other): (Id, Id) = ("split".parse().unwrap(), "other".parse().unwrap());
+        let plain = action("play", &["split"], None, false);
+        assert!(plain.can_start(None) && plain.is_plain());
+        assert_eq!(plain.variant(Some(&split)), Some(&split));
+        assert_eq!(plain.variant(Some(&other)), None);
+
+        let required = action("play", &["split"], None, true);
+        assert!(!required.can_start(None) && !required.can_start(Some(&other)));
+        assert!(required.can_start(Some(&split)) && !required.is_plain());
+
+        let default = action("play", &["shelf", "split"], Some("split"), true);
+        assert!(default.can_start(None));
+        assert_eq!(default.variant(None), Some(&split));
+        assert_eq!(default.variant(Some(&other)), Some(&split));
+    }
+
+    #[test]
+    fn buttons_share_a_choice_only_if_it_is_the_same() {
+        let actions = [
+            action("play", &["split", "shelf"], Some("split"), false),
+            action("tour", &["split", "shelf"], Some("split"), false),
+            action("fly", &["slow"], None, true),
+            action("credits", &[], None, false),
+            action("other", &["split", "shelf"], None, false),
+        ];
+        let ids: Vec<Vec<_>> = groups(&actions)
+            .iter()
+            .map(|g| g.iter().map(|a| a.id.as_str()).collect())
+            .collect();
+        let expected = [&["play", "tour", "credits"][..], &["fly"], &["other"]];
+        assert_eq!(ids, expected);
+        assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_origin_says_what_each_part_is() {
+        let origin = |version: &str, revision: Option<&str>, commit: bool| {
+            let details = Details {
+                version: version.to_owned(),
+                notes: String::new(),
+                created: at("2026-12-22T12:00:00Z"),
+                commit: commit.then(|| Commit {
+                    id: "3e4942a6061c58eae7bf0fa2ccf1eddc70cb0897".into(),
+                    dirty: true,
+                }),
+                revision: revision.map(str::to_owned),
+                key: String::new(),
+                size: 0,
+                actions: Vec::new(),
+                variants: Vec::new(),
+                targets: Vec::new(),
+            };
+            let parts = super::origin(&details).into_iter();
+            let parts = parts.map(|(word, text)| match word {
+                Some(word) => format!("{word} {text}"),
+                None => text,
+            });
+            parts.collect::<Vec<_>>().join(" · ")
+        };
+        let (own, short) = ("3e4942a606+changes", "3e4942a606");
+        assert_eq!(origin(own, None, true), short);
+        assert_eq!(origin("0.4", None, true), "0.4 (3e4942a606)");
+        assert_eq!(origin("0.4", None, false), "0.4");
+        assert_eq!(
+            origin(own, Some("dusk"), true),
+            "dusk · packaging 3e4942a606"
+        );
+        assert_eq!(
+            origin("0.4", Some("dusk"), true),
+            "dusk · version 0.4 · packaging 3e4942a606"
+        );
+        assert_eq!(origin("0.4", Some("dusk"), false), "dusk · version 0.4");
+    }
+
+    #[test]
+    fn long_revisions_are_cut() {
+        assert_eq!(short_revision("dusk-study 4f2a1c9"), "dusk-study 4f2a1c9");
+        assert_eq!(short_revision(&"4f2a1c9b".repeat(5)), "4f2a1c9b4f");
+        let long = short_revision(&"ä".repeat(100));
+        assert_eq!((long.chars().count(), long.ends_with('…')), (32, true));
     }
 
     #[test]

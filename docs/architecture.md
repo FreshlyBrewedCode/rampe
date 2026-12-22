@@ -32,14 +32,29 @@ output = "dist/sunward-macos-arm64"
 [[action]]
 id = "play"
 label = "Play"
+default_variant = "garden"       # optional, used when nobody chooses
 [action.run.macos-arm64]
 command = ["Sunward.app/Contents/MacOS/Sunward"]
+
+[[action]]
+id = "bench"
+label = "Benchmark"
+hidden = true                    # optional, only for `rampe run --action bench`
+requires_variant = true          # optional, makes no sense without one
+[action.run.macos-arm64]
+command = ["Sunward.app/Contents/MacOS/Sunward", "bench"]
 
 [[variant]]
 id = "garden"
 label = "Painted garden"
 args = ["look=garden"]
 env = { LOOK_QUALITY = "high" }
+
+[[variant]]
+id = "long"
+label = "Ten minutes"
+actions = ["bench"]              # optional, all actions if left out
+args = ["minutes=10"]
 
 [source]                         # optional, how a launcher may build it itself
 build = ["tools/islands", "build"]
@@ -51,12 +66,18 @@ play = ["tools/islands", "solo"]
 - **Commands are argument lists**, never shell strings.
 - **`output` is a directory**, and its *contents* are the payload. For a Mac app, the `.app` lies inside it. `command` can be left out if something else fills the directory.
 - **Paths start at the manifest's directory**, and build commands run there. A program with a `/` is a file below it, a bare name such as `cargo` comes from `PATH`. An action's program is always a file in the payload, also as a bare name. No path is absolute or contains `.` or `..`.
-- **An action runs in the payload's directory.** The first action that runs on a platform is its default. A variant's `args` go after the action's own, its `env` can't set `RAMPE_*`.
+- **An action runs in the payload's directory.** The first action that runs on a platform and isn't hidden is its default. A variant's `args` go after the action's own, its `env` can't set `RAMPE_*`.
+- **`default_variant`** is what an action starts with when nobody chooses, in the CLI and in the window. Such an action never runs without a variant. **`requires_variant`** without a default means that somebody has to choose: the CLI refuses and lists the variants, the window has Play only after a pick.
+- **`actions` of a variant** limits it to these actions. Choosing it for another one is an error.
+- **A hidden action** is for agents and scripts. The window and the server's page don't show it, `releases show` does. Each platform needs one that isn't hidden. Otherwise people would be offered a build with nothing to press.
+- These must fit together: a default that exists and is for its action, variants for actions that exist, at least one variant where one is required. Publishing for only some of the targets leaves out the actions that don't run there, and what is only for them.
 - Every action target needs a `[build.<target>]` and every build needs an action.
 - **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
 - Unknown keys are errors.
 
 `[source]` is checked. Publishing it comes with local builds in wave 2, until then `rampe publish` says that it is left out.
+
+**The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown or that can't be seen. In a title or a note such characters are allowed, and the CLI prints a mark in their place. It is for people, nothing is looked up by it.
 
 ## Release and signature
 
@@ -66,20 +87,23 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "app": { "id": "sunward", "name": "Sunward Court" },
   "release": "20261222-101500-a1b2c3",
   "version": "3e4942a606", "title": "Warmer light", "notes": "",
   "created": "2026-12-22T10:15:00.123Z",
   "commit": { "id": "3e4942a6061c58eae7bf0fa2ccf1eddc70cb0897", "dirty": false },
-  "actions": [{ "id": "play", "label": "Play", "run": { "macos-arm64": { "command": ["Sunward.app/Contents/MacOS/Sunward"] } } }],
+  "revision": "dusk-study 4f2a1c9",
+  "actions": [{ "id": "play", "label": "Play", "default_variant": "garden", "run": { "macos-arm64": { "command": ["Sunward.app/Contents/MacOS/Sunward"] } } }],
   "variants": [{ "id": "garden", "label": "Painted garden", "args": ["look=garden"], "env": {} }],
   "payloads": [{ "kind": "build", "target": "macos-arm64", "sha256": "…", "size": 123, "unpacked_size": 456 }]
 }
 ```
 
-- `format` rises with every change of shape, and a reader refuses unknown fields. An older launcher then says "update Rampe" instead of ignoring something it should have honoured.
-- The signature file is `{"key": "<fingerprint>", "signature": "<hex>"}`. The signed bytes are `rampe release v1`, a zero byte and the record. The fingerprint is the first 16 bytes of the public key's SHA-256. It only helps to find the key among the trusted ones.
+- `format` rises with every change of shape, and a reader refuses unknown fields. An older launcher then says "update Rampe" instead of ignoring something it should have honoured. It keeps nothing of such a release, so after an update the next sync brings it.
+- **Format 2** added `revision`, `default_variant`, `requires_variant` and `hidden` of an action, and `actions` of a variant. They are left out where they aren't used. A release that uses none of them is written as format 1, byte for byte as before, so launchers that weren't updated go on reading it. Readers accept both, and refuse a format 1 record that has one of the new fields, whatever its value.
+- **The reader checks what the publisher checks.** The signature says who made a record, not that it makes sense, and another program may have made it. A record whose parts don't fit together, by the rules of the [manifest](#manifest), is refused like one with a bad signature. In every format each build has an action and each action a build for all its platforms. A list of values where an object with named fields belongs is refused too.
+- The signature file is `{"key": "<fingerprint>", "signature": "<hex>"}`. The signed bytes are `rampe release v1`, a zero byte and the record. This prefix stays the same for every `format`: it only keeps signatures for releases apart from signatures for anything else, and the format is in the signed bytes already, so nobody can pass one off as another. With a new prefix, older launchers would say that the record was changed after signing instead of asking for an update. The fingerprint is the first 16 bytes of the public key's SHA-256. It only helps to find the key among the trusted ones.
 - The **publisher** signs, in the CLI. The server never reads the private key and only stores and serves.
 - A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
 - In code this is a chain of types: `TrustedSource` → `Release` → `Build` → `Running`. Each can only be made from the one before, so an unverified release can't be started by mistake.
@@ -146,6 +170,8 @@ Preparing in the background is a per-app setting: nothing, the newest release, o
 
 *Built.*
 
+A run may have extra arguments, `rampe run APP -- ARGS`. They come after those of the action and the variant, are not part of the release, and only the CLI takes them. The run records them exactly, at most 1000 with 64 KiB together. More are refused before anything is downloaded. They are only arguments: no shell reads them, and none of them can set a variable.
+
 A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAMPE_RUN_ID`, `RAMPE_APP`, `RAMPE_RELEASE` and, with a variant, `RAMPE_VARIANT`. Other `RAMPE_*` variables are removed. Standard input is empty.
 
 Rampe records output, exit status and times. The log keeps the first and last 4 MiB of standard output and error together. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to 256 MiB and 1000 files in order of name. What goes over, anything that isn't a plain file, and names that a report can't have (below) are deleted when the run ends and listed as dropped.
@@ -159,6 +185,8 @@ The report of a run is its record, log and files. It goes back to the build serv
 On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, also one that is written later, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
 
 The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`.
+
+A server that is older than the launcher leaves out what it doesn't know in the record and keeps the rest. So a report with extra arguments arrives there without them. A run that had none doesn't have the field `args` at all.
 
 **A report is data from another computer**, and whoever reads it is often an agent with a shell on the build machine.
 

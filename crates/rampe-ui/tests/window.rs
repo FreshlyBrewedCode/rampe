@@ -5,7 +5,7 @@ mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use common::{Desk, Machine, id, state, there};
+use common::{Desk, Machine, action, id, state, there, variant};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, TestAppContext, Window, WindowHandle,
     base::Root,
@@ -14,6 +14,7 @@ use gpui_kit::{
     test::TestWindowExt,
 };
 use rampe_core::link::Link;
+use rampe_core::model::Target;
 use rampe_core::store::ReleaseRef;
 use rampe_ui::app;
 use rampe_ui::model::{Intent, Library, Sending, Server, Snapshot, State, Where};
@@ -162,6 +163,115 @@ fn play_starts_the_chosen_variant(cx: &mut TestAppContext) {
             .read_with(screen.cx, |v, _| v.unsaved().is_empty())
     );
     assert!(screen.disabled("save-note"));
+}
+
+fn publish_parts(machine: &Machine, parts: &[String], revision: Option<&str>) -> ReleaseRef {
+    let target = Target::current();
+    let parts = parts.concat();
+    let release = machine.publish_parts("Two looks", target.as_str(), b"x", &parts, revision);
+    ReleaseRef::from(&release)
+}
+
+fn play(release: &ReleaseRef, action: &str, variant: Option<&str>) -> Intent {
+    Intent::Play {
+        release: release.clone(),
+        action: id(action),
+        variant: variant.map(id),
+    }
+}
+
+#[gpui_kit::test]
+fn a_default_variant_is_picked_already(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let parts = [
+        action("play", "Play", "default_variant = \"split\""),
+        action("bench", "Benchmark", "hidden = true"),
+        variant("shelf", "Shelf", ""),
+        variant("split", "Split", ""),
+        variant("long", "Long", "actions = [\"bench\"]"),
+    ];
+    let release = publish_parts(&machine, &parts, Some("dusk-study 4f2a1c9"));
+    let (_desk, data) = open_data(&machine, 1);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    // Published outside of a repository, so there is no commit that packaged it.
+    assert_eq!(screen.label(("origin", 0usize)), "dusk-study 4f2a1c9");
+    assert!(screen.label(("origin", 1usize)).starts_with("version 20"));
+    assert!(!screen.has(("origin", 2usize)));
+    // There is no choice without a variant, none that isn't for Play, and no hidden button.
+    assert!(!screen.has(("variant", 2usize)) && !screen.has("action-bench"));
+    screen.click("primary");
+    assert_eq!(screen.asked(), [play(&release, "play", Some("split"))]);
+    screen.click(("variant", 0usize));
+    screen.click("primary");
+    assert_eq!(screen.asked(), [play(&release, "play", Some("shelf"))]);
+}
+
+#[gpui_kit::test]
+fn a_required_variant_has_to_be_picked(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let parts = [
+        action("play", "Play", "requires_variant = true"),
+        action("tour", "Camera tour", "requires_variant = true"),
+        action("about", "Credits", ""),
+        variant("shelf", "Shelf", "actions = [\"play\", \"tour\"]"),
+        variant("split", "Split", "actions = [\"play\", \"tour\"]"),
+    ];
+    let release = publish_parts(&machine, &parts, None);
+    let (mut desk, data) = open_data(&machine, 1);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    assert!(!screen.has(("origin", 1usize)));
+    assert!(screen.disabled("primary") && screen.disabled("action-tour"));
+    assert!(screen.label("state").contains("Pick a variant"));
+    screen.click("primary");
+    screen.click("action-tour");
+    screen.with(|window, cx| {
+        window.press("enter", cx);
+        window.press("space", cx);
+    });
+    assert_eq!(screen.asked(), []);
+    // One that has no variants doesn't wait for a pick, and doesn't take one along.
+    screen.click(("variant", 1usize));
+    screen.click("action-about");
+    assert_eq!(screen.asked(), [play(&release, "about", None)]);
+    screen.click("action-tour");
+    assert_eq!(screen.asked(), [play(&release, "tour", Some("split"))]);
+    screen.click("primary");
+    assert_eq!(screen.asked(), [play(&release, "play", Some("split"))]);
+
+    // The engine doesn't rely on the buttons.
+    desk.engine.send(play(&release, "play", None));
+    let refused = |d: &Snapshot| d.release(&release).is_some_and(|r| r.problem.is_some());
+    let data = desk.until("the reason", refused);
+    let problem = data.release(&release).unwrap().problem.clone().unwrap();
+    assert!(problem.text.contains("needs a variant"), "{problem:?}");
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn buttons_with_other_variants_have_their_own_choice(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let parts = [
+        action("play", "Play", "default_variant = \"split\""),
+        action("tour", "Camera tour", "requires_variant = true"),
+        variant("split", "Split", "actions = [\"play\"]"),
+        variant("shelf", "Shelf", "actions = [\"play\"]"),
+        variant("slow", "Slow", "actions = [\"tour\"]"),
+        variant("fast", "Fast", "actions = [\"tour\"]"),
+    ];
+    let release = publish_parts(&machine, &parts, None);
+    let (_desk, data) = open_data(&machine, 1);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    assert!(!screen.disabled("primary") && screen.disabled("action-tour"));
+    screen.click(("variant", 1usize));
+    assert!(screen.disabled("action-tour"), "that was for Play");
+    screen.click(("variant-tour", 1usize));
+    screen.click("action-tour");
+    assert_eq!(screen.asked(), [play(&release, "tour", Some("fast"))]);
+    screen.click("primary");
+    assert_eq!(screen.asked(), [play(&release, "play", Some("shelf"))]);
 }
 
 #[gpui_kit::test]

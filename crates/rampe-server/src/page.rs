@@ -144,15 +144,27 @@ pub fn release(store: &Store, release: &Release) -> String {
         let notes = Escaped(record.notes.trim_end());
         body.push_str(&format!("<div class=\"notes\">{notes}</div>\n"));
     }
-    let variants = record.variants.iter();
-    let variants =
-        variants.map(|v| format!("<li>{}<small>{}</small></li>", Escaped(&v.label), v.id));
+    // The page is for people, and hidden actions are not. So it leaves out what is only for them.
+    let shown: Vec<_> = record.actions.iter().filter(|a| !a.hidden).collect();
+    let variants = record.variants.iter().filter_map(|v| {
+        let of: Vec<_> = shown.iter().filter(|a| v.applies_to(&a.id)).collect();
+        let labels: Vec<_> = of.iter().map(|a| a.label.as_str()).collect();
+        let only = match labels.len() {
+            0 => return None,
+            some if some == shown.len() => String::new(),
+            _ => format!(" · only for {}", Escaped(labels.join(", "))),
+        };
+        let label = Escaped(&v.label);
+        Some(format!("<li>{label}<small>{}{only}</small></li>", v.id))
+    });
     body.push_str(&list("Variants", variants.collect()));
     let builds = record.payloads.iter().map(|p| {
         let target = p.target.as_ref().map_or("source", |t| t.as_str());
         format!("<li>{target}<small>{}</small></li>", size_text(p.size))
     });
     body.push_str(&list("Runs on", builds.collect()));
+    let revision = record.revision.as_ref();
+    let revision = revision.map(|r| format!("<br>revision {}", Escaped(r)));
     let commit = record.commit.as_ref().map(|c| {
         let changes = if c.dirty {
             ", with uncommitted changes"
@@ -162,8 +174,9 @@ pub fn release(store: &Store, release: &Release) -> String {
         format!("<br>commit {}{changes}", Escaped(&c.id))
     });
     body.push_str(&format!(
-        "<h2>Origin</h2>\n<div class=\"soft\">release {}{}<br>signed by {}</div>",
+        "<h2>Origin</h2>\n<div class=\"soft\">release {}{}{}<br>signed by {}</div>",
         record.release,
+        revision.unwrap_or_default(),
         commit.unwrap_or_default(),
         release.key().id()
     ));

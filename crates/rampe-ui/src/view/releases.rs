@@ -28,7 +28,7 @@ use rampe_core::store::{ReleaseRef, Store};
 
 use super::parts::{self, dot, fact, muted, part};
 use super::{Launcher, Section, is_selected};
-use crate::model::{self, Activity, Choice, Details, Intent, Release, Run, State, Where};
+use crate::model::{self, Action, Activity, Details, Intent, Release, Run, State, Where};
 
 /// A line of the list: an app, or one of its releases.
 pub enum Row {
@@ -372,8 +372,20 @@ impl Launcher {
                 .gap_2()
                 .text_color(theme.muted_foreground)
                 .child(model::ago(details.created, self.now()))
-                .child(dot())
-                .child(parts::mono(model::origin(details), cx))
+                .children(model::origin(details).into_iter().enumerate().map(
+                    |(at, (word, text))| {
+                        h_flex().gap_2().child(dot()).children(word).child(
+                            parts::mono(text.clone(), cx)
+                                .id(("origin", at))
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(match word {
+                                    Some(word) => format!("{word} {text}"),
+                                    None => text,
+                                })
+                                .test_support(),
+                        )
+                    },
+                ))
                 .when(details.commit.as_ref().is_some_and(|c| c.dirty), |this| {
                     this.child(parts::tag("with uncommitted changes", cx))
                 })
@@ -425,43 +437,65 @@ impl Launcher {
 
     fn actions(&self, release: &Release, cx: &mut Context<Self>) -> Div {
         let details = release.details.as_ref();
-        let variants = details.map(|d| d.variants.as_slice()).unwrap_or_default();
-        let choosing = !variants.is_empty() && release.state == State::Ready;
-        let others = details.map(|d| d.actions.as_slice()).unwrap_or_default();
-        let others = others.iter().skip(1).map(|action| {
-            let (id, action_id) = (release.id.clone(), action.id.clone());
-            Button::new(SharedString::from(format!("action-{}", action.id)))
-                .outline()
-                .large()
-                .label(action.label.clone())
-                .disabled(!release.can_start())
-                .on_click(cx.listener(move |this, _, _, _| this.play(&id, &action_id)))
+        let ready = release.state == State::Ready;
+        let actions = match ready {
+            true => details.map(|d| d.actions.as_slice()).unwrap_or_default(),
+            false => &[],
+        };
+        let mut groups = model::groups(actions).into_iter();
+        let main = groups.next().unwrap_or_default();
+        let alone = groups.len() == 0;
+        let choice = main.first().and_then(|first| {
+            let shared = alone && main.iter().all(|a| !a.variants.is_empty());
+            self.variant_choice(release, first, !shared, cx)
         });
-        let others: Vec<_> = others.collect();
+        let others: Vec<_> = main
+            .iter()
+            .skip(1)
+            .map(|action| self.other_action(release, main[0], action, cx))
+            .collect();
+        let further: Vec<_> = groups
+            .map(|group| {
+                let buttons = group.iter();
+                let buttons = buttons.map(|a| self.other_action(release, group[0], a, cx));
+                let buttons: Vec<_> = buttons.collect();
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .pt_4()
+                    .children(self.variant_choice(release, group[0], true, cx))
+                    .child(h_flex().flex_wrap().gap_2().children(buttons))
+            })
+            .collect();
         let progress = match release.state {
             State::Downloading { have, size, .. } => Some(100. * have as f32 / size.max(1) as f32),
             _ => None,
+        };
+        let waits = main
+            .first()
+            .is_some_and(|a| release.can_start() && !a.can_start(self.picked(&release.id, a)));
+        let text = match waits {
+            true => "Ready. Pick a variant to start it.".to_owned(),
+            false => release.explain(),
         };
         let state = div().text_color(cx.theme().muted_foreground).child(
             div()
                 .id("state")
                 .role(gpui_kit::Role::Status)
-                .aria_label(release.explain())
+                .aria_label(text.clone())
                 .test_support()
-                .child(release.explain()),
+                .child(text),
         );
         v_flex()
             .w_full()
             .gap_3()
-            .when(choosing, |this| {
-                this.child(self.variant_choice(release, variants, cx).mb_2())
-            })
+            .children(choice.map(|choice| choice.mb_2()))
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
                     .child(self.primary(release, cx))
-                    .when(release.state == State::Ready, |this| this.children(others))
+                    .children(others)
                     .child(self.more(release, cx)),
             )
             .children(progress.map(|percent| {
@@ -473,6 +507,25 @@ impl Launcher {
                     .max_w(px(420.))
             }))
             .child(state)
+            .children(further)
+    }
+
+    /// A button besides the main one. `first` is the action whose choice of variants it shares.
+    fn other_action(
+        &self,
+        release: &Release,
+        first: &Action,
+        action: &Action,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let picked = self.picked(&release.id, first);
+        let (id, first, action_id) = (release.id.clone(), first.id.clone(), action.id.clone());
+        Button::new(SharedString::from(format!("action-{}", action.id)))
+            .outline()
+            .large()
+            .label(action.label.clone())
+            .disabled(!release.can_start() || !action.can_start(picked))
+            .on_click(cx.listener(move |this, _, _, _| this.play(&id, &first, &action_id)))
     }
 
     fn primary(&self, release: &Release, cx: &mut Context<Self>) -> Button {
@@ -488,7 +541,10 @@ impl Launcher {
                 button
                     .icon(Icon::new(IconName::Play).size_3p5())
                     .label(action.label.clone())
-                    .on_click(cx.listener(move |this, _, _, _| this.play(&id, &action_id)))
+                    .disabled(!action.can_start(self.picked(&id, action)))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.play(&id, &action_id, &action_id);
+                    }))
             }
             (State::Available, ..) => button
                 .icon(Icon::new(Lucide::Download).size_4())
@@ -508,54 +564,86 @@ impl Launcher {
         }
     }
 
-    fn play(&mut self, release: &ReleaseRef, action: &Id) {
+    /// What somebody picked for an action that comes first among those that share its choice.
+    fn picked(&self, release: &ReleaseRef, first: &Action) -> Option<&Id> {
+        self.variants.get(&(release.clone(), first.id.clone()))
+    }
+
+    fn play(&mut self, release: &ReleaseRef, first: &Id, action: &Id) {
         // The button may be older than the data.
-        if !self.data.release(release).is_some_and(Release::can_start) {
+        let Some(found) = self.data.release(release).filter(|r| r.can_start()) else {
+            return;
+        };
+        let mut actions = found.details.iter().flat_map(|d| &d.actions);
+        let Some(action) = actions.find(|a| a.id == *action) else {
+            return;
+        };
+        let picked = self.variants.get(&(release.clone(), first.clone()));
+        if !action.can_start(picked) {
             return;
         }
         self.ask(Intent::Play {
             release: release.clone(),
-            action: action.clone(),
-            variant: self.variants.get(release).cloned(),
+            action: action.id.clone(),
+            variant: action.variant(picked).cloned(),
         });
     }
 
+    /// The variants for an action, if it has any. `named` says for which one, where another button
+    /// doesn't follow this choice.
     fn variant_choice(
         &self,
         release: &Release,
-        variants: &[Choice],
+        action: &Action,
+        named: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let chosen = self.variants.get(&release.id);
-        let chosen = variants.iter().position(|v| Some(&v.id) == chosen);
-        let radio = |at: usize, label: &str| {
-            Radio::new(("variant", at)).label(SharedString::from(label.to_owned()))
+    ) -> Option<Div> {
+        if action.variants.is_empty() {
+            return None;
+        }
+        // Without any variant is a choice of its own, but only where the action works like that.
+        let plain = action.is_plain().then_some((None, "Default"));
+        let variants = action.variants.iter();
+        let variants = variants.map(|v| (Some(v.id.clone()), v.label.as_str()));
+        let (ids, labels): (Vec<_>, Vec<_>) = plain.into_iter().chain(variants).unzip();
+        let current = action.variant(self.picked(&release.id, action));
+        let selected = ids.iter().position(|id| id.as_ref() == current);
+        let is_main = release
+            .details
+            .iter()
+            .any(|d| d.actions.first() == Some(action));
+        let name = |what: &str| match is_main {
+            true => what.to_owned(),
+            false => format!("{what}-{}", action.id),
         };
-        let all = std::iter::once(radio(0, "Default")).chain(
-            variants
-                .iter()
-                .enumerate()
-                .map(|(at, v)| radio(at + 1, &v.label)),
-        );
-        let ids: Vec<Id> = variants.iter().map(|v| v.id.clone()).collect();
-        let id = release.id.clone();
-        v_flex()
-            .gap_2()
-            .child(muted("Variant", cx).text_size(px(13.)))
-            .child(
-                RadioGroup::horizontal("variants")
-                    .gap_x_5()
-                    .children(all)
-                    .selected_index(Some(chosen.map_or(0, |at| at + 1)))
-                    .disabled(release.activity.is_some())
-                    .on_change(cx.listener(move |this, at: &usize, _, cx| {
-                        match at.checked_sub(1) {
-                            Some(at) => this.variants.insert(id.clone(), ids[at].clone()),
-                            None => this.variants.remove(&id),
-                        };
-                        cx.notify();
-                    })),
-            )
+        let radios = labels.into_iter().enumerate().map(|(at, label)| {
+            let id = (SharedString::from(name("variant")), at);
+            Radio::new(id).label(SharedString::from(label.to_owned()))
+        });
+        let heading = match named {
+            true => format!("Variant for {}", action.label),
+            false => "Variant".to_owned(),
+        };
+        let key = (release.id.clone(), action.id.clone());
+        Some(
+            v_flex()
+                .gap_2()
+                .child(muted(heading, cx).text_size(px(13.)))
+                .child(
+                    RadioGroup::horizontal(SharedString::from(name("variants")))
+                        .gap_x_5()
+                        .children(radios)
+                        .selected_index(selected)
+                        .disabled(release.activity.is_some())
+                        .on_change(cx.listener(move |this, at: &usize, _, cx| {
+                            match &ids[*at] {
+                                Some(id) => this.variants.insert(key.clone(), id.clone()),
+                                None => this.variants.remove(&key),
+                            };
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// Pin and remove, a step away from Play.
@@ -766,7 +854,12 @@ impl Launcher {
     fn facts(&self, release: &Release, details: &Details, cx: &mut Context<Self>) -> Div {
         let platforms: Vec<_> = details.targets.iter().map(|t| model::platform(t)).collect();
         let id = release.id.release.to_string();
+        let revision = details.revision.clone();
         let commit = details.commit.as_ref().map(|c| c.id.clone());
+        let commit_name = match revision {
+            Some(_) => "Packaging",
+            None => "Commit",
+        };
         let copied = |name: &'static str, text: String| {
             h_flex()
                 .gap_1()
@@ -778,7 +871,8 @@ impl Launcher {
             .gap_2()
             .child(fact("Published", model::date(details.created), cx))
             .child(fact("Release", copied("copy-release", id), cx))
-            .children(commit.map(|c| fact("Commit", copied("copy-commit", c), cx)))
+            .children(revision.map(|r| fact("Revision", copied("copy-revision", r), cx)))
+            .children(commit.map(|c| fact(commit_name, copied("copy-commit", c), cx)))
             .child(fact("Builds for", platforms.join(", "), cx))
             .child(fact(
                 "Signed by",

@@ -74,8 +74,11 @@ release() { # when, id, size in kB, title, notes
   echo "$4" >change
   git add -A && git commit -qm "$4"
   [ "${dirty:-}" ] && echo "$dirty" >>change
-  rampe_at "$1" --json publish --manifest "$2.toml" --title "$4" --notes "$5" |
+  [ "${unpacked:-}" ] && export GIT_DIR=/nonexistent
+  rampe_at "$1" --json publish --manifest "$2.toml" --title "$4" --notes "$5" \
+    ${revision:+--revision "$revision"} |
     sed -n 's/^  "release": "\(.*\)",$/\1/p'
+  unset GIT_DIR
 }
 
 rampe key create >/dev/null
@@ -121,6 +124,65 @@ manifest clock "Tiny Clock" $here >clock.toml
 release -27h clock 900 "Bigger hands" "Is it readable from the sofa?" >/dev/null
 manifest clock "Tiny Clock" $other >clock.toml
 release -3d clock 850 "A clock for the other computer" "Nothing to see on this one." >/dev/null
+
+# What format 2 of a release can say: a default variant and a revision, a variant that has to be
+# picked, and another button with variants of its own.
+looks() { # lines for Play
+  cat <<TOML
+[app]
+id = "lantern"
+name = "Lantern Study"
+[build.$here]
+output = "dist"
+[[action]]
+id = "play"
+label = "Play"
+$1
+run.$here.command = ["lantern"]
+[[action]]
+id = "bench"
+label = "Benchmark"
+hidden = true
+run.$here.command = ["lantern", "tour"]
+[[variant]]
+id = "split"
+label = "Split screen"
+actions = ["play"]
+[[variant]]
+id = "shelf"
+label = "Shelf"
+actions = ["play"]
+[[variant]]
+id = "long"
+label = "Ten minutes"
+actions = ["bench"]
+TOML
+}
+looks 'requires_variant = true' >lantern.toml
+release -52h lantern 4100 "Which one feels closer?" "Play both. There is no right one to start with." >/dev/null
+looks 'default_variant = "split"' >lantern.toml
+revision="dusk-study 4f2a1c9"
+release -28h lantern 4300 "One lantern, two rooms" "The light should reach the other half of the screen." >/dev/null
+# Packaged from a plain folder, so there is no commit to name next to the revision.
+revision="dusk-study 9be07d3" unpacked=yes
+release -27h lantern 4350 "The lantern casts a longer shadow" "Hold it low. The shadow should reach the door." >/dev/null
+revision='' unpacked=''
+cat >>lantern.toml <<TOML
+[[action]]
+id = "tour"
+label = "Camera tour"
+default_variant = "slow"
+run.$here.command = ["lantern", "tour"]
+[[variant]]
+id = "slow"
+label = "Slow"
+actions = ["tour"]
+[[variant]]
+id = "fast"
+label = "Fast"
+actions = ["tour"]
+TOML
+release -26h lantern 4400 "The camera looks around" "Take the slow tour first." >/dev/null
 
 cat >>sunward.toml <<'TOML'
 [[variant]]

@@ -103,6 +103,10 @@ struct Publish {
     /// A label for people. Default: the short commit id.
     #[arg(long)]
     version: Option<String>,
+    /// What people call the state of the app that this is made from, such as a commit or a branch
+    /// of its own repository. Any line of at most 100 characters.
+    #[arg(long, value_name = "REV")]
+    revision: Option<String>,
     /// Build only this target. Can be repeated. Default: all in the manifest.
     #[arg(long, value_name = "TARGET")]
     target: Vec<Target>,
@@ -140,9 +144,10 @@ struct Run {
     app: Id,
     /// An id or the start of one. Default: the newest.
     release: Option<String>,
-    /// Default: the first action that runs on this platform.
+    /// Default: the first action that runs on this platform and isn't hidden.
     #[arg(long)]
     action: Option<Id>,
+    /// Default: that of the action, if it has one.
     #[arg(long)]
     variant: Option<Id>,
     /// Kept with the run.
@@ -157,6 +162,10 @@ struct Run {
     /// Don't send the report back to the build server that the release is from.
     #[arg(long)]
     no_report: bool,
+    /// Extra arguments for the app in this run, after its own. They are kept with the run and go
+    /// back in its report.
+    #[arg(last = true, value_name = "ARGS")]
+    args: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -337,6 +346,7 @@ fn publish(store: &Store, args: Publish) -> Result<Output> {
         title: args.title,
         notes: args.notes,
         version: args.version,
+        revision: args.revision,
         targets: args.target,
     })?;
     if plan.commit.as_ref().is_some_and(|c| c.dirty) {
@@ -454,6 +464,19 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
         }
         None => newest(store, args.source.as_ref(), &args.app, &target)?,
     };
+    let request = run::Request {
+        action: args.action,
+        variant: args.variant,
+        args: args.args,
+        note: args.note,
+        keep_report: args.no_report,
+        ..run::Request::default()
+    };
+    // What is missing or too long is better known before a long download than after it. Preparing
+    // has the message for a release without a build for this platform.
+    if release.record().build(&target).is_some() {
+        run::pick(release.record(), &target, &request)?;
+    }
     if args.fetch {
         network::download(store, &release)?;
     }
@@ -469,13 +492,6 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
             .map_err(|e| Error::new(Kind::Io, format!("can't handle signals: {e}")))?;
     }
     let build = store.prepare(&source, &release, &target)?;
-    let request = run::Request {
-        action: args.action,
-        variant: args.variant,
-        note: args.note,
-        keep_report: args.no_report,
-        ..run::Request::default()
-    };
     let echo = (!json).then(|| Box::new(std::io::stderr()) as Box<dyn Write + Send>);
     let record = run::start(store, build, request, echo).and_then(|running| running.wait(&stop));
     // Nothing is lost if this is interrupted. The next run or sync sends it.

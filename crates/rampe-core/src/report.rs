@@ -17,7 +17,7 @@ use crate::cleanup::Policy;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Id, RelativePath, check_text, shortened};
-use crate::run::{Limits, NOTE_LIMIT, Outcome, RunFile, RunRecord};
+use crate::run::{Limits, NOTE_LIMIT, Outcome, RunFile, RunRecord, check_args};
 use crate::store::{ReleaseRef, Store};
 
 /// The first line: a record that names a thousand files with long paths.
@@ -160,6 +160,7 @@ impl RunRecord {
         if let Some(note) = &self.note {
             check_text("the note", note, NOTE_LIMIT)?;
         }
+        check_args(&self.args)?;
         if let Outcome::Failed { error } = &self.outcome {
             check_text("the error", error, ERROR_LIMIT)?;
         }

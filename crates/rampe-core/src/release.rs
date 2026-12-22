@@ -131,6 +131,8 @@ impl Unverified {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn record() -> ReleaseRecord {
@@ -246,6 +248,222 @@ mod tests {
         refused(renamed, "signed as demo/r1");
     }
 
+    /// Signs whatever it gets, as a publisher could that has the key and another program.
+    fn sign_anything(key: &SecretKey, record: &impl Serialize) -> Unverified {
+        let bytes = serde_json::to_vec(record).unwrap();
+        let signature = SignatureFile {
+            key: key.public().id(),
+            signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
+        };
+        Unverified {
+            signature: serde_json::to_vec(&signature).unwrap(),
+            record: bytes,
+        }
+    }
+
+    /// A record that uses everything of format 2.
+    fn newer_record() -> Value {
+        let mut json = serde_json::to_value(record()).unwrap();
+        let run = json["actions"][0]["run"].clone();
+        json["format"] = json!(2);
+        json["revision"] = json!("dusk-study 4f2a1c9");
+        json["actions"][0]["default_variant"] = json!("split");
+        json["actions"][0]["requires_variant"] = json!(true);
+        json["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "bench", "label": "Benchmark", "hidden": true, "run": run}));
+        json["variants"] = json!([
+            {"id": "split", "label": "Split"},
+            {"id": "long", "label": "Long", "actions": ["bench"]},
+        ]);
+        json
+    }
+
+    #[test]
+    fn format_2_is_read_and_checked() {
+        let key = SecretKey::generate().unwrap();
+        let good = newer_record();
+        let release = verify(sign_anything(&key, &good), &[key.public()]).unwrap();
+        assert_eq!(release.record().lowest_format(), 2);
+        // What `sign` writes is the same.
+        let again = sign(release.record(), &key).unwrap();
+        verify(again, &[key.public()]).unwrap();
+        // Format 2 without anything new in it is unusual and harmless.
+        let mut plain = serde_json::to_value(record()).unwrap();
+        plain["format"] = json!(2);
+        verify(sign_anything(&key, &plain), &[key.public()]).unwrap();
+
+        let long = "r".repeat(101);
+        for (pointer, value, reason) in [
+            ("/actions/0/default_variant", json!("ivy"), "doesn't exist"),
+            (
+                "/actions/0/default_variant",
+                json!("long"),
+                "not for that action",
+            ),
+            (
+                "/actions/0/default_variant",
+                json!("../x"),
+                "not a valid id",
+            ),
+            ("/actions/0/requires_variant", json!(1), "can't be read"),
+            ("/actions/0/hidden", json!(true), "are hidden"),
+            ("/actions/0/secret", json!(true), "unknown field"),
+            ("/variants/1/actions", json!([]), "for no action"),
+            ("/variants/1/actions", json!(["tour"]), "not an action"),
+            ("/variants/1/actions", json!(["bench", "bench"]), "twice"),
+            ("/variants/1/action", json!("bench"), "unknown field"),
+            ("/revision", json!(""), "is empty"),
+            ("/revision", json!(long), "longer than 100"),
+            ("/revision", json!("one\ntwo"), "single line"),
+            ("/revision", json!("a\u{1b}[2J"), "control characters"),
+            ("/revision", json!("a\tb"), "how text is shown"),
+            ("/revision", json!("a\u{202e}b"), "how text is shown"),
+            ("/revision", json!("\u{200b}"), "can't be seen"),
+            ("/revision", json!("\u{2800}"), "can't be seen"),
+            ("/revision", json!("a\u{200d}b"), "can't be seen"),
+            ("/revision", json!("a\u{200f}b"), "can't be seen"),
+            ("/revision", json!("a\u{61c}b"), "can't be seen"),
+            ("/revision", json!("a\u{feff}b"), "can't be seen"),
+            ("/revision", json!("a\u{ad}b"), "can't be seen"),
+            ("/revision", json!("a\u{e0041}b"), "can't be seen"),
+            ("/surprise", json!(1), "unknown field"),
+            ("/format", json!(1), "came with format 2"),
+            ("/format", json!(3), "update Rampe"),
+        ] {
+            let mut bad = good.clone();
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            refused(verify(sign_anything(&key, &bad), &[key.public()]), reason);
+        }
+        // Nothing is left for the action that needs one.
+        let mut bad = good.clone();
+        let play = bad["actions"][0].as_object_mut().unwrap();
+        play.remove("default_variant");
+        bad["variants"].as_array_mut().unwrap().remove(0);
+        refused(
+            verify(sign_anything(&key, &bad), &[key.public()]),
+            "requires a variant",
+        );
+    }
+
+    /// The same record in both formats, with a second platform that only `second` runs on.
+    fn on_two_platforms(second: Value) -> [Value; 2] {
+        [1, 2].map(|format| {
+            let mut json = serde_json::to_value(record()).unwrap();
+            json["format"] = json!(format);
+            let mut mac = json["payloads"][0].clone();
+            mac["target"] = json!("macos-arm64");
+            json["payloads"].as_array_mut().unwrap().push(mac);
+            json["actions"].as_array_mut().unwrap().push(second.clone());
+            json
+        })
+    }
+
+    #[test]
+    fn builds_and_actions_need_each_other() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let run = json!({"macos-arm64": {"command": ["run.sh"]}});
+        let tour = json!({"id": "tour", "label": "Tour", "run": run});
+        for good in on_two_platforms(tour.clone()) {
+            check(&good).unwrap();
+            let mut idle = good.clone();
+            idle["actions"].as_array_mut().unwrap().remove(1);
+            refused(check(&idle), "the build for macos-arm64 has no action");
+            let mut missing = good.clone();
+            missing["payloads"].as_array_mut().unwrap().remove(1);
+            refused(
+                check(&missing),
+                "`tour` runs on macos-arm64, but there is no",
+            );
+            // Files to build it from are no build.
+            let mut source = good;
+            let payload = source["payloads"][1].as_object_mut().unwrap();
+            payload.insert("kind".into(), json!("source"));
+            payload.remove("target");
+            refused(
+                check(&source),
+                "`tour` runs on macos-arm64, but there is no",
+            );
+        }
+        // Something to press on one platform doesn't help on the other.
+        let mut hidden = tour;
+        hidden["hidden"] = json!(true);
+        let [_, record] = on_two_platforms(hidden);
+        refused(check(&record), "for macos-arm64 are hidden");
+    }
+
+    #[test]
+    fn a_list_does_not_pass_for_an_object() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let mut good = serde_json::to_value(record()).unwrap();
+        good["commit"] = json!({"id": "3e4942a606", "dirty": false});
+        good["variants"] = json!([{"id": "split", "label": "Split", "args": [], "env": {}}]);
+        let run = good["actions"][0]["run"].clone();
+        let sha = good["payloads"][0]["sha256"].clone();
+        for format in [1, 2] {
+            good["format"] = json!(format);
+            check(&good).unwrap();
+            for (pointer, list) in [
+                ("/app", json!(["demo", "Demo"])),
+                ("/commit", json!(["3e4942a606", false])),
+                (
+                    "/actions/0",
+                    json!(["play", "Play", null, false, false, run]),
+                ),
+                ("/actions/0/run/linux-x86_64", json!([["run.sh"]])),
+                ("/variants/0", json!(["split", "Split", null, [], {}])),
+                ("/payloads/0", json!(["build", "linux-x86_64", sha, 1, 1])),
+            ] {
+                let mut bad = good.clone();
+                *bad.pointer_mut(pointer).unwrap() = list;
+                refused(check(&bad), "has a list where an object");
+            }
+            let fields = [
+                "format", "app", "release", "version", "title", "notes", "created", "commit",
+                "revision", "actions", "variants", "payloads",
+            ];
+            let all: Vec<_> = fields.map(|name| good[name].clone()).into();
+            refused(check(&json!(all)), "");
+        }
+    }
+
+    #[test]
+    fn format_1_cannot_carry_what_came_later() {
+        let key = SecretKey::generate().unwrap();
+        let mut good = serde_json::to_value(record()).unwrap();
+        good["variants"] = json!([{"id": "split", "label": "Split"}]);
+        verify(sign_anything(&key, &good), &[key.public()]).unwrap();
+        // Also what says nothing: a launcher that knows only format 1 refuses the name.
+        for (parent, name, value) in [
+            ("", "revision", json!("4f2a1c9")),
+            ("", "revision", Value::Null),
+            ("/actions/0", "default_variant", json!("split")),
+            ("/actions/0", "default_variant", Value::Null),
+            ("/actions/0", "requires_variant", json!(true)),
+            ("/actions/0", "requires_variant", json!(false)),
+            ("/actions/0", "hidden", json!(true)),
+            ("/actions/0", "hidden", json!(false)),
+            ("/variants/0", "actions", json!(["play"])),
+            ("/variants/0", "actions", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            refused(
+                verify(sign_anything(&key, &bad), &[key.public()]),
+                &format!("`{name}`, which came with format 2"),
+            );
+        }
+        // And this program doesn't write one.
+        let mut lying = record();
+        lying.revision = Some("4f2a1c9".into());
+        let error = sign(&lying, &key).unwrap_err();
+        assert!(error.message.contains("needs 2"), "{error}");
+    }
+
     #[test]
     fn refuses_a_signed_record_that_breaks_the_rules() {
         let key = SecretKey::generate().unwrap();
@@ -255,23 +473,14 @@ mod tests {
         let mut empty = good.clone();
         empty.payloads.clear();
         let mut newer = good;
-        newer.format = 2;
+        newer.format = 3;
         for (bad, reason) in [
             (titled, "control characters"),
             (empty, "no payload"),
             (newer, "update Rampe"),
         ] {
             // `sign` would refuse them too.
-            let bytes = serde_json::to_vec(&bad).unwrap();
-            let signature = SignatureFile {
-                key: key.public().id(),
-                signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
-            };
-            let signed = Unverified {
-                signature: serde_json::to_vec(&signature).unwrap(),
-                record: bytes,
-            };
-            refused(verify(signed, &[key.public()]), reason);
+            refused(verify(sign_anything(&key, &bad), &[key.public()]), reason);
         }
     }
 }

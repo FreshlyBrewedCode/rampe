@@ -6,7 +6,7 @@ use std::fs;
 use std::time::Instant;
 
 use common::{Machine, check, kill, target, until};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[test]
 fn from_a_key_to_a_clean_store() {
@@ -227,4 +227,243 @@ fn an_app_learns_nothing_of_rampes_own_settings() {
         log,
         "RAMPE_APP\nRAMPE_RELEASE\nRAMPE_RUN_DIR\nRAMPE_RUN_ID\n"
     );
+}
+
+/// The message of an error.
+fn message(error: &Value) -> &str {
+    error["error"]["message"].as_str().unwrap()
+}
+
+#[test]
+fn a_choice_that_was_not_made_is_made_or_asked_for() {
+    let machine = Machine::new();
+    machine.choose_variants();
+    machine.text(0, &["key", "create"]);
+    let args = ["publish", "--revision", "dusk-study 4f2a1c9"];
+    let plan = machine.json(0, &[&args[..], &["--dry-run"]].concat());
+    assert_eq!(plan["revision"], "dusk-study 4f2a1c9");
+    let release = machine.json(0, &args);
+    assert_eq!(release["format"], 2);
+    assert_eq!(release["revision"], "dusk-study 4f2a1c9");
+    let id = release["release"].as_str().unwrap();
+    let shown = machine.text(0, &["releases", "show", id]);
+    for part in [
+        "revision   dusk-study 4f2a1c9",
+        "as split by default",
+        "needs a variant, hidden",
+        "only for bench",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+
+    let run = machine.json(0, &["run", "hello"]);
+    assert_eq!(
+        (&run["action"], &run["variant"]),
+        (&"play".into(), &"split".into())
+    );
+    assert_eq!(run["args"], json!([]));
+    let stored = run["log"]
+        .as_str()
+        .unwrap()
+        .replace("output.log", "run.json");
+    let stored: Value = serde_json::from_slice(&fs::read(stored).unwrap()).unwrap();
+    assert_eq!(stored.get("args"), None, "nothing new without a need");
+
+    let error = machine.json(2, &["run", "hello", "--action", "bench"]);
+    assert!(message(&error).contains("needs a variant"), "{error}");
+    assert!(message(&error).ends_with("--variant: long"), "{error}");
+    let error = machine.json(2, &["run", "hello", "--variant", "long"]);
+    assert!(
+        message(&error).contains("`long` is not for the action `play`"),
+        "{error}"
+    );
+    machine.json(3, &["run", "hello", "--variant", "wide"]);
+    // None of these became a run.
+    let runs = machine.json(0, &["runs", "list"]);
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    for bad in [
+        "",
+        " ",
+        "one\ntwo",
+        "a\u{1b}[2J",
+        "a\u{202e}b",
+        "a\u{200f}b",
+        "\u{200b}",
+        &"r".repeat(101),
+    ] {
+        machine.json(2, &["publish", "--dry-run", "--revision", bad]);
+    }
+}
+
+#[test]
+fn extra_arguments_are_recorded_and_change_nothing_else() {
+    let machine = Machine::new();
+    machine.choose_variants();
+    machine.text(0, &["key", "create"]);
+    machine.publish();
+    let odd = "x\u{1b}[2J\noutcome    exited with 0";
+    let extra = ["--json", "RAMPE_STORE=/tmp/x", "", "a b", odd];
+    let args = ["--json", "run", "hello", "--"];
+    let args = [&args[..], &extra].concat();
+    let output = machine.command(&args).output().unwrap();
+    check(0, &args, &output);
+    let run: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["args"], json!(extra));
+    let log = fs::read_to_string(run["log"].as_str().unwrap()).unwrap();
+    // The five variables that Rampe sets itself.
+    assert_eq!(
+        log,
+        format!("split: play look=split {}\n5\n", extra.join(" "))
+    );
+
+    let shown = machine.text(0, &["runs", "show", run["run"].as_str().unwrap()]);
+    let line = shown.lines().find(|l| l.starts_with("arguments")).unwrap();
+    assert!(
+        line.ends_with(
+            r#"--json RAMPE_STORE=/tmp/x "" "a b" "x\u{1b}[2J\noutcome    exited with 0""#
+        ),
+        "{line}"
+    );
+    let mut outcomes = shown.lines().filter(|l| l.starts_with("outcome"));
+    assert!(
+        outcomes.next().is_some() && outcomes.next().is_none(),
+        "{shown}"
+    );
+    // Without the two dashes they are arguments of Rampe, which doesn't know them.
+    let args = ["run", "hello", "newest", "--seed=7"];
+    check(2, &args, &machine.command(&args).output().unwrap());
+}
+
+#[test]
+fn a_hidden_action_is_never_started_by_itself() {
+    let machine = Machine::new();
+    machine.choose_variants();
+    let path = machine.path("project/rampe.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    // The hidden one comes first, and would start without a choice.
+    let start = manifest.find("[[action]]").unwrap();
+    let second = manifest.rfind("[[action]]").unwrap();
+    let end = manifest.find("[[variant]]").unwrap();
+    let bench = manifest[second..end].replace("requires_variant = true\n", "");
+    let parts = [
+        &manifest[..start],
+        &bench,
+        &manifest[start..second],
+        &manifest[end..],
+    ];
+    fs::write(&path, parts.concat()).unwrap();
+    machine.text(0, &["key", "create"]);
+    let release = machine.json(0, &["publish"]);
+    assert_eq!(release["actions"][0]["id"], "bench");
+    assert_eq!(machine.json(0, &["run", "hello"])["action"], "play");
+    let args = ["run", "hello", "--action", "bench"];
+    assert_eq!(machine.json(0, &args)["action"], "bench");
+}
+
+/// What doesn't fit together is refused by whoever publishes it, and by whoever reads a record in
+/// which another program signed it all the same.
+#[test]
+fn what_does_not_fit_is_neither_published_nor_run() {
+    let machine = Machine::new();
+    machine.choose_variants();
+    machine.text(0, &["key", "create"]);
+    let id = machine.publish();
+    let path = machine.path("project/rampe.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let signature = machine.record(&id).with_file_name("release.sig");
+    let good = [
+        fs::read(machine.record(&id)).unwrap(),
+        fs::read(&signature).unwrap(),
+    ];
+    type Change = fn(&mut Value);
+    let cases: [(&str, &str, Change, &str); 8] = [
+        (
+            "default_variant = \"split\"",
+            "default_variant = \"ivy\"",
+            |r| r["actions"][0]["default_variant"] = json!("ivy"),
+            "doesn't exist",
+        ),
+        (
+            "default_variant = \"split\"",
+            "default_variant = \"long\"",
+            |r| r["actions"][0]["default_variant"] = json!("long"),
+            "not for that action",
+        ),
+        (
+            "actions = [\"play\"]",
+            "actions = [\"fly\"]",
+            |r| r["variants"][0]["actions"] = json!(["fly"]),
+            "not an action",
+        ),
+        (
+            "actions = [\"bench\"]",
+            "actions = []",
+            |r| r["variants"][1]["actions"] = json!([]),
+            "for no action",
+        ),
+        (
+            "actions = [\"bench\"]",
+            "actions = [\"play\"]",
+            |r| r["variants"][1]["actions"] = json!(["play"]),
+            "requires a variant",
+        ),
+        (
+            "label = \"Play\"",
+            "label = \"Play\"\nhidden = true",
+            |r| r["actions"][0]["hidden"] = json!(true),
+            "are hidden",
+        ),
+        (
+            "label = \"Play\"",
+            "label = \"Play\"\nsecret = true",
+            |r| r["actions"][0]["secret"] = json!(true),
+            "unknown field",
+        ),
+        (
+            "actions = [\"play\"]",
+            "action = \"play\"",
+            |r| r["variants"][0]["action"] = json!("play"),
+            "unknown field",
+        ),
+    ];
+    for (from, to, change, reason) in cases {
+        assert!(manifest.contains(from), "{from}");
+        fs::write(&path, manifest.replacen(from, to, 1)).unwrap();
+        let error = machine.json(2, &["publish"]);
+        assert!(message(&error).contains(reason), "{reason}: {error}");
+        refused(&machine, &id, change, reason);
+        fs::write(machine.record(&id), &good[0]).unwrap();
+        fs::write(&signature, &good[1]).unwrap();
+    }
+    // What only a record can get wrong.
+    let cases: [(Change, &str); 4] = [
+        (
+            |r| r["revision"] = json!("a\u{1b}[2J"),
+            "control characters",
+        ),
+        (
+            |r| r["revision"] = json!("r".repeat(101)),
+            "longer than 100",
+        ),
+        (|r| r["format"] = json!(1), "came with format 2"),
+        (|r| r["format"] = json!(3), "update Rampe"),
+    ];
+    for (change, reason) in cases {
+        refused(&machine, &id, change, reason);
+        fs::write(machine.record(&id), &good[0]).unwrap();
+        fs::write(&signature, &good[1]).unwrap();
+    }
+    machine.sign_changed(&id, |_| {});
+    machine.json(0, &["run", "hello", &id]);
+}
+
+#[track_caller]
+fn refused(machine: &Machine, id: &str, change: fn(&mut Value), reason: &str) {
+    machine.sign_changed(id, change);
+    let error = machine.json(4, &["run", "hello", id]);
+    assert!(message(&error).contains(reason), "{reason}: {error}");
+    let list = machine.json(0, &["releases", "list"]);
+    assert_eq!(list["releases"], json!([]));
+    let listed = list["refused"][0]["reason"].as_str().unwrap();
+    assert!(listed.contains(reason), "{listed}");
 }
