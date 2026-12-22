@@ -120,6 +120,15 @@ pub fn modified(meta: &fs::Metadata) -> Option<Timestamp> {
     Timestamp::try_from(meta.modified().ok()?).ok()
 }
 
+/// Removes a directory if there is nothing in it but such directories. Leaves everything else.
+pub fn remove_empty(dir: &Path) {
+    for name in names(dir).unwrap_or_default() {
+        remove_empty(&dir.join(name));
+    }
+    // The system refuses it for a file, and for a directory that isn't empty.
+    let _ = fs::remove_dir(dir);
+}
+
 /// The bytes in a file or directory tree. Links count as nothing and aren't followed. What
 /// disappears meanwhile counts as nothing too.
 pub fn size(path: &Path) -> u64 {

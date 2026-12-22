@@ -2,6 +2,7 @@
 //!
 //! The JSON is an interface: add fields freely, but don't rename or remove any.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -10,7 +11,7 @@ use rampe_core::Error;
 use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage, explain_blocked};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
-use rampe_core::linked::Linked;
+use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{
     Action, Id, Payload, ReleaseRecord, Target, Variant, is_deceptive, size_text as size,
 };
@@ -334,28 +335,70 @@ pub fn synced(store: &Store, results: &[(Linked, Result<Synced, Error>)]) -> Out
     Output::new(json!({"sources": json}), text)
 }
 
-fn source_json(source: &Linked) -> Value {
+fn source_json(store: &Store, source: &Linked) -> Result<Value, Error> {
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
-    json!({"name": source.name, "url": source.url, "keys": keys, "reports": source.reports})
+    Ok(json!({
+        "name": source.name,
+        "url": source.url,
+        "keys": keys,
+        "reports": source.reports,
+        "prepare": prepared(store, source)?,
+        "prepare_new_apps": source.preparing.new_apps,
+    }))
 }
 
-pub fn sources(sources: &[Linked]) -> Output {
-    let mut rows = vec![row(["NAME", "ADDRESS", "KEY"])];
+/// What is prepared of each app that is known, whether somebody chose that or not.
+fn prepared(store: &Store, source: &Linked) -> Result<BTreeMap<Id, Preparation>, Error> {
+    let mut apps = store.apps_of(&source.name)?;
+    apps.extend(source.preparing.apps.keys().cloned());
+    let what = |app: Id| (app.clone(), source.preparing.of(&app));
+    Ok(apps.into_iter().map(what).collect())
+}
+
+/// How a source is used, in lines below its name.
+fn source_use(store: &Store, source: &Linked) -> Result<String, Error> {
+    let reports = match source.reports {
+        true => "reports and notes go there",
+        false => "gets no reports and no notes",
+    };
+    let mut text = format!("  {reports}\n");
+    for (app, what) in prepared(store, source)? {
+        text.push_str(&format!("  prepares {what} of {app}\n"));
+    }
+    let new_apps = source.preparing.new_apps;
+    text.push_str(&format!(
+        "  prepares {new_apps} of apps that appear later\n"
+    ));
+    Ok(text)
+}
+
+pub fn sources(store: &Store, sources: &[Linked]) -> Result<Output, Error> {
+    let mut rows = vec![row(["NAME", "ADDRESS", "KEY", "REPORTS"])];
     for source in sources {
         let keys: Vec<_> = source.keys.iter().map(PublicKey::id).collect();
         rows.push(row([
             source.name.as_str(),
             source.url.as_str(),
             &keys.join(", "),
+            if source.reports { "yes" } else { "no" },
         ]));
+    }
+    let mut prepares = String::new();
+    for source in sources {
+        for (app, what) in prepared(store, source)? {
+            if what != Preparation::Nothing {
+                prepares.push_str(&format!("prepares {what} of {}/{app}\n", source.name));
+            }
+        }
     }
     let text = match sources.is_empty() {
         true => "no sources yet. On the build machine, `rampe server invite` prints a link for `rampe source add`\n".to_owned(),
-        false => table(rows),
+        false => table(rows) + &prepares,
     };
-    let json: Vec<_> = sources.iter().map(source_json).collect();
-    Output::new(json!({"sources": json}), text)
+    let json = sources.iter().map(|source| source_json(store, source));
+    let json: Vec<_> = json.collect::<Result<_, _>>()?;
+    Ok(Output::new(json!({"sources": json}), text))
 }
 
 /// What somebody is about to trust.
@@ -368,9 +411,24 @@ pub fn source_details(source: &Linked) -> String {
     ])
 }
 
-pub fn source_done(source: &Linked, what: &str) -> Output {
-    let json = json!({"source": source_json(source), "done": what});
-    Output::new(json, format!("{what} the source `{}`\n", source.name))
+pub fn source_done(store: &Store, source: &Linked, what: &str) -> Result<Output, Error> {
+    let json = json!({"source": source_json(store, source)?, "done": what});
+    let name = &source.name;
+    let text = match what {
+        "renamed" => {
+            format!("the source is called `{name}` now, and so are its releases and runs\n")
+        }
+        "changed" => format!(
+            "changed the source `{name}`\n{}",
+            source_use(store, source)?
+        ),
+        "unchanged" => format!(
+            "the source `{name}` was like that already\n{}",
+            source_use(store, source)?
+        ),
+        _ => format!("{what} the source `{name}`\n"),
+    };
+    Ok(Output::new(json, text))
 }
 
 pub fn invite(link: &Link, key: &PublicKey) -> Output {

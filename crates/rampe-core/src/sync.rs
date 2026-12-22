@@ -5,7 +5,10 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
+
 use crate::error::{Error, Kind, Result};
+use crate::files;
 use crate::linked::Linked;
 use crate::model::{Id, Target};
 use crate::release::Release;
@@ -62,6 +65,7 @@ pub struct Follow {
     source: TrustedSource,
     token: Option<String>,
     asked: Option<Instant>,
+    answered: Option<Timestamp>,
     /// After an error: how long to wait before the next question.
     due: Duration,
     /// How long that is after the next error.
@@ -81,6 +85,7 @@ impl Follow {
             linked,
             token: None,
             asked: None,
+            answered: None,
             due: Duration::ZERO,
             rest: FIRST_REST,
             bounds,
@@ -89,6 +94,11 @@ impl Follow {
 
     pub fn source(&self) -> &Linked {
         &self.linked
+    }
+
+    /// When the server last answered, also if it had nothing new to say.
+    pub fn answered(&self) -> Option<Timestamp> {
+        self.answered
     }
 
     /// Waits until the server has something else than the last time, and keeps what is new. After
@@ -119,6 +129,7 @@ impl Follow {
             // and nobody would hear that it is back.
             let token = self.token.take();
             let offer = self.server.offer(token.as_deref())?;
+            self.answered = Some(files::now());
             let Some(offer) = offer else {
                 self.token = token;
                 self.rest = FIRST_REST;

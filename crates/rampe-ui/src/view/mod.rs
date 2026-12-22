@@ -280,12 +280,7 @@ impl Launcher {
         }
         let (key, app, release) = match link {
             Link::Source { url, key, name } => {
-                let linked = Linked {
-                    name,
-                    url,
-                    keys: vec![key],
-                    reports: true,
-                };
+                let linked = Linked::new(name, url, vec![key]);
                 return self.offer_server(linked, window, cx);
             }
             Link::Release { key, app, release } => (key, app, release),

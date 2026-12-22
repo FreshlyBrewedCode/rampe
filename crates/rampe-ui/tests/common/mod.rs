@@ -142,12 +142,8 @@ impl Machine {
         let server = Server::bind(store, config).unwrap();
         let url = format!("http://{}", server.address().unwrap());
         std::thread::spawn(move || server.run());
-        Linked {
-            name: id(name),
-            url: url.parse().unwrap(),
-            keys: vec![self.store.public_key().unwrap()],
-            reports: true,
-        }
+        let keys = vec![self.store.public_key().unwrap()];
+        Linked::new(id(name), url.parse().unwrap(), keys)
     }
 }
 

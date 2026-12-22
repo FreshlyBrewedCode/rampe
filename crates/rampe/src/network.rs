@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::{Link, ServerUrl};
-use rampe_core::linked::Linked;
+use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
 use rampe_core::report::{Effort, Sending};
@@ -22,10 +22,10 @@ use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
 use rampe_server::{Access, Config, ConfigFile};
 
-use crate::PolicyChange;
 use crate::downloads;
 use crate::exit_code;
 use crate::output::{self, Output};
+use crate::{PolicyChange, Switch};
 
 const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7960);
@@ -39,8 +39,33 @@ pub enum Source {
     Add(Box<Add>),
     /// List them with their addresses and key fingerprints.
     List,
+    /// Give one another name on this computer. Its releases and runs go with it.
+    Rename { name: Id, new_name: Id },
+    /// Change how one is used: what goes back to it, and what the window downloads by itself.
+    Set(Box<Set>),
     /// Forget one with its key and releases. Runs stay.
     Remove { name: Id },
+}
+
+#[derive(Args)]
+pub struct Set {
+    name: Id,
+    /// Whether reports of runs and notes go there.
+    #[arg(long)]
+    reports: Option<Switch>,
+    /// What to download of an app before somebody asks: nothing, newest or all. Can be repeated.
+    #[arg(long, value_name = "APP=WHAT", value_parser = app_preparation)]
+    prepare: Vec<(Id, Preparation)>,
+    /// The same for apps that appear there later. Those that are known go on as they are.
+    #[arg(long, value_name = "WHAT")]
+    prepare_new_apps: Option<Preparation>,
+}
+
+fn app_preparation(text: &str) -> Result<(Id, Preparation)> {
+    let (app, what) = text
+        .split_once('=')
+        .ok_or_else(|| Error::invalid("expected APP=nothing, APP=newest or APP=all"))?;
+    Ok((app.parse()?, what.parse()?))
 }
 
 #[derive(Args)]
@@ -180,11 +205,31 @@ fn name_for(url: &ServerUrl, name: Option<Id>) -> Result<Id> {
 
 pub fn source(store: &Store, command: Source, json: bool) -> Result<Output> {
     match command {
-        Source::List => Ok(output::sources(&store.sources()?)),
+        Source::List => output::sources(store, &store.sources()?),
+        Source::Rename { name, new_name } => {
+            let linked = store.rename_source(&name, &new_name)?;
+            Ok(output::source_done(store, &linked, "renamed")?.and("before", &name))
+        }
+        Source::Set(args) => {
+            let old = store.source(&args.name)?;
+            let change = SourceChange {
+                reports: args.reports.map(|reports| reports == Switch::On),
+                new_apps: args.prepare_new_apps,
+                apps: args.prepare.into_iter().collect(),
+            };
+            if change == SourceChange::default() {
+                let what = "say what to change: --reports, --prepare or --prepare-new-apps";
+                return Err(Error::invalid(what));
+            }
+            let new = store.change_source(&args.name, &change)?;
+            let done = if new == old { "unchanged" } else { "changed" };
+            output::source_done(store, &new, done)
+        }
         Source::Remove { name } => {
             let linked = store.source(&name)?;
+            let done = output::source_done(store, &linked, "removed")?;
             store.remove_source(&name)?;
-            Ok(output::source_done(&linked, "removed"))
+            Ok(done)
         }
         Source::Add(args) => add(store, *args, json),
     }
@@ -203,17 +248,16 @@ fn add(store: &Store, args: Add, json: bool) -> Result<Output> {
         (None, Some(url), Some(key)) => (url, key, None),
         _ => return Err(Error::invalid("give a link, or --url and --key")),
     };
+    let name = name_for(&url, args.name.or(suggested))?;
     let linked = Linked {
-        name: name_for(&url, args.name.or(suggested))?,
-        url,
-        keys: vec![key],
         reports: !args.no_reports,
+        ..Linked::new(name, url, vec![key])
     };
     if !args.yes {
         confirm(&linked, json)?;
     }
     store.add_source(&linked)?;
-    Ok(output::source_done(&linked, "added"))
+    output::source_done(store, &linked, "added")
 }
 
 fn confirm(linked: &Linked, json: bool) -> Result<()> {

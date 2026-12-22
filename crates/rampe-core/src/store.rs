@@ -221,10 +221,15 @@ impl Store {
         for dir in ["releases", "blobs", "partial", "builds", "runs", "tmp"] {
             private.create(root.join(dir)).at(&root)?;
         }
-        Ok(Store {
+        let store = Store {
             root,
             failed: Arc::default(),
-        })
+        };
+        // Also whoever only reads should see all of it under one name.
+        if store.is_renaming() {
+            store.lock()?;
+        }
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -235,7 +240,11 @@ impl Store {
         let path = self.root.join("lock");
         let file = files::lock_file(&path)?;
         file.lock().at(&path)?;
-        Ok(StoreLock { file })
+        let lock = StoreLock { file };
+        // On a full disk that can fail, and making room must still work. Whoever depends on it
+        // asks for it again.
+        let _ = self.finish_rename(&lock);
+        Ok(lock)
     }
 
     pub(crate) fn workspace(&self, lock: &StoreLock) -> Result<Workspace> {

@@ -1581,16 +1581,246 @@ fn every_change_to_the_store_shows() {
     changed("noted");
     fs::write(store.root().join("policy.toml"), "keep_days = 0").unwrap();
     changed("policy");
-    let linked = Linked {
-        name: id("lab"),
-        url: "https://lab.example.com".parse().unwrap(),
-        keys: vec![store.public_key().unwrap()],
-        reports: true,
-    };
+    let url = "https://lab.example.com".parse().unwrap();
+    let linked = Linked::new(id("lab"), url, vec![store.public_key().unwrap()]);
     store.add_source(&linked).unwrap();
     changed("a source");
     store.clean(&STRICT, tomorrow(), false).unwrap();
     changed("cleaned");
     store.remove(&name).unwrap();
     changed("removed");
+}
+
+/// A launcher that added `machine` as `lab`, fetched its release and played it once.
+fn linked_launcher(dir: &Path, machine: &Machine) -> (Store, Linked, ReleaseRef, Id) {
+    let release = machine.publish();
+    let (store, source) = launcher(dir, machine);
+    let url = "https://lab.example.com".parse().unwrap();
+    let keys = vec![machine.store.public_key().unwrap()];
+    let linked = Linked::new(id("lab"), url, keys);
+    store.add_source(&linked).unwrap();
+    let release = source.release(&id("demo"), &release.record().release);
+    let release = release.unwrap();
+    let build = store.prepare(&source, &release, &Target::current());
+    let running = run::start(&store, build.unwrap(), Default::default(), None).unwrap();
+    let run = running.wait(&AtomicBool::new(false)).unwrap().run;
+    (store, linked, ReleaseRef::from(&release), run)
+}
+
+fn playable(store: &Store, source: &str) -> usize {
+    let listing = store.trusted(&id(source)).unwrap().releases().unwrap();
+    listing.releases.len()
+}
+
+/// Others start processes too, and one of them can hold a copy of a lock for an instant.
+fn once_free<T>(act: impl Fn() -> Result<T>) -> T {
+    for _ in 0..100 {
+        match act() {
+            Err(e) if e.kind == Kind::Busy => std::thread::sleep(Duration::from_millis(20)),
+            other => return other.unwrap(),
+        }
+    }
+    panic!("it stays in use")
+}
+
+#[test]
+fn a_renamed_source_keeps_its_releases_and_runs() {
+    let machine = Machine::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, linked, release, run) = linked_launcher(dir.path(), &machine);
+    let waiting = run::RunRecord::is_waiting;
+    assert!(waiting(&store.run(run.as_str()).unwrap()));
+    store.set_pinned(&release, true).unwrap();
+    // Played when another server had the name.
+    let stranger = id("20200101-000000-aaaaaa");
+    let mut other = serde_json::to_value(store.run(run.as_str()).unwrap()).unwrap();
+    other["run"] = stranger.as_str().into();
+    other["key"] = "0".repeat(32).into();
+    let other_dir = store.run_dir(&stranger);
+    fs::create_dir(&other_dir).unwrap();
+    fs::write(other_dir.join("lock"), "").unwrap();
+    fs::write(other_dir.join("run.json"), other.to_string()).unwrap();
+
+    let renamed = once_free(|| store.rename_source(&id("lab"), &id("workshop")));
+    assert_eq!((&renamed.url, &renamed.keys), (&linked.url, &linked.keys));
+    assert_eq!(store.sources().unwrap(), [renamed]);
+    assert_eq!(
+        (playable(&store, "workshop"), playable(&store, "lab")),
+        (1, 0)
+    );
+    let now_called = ReleaseRef {
+        source: id("workshop"),
+        ..release.clone()
+    };
+    assert!(store.is_pinned(&now_called) && !store.is_pinned(&release));
+    let moved = store.run(run.as_str()).unwrap();
+    assert_eq!(moved.release, now_called);
+    assert!(waiting(&moved), "its report still goes");
+    let stays = store.run(stranger.as_str()).unwrap();
+    assert_eq!(stays.release.source, id("lab"));
+    assert!(!store.root().join("rename.json").exists());
+
+    // The old name is free, for a server whose key counts for nothing else.
+    let theirs = Machine::new().store.public_key().unwrap();
+    let another = Linked {
+        keys: vec![theirs],
+        ..linked
+    };
+    store.add_source(&another).unwrap();
+    assert_eq!(
+        (playable(&store, "workshop"), playable(&store, "lab")),
+        (1, 0)
+    );
+}
+
+#[test]
+fn a_source_is_not_renamed_onto_another_or_while_it_is_used() {
+    let machine = Machine::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, linked, release, run) = linked_launcher(dir.path(), &machine);
+    let other = Linked {
+        name: id("other"),
+        ..linked.clone()
+    };
+    store.add_source(&other).unwrap();
+    let fails = |from: &str, to: &str, kind: Kind| {
+        let error = store.rename_source(&id(from), &id(to)).unwrap_err();
+        assert_eq!(error.kind, kind, "{from} to {to}: {error}");
+        assert!(!store.root().join("rename.json").exists());
+        assert_eq!(store.sources().unwrap(), [linked.clone(), other.clone()]);
+        assert_eq!(store.run(run.as_str()).unwrap().release, release);
+        assert_eq!(playable(&store, "lab"), 1);
+    };
+    fails("lab", "other", Kind::Invalid);
+    fails("lab", "lab", Kind::Invalid);
+    fails("lab", Store::LOCAL, Kind::Invalid);
+    fails(Store::LOCAL, "mine", Kind::NotFound);
+    fails("nobody", "mine", Kind::NotFound);
+    for bad in ["../lab", "Lab", "", "a b", "lab.toml"] {
+        assert!(bad.parse::<Id>().is_err(), "{bad}");
+    }
+    // What a crash left of a source that was removed must not become trusted by a rename.
+    let left = store.root().join("releases/former/demo/r1");
+    fs::create_dir_all(&left).unwrap();
+    fails("lab", "former", Kind::Invalid);
+    assert!(left.exists());
+
+    let source = TrustedSource::new(id("lab"), linked.keys.clone(), offer(&machine));
+    let found = source.release(&release.app, &release.release).unwrap();
+    let build = store.prepare(&source, &found, &Target::current()).unwrap();
+    fails("lab", "mine", Kind::Busy);
+    let request = run::Request {
+        action: Some(id("wait")),
+        ..run::Request::default()
+    };
+    let running = run::start(&store, build, request, None).unwrap();
+    fails("lab", "mine", Kind::Busy);
+    running.wait(&AtomicBool::new(true)).unwrap();
+    once_free(|| store.rename_source(&id("lab"), &id("mine")));
+    // Only empty directories are left of one that was removed properly.
+    store.remove_source(&id("other")).unwrap();
+    fs::create_dir_all(store.root().join("releases/other/demo")).unwrap();
+    once_free(|| store.rename_source(&id("mine"), &id("other")));
+    assert_eq!(playable(&store, "other"), 1);
+}
+
+#[test]
+fn a_rename_that_was_broken_off_is_finished() {
+    let machine = Machine::new();
+    // After how many of its steps the process died.
+    for steps in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, linked, _, run) = linked_launcher(dir.path(), &machine);
+        let root = store.root();
+        let journal = r#"{"from": "lab", "to": "workshop"}"#;
+        fs::write(root.join("rename.json"), journal).unwrap();
+        let moves = [
+            ("releases/lab", "releases/workshop"),
+            ("sources/lab.toml", "sources/workshop.toml"),
+        ];
+        for (from, to) in moves.iter().take(steps) {
+            fs::rename(root.join(from), root.join(to)).unwrap();
+        }
+        if steps >= 3 {
+            let path = store.run_dir(&run).join("run.json");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, text.replace("\"lab\"", "\"workshop\"")).unwrap();
+        }
+        // Somebody takes the new name before anything else is done, or just looks.
+        let taken = Linked {
+            name: id("workshop"),
+            keys: vec![Machine::new().store.public_key().unwrap()],
+            ..linked
+        };
+        let store = match steps % 2 {
+            0 => {
+                assert_eq!(store.add_source(&taken).unwrap_err().kind, Kind::Invalid);
+                store
+            }
+            _ => Store::open(root).unwrap(),
+        };
+        assert!(!store.root().join("rename.json").exists(), "{steps}");
+        assert_eq!(playable(&store, "workshop"), 1, "{steps}");
+        assert_eq!(playable(&store, "lab"), 0, "{steps}");
+        assert_eq!(store.sources().unwrap().len(), 1);
+        let run = store.run(run.as_str()).unwrap();
+        assert_eq!(run.release.source, id("workshop"), "{steps}");
+        assert!(run.is_waiting(), "{steps}");
+    }
+    // One that says nothing stops nobody.
+    fs::write(machine.store.root().join("rename.json"), "{}").unwrap();
+    let store = Store::open(machine.store.root()).unwrap();
+    assert!(!store.root().join("rename.json").exists());
+}
+
+#[test]
+fn what_is_prepared_is_kept_with_the_source() {
+    use rampe_core::linked::{Preparation, SourceChange};
+    let machine = Machine::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, linked, ..) = linked_launcher(dir.path(), &machine);
+    let path = store.root().join("sources/lab.toml");
+    let change = |change: SourceChange| store.change_source(&id("lab"), &change);
+    let text = || fs::read_to_string(&path).unwrap();
+    // Until somebody uses it, older versions of Rampe can read the file.
+    assert!(!text().contains("prepare"), "{}", text());
+    assert_eq!(linked.preparing.of(&id("demo")), Preparation::Nothing);
+
+    // Only for apps that appear later.
+    let new_apps = SourceChange {
+        new_apps: Some(Preparation::All),
+        ..SourceChange::default()
+    };
+    let now = change(new_apps).unwrap();
+    assert_eq!(now.preparing.of(&id("demo")), Preparation::Nothing);
+    assert_eq!(now.preparing.of(&id("later")), Preparation::All);
+    assert_eq!(store.source(&id("lab")).unwrap(), now);
+
+    let demo = SourceChange {
+        apps: [(id("demo"), Preparation::Newest)].into(),
+        reports: Some(false),
+        ..SourceChange::default()
+    };
+    let now = change(demo).unwrap();
+    assert_eq!(now.preparing.of(&id("demo")), Preparation::Newest);
+    assert_eq!(now.preparing.new_apps, Preparation::All);
+    assert!(!now.reports);
+    assert!(now.is_same_server(&linked));
+
+    let before = text();
+    let unknown = SourceChange {
+        apps: [(id("dmeo"), Preparation::All)].into(),
+        ..SourceChange::default()
+    };
+    assert_eq!(change(unknown).unwrap_err().kind, Kind::NotFound);
+    let nobody = store.change_source(&id("nobody"), &SourceChange::default());
+    assert_eq!(nobody.unwrap_err().kind, Kind::NotFound);
+    assert_eq!(text(), before);
+    assert!("some".parse::<Preparation>().is_err());
+    fs::write(&path, before.replace("newest", "some")).unwrap();
+    assert_eq!(store.source(&id("lab")).unwrap_err().kind, Kind::Invalid);
+    fs::write(&path, before).unwrap();
+
+    let renamed = once_free(|| store.rename_source(&id("lab"), &id("workshop")));
+    assert_eq!(renamed.preparing, now.preparing);
 }
