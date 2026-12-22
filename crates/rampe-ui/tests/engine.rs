@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use common::front::{Front, TOO_OLD};
 use common::{Desk, Machine, id, state, there};
+use rampe_core::cleanup::Settings;
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
 use rampe_core::run::Outcome;
 use rampe_core::store::Store;
 use rampe_ui::model::{Intent, Kept, Library, Place, Release, Sending, Snapshot, State, Where};
+use rampe_ui::settings::{Changing, PolicyChange, Saving};
 
 fn kept<'a>(data: &'a Snapshot, at: &Where) -> Option<&'a Kept> {
     let place = data.storage.iter().find(|p: &&Place| p.at == *at)?;
@@ -361,6 +363,149 @@ fn a_server_is_a_second_place_to_keep_things() {
     });
     desk.engine.send(Intent::Clean(at));
     desk.until_told("on lab");
+}
+
+#[test]
+fn why_a_store_stays_too_large_is_said() {
+    let (here, lab, linked) = linked();
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.until("synced", |d| d.servers.iter().any(|s| s.answer.is_some()));
+    for (at, machine) in [(Where::Here, &here), (Where::Server(id("lab")), &lab)] {
+        let old = machine.publish("Softer shadows");
+        machine.publish("Painted garden");
+        machine.publish_with("Rain", &Target::current().to_string(), &[7; 900_000]);
+        fs::write(machine.root().join("policy.toml"), "max_total_mb = 0\n").unwrap();
+        desk.engine.send(Intent::Measure);
+        let data = desk.until("over its limit", |d| {
+            kept(d, &at).is_some_and(|k| k.cleanup.over.is_some() && k.items.len() == 3)
+        });
+        let cleanup = &kept(&data, &at).unwrap().cleanup;
+        assert!(cleanup.over.unwrap().newest > 0 && cleanup.releases > 0);
+        let text = cleanup.explain();
+        assert!(text.contains("After that the store is"), "{text}");
+        assert!(text.contains("are the newest of their app"), "{text}");
+
+        // As a newer Rampe would write it.
+        let local = there(Store::LOCAL, &old);
+        let record = machine.root().join("releases/local");
+        let record = record.join(old.app.as_str()).join(old.release.as_str());
+        let record = record.join("release.json");
+        let text = fs::read_to_string(&record).unwrap();
+        let mut newer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        newer["format"] = 99.into();
+        let part = record.with_extension("part");
+        fs::write(&part, newer.to_string()).unwrap();
+        fs::rename(&part, &record).unwrap();
+        desk.engine.send(Intent::Measure);
+        let data = desk.until("blocked", |d| {
+            kept(d, &at).is_some_and(|k| !k.cleanup.blocked_by.is_empty())
+        });
+        let found = kept(&data, &at).unwrap();
+        assert!(found.cleanup.is_empty() && found.items.iter().all(|i| i.keep));
+        let text = found.cleanup.explain();
+        assert!(text.contains(&format!("the record of {local}")), "{text}");
+        assert!(text.contains("remove it in Storage"), "{text}");
+        // It is the first one, and can be removed there.
+        let first = &found.items[0];
+        assert!(first.release.release == old.release && first.changeable);
+        assert!(first.why.contains("can't be read"), "{}", first.why);
+        let first = first.release.clone();
+        desk.engine.send(Intent::Remove(at.clone(), first));
+        desk.until("unblocked", |d| {
+            kept(d, &at).is_some_and(|k| k.cleanup.blocked_by.is_empty() && k.items.len() == 2)
+        });
+    }
+}
+
+#[test]
+fn a_policy_is_changed_one_field_at_a_time() {
+    let (here, lab) = (Machine::new(), Machine::new());
+    here.store.add_source(&lab.serve_open("lab")).unwrap();
+    let mut desk = Desk::at(here.root());
+    let places = [(Where::Here, &here), (Where::Server(id("lab")), &lab)];
+    desk.until("synced", |d| d.servers.iter().any(|s| s.answer.is_some()));
+    for (at, machine) in places {
+        // Somebody else changed something since this window looked.
+        machine
+            .store
+            .change_settings(|old| Ok(PolicyChange::KeepDays(3).applied_to(old)))
+            .unwrap();
+        // Pressed quickly, they still happen in this order.
+        let changes = (1..=9).map(PolicyChange::KeepNewest);
+        for change in changes.chain([PolicyChange::Automatic(true)]) {
+            desk.engine.send(Intent::ChangePolicy(at.clone(), change));
+        }
+        desk.until("saved", |d| {
+            let place = d.storage.iter().find(|p| p.at == at);
+            place.is_some_and(|p| p.saving == Some(Saving::Saved))
+                && kept(d, &at).is_some_and(|k| k.settings.automatic)
+        });
+        let settings = Settings::read(&machine.store).unwrap();
+        assert_eq!(
+            (settings.policy.keep_newest, settings.policy.keep_days),
+            (9, 3)
+        );
+        assert!(settings.automatic);
+    }
+}
+
+#[test]
+fn a_policy_that_cannot_be_changed_is_said_so() {
+    let (here, _lab, linked) = linked();
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.until("synced", |d| d.servers.iter().any(|s| s.answer.is_some()));
+    let at = Where::Server(id("lab"));
+    let change = PolicyChange::KeepNewest(1);
+    desk.engine.send(Intent::ChangePolicy(at.clone(), change));
+    let data = desk.until("refused", |d| {
+        let place = d.storage.iter().find(|p| p.at == at);
+        place.is_some_and(|p| matches!(p.saving, Some(Saving::Failed(_)))) && kept(d, &at).is_some()
+    });
+    let kept = kept(&data, &at).unwrap();
+    assert_eq!(kept.changing, Changing::NotAllowed);
+    assert_eq!(kept.settings, Settings::default());
+    assert!(!desk.engine.is_sending());
+}
+
+#[test]
+fn a_server_in_use_keeps_its_name_and_its_trust() {
+    let (here, lab, linked) = linked();
+    let release = there("lab", &lab.publish("Painted garden"));
+    here.store.add_source(&linked).unwrap();
+    let mut desk = Desk::at(here.root());
+    desk.until("synced", |d| d.releases().len() == 1);
+    desk.engine.send(Intent::Download(release.clone()));
+    desk.until("ready", |d| state(d, &release) == Some(State::Ready));
+    desk.play(&release, "wait", None);
+    let data = desk.until("running", |d| d.all_runs().iter().any(|r| r.is_running()));
+    let rename = Intent::RenameServer(id("lab"), id("workshop"));
+    desk.engine.send(rename.clone());
+    desk.until_told("can't be renamed now");
+    desk.engine.send(Intent::ForgetServer(id("lab")));
+    desk.until_told("running");
+    assert_eq!(here.store.sources().unwrap()[0].name, id("lab"));
+
+    desk.engine
+        .send(Intent::Stop(data.all_runs()[0].id.clone()));
+    let sent = |d: &Snapshot| d.all_runs()[0].sending == Some(Sending::Sent);
+    desk.until("sent", sent);
+    desk.engine.send(rename);
+    let new = there("workshop", &release);
+    let data = desk.until("renamed", |d| state(d, &new) == Some(State::Ready));
+    // The run is still one of this release, and its note still finds the way.
+    assert_eq!(data.all_runs()[0].release, new);
+    let run = data.all_runs()[0].id.clone();
+    desk.engine
+        .send(Intent::SaveNote(run.clone(), "Softer.".into()));
+    desk.until("the note", |d| {
+        d.run(&run).unwrap().note_sending == Some(Sending::Sent)
+    });
+    assert_eq!(
+        lab.store.run(run.as_str()).unwrap().note.as_deref(),
+        Some("Softer.")
+    );
 }
 
 /// Says that `lab` is somewhere else from now on, and whether it gets reports.

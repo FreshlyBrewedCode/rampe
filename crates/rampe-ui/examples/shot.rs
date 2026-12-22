@@ -15,12 +15,15 @@ use gpui_kit::{
     platform, px, size,
     test::TestWindowExt,
 };
-use rampe_core::linked::Linked;
+use jiff::Timestamp;
+use rampe_core::cleanup::OverLimit;
+use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::Id;
 use rampe_core::store::Store;
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event};
-use rampe_ui::model::{Intent, Library, Release, Run, Sending, Snapshot, State, Where};
+use rampe_ui::model::{Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where};
+use rampe_ui::settings::{Changing, Saving};
 use rampe_ui::view::{Launcher, Section};
 use rampe_ui::{app, assets::Assets};
 
@@ -66,14 +69,12 @@ fn serve(served: &Path, store: &Path) -> String {
         access: Access::Unauthenticated,
     };
     let server = Server::bind(served, config).expect("listen on loopback");
-    let linked = Linked {
-        name: "lab".parse().expect("a name"),
-        url: format!("http://{}", server.address().expect("the port"))
-            .parse()
-            .expect("the URL"),
-        keys: vec![key.clone()],
-        reports: true,
-    };
+    let url = format!("http://{}", server.address().expect("the port"));
+    let linked = Linked::new(
+        "lab".parse().expect("a name"),
+        url.parse().expect("the URL"),
+        vec![key.clone()],
+    );
     std::thread::spawn(move || server.run());
     let store = Store::open(store).expect("open the store");
     store.add_source(&linked).expect("trust the server");
@@ -373,22 +374,186 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         on_release(&data, "The lantern casts"),
     ));
 
+    scenes.extend(settings(&data, &away, key));
+
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
         if scene.name != "32-ended-meanwhile" {
             scene.data = only_latest(scene.data.clone(), 1);
         }
         for server in &mut scene.data.servers {
-            server.url = URL.into();
+            server.url = URL.replace("lab", server.name.as_str());
         }
         for place in &mut scene.data.storage {
-            place.location = match place.at {
+            place.location = match &place.at {
                 Where::Here => "/home/demo/.local/share/rampe".into(),
-                Where::Server(_) => URL.into(),
+                Where::Server(name) => URL.replace("lab", name.as_str()),
             };
         }
     }
     scenes
+}
+
+/// The page for decisions. What needs a build server that allows more, is older or is away is said
+/// here, because the only one there is allows nothing special.
+fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
+    const WIDE: (f32, f32) = (1080., 1560.);
+    let changing = |data: &Snapshot, to: Changing| {
+        let mut data = data.clone();
+        for place in &mut data.storage {
+            if let (Where::Server(_), Some(Ok(kept))) = (&place.at, &mut place.kept) {
+                kept.changing = to;
+            }
+        }
+        data
+    };
+    let scene = |name, data: &Snapshot, press: Press, size| Scene {
+        name,
+        data: data.clone(),
+        look: on_section(Section::Settings),
+        press,
+        size,
+    };
+    let mut usual = changing(data, Changing::Allowed);
+    usual.servers[0].preparing.new_apps = Preparation::Newest;
+    let mut two = changing(data, Changing::TooOld);
+    let mut second = away.servers[0].clone();
+    let name: Id = "workshop".parse().expect("a name");
+    second.name = name.clone();
+    second.answered = Some(Timestamp::now() - Duration::from_secs(3 * 60 * 60));
+    second.reports = false;
+    second.keys = vec!["7c0f3a9be4d2586110fe92b7ac4d38e5".into()];
+    let reason =
+        "Can't reach workshop.example.com. Is that computer on, and Tailscale connected here?";
+    second.answer = Some(Err(reason.into()));
+    let mut place = away.storage[1].clone();
+    place.kept = Some(Err(reason.into()));
+    (place.at, place.name) = (Where::Server(name.clone()), name.to_string());
+    two.servers.push(second);
+    two.storage.push(place);
+    let empty = Snapshot {
+        library: Library::Missing("/home/demo/.local/share/rampe".into()),
+        ..Snapshot::default()
+    };
+    let mut played = usual.clone();
+    if let Ok(runs) = &mut played.runs {
+        for run in runs.iter_mut().take(2) {
+            run.release.source = usual.servers[0].name.clone();
+        }
+    }
+    // One that stays over its limit, and one where nothing can go.
+    let mut stuck = usual.clone();
+    if let Some(Ok(kept)) = &mut stuck.storage[0].kept {
+        kept.settings.policy.max_total_mb = 1000;
+        kept.cleanup.over_limit = true;
+        kept.cleanup.over = Some(OverLimit {
+            limit: 1_000_000_000,
+            by: 412_000_000,
+            pinned: 236_000_000,
+            used_lately: 731_000_000,
+            ..OverLimit::default()
+        });
+    }
+    if let Some(Ok(kept)) = &mut stuck.storage[1].kept
+        && let Some(first) = kept.items.first_mut()
+    {
+        first.title = first.release.release.to_string();
+        first.why = "Stays until you remove it, its record can't be read".into();
+        first.bytes = 0;
+        for item in &mut kept.items[1..] {
+            item.why = "Stays while another record can't be read".into();
+        }
+        kept.cleanup = Cleanup {
+            blocked_by: vec![kept.items[0].release.clone()],
+            ..Cleanup::default()
+        };
+    }
+    let mut saved = usual.clone();
+    saved.storage[0].saving = Some(Saving::Saved);
+    let mut trusting = data.clone();
+    trusting.servers.clear();
+    trusting.storage.truncate(1);
+    let link = format!("rampe://source?url={URL}&key={key}&name=workshop");
+    vec![
+        scene("33-settings", &usual, |_, _| {}, WIDE),
+        scene("34-settings-top", &usual, |_, _| {}, SIZE),
+        scene("35-settings-narrow", &usual, |_, _| {}, (860., 1640.)),
+        scene("36-settings-small", &usual, |_, _| {}, (860., 520.)),
+        scene("37-settings-empty", &empty, |_, _| {}, SIZE),
+        scene("38-settings-two", &two, |_, _| {}, (1080., 2060.)),
+        scene("39-settings-two-narrow", &two, |_, _| {}, (860., 2160.)),
+        scene(
+            "40-settings-bad-link",
+            &usual,
+            |window, cx| {
+                window.click("link", cx);
+                window.input(
+                    "rampe://source?url=https://lab.example.com:8449&name=lab",
+                    cx,
+                );
+                window.press("enter", cx);
+            },
+            SIZE,
+        ),
+        Scene {
+            look: Box::new(move |view, window, cx| {
+                view.go(Section::Settings, window, cx);
+                view.open(link.parse().expect("a link"), window, cx);
+            }),
+            ..scene("41-settings-trust", &trusting, |_, _| {}, SIZE)
+        },
+        scene(
+            "42-settings-rename",
+            &two,
+            |window, cx| {
+                window.click("rename-lab", cx);
+                window.render_frame(cx);
+                window.press("ctrl-a", cx);
+                window.input("workshop", cx);
+                window.press("enter", cx);
+            },
+            SIZE,
+        ),
+        scene(
+            "43-settings-remove",
+            &played,
+            |window, cx| window.click("forget-lab", cx),
+            SIZE,
+        ),
+        scene(
+            "44-settings-number",
+            &usual,
+            |window, cx| {
+                window.click("keep-newest", cx);
+                window.press("ctrl-a", cx);
+                window.input("0", cx);
+                window.press("enter", cx);
+            },
+            WIDE,
+        ),
+        scene(
+            "45-settings-saved",
+            &saved,
+            |window, cx| {
+                window.click("keep-days", cx);
+                window.press("end", cx);
+                window.input("0", cx);
+                window.press("enter", cx);
+            },
+            WIDE,
+        ),
+        scene(
+            "46-settings-not-allowed",
+            &changing(data, Changing::NotAllowed),
+            |_, _| {},
+            WIDE,
+        ),
+        scene("52-settings-stuck", &stuck, |_, _| {}, (1080., 1640.)),
+        Scene {
+            look: on_section(Section::Storage),
+            ..scene("53-storage-stuck", &stuck, |_, _| {}, (1080., 1700.))
+        },
+    ]
 }
 
 /// All scenes come from one engine, which has started more than somebody would who sees them. Only

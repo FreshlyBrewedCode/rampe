@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver;
 use jiff::Timestamp;
 use rampe_core::changes::Changes;
-use rampe_core::cleanup::{Cleaned, Policy, Usage};
-use rampe_core::linked::Linked;
+use rampe_core::cleanup::{Cleaned, Usage};
+use rampe_core::linked::{Linked, SourceChange};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Effort;
+use rampe_core::server::PolicyRequest;
 use rampe_core::source::Refused;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::sync::{self, Follow, Synced};
@@ -27,6 +28,7 @@ use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
     Where,
 };
+use crate::settings::{PolicyChange, Saving};
 
 /// How often to look for changes that another process made.
 const LOOK: Duration = Duration::from_secs(1);
@@ -88,7 +90,32 @@ struct Live {
     /// What goes to each build server. Gone when there is nothing left.
     outboxes: BTreeMap<Id, Outbox>,
     servers: BTreeMap<Id, Followed>,
+    /// Changes of cleanup policies from this window.
+    policies: BTreeMap<Where, Changing>,
+    /// Somebody wants to know what every build server keeps, also one that is added later.
+    measuring: bool,
     log: Option<Id>,
+}
+
+/// Changes of the cleanup policy of one place. They are made one after the other, because each
+/// starts from what the one before left.
+#[derive(Default)]
+struct Changing {
+    queue: VecDeque<PolicyChange>,
+    busy: bool,
+    /// What came of the ones since somebody last saw all of them end.
+    result: Option<std::result::Result<(), String>>,
+}
+
+impl Changing {
+    fn state(&self) -> Option<Saving> {
+        match (&self.result, self.busy) {
+            (_, true) => Some(Saving::Now),
+            (None, _) => None,
+            (Some(Ok(())), _) => Some(Saving::Saved),
+            (Some(Err(reason)), _) => Some(Saving::Failed(reason.clone())),
+        }
+    }
 }
 
 /// Reports and notes for one build server. They go one after the other, because several large ones
@@ -111,6 +138,7 @@ struct Followed {
     linked: Linked,
     gone: Flag,
     answer: Option<std::result::Result<(), String>>,
+    answered: Option<Timestamp>,
     /// What it offers and what isn't accepted.
     refused: Vec<Refused>,
     /// `None` until somebody wanted to know.
@@ -196,7 +224,11 @@ impl Work {
                 self.wake(Wake::Show);
             }
             Intent::Measure => {
-                let names: Vec<_> = locked(&self.live).servers.keys().cloned().collect();
+                let names: Vec<_> = {
+                    let mut live = locked(&self.live);
+                    live.measuring = true;
+                    live.servers.keys().cloned().collect()
+                };
                 for name in names {
                     self.aside(move |work| work.measure(&name));
                 }
@@ -207,6 +239,7 @@ impl Work {
                 variant,
             } => self.play(release, action, variant),
             Intent::Download(release) => self.download(release),
+            Intent::ChangePolicy(at, change) => self.change_policy(at, change),
             other => self.aside(move |work| work.perform(other)),
         }
     }
@@ -246,7 +279,7 @@ impl Work {
             }
             Intent::Clean(at) => {
                 let cleaned = match &at {
-                    Where::Here => store.clean(&Policy::read(&store)?, Timestamp::now(), false)?,
+                    Where::Here => store.clean_by_policy(Timestamp::now(), false)?,
                     Where::Server(name) => {
                         let cleaned = store.source(name)?.server().clean(false)?;
                         self.measure(name);
@@ -278,6 +311,33 @@ impl Work {
                 store.remove_source(&name)?;
                 return Ok(Some(format!("{name} is not trusted any more.")));
             }
+            Intent::RenameServer(name, new) => {
+                store.rename_source(&name, &new)?;
+                return Ok(Some(format!("{name} is called {new} now.")));
+            }
+            Intent::SetReports(name, reports) => {
+                let change = SourceChange {
+                    reports: Some(reports),
+                    ..SourceChange::default()
+                };
+                store.change_source(&name, &change)?;
+                self.send_waiting(&name, Effort::Waiting);
+            }
+            Intent::Prepare(name, app, what) => {
+                let change = SourceChange {
+                    apps: BTreeMap::from([(app, what)]),
+                    ..SourceChange::default()
+                };
+                store.change_source(&name, &change)?;
+            }
+            Intent::PrepareNewApps(name, what) => {
+                let change = SourceChange {
+                    new_apps: Some(what),
+                    ..SourceChange::default()
+                };
+                store.change_source(&name, &change)?;
+            }
+            Intent::ChangePolicy(at, change) => self.save_policy(&at, change)?,
             // `send` has done these.
             Intent::Play { .. }
             | Intent::Download(_)
@@ -437,6 +497,69 @@ impl Work {
         })
     }
 
+    // Cleanup policies
+
+    fn change_policy(&self, at: Where, change: PolicyChange) {
+        {
+            let mut live = locked(&self.live);
+            let changing = live.policies.entry(at.clone()).or_default();
+            changing.queue.push_back(change);
+            if std::mem::replace(&mut changing.busy, true) {
+                return;
+            }
+            changing.result = None;
+        }
+        self.wake(Wake::Show);
+        self.aside(move |work| {
+            loop {
+                let next = {
+                    let mut live = locked(&work.live);
+                    let changing = live.policies.entry(at.clone()).or_default();
+                    let next = changing.queue.pop_front();
+                    changing.busy = next.is_some();
+                    next
+                };
+                let Some(change) = next else { break };
+                let result = work.save_policy(&at, change).map_err(|e| words(&e));
+                let mut live = locked(&work.live);
+                let changing = live.policies.entry(at.clone()).or_default();
+                // One that worked doesn't hide that another one didn't.
+                if !matches!(changing.result, Some(Err(_))) {
+                    changing.result = Some(result);
+                }
+            }
+            work.wake(Wake::Read);
+        });
+    }
+
+    fn save_policy(&self, at: &Where, change: PolicyChange) -> Result<()> {
+        let store = Store::open(&self.root)?;
+        let name = match at {
+            Where::Here => {
+                store.change_settings(|old| Ok(change.applied_to(old)))?;
+                return Ok(());
+            }
+            Where::Server(name) => name,
+        };
+        let server = store.source(name)?.server();
+        let result = server.usage().and_then(|mut usage| {
+            // What is there now, not what this window saw some time ago.
+            let wanted = change.applied_to(&usage.settings());
+            let answer = server.set_policy(&PolicyRequest::from(&wanted))?;
+            usage.policy = answer.settings.policy;
+            usage.automatic = answer.settings.automatic;
+            if let Some(server) = locked(&self.live).servers.get_mut(name) {
+                server.measured = Some(Ok((usage, answer.planned)));
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            // It may not allow this any more.
+            self.measure(name);
+        }
+        result
+    }
+
     // Build servers
 
     /// Learns what a build server has, and survives every interruption. Ends when the server is
@@ -453,12 +576,20 @@ impl Work {
             }
             let changed = {
                 let mut live = locked(&self.live);
+                let measuring = live.measuring;
                 let Some(server) = live.servers.get_mut(&name) else {
                     return;
                 };
-                let answer = Some(result.as_ref().map(|_| ()).map_err(words));
-                let changed = server.answer != answer;
-                server.answer = answer;
+                let answer = result.as_ref().map(|_| ()).map_err(words);
+                let changed = server.answer.as_ref() != Some(&answer);
+                if let Err(reason) = &answer
+                    && measuring
+                    && server.measured.is_none()
+                {
+                    server.measured = Some(Err(reason.clone()));
+                }
+                server.answer = Some(answer);
+                server.answered = follow.answered();
                 changed
             };
             match result {
@@ -482,11 +613,12 @@ impl Work {
     fn learned(&self, name: &Id, synced: Synced, effort: Effort) {
         let measured = {
             let mut live = locked(&self.live);
+            let measuring = live.measuring;
             let Some(server) = live.servers.get_mut(name) else {
                 return;
             };
             server.refused = synced.refused;
-            server.measured.is_some()
+            measuring || server.measured.is_some()
         };
         self.wake(Wake::Read);
         match &synced.new[..] {
@@ -598,7 +730,8 @@ impl Work {
 
     /// Whether [`finish`](Work::finish) has to wait for something that is being sent.
     pub fn is_sending(&self) -> bool {
-        !locked(&self.live).outboxes.is_empty()
+        let live = locked(&self.live);
+        !live.outboxes.is_empty() || live.policies.values().any(|changing| changing.busy)
     }
 
     /// Before the window closes, after [`stop_all`](Work::stop_all): gives the last reports and
@@ -736,10 +869,17 @@ impl Watch {
     fn follow(&self, linked: Vec<Linked>) {
         let mut live = locked(&self.work.live);
         live.servers.retain(|_, server| {
-            let stays = linked.contains(&server.linked);
-            server.gone.store(!stays, Ordering::Relaxed);
-            stays
+            let same = linked.iter().find(|new| new.is_same_server(&server.linked));
+            server.gone.store(same.is_none(), Ordering::Relaxed);
+            // How it is used can change without asking it everything again.
+            same.map(|new| server.linked = new.clone()).is_some()
         });
+        let known = |at: &Where| match at {
+            Where::Here => true,
+            Where::Server(name) => linked.iter().any(|new| new.name == *name),
+        };
+        live.policies
+            .retain(|at, changing| changing.busy || known(at));
         for linked in linked {
             if live.servers.contains_key(&linked.name) {
                 continue;
@@ -749,6 +889,7 @@ impl Watch {
                 linked: linked.clone(),
                 gone: gone.clone(),
                 answer: None,
+                answered: None,
                 refused: Vec::new(),
                 measured: None,
             };
@@ -774,6 +915,9 @@ impl Watch {
                 url: server.linked.url.to_string(),
                 keys: server.linked.keys.iter().map(|key| key.id()).collect(),
                 answer: server.answer.clone(),
+                answered: server.answered,
+                reports: server.linked.reports,
+                preparing: server.linked.preparing.clone(),
             });
             let refused = live.servers.values().flat_map(|s| s.refused.clone());
             (servers.collect(), refused.collect())
@@ -791,6 +935,7 @@ impl Watch {
                 name: "This computer".into(),
                 location: store.root().display().to_string(),
                 kept: None,
+                saving: None,
             });
         }
         // Measuring a large store takes a while, so the rest is shown first.
@@ -847,16 +992,26 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
             }
         }
     }
-    for server in &snapshot.servers {
+    let saving = |at: &Where| live.policies.get(at).and_then(Changing::state);
+    if let Some(here) = snapshot.storage.first_mut() {
+        here.saving = saving(&here.at);
+    }
+    let releases = match &snapshot.library {
+        Library::Open(releases) => &releases[..],
+        _ => &[],
+    };
+    for server in &mut snapshot.servers {
         let Some(followed) = live.servers.get(&server.name) else {
             continue;
         };
+        server.answered = followed.answered;
         let at = Where::Server(server.name.clone());
         let kept = followed.measured.as_ref().map(|measured| {
             let (usage, cleaned) = measured.as_ref().map_err(String::clone)?;
-            Ok(load::kept(&at, usage, cleaned, snapshot.releases()))
+            Ok(load::kept(&at, usage, cleaned, releases))
         });
         snapshot.storage.push(Place {
+            saving: saving(&at),
             at,
             name: server.name.to_string(),
             location: server.url.clone(),

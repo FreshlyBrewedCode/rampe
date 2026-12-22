@@ -15,6 +15,7 @@ nix develop -c scripts/demo-store /tmp/x target/debug/rampe          # fills an 
 | File | Task |
 | --- | --- |
 | `model.rs` | What there is to show, as plain data and words (`Snapshot`), and what a person can ask for (`Intent`). Knows neither GPUI nor files |
+| `settings.rs` | The same for the Settings page: its words, and which numbers and names it accepts |
 | `load.rs` | Makes the model from a store |
 | `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers, and sends a new `Snapshot` when something changed. Knows no GPUI either |
 | `view/` | Draws a `Snapshot` and sends `Intent`s. Holds only what belongs to looking: selection, search, typed notes and when to save them |
@@ -38,6 +39,19 @@ The window never waits for the engine. A release becomes something to start only
 - **Closing** with something running asks first, because its log would end there. `rampe quit` closes the window from outside in the same way, with the same question, and waits until it is gone.
 - **Which version runs** is the last line under the list of releases, and in `rampe --version`. The revision comes from `RAMPE_REVISION` at build time. A build without it says "unknown revision".
 - **Removing and cleaning up** say what goes and what stays before they do it.
+
+## Settings
+
+Cmd-4 or Cmd-comma, on Linux Ctrl. Each group says in a sentence what a setting does and what Off means.
+
+- **Build servers.** Name, address, fingerprint of the key, and whether it answers. A link from `rampe server invite` can be pasted here. That asks the same question as a link from outside. *Rename* changes only what this computer calls it. *Remove…* says what goes and what stays, and wants pinned releases to be unpinned first. A switch says whether reports and notes go there.
+- **Apps.** What is downloaded before anybody asks: nothing, the newest, or all, with real sizes. New apps start with what the last row says, *Nothing* at first.
+- **Cleanup**, once for this computer and once for each build server. A server that [doesn't allow changes](server.md) shows its numbers and says so, and so does one that is too old. Below is what a cleanup would remove now under the numbers that are saved. If the store stays over its limit, it says by how much and what keeps it there. If nothing can go because of a record that can't be read, it says that and what to do. Storage says the same and lists such a release first.
+- **This launcher.** Version, where the store is, and the links it opens.
+
+There is no button to save. Switches count at once. A number counts when nobody has typed for a second, with Enter, or when the field, the page or the window is left. One that isn't allowed says what is, and changes nothing. New data never replaces what somebody is typing, and a run that ends doesn't take the page away. What is asked of a build server can take a moment and can fail, and then the page says why.
+
+On a computer without a store the page is there too. It is the way to the first build server.
 
 ## Tests
 

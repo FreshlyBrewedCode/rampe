@@ -134,12 +134,22 @@ impl Machine {
     }
 
     pub fn serve_at(&self, name: &str, address: &str) -> Linked {
+        self.serve_as(name, address, false)
+    }
+
+    /// One whose cleanup can be changed from other computers.
+    pub fn serve_open(&self, name: &str) -> Linked {
+        self.serve_as(name, "127.0.0.1:0", true)
+    }
+
+    fn serve_as(&self, name: &str, address: &str, remote_policy: bool) -> Linked {
         let config = Config {
             listen: address.parse().unwrap(),
             access: Access::Unauthenticated,
         };
         let store = Store::open(self.store.root()).unwrap();
         let server = Server::bind(store, config).unwrap();
+        let server = server.with_remote_policy(remote_policy);
         let url = format!("http://{}", server.address().unwrap());
         std::thread::spawn(move || server.run());
         let keys = vec![self.store.public_key().unwrap()];

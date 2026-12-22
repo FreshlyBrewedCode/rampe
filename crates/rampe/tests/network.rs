@@ -180,6 +180,72 @@ fn a_release_travels_to_another_computer() {
 }
 
 #[test]
+fn a_source_is_renamed_and_set() {
+    let (there, here) = (Machine::new(), Machine::new());
+    there.text(0, &["key", "create"]);
+    let id = there.publish();
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.text(0, &["source", "add", &link, "--name", "other", "--yes"]);
+    here.json(0, &["sync"]);
+    here.text(0, &["run", "hello", "--source", "lab", "--fetch"]);
+
+    // Nothing is prepared unless somebody said so.
+    let list = here.json(0, &["source", "list"])["sources"].clone();
+    assert_eq!(list[0]["prepare"], json!({"hello": "nothing"}));
+    assert_eq!(list[0]["prepare_new_apps"], "nothing");
+    let set = ["source", "set", "lab", "--reports", "off"];
+    let more = ["--prepare", "hello=newest", "--prepare-new-apps", "all"];
+    let args = [&set[..], &more[..]].concat();
+    let changed = here.json(0, &args);
+    assert_eq!(changed["done"], "changed");
+    assert_eq!(changed["source"]["reports"], false);
+    assert_eq!(changed["source"]["prepare"], json!({"hello": "newest"}));
+    assert_eq!(changed["source"]["prepare_new_apps"], "all");
+    assert_eq!(here.json(0, &args)["done"], "unchanged");
+    for (code, kind_of, args) in [
+        (2, "invalid", &["source", "set", "lab"][..]),
+        (
+            3,
+            "not-found",
+            &["source", "set", "nobody", "--reports", "on"],
+        ),
+        (
+            3,
+            "not-found",
+            &["source", "set", "lab", "--prepare", "clock=all"],
+        ),
+        (2, "invalid", &["source", "rename", "lab", "other"]),
+        (2, "invalid", &["source", "rename", "lab", "local"]),
+        (2, "invalid", &["source", "rename", "lab", "lab"]),
+        (3, "not-found", &["source", "rename", "nobody", "workshop"]),
+    ] {
+        assert_eq!(kind(&here.json(code, args)), kind_of, "{args:?}");
+    }
+    here.text(2, &["source", "rename", "lab", "../lab"]);
+    here.text(2, &["source", "set", "lab", "--prepare", "hello=some"]);
+
+    let renamed = here.json(0, &["source", "rename", "lab", "workshop"]);
+    assert_eq!(
+        (&renamed["done"], &renamed["before"]),
+        (&json!("renamed"), &json!("lab"))
+    );
+    assert_eq!(renamed["source"]["name"], "workshop");
+    assert_eq!(renamed["source"]["prepare"], json!({"hello": "newest"}));
+    let releases = here.json(0, &["releases", "list"])["releases"].clone();
+    let state = |source: &str| {
+        let mut releases = releases.as_array().unwrap().iter();
+        let found = releases.find(|r| r["source"] == source && r["release"] == *id);
+        found.map(|r| r["state"].as_str().unwrap())
+    };
+    assert_eq!(state("workshop"), Some("ready"));
+    // The other source has the same files, so they are there for it too.
+    assert_eq!((state("lab"), state("other")), (None, Some("ready")));
+    let runs = here.json(0, &["runs", "list"]);
+    assert_eq!(runs["runs"][0]["source"], "workshop");
+}
+
+#[test]
 fn a_record_changed_on_the_server_is_refused() {
     let [here, there] = [Machine::new(), Machine::new()];
     there.text(0, &["key", "create"]);

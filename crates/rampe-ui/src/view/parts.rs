@@ -12,7 +12,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::model::{Mood, State};
+use crate::model::{Mood, State, Where};
 
 /// Text that explains rather than leads.
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -35,7 +35,7 @@ pub fn title(text: impl Into<SharedString>) -> impl IntoElement {
 }
 
 /// A part of a page with its heading.
-pub fn part(heading: &'static str, content: impl IntoElement) -> Div {
+pub fn part(heading: impl Into<SharedString>, content: impl IntoElement) -> Div {
     v_flex()
         .w_full()
         .gap_3()
@@ -43,9 +43,18 @@ pub fn part(heading: &'static str, content: impl IntoElement) -> Div {
             div()
                 .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(heading),
+                .child(heading.into()),
         )
         .child(content)
+}
+
+/// An id that is plain for this computer and carries the name of a build server.
+pub fn named(at: &Where, what: &str) -> SharedString {
+    match at {
+        Where::Here => what.to_owned(),
+        Where::Server(name) => format!("{what}-{name}"),
+    }
+    .into()
 }
 
 pub fn mono(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -348,6 +357,22 @@ pub fn page(id: impl Into<gpui_kit::ElementId>, width: Pixels, content: Div) -> 
                 .pb_12()
                 .gap_7()
                 .v_flex(),
+        )
+        .into_any_element()
+}
+
+/// A page with one column of text in the middle.
+pub fn centred(id: impl Into<gpui_kit::ElementId>, content: Div) -> AnyElement {
+    use gpui_kit::component::scroll::ScrollableElement;
+    div()
+        .id(id)
+        .size_full()
+        .overflow_y_scrollbar()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_center()
+                .child(content.w_full().max_w(COLUMN).px_10().pt_8().pb_12()),
         )
         .into_any_element()
 }

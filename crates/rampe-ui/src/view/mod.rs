@@ -4,6 +4,7 @@
 mod parts;
 mod releases;
 mod runs;
+mod settings;
 mod storage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,7 @@ actions!(
         ShowReleases,
         ShowRuns,
         ShowStorage,
+        ShowSettings,
         SaveNote,
         CloseWindow
     ]
@@ -72,6 +74,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(shortcut!("1"), ShowReleases, None),
         KeyBinding::new(shortcut!("2"), ShowRuns, None),
         KeyBinding::new(shortcut!("3"), ShowStorage, None),
+        KeyBinding::new(shortcut!("4"), ShowSettings, None),
+        KeyBinding::new(shortcut!(","), ShowSettings, None),
         KeyBinding::new(shortcut!("s"), SaveNote, None),
     ]);
 }
@@ -81,12 +85,14 @@ pub enum Section {
     Releases,
     Runs,
     Storage,
+    Settings,
 }
 
-const SECTIONS: [(Section, &str); 3] = [
+const SECTIONS: [(Section, &str); 4] = [
     (Section::Releases, "Releases"),
     (Section::Runs, "Runs"),
     (Section::Storage, "Storage"),
+    (Section::Settings, "Settings"),
 ];
 
 const SIDEBAR: gpui_kit::Pixels = px(292.);
@@ -136,7 +142,10 @@ pub struct Launcher {
     writing: Option<Id>,
     /// The last key, click or scrolling.
     touched: Option<Instant>,
+    form: settings::Form,
     closing: bool,
+    /// The window itself, for shortcuts on a page that nothing has the keyboard of.
+    focus: FocusHandle,
     rows_focus: FocusHandle,
     releases_scroll: VirtualListScrollHandle,
     runs_scroll: UniformListScrollHandle,
@@ -167,7 +176,10 @@ impl Launcher {
                 }
             }),
         ];
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            focus,
             data: Snapshot::default(),
             send,
             clock: Rc::new(Timestamp::now),
@@ -189,6 +201,7 @@ impl Launcher {
             later: BTreeSet::new(),
             writing: None,
             touched: None,
+            form: settings::Form::new(window, cx),
             closing: false,
             rows_focus: cx.focus_handle(),
             releases_scroll: VirtualListScrollHandle::new(),
@@ -226,6 +239,7 @@ impl Launcher {
         let note = self.note_of.as_ref().map(|(run, _)| run.clone());
         self.writing = note.filter(|_| self.is_note_focused(window, cx));
         self.data = data;
+        self.follow_rename();
         self.arrange(cx);
         if let Some(link) = self.link.take() {
             self.open(link, window, cx);
@@ -244,6 +258,7 @@ impl Launcher {
             self.follow_log();
         }
         self.sync_note(window, cx);
+        self.sync_settings(window, cx);
         let runs = self.data.all_runs().iter();
         let ended = runs.filter(|r| r.here && !r.is_running() && !self.asked.contains(&r.id));
         let ended: Vec<Id> = ended.map(|r| r.id.clone()).collect();
@@ -335,21 +350,27 @@ impl Launcher {
         linked.name = name;
         let send = self.send.clone();
         let agreed = linked.clone();
+        let this = cx.weak_entity();
         parts::confirm_server(
             linked,
             renamed,
-            move |_, _| send(Intent::AddServer(Box::new(agreed.clone()))),
+            move |window, cx| {
+                send(Intent::AddServer(Box::new(agreed.clone())));
+                let _ = this.update(cx, |view, cx| view.forget_pasted(window, cx));
+            },
             window,
             cx,
         );
     }
 
-    /// Notes that were typed and not saved, for whoever closes the window.
+    /// What was typed and not saved, for whoever closes the window.
     pub fn unsaved(&self) -> Vec<Intent> {
+        self.unsaved_notes().chain(self.form.unsaved()).collect()
+    }
+
+    fn unsaved_notes(&self) -> impl Iterator<Item = Intent> {
         let drafts = self.drafts.iter();
-        drafts
-            .map(|(run, note)| Intent::SaveNote(run.clone(), note.clone()))
-            .collect()
+        drafts.map(|(run, note)| Intent::SaveNote(run.clone(), note.clone()))
     }
 
     /// The window stays for a moment and then closes. Nothing comes to the front any more.
@@ -418,10 +439,21 @@ impl Launcher {
     // Moving around
 
     pub fn go(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
-        if section == Section::Storage && self.section != section {
-            self.ask(Intent::Measure);
+        if self.section != section {
+            if matches!(section, Section::Storage | Section::Settings) {
+                self.ask(Intent::Measure);
+            }
+            if self.section == Section::Settings {
+                self.leave_settings(cx);
+            }
+            // What had the keyboard isn't on the screen any more.
+            match section {
+                Section::Releases | Section::Runs => self.rows_focus.focus(window, cx),
+                Section::Storage | Section::Settings => self.focus.focus(window, cx),
+            }
         }
         self.section = section;
+        self.sync_settings(window, cx);
         self.writing = None;
         self.follow_log();
         self.sync_note(window, cx);
@@ -472,7 +504,7 @@ impl Launcher {
                     self.show_run(id, window, cx);
                 }
             }
-            Section::Storage => {}
+            Section::Storage | Section::Settings => {}
         }
     }
 
@@ -497,7 +529,7 @@ impl Launcher {
         let run = match self.section {
             Section::Releases => self.latest_run(),
             Section::Runs => self.data.run(self.run.as_ref()?),
-            Section::Storage => None,
+            Section::Storage | Section::Settings => None,
         };
         run.filter(|r| !r.is_running() && r.from.is_none())
     }
@@ -615,7 +647,7 @@ impl Launcher {
     fn is_typing(&self, window: &Window, cx: &App) -> bool {
         let searching =
             self.section == Section::Releases && self.search.focus_handle(cx).is_focused(window);
-        searching || self.is_note_focused(window, cx)
+        searching || self.is_note_focused(window, cx) || self.form.is_focused(window, cx)
     }
 
     fn leave_text(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -643,8 +675,7 @@ impl Launcher {
         self.save_later = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTE_REST).await;
             let _ = this.update(cx, |this, _| {
-                let unsaved = this.unsaved();
-                unsaved.into_iter().for_each(|note| this.ask(note));
+                this.unsaved_notes().for_each(|note| this.ask(note));
             });
         });
     }
@@ -869,9 +900,11 @@ impl Launcher {
         };
         match &self.data.library {
             Library::Opening => Some(div().into_any_element()),
+            // The way to a first build server is there too.
+            Library::Missing(_) if self.section == Section::Settings => None,
             Library::Missing(path) => {
                 let place = format!(
-                    "Releases will be kept in {}. To get them from another computer, open the invite link of its build server. To publish the first one here, run:",
+                    "Releases will be kept in {}. To get them from another computer, open the invite link of its build server, or paste it in Settings. To publish the first one here, run:",
                     path.display()
                 );
                 let lines = std::iter::once(line(place)).chain(first_steps());
@@ -1015,11 +1048,13 @@ impl Render for Launcher {
                 Section::Releases => self.releases_page(cx),
                 Section::Runs => self.runs_page(cx),
                 Section::Storage => self.storage_page(cx),
+                Section::Settings => self.settings_page(cx),
             },
         };
         let theme = cx.theme();
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &FindRelease, window, cx| {
@@ -1034,6 +1069,9 @@ impl Render for Launcher {
             }))
             .on_action(cx.listener(|this, _: &ShowStorage, window, cx| {
                 this.go(Section::Storage, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.go(Section::Settings, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveNote, _, _| this.save_note()))
             .child(self.touches(cx))

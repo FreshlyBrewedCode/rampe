@@ -200,8 +200,12 @@ pub fn closer(
     let save = {
         let (engine, launcher) = (engine.clone(), launcher.clone());
         move |cx: &mut App| {
-            for note in launcher.read(cx).unsaved() {
-                engine.perform(note);
+            for intent in launcher.read(cx).unsaved() {
+                match intent {
+                    // A build server can take a while to answer, so this one is waited for below.
+                    model::Intent::ChangePolicy(model::Where::Server(_), _) => engine.send(intent),
+                    intent => engine.perform(intent),
+                }
             }
         }
     };
@@ -235,7 +239,7 @@ pub fn closer(
             return false;
         }
         if engine.is_sending() {
-            let text = "Sending the last report or note, then Rampe closes.".into();
+            let text = "Sending what was last done here, then Rampe closes.".into();
             launcher.update(cx, |view, cx| {
                 view.tell(model::Notice { text, bad: false }, window, cx);
             });
@@ -291,7 +295,11 @@ pub fn prepare(cx: &mut App) {
 
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("Rampe").items([MenuItem::action("Quit Rampe", Quit)]),
+        Menu::new("Rampe").items([
+            MenuItem::action("Settings…", view::ShowSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Rampe", Quit),
+        ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
             MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
@@ -308,6 +316,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Releases", view::ShowReleases),
             MenuItem::action("Runs", view::ShowRuns),
             MenuItem::action("Storage", view::ShowStorage),
+            MenuItem::action("Settings", view::ShowSettings),
         ]),
         Menu::new("Window").items([MenuItem::action("Close", CloseWindow)]),
     ]

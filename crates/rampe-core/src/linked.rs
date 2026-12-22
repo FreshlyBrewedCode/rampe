@@ -264,7 +264,7 @@ impl Store {
         }
         if let Some(release) = live.first() {
             return Err(Error::busy(format!(
-                "{release} is running or being fetched, rename `{from}` when that has ended"
+                "`{from}` can't be renamed now, {release} is running or being fetched"
             )));
         }
         let rename = Rename {

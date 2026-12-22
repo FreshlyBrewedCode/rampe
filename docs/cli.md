@@ -105,6 +105,8 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `serve [--listen ADDR] [--allow-login LOGIN]… [--public-url URL]` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
 | `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
+| `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
+| `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later |
 | `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away |
 | `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped |
@@ -159,8 +161,8 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `server offers` | `{downloads: [download]}` |
 | `server withdraw` | `{name, done}` |
 | `serve` | `{listening}`, then nothing more |
-| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports}` |
-| `source add\|remove` | `{source: source, done}` |
+| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports, prepare, prepare_new_apps}`. `prepare` has an entry per app, such as `{"hello": "newest"}` |
+| `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
 | `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}]}` |
