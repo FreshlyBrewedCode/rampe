@@ -1,0 +1,217 @@
+#!/bin/sh
+# Puts the Rampe.app beside this file into /Applications and lets it take over from the one that
+# runs. A release of Rampe carries both, and this is its action. Everything it prints is the log of
+# that run, which goes back to whoever published the release.
+#
+# RAMPE_TEST_APPLICATIONS and RAMPE_TEST_PATH are for scripts/test-install. Nothing that a release
+# or a launcher says can set them: Rampe removes every RAMPE_ variable before it starts an action,
+# and refuses a variant that sets one.
+set -eu
+PATH=${RAMPE_TEST_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
+export PATH
+unset CDPATH
+umask 022
+
+apps=${RAMPE_TEST_APPLICATIONS:-/Applications}
+target=$apps/Rampe.app
+# Beside the target, so on the same volume: everything after the copy is a rename. Each install has
+# its own, with the number of its process: .Rampe-install-NUMBER-RANDOM.
+works=$apps/.Rampe-install
+work=
+lock=$apps/.Rampe-install.lock
+swapping=
+
+say() { printf '%s\n' "$*"; }
+fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# Whether the process in the lock still is an install. Its number may be somebody else's by now.
+is_running() {
+  case $1 in '' | *[!0-9]*) return 1 ;; esac
+  case $(ps -o args= -p "$1" 2>/dev/null || true) in *install-rampe*) ;; *) return 1 ;; esac
+}
+
+# If the old one is out of its place and nothing is in it, it goes back. $1 is where it is kept.
+put_back() {
+  if there "$1/old.app" && ! there "$target"; then
+    mv "$1/old.app" "$target" || {
+      say "error: the old Rampe could not be put back, it is at $1/old.app" >&2
+      return 1
+    }
+    say "The old Rampe is back in its place."
+  fi
+}
+
+# Never a reason to fail: what stays behind is in nobody's way.
+remove() {
+  rm -rf "$1" 2>/dev/null && return
+  [ -L "$1" ] || chmod -R u+w "$1" 2>/dev/null || true
+  rm -rf "$1" 2>/dev/null || say "warning: $1 could not be removed. Nothing needs it any more, you can delete it."
+}
+
+owns_lock() { [ "$(readlink "$lock" 2>/dev/null || true)" = "$$" ]; }
+
+# Whether the new one is in place. Asks the disk, because a signal can arrive right after the rename.
+is_swapped() { [ "$swapping" ] && ! there "$work/new.app" && there "$target"; }
+
+# Runs at every end. Never removes the only copy, and nothing that belongs to another install.
+finish() {
+  code=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if [ "$work" ] && put_back "$work"; then remove "$work"; fi
+  if owns_lock; then rm -f "$lock"; fi
+  exit "$code"
+}
+stopped() {
+  trap '' HUP INT TERM
+  if is_swapped; then
+    say "Stopped, but the new version is installed. Quit Rampe and open it again to use it."
+    exit 0
+  fi
+  say "error: stopped" >&2
+  exit 1
+}
+trap finish EXIT
+trap stopped HUP INT TERM
+
+version_of() {
+  shown=$("$1/Contents/MacOS/rampe" --version </dev/null 2>/dev/null) || return 1
+  case $shown in 'rampe '?*) printf '%s\n' "${shown#rampe }" ;; *) return 1 ;; esac
+}
+is_rampe() {
+  [ "$(plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null)" = dev.rampe.Rampe ]
+}
+
+# Where it goes.
+
+[ -d "$apps" ] || fail "there is no folder $apps"
+[ -w "$apps" ] || fail "this user may not write to $apps. Nothing was changed"
+if [ -L "$target" ]; then fail "$target is a link. Remove it first. Nothing was changed"; fi
+if ! ln -s "$$" "$lock" 2>/dev/null; then
+  holder=$(readlink "$lock" || true)
+  if is_running "$holder"; then fail "another install is running (process $holder). Nothing was changed"; fi
+  # Its process was killed.
+  rm -f "$lock"
+  ln -s "$$" "$lock" || fail "can't lock $apps. Nothing was changed"
+fi
+# First of all what killed ones left, whatever becomes of this one.
+for left in "$works"-*; do
+  there "$left" || continue
+  holder=${left#"$works"-}
+  holder=${holder%%-*}
+  if [ "$holder" != "$$" ] && is_running "$holder"; then continue; fi
+  if put_back "$left"; then remove "$left"; fi
+done
+
+# What to install.
+
+case $0 in /*) ;; *) fail "start this with its whole path" ;; esac
+new=$(cd "${0%/*}" && pwd -P)/Rampe.app
+[ -d "$new" ] && [ ! -L "$new" ] || fail "there is no Rampe.app beside this program"
+codesign --verify --strict "$new" || fail "$new is damaged, its signature doesn't hold. Nothing was changed"
+is_rampe "$new" || fail "$new is another app. Nothing was changed"
+
+if there "$target"; then
+  is_rampe "$target" || fail "$target is not Rampe. Nothing was changed"
+  old=$(version_of "$target") || old="an unknown version"
+  # The first versions can't be closed from outside, and would complain about the attempt.
+  "$target/Contents/MacOS/rampe" quit --help </dev/null >/dev/null 2>&1 && closes=yes || closes=
+else
+  old='' closes=yes
+fi
+
+# What the last install did after its run. It also says if the window that started this one is from
+# such a first version: the app on disk is a newer one then, but the window still can't be closed.
+notes=${HOME:-}/Library/Logs/Rampe-install.log
+if ! { [ "${HOME:-}" ] && (: >>"$notes") 2>/dev/null; }; then notes=/dev/null; fi
+hand="the window of process $PPID has to be closed by hand"
+if grep -qxF "$hand" "$notes" 2>/dev/null; then closes=; fi
+
+# The launcher that started this may be another copy.
+launcher=$(ps -o comm= -p "$PPID" 2>/dev/null || true)
+case $launcher in
+  "$target"/*) ;;
+  /*.app/Contents/MacOS/rampe)
+    say "This was started from ${launcher%/Contents/MacOS/rampe}. That copy stays as it is, the new version goes to $target." ;;
+esac
+
+# Copy first, then swap by renaming.
+
+work=$(mktemp -d "$works-$$-XXXXXX") || fail "can't make a folder in $apps. Nothing was changed"
+cp -R "$new" "$work/new.app" || fail "the copy didn't work. Nothing was changed"
+codesign --verify --strict "$work/new.app" || fail "the copy is damaged. Nothing was changed"
+version=$(version_of "$work/new.app") || fail "the new version doesn't start on this computer. Nothing was changed"
+# If the power goes out after the renames, the copy should be on the disk. macOS has no command
+# that does this for one folder.
+sync || true
+owns_lock || fail "another install took over. Nothing was changed"
+
+swapping=yes
+if [ "$old" ]; then
+  mv "$target" "$work/old.app" ||
+    fail "$target can't be moved. If macOS says that Rampe was kept from changing apps, allow it in System Settings, Privacy & Security, App Management. Nothing was changed"
+fi
+if there "$target"; then fail "something else appeared at $target"; fi
+mv "$work/new.app" "$target" || fail "the new version could not be put in place"
+
+case $old in
+  '') say "Installed Rampe $version in $target. There was none before." ;;
+  "$version") say "Installed Rampe $version in $target again." ;;
+  *) say "Installed Rampe $version in $target, in place of $old." ;;
+esac
+
+# The new one takes over when this run has ended and is recorded. `rampe quit` closes the window
+# the way its menu does: it asks if an app is running, and sends the last reports. Only a window
+# that was open is opened again.
+
+run=${RAMPE_RUN_ID:-}
+store=${RAMPE_RUN_DIR:-}
+store=${store%/runs/*}
+if [ -z "$closes" ]; then say "$hand" >"$notes"; fi
+if [ -z "$run" ] || [ -z "$store" ] || [ -z "$closes" ]; then
+  say "Quit Rampe and open it again to use the new version."
+  exit
+fi
+
+take_over() {
+  rampe=$target/Contents/MacOS/rampe
+  echo "run $run in $store"
+  tries=0
+  while "$rampe" --store "$store" --json runs show "$run" | grep -q '"status": "running"'; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { echo "the run doesn't end"; return; }
+    sleep 1
+  done
+  # Long enough to see in the old window that it worked.
+  sleep 2
+  "$rampe" --store "$store" quit --timeout 60
+  case $? in
+    0) ;;
+    3) echo "no window was open, so none is opened"; return ;;
+    8) echo "the window is still open, the new version runs from the next start on"; return ;;
+    *) echo "the window can't be asked to close, the new version runs from the next start on"; return ;;
+  esac
+  # LaunchServices may still hold on to the one that has just ended.
+  tries=0
+  until open -n "$target" --args --store "$store"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 10 ] || { echo "the new one can't be opened"; return; }
+    sleep 1
+  done
+  echo "opened"
+}
+
+# Nothing of this run may be held: not its output, and not its lock, which is standard input.
+(
+  trap - EXIT
+  trap '' HUP
+  unset RAMPE_RUN_DIR RAMPE_RUN_ID RAMPE_APP RAMPE_RELEASE RAMPE_VARIANT
+  cd /
+  set +e
+  take_over
+) </dev/null >"$notes" 2>&1 &
+
+say "If Rampe is open, it closes in a moment and the new version opens. If it doesn't, quit Rampe and open it again."

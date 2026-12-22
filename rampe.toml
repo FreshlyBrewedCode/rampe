@@ -1,0 +1,17 @@
+# Rampe as an app like any other: a release of it is installed by its own action.
+# `scripts/publish-self` publishes it. docs/ui.md, "Mac app".
+
+[app]
+id = "rampe"
+name = "Rampe"
+
+# No command: this needs a Mac. `scripts/publish-self` puts Rampe.app, as the workflow `macos` built
+# it, and packaging/macos/install-rampe here.
+[build.macos-arm64]
+output = "dist/release-macos-arm64"
+
+[[action]]
+id = "install"
+label = "Install and restart"
+[action.run.macos-arm64]
+command = ["install-rampe"]

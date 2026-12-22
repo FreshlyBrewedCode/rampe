@@ -160,6 +160,8 @@ One window with Releases, Runs and Storage, on GPUI. It is a layer over `rampe-c
 
 The window ends its apps when it closes, after asking. Runs that were started elsewhere are shown and can't be stopped from it.
 
+**Rampe updates itself without knowing it.** Its own repository has a manifest, and the action of such a release is a program that replaces the app and restarts it ([how](ui.md#a-new-version)). No code in the crates knows that app, where it is installed or how. What they contribute is general: a release says what it is, a run reports what happened, and `rampe quit` lets any program close the window the way a person would. An Apple event or a signal would skip its question and the last reports, and an Apple event may need a permission.
+
 ### States
 
 *Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.

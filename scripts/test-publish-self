@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Tests scripts/publish-self: `test-publish-self RAMPE`. Everything is temporary: the repository,
+# its origin, the stores and the server on loopback. `gh` is a stand-in, GitHub is never asked.
+set -euo pipefail
+rampe=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+cd "$(dirname "$0")/.."
+top=$(mktemp -d)
+server=
+trap '[ -z "$server" ] || kill "$server"; rm -rf "$top"' EXIT
+export HOME=$top/home GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+unset XDG_DATA_HOME RAMPE_STORE
+mkdir "$HOME" "$top/bin"
+
+project="$top/pro ject"
+mkdir -p "$project/scripts" "$project/packaging/macos"
+cp rampe.toml .gitignore "$project/"
+cp scripts/publish-self "$project/scripts/"
+cp packaging/macos/install-rampe "$project/packaging/macos/"
+in_project() { git -C "$project" "$@"; }
+in_project init --quiet -b main
+in_project add .
+in_project commit --quiet -m "Rampe publishes itself [macos]"
+first=$(in_project rev-parse HEAD)
+in_project commit --quiet --allow-empty -m "Merge pull request #7 from somebody/branch" -m "Warmer buttons"
+second=$(in_project rev-parse HEAD)
+git clone --quiet --bare "$project" "$top/origin.git"
+in_project remote add origin "$top/origin.git"
+in_project checkout --quiet -b aside
+in_project commit --quiet --allow-empty -m "Not on main"
+aside=$(in_project rev-parse HEAD)
+in_project checkout --quiet main
+
+# What the workflow would have made: directory, revision, and what is wrong with it.
+artifact() {
+  mkdir -p "$1"
+  python3 - "$1/Rampe-macos-arm64.tar.gz" "$2" "${3:-}" <<'PY'
+import io, plistlib, sys, tarfile
+path, revision, wrong = sys.argv[1:]
+info = {"CFBundleIdentifier": "dev.rampe.Rampe", "CFBundleShortVersionString": "0.1.0", "RampeRevision": revision}
+program = bytes.fromhex("cffaedfe0c000001") + b"program"
+if wrong == "app": info["CFBundleIdentifier"] = "com.example.Other"
+if wrong == "unknown": del info["RampeRevision"]
+if wrong == "linux": program = b"\x7fELF" + program
+with tarfile.open(path, "w:gz") as tar:
+    def add(name, data=None, link=None, mode=0o755):
+        entry = tarfile.TarInfo(name)
+        entry.mode = mode
+        if link: entry.type, entry.linkname = tarfile.SYMTYPE, link
+        elif data is None: entry.type = tarfile.DIRTYPE
+        else: entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data) if data else None)
+    for name in ["Rampe.app", "Rampe.app/Contents", "Rampe.app/Contents/MacOS"]: add(name)
+    add("Rampe.app/Contents/Info.plist", plistlib.dumps(info), mode=0o644)
+    add("Rampe.app/Contents/MacOS/rampe", program)
+    if wrong == "beside": add("install-rampe", b"#!/bin/sh\n")
+    if wrong == "outside": add("Rampe.app/../../../../escaped", b"x")
+    if wrong == "absolute": add(path + ".escaped", b"x")
+    if wrong == "planted": add("Rampe.app/../install-rampe", b"#!/bin/sh\n")
+    if wrong == "planted through a link":
+        add("Rampe.app/up", link="..")
+        add("Rampe.app/up/install-rampe", b"#!/bin/sh\n")
+    if wrong == "link": add("Rampe.app/Contents/out", link="../../../../..")
+PY
+}
+
+cat >"$top/bin/gh" <<'SH'
+#!/bin/sh
+case "$1 $2" in
+  "run list") [ "$*" = "run list --workflow macos.yml --branch main --status success --limit 1 --json databaseId --jq .[].databaseId" ] && cat "$GH/newest" ;;
+  "api repos/"*) [ "$2" = "repos/{owner}/{repo}/actions/runs/$(cat "$GH/asked")" ] && cat "$GH/facts" ;;
+  "run download") [ "$3" = "$(cat "$GH/asked")" ] && [ "$4 $5" = "--name Rampe-macos-arm64" ] && cp -r "$GH/artifact" "$7" ;;
+  *) echo "unexpected: gh $*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$top/bin/gh"
+export GH=$top/github
+mkdir "$GH"
+github() { # run, facts, revision
+  echo "$1" >"$GH/asked"; echo "$2" >"$GH/facts"
+  rm -rf "$GH/artifact"; artifact "$GH/artifact" "$3"
+}
+
+store="$top/a store"
+publish() { PATH=$top/bin:$PATH "$project/scripts/publish-self" --rampe "$rampe" --store "$store" "$@" >"$top/output" 2>&1; }
+releases() {
+  "$rampe" --store "${1:-$store}" --json releases list | python3 -c '
+import json, sys
+for r in json.load(sys.stdin)["releases"]:
+    print(json.dumps([r[k] for k in ("title", "version", "notes", "format", "state")] + [r.get("revision")] + [r["commit"], r["actions"]], sort_keys=True))'
+}
+wrong() { echo "FAIL $what: $*" >&2; cat "$top/output" >&2; exit 1; }
+refused() { # what it says, arguments
+  local text=$1; shift
+  ! publish "$@" || wrong "wasn't refused"
+  grep -qF -- "$text" "$top/output" || wrong "doesn't say: $text"
+  [ -z "$(releases)" ] || wrong "published something"
+  [ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+  echo "ok $what"
+}
+good=".github/workflows/macos.yml completed success"
+
+"$rampe" --store "$store" key create >/dev/null
+
+what="refuses another workflow"
+github 5 ".github/workflows/ci.yml completed success $second true" "$second"
+refused "not of .github/workflows/macos.yml" --run 5
+what="refuses a run of a fork"
+github 5 "$good $second false" "$second"
+refused "built another repository" --run 5
+what="refuses a run that failed"
+github 5 ".github/workflows/macos.yml completed failure $second true" "$second"
+refused "completed with the result failure" --run 5
+what="refuses a run that goes on"
+github 5 ".github/workflows/macos.yml in_progress none $second true" "$second"
+refused "in_progress" --run 5
+what="refuses a commit that isn't on main"
+github 5 "$good $aside true" "$aside"
+refused "is not on main" --run 5
+what="refuses a run of another commit than the expected one"
+github 5 "$good $second true" "$second"
+refused "not $first" --run 5 --commit "$first"
+what="refuses an artifact that was built from something else"
+github 5 "$good $second true" "$first"
+refused "was built from $first" --run 5
+what="refuses a run that isn't a number"
+refused "a run is a number" --run ../7
+what="refuses a branch as the expected commit"
+refused "takes the id of a commit" --run 5 --commit main
+what="needs to know what a directory should have"
+refused "needs --commit" --artifact "$top/x"
+what="needs to know where a directory should go"
+artifact "$top/first" "$first"
+! PATH=$top/bin:$PATH "$project/scripts/publish-self" --rampe "$rampe" --artifact "$top/first" --commit "$first" \
+  >"$top/output" 2>&1 || wrong "wasn't refused"
+grep -qF "needs --store" "$top/output" || wrong "doesn't say so"
+echo "ok $what"
+what="says that there is no run"
+: >"$GH/newest"
+refused "no successful run"
+bad() { # what is wrong, what it says
+  what="refuses an archive: $1"
+  rm -rf "$top/x"; artifact "$top/x" "$second" "$1"
+  refused "$2" --artifact "$top/x" --commit "$second"
+}
+bad app "is another app"
+bad unknown "was built from None"
+bad linux "not for a Mac"
+bad beside "not in Rampe.app"
+bad planted "not in Rampe.app"
+bad "planted through a link" "error:"
+bad outside "not in Rampe.app"
+bad absolute "not in Rampe.app"
+[ -z "$(find "$top" -name "*escaped*")" ] || wrong "wrote outside"
+bad link "error:"
+what="a dry run publishes nothing"
+publish --artifact "$top/first" --commit "$first" --dry-run || wrong "failed"
+grep -qF "Would publish Rampe 0.1.0, commit $first, into the store $store" "$top/output" || wrong "doesn't say where"
+[ -z "$(releases)" ] || wrong "published something"
+echo "ok $what"
+
+what="publishes a prepared directory"
+publish --artifact "$top/first" --commit "$first" || wrong "failed"
+releases | grep -qF "[\"Rampe publishes itself\", \"0.1.0\", \"Installing it" || wrong "$(releases)"
+echo "ok $what"
+
+what="publishes the newest run on main, with what changed"
+echo 9 >"$GH/newest"
+github 9 "$good $second true" "$second"
+publish || wrong "failed"
+newest=$(releases | head -1)
+[[ $newest == "[\"Warmer buttons\", \"0.1.0\", \"- Warmer buttons\\n\\nInstalling it"* ]] || wrong "$newest"
+[[ $newest == *", 2, "*", \"$second\", {\"dirty\": false, \"id\": \"$second\"}"* ]] || wrong "$newest"
+[ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+echo "ok $what"
+
+what="publishes for launchers from before record format 2"
+publish --no-revision || wrong "failed"
+[[ $(releases | head -1) == *", 1, "*", null, {"* ]] || wrong "$(releases | head -1)"
+releases | head -1 | grep -qF "quit Rampe and open it again. Later versions" || wrong "doesn't say that those have to be restarted"
+echo "ok $what"
+
+# As at the top of the script: \`rampe\` from PATH, and the store that it chooses itself.
+ln -s "$rampe" "$top/bin/rampe"
+by_itself() { # more variables, then arguments after --
+  local more=(); while [ "$1" != -- ]; do more+=("$1"); shift; done; shift
+  # What calls itself for ever ends here instead of taking all the memory.
+  (ulimit -v 4000000 2>/dev/null || true
+    exec env PATH="$top/bin:$PATH" ${more[@]+"${more[@]}"} timeout 60 "$project/scripts/publish-self" "$@") >"$top/output" 2>&1
+}
+what="finds rampe and its store without being told"
+github 9 "$good $second true" "$second"
+own="$HOME/data/rampe"
+XDG_DATA_HOME="$HOME/data" "$rampe" key create >/dev/null
+for notes in "" x; do
+  by_itself XDG_DATA_HOME="$HOME/data" -- ${notes:+--notes "$notes"} || wrong "failed"
+  grep -qF "into the store $own" "$top/output" || wrong "doesn't say where"
+done
+[ "$(releases "$own" | wc -l)" = 2 ] || wrong "not there"
+"$rampe" --store "$top/named" key create >/dev/null
+by_itself RAMPE_STORE="$top/named" -- || wrong "failed"
+grep -qF "into the store $top/named" "$top/output" || wrong "doesn't say where"
+echo "ok $what"
+
+what="leaves no worktree when it fails late or is stopped"
+printf '#!/bin/sh\necho "$*" >>"$HOME/asked"; exit 1\n' >"$top/bin/broken"; chmod +x "$top/bin/broken"
+for notes in "" x; do
+  ! by_itself -- --rampe broken ${notes:+--notes "$notes"} || wrong "wasn't refused"
+  [ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+done
+printf '#!/bin/sh\n: >"$HOME/waits"; sleep 1\n' >"$top/bin/slow"; chmod +x "$top/bin/slow"
+PATH=$top/bin:$PATH "$project/scripts/publish-self" --rampe slow >"$top/output" 2>&1 & stopped=$!
+for _ in $(seq 200); do [ ! -e "$HOME/waits" ] || break; sleep 0.05; done
+[ "$(in_project worktree list | wc -l)" = 2 ] || wrong "was too fast"
+kill -TERM "$stopped"
+! wait "$stopped" || wrong "went on"
+[ "$(in_project worktree list | wc -l)" = 1 ] || wrong "left a worktree"
+echo "ok $what"
+
+what="publishes a commit that isn't on main if it is named"
+github 5 "$good $aside true" "$aside"
+publish --run 5 --commit "$aside" --title "Only to try" --notes "See if it opens" || wrong "failed"
+releases | head -1 | grep -qF '["Only to try", ' || wrong "$(releases)"
+echo "ok $what"
+
+what="reaches another computer over a build server"
+mkfifo "$top/ready"
+"$rampe" --store "$store" --json serve --listen 127.0.0.1:0 --unauthenticated-for-development >"$top/ready" 2>"$top/output" &
+server=$!
+read -r line <"$top/ready"
+url=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["listening"])' "$line")
+link=$("$rampe" --store "$store" --json server invite --url "$url" --name lab 2>/dev/null |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["link"])')
+other="$top/other"
+"$rampe" --store "$other" source add "$link" --yes >/dev/null
+"$rampe" --store "$other" sync >/dev/null
+[ "$(releases "$other" | wc -l)" = 4 ] || wrong "not all there"
+action='[{"id": "install", "label": "Install and restart", "run": {"macos-arm64": {"command": ["install-rampe"]}}}]'
+releases "$other" | tail -1 | grep -qF "$action" || wrong "$(releases "$other")"
+newest=$("$rampe" --store "$other" --json releases list | python3 -c 'import json, sys; print(json.load(sys.stdin)["releases"][0]["release"])')
+if [ "$(uname -sm)" = "Darwin arm64" ]; then expected=0; else expected=5; fi
+code=0; "$rampe" --store "$other" fetch "$newest" >"$top/output" 2>&1 || code=$?
+[ "$code" = "$expected" ] || wrong "fetch ended with $code"
+[ "$expected" = 0 ] || grep -q macos-arm64 "$top/output" || wrong "doesn't say for what it is"
+"$rampe" --store "$store" releases verify >/dev/null || wrong "damaged"
+echo "ok $what"

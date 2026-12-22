@@ -29,7 +29,11 @@ jobs:
           key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: build and bundle
         id: bundle
-        run: time scripts/bundle-macos
+        # The first one stands for the version that a release replaces. Only the link step is new.
+        run: |
+          time RAMPE_REVISION=older-build scripts/bundle-macos
+          mv dist older
+          time RAMPE_REVISION=$GITHUB_SHA scripts/bundle-macos
       - uses: actions/upload-artifact@v4
         with:
           name: Rampe-macos-arm64
@@ -37,7 +41,7 @@ jobs:
           retention-days: 14
       - name: use it
         run: scripts/prove-macos
-        timeout-minutes: 6
+        timeout-minutes: 8
       - name: tests
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time cargo test --release --workspace --locked --no-fail-fast

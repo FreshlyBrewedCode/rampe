@@ -105,6 +105,8 @@ pub struct Launcher {
     data: Snapshot,
     send: Send,
     clock: Rc<dyn Fn() -> Timestamp>,
+    /// Which Rampe this is. Empty if nobody said.
+    version: SharedString,
     section: Section,
     release: Option<ReleaseRef>,
     run: Option<Id>,
@@ -121,6 +123,8 @@ pub struct Launcher {
     note_of: Option<(Id, String)>,
     /// What was typed and isn't in the store.
     drafts: BTreeMap<Id, String>,
+    /// The question whether to stop what runs is open, or was answered with yes.
+    quitting: bool,
     /// Saves the drafts when nobody types any more.
     save_later: Task<()>,
     /// Runs that ended and whose note was asked for, or left for later.
@@ -167,6 +171,7 @@ impl Launcher {
             data: Snapshot::default(),
             send,
             clock: Rc::new(Timestamp::now),
+            version: SharedString::default(),
             section: Section::Releases,
             release: None,
             run: None,
@@ -178,6 +183,7 @@ impl Launcher {
             note,
             note_of: None,
             drafts: BTreeMap::new(),
+            quitting: false,
             save_later: Task::ready(()),
             asked: BTreeSet::new(),
             later: BTreeSet::new(),
@@ -368,9 +374,42 @@ impl Launcher {
             .collect()
     }
 
+    /// Asks whether to stop what is [running here](Self::running_here) and leave. `done` runs only
+    /// if so. Asked again while the question is open, or while Rampe is closing, it does nothing.
+    pub(crate) fn ask_to_quit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut App) + 'static,
+    ) {
+        if std::mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        let what = match &self.running_here()[..] {
+            [one] => format!("“{one}” is still running"),
+            many => format!("{} apps are still running", many.len()),
+        };
+        let this = cx.weak_entity();
+        parts::confirm_or(
+            what,
+            "Closing Rampe stops it too, so that its log and how it ended are kept.".into(),
+            "Stop and close",
+            move |_, cx| done(cx),
+            move |cx| {
+                let _ = this.update(cx, |view, _| view.quitting = false);
+            },
+            window,
+            cx,
+        );
+    }
+
     /// For pictures and tests that must look the same every time.
     pub fn set_clock(&mut self, clock: impl Fn() -> Timestamp + 'static) {
         self.clock = Rc::new(clock);
+    }
+
+    pub fn set_version(&mut self, version: impl Into<SharedString>) {
+        self.version = version.into();
     }
 
     pub fn selected_release(&self) -> Option<&ReleaseRef> {
@@ -1006,25 +1045,4 @@ impl Render for Launcher {
             .child(bar)
             .child(div().flex_1().min_h_0().w_full().child(content))
     }
-}
-
-/// Asks whether to stop what runs and leave. `done` runs only if so.
-pub fn confirm_quit(
-    running: &[String],
-    window: &mut Window,
-    cx: &mut App,
-    done: impl Fn(&mut App) + 'static,
-) {
-    let what = match running {
-        [one] => format!("“{one}” is still running"),
-        many => format!("{} apps are still running", many.len()),
-    };
-    parts::confirm(
-        what,
-        "Closing Rampe stops it too, so that its log and how it ended are kept.".into(),
-        "Stop and close",
-        move |_, cx| done(cx),
-        window,
-        cx,
-    );
 }

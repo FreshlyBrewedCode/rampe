@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Publishes Rampe as a release of itself, on the build machine. The Mac app is taken from a
+# finished run of the workflow `macos`, everything else from the commit that this run built.
+#
+#   nix develop -c scripts/publish-self                       the newest successful run on main
+#   nix develop -c scripts/publish-self --run ID              another one, of a commit on main
+#   nix develop -c scripts/publish-self --run ID --commit ID  also of a commit that isn't on main
+#   nix develop -c scripts/publish-self --artifact DIR --commit ID --store DIR
+#                                          what is in DIR already, without asking GitHub
+#
+# --title and --notes replace what the commits say, --store DIR chooses another store than `rampe`
+# itself would, --rampe PATH another command than the `rampe` in PATH. --dry-run checks everything and publishes
+# nothing. --no-revision leaves out the revision, which is the commit anyway. The release then has
+# record format 1, and launchers from before format 2 can install it.
+set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
+unset GH_REPO CDPATH
+repo=$(cd "$(dirname "$0")/.." && pwd)
+workflow=.github/workflows/macos.yml
+archive=Rampe-macos-arm64
+
+fail() { echo "error: $*" >&2; exit 1; }
+# Not `command git`: in the bash of macOS its failure ends the script even before `||`.
+git() { env git -C "$repo" "$@"; }
+gh() { (cd "$repo" && env gh "$@"); }
+
+run='' artifact='' commit='' title='' notes='' rampe=rampe store=() dry=() revision=yes
+while [ $# -gt 0 ]; do
+  # An empty value is a variable that somebody forgot to set.
+  case $1 in --dry-run | --no-revision) ;; *) [ "${2:-}" ] || fail "$1 needs a value" ;; esac
+  case $1 in
+    --run) run=$2; shift ;;
+    --artifact) artifact=$2; shift ;;
+    --commit) commit=$2; shift ;;
+    --title) title=$2; shift ;;
+    --notes) notes=$2; shift ;;
+    --rampe) rampe=$2; shift ;;
+    --store) store=(--store "$2"); shift ;;
+    --dry-run) dry=(--dry-run) ;;
+    --no-revision) revision='' ;;
+    *) fail "unknown argument $1, see the top of this script" ;;
+  esac
+  shift
+done
+[ -z "$run" ] || [ -z "$artifact" ] || fail "either --run or --artifact"
+case $run in *[!0-9]*) fail "a run is a number" ;; esac
+[ -z "$artifact" ] || [ ${#store[@]} -gt 0 ] ||
+  fail "--artifact needs --store, because nobody but you says where this app comes from"
+# The program, never a function with this name.
+program=$(type -P -- "$rampe") || fail "there is no command $rampe, name one with --rampe"
+in_store() { "$program" ${store[@]+"${store[@]}"} "$@"; }
+
+if [ "$commit" ]; then
+  # Not a branch, which could mean something else tomorrow.
+  case $commit in *[!0-9a-f]*) fail "--commit takes the id of a commit" ;; esac
+  git cat-file -e "$commit^{commit}" 2>/dev/null || git fetch --quiet origin "$commit" || true
+  commit=$(git rev-parse --verify --quiet --end-of-options "$commit^{commit}") || fail "there is no such commit"
+fi
+
+work=$(mktemp -d)
+cleanup() {
+  # Twice: also one that git was still making.
+  git worktree remove --force --force "$work/source" 2>/dev/null || true
+  rm -rf "$work"
+  git worktree prune
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -z "$artifact" ]; then
+  if [ -z "$run" ]; then
+    run=$(gh run list --workflow "${workflow##*/}" --branch main --status success --limit 1 \
+      --json databaseId --jq '.[].databaseId')
+    [ "$run" ] || fail "no successful run of the workflow macos on main. Start one with: gh workflow run macos.yml --ref main"
+  fi
+  # {owner}/{repo} is the repository of this checkout.
+  facts=$(gh api "repos/{owner}/{repo}/actions/runs/$run" --jq \
+    '[.path, .status, (.conclusion // "none"), .head_sha, .head_repository.id == .repository.id] | map(tostring) | join(" ")')
+  read -r path status conclusion built same <<<"$facts"
+  [ "${path%%@*}" = "$workflow" ] || fail "run $run is of ${path:-another workflow}, not of $workflow"
+  [ "$same" = true ] || fail "run $run built another repository"
+  [ "$status $conclusion" = "completed success" ] || fail "run $run is $status with the result $conclusion"
+  if [ "$commit" ]; then
+    [ "$built" = "$commit" ] || fail "run $run built $built, not $commit"
+  else
+    git fetch --quiet origin main
+    git merge-base --is-ancestor "$built" FETCH_HEAD 2>/dev/null ||
+      fail "run $run built $built, which is not on main. If that is what you want, add --commit $built"
+    commit=$built
+  fi
+  artifact=$work/artifact
+  gh run download "$run" --name "$archive" --dir "$artifact" || fail "run $run has no artifact $archive any more"
+fi
+[ "$commit" ] || fail "--artifact needs --commit, to know what it should be"
+
+# The program that installs, the manifest and the text come from the commit, not from here.
+git worktree add --quiet --detach "$work/source" "$commit"
+[ -f "$work/source/rampe.toml" ] || fail "$commit is older than Rampe's own manifest"
+
+cat >"$work/unpack.py" <<'PY'
+import os, plistlib, sys, tarfile
+archive, output, commit = sys.argv[1:]
+def fail(text): sys.exit(f"error: {archive}: {text}")
+try:
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar.getmembers():
+            parts = member.name.split("/")
+            if parts[0] != "Rampe.app" or ".." in parts:
+                fail(f"has {member.name!r}, which is not in Rampe.app")
+        # Refuses devices, and links that leave the directory.
+        tar.extractall(output, filter="data")
+    # Through a link inside the app something can still land beside it.
+    if os.listdir(output) != ["Rampe.app"] or os.path.islink(os.path.join(output, "Rampe.app")):
+        fail("has more than Rampe.app")
+    app = os.path.join(output, "Rampe.app/Contents")
+    with open(os.path.join(app, "Info.plist"), "rb") as file:
+        info = plistlib.load(file)
+    with open(os.path.join(app, "MacOS/rampe"), "rb") as file:
+        magic = file.read(8)
+except (OSError, tarfile.TarError, plistlib.InvalidFileException, ValueError) as error:
+    fail(error)
+if info.get("CFBundleIdentifier") != "dev.rampe.Rampe":
+    fail("is another app")
+if magic != bytes.fromhex("cffaedfe0c000001"):
+    fail("its program is not for a Mac with Apple Silicon")
+if info.get("RampeRevision") != commit:
+    fail(f"was built from {info.get('RampeRevision')}, not from {commit}")
+print(info["CFBundleShortVersionString"])
+PY
+mkdir "$work/unpacked"
+version=$(python3 -I "$work/unpack.py" "$artifact/$archive.tar.gz" "$work/unpacked" "$commit")
+
+# Only now the program that installs, so that nothing in the archive can take its place.
+output=$work/source/dist/release-macos-arm64
+mkdir -p "${output%/*}"
+mkdir "$output"
+mv "$work/unpacked/Rampe.app" "$output/"
+cp "$work/source/packaging/macos/install-rampe" "$output/"
+
+# What pull requests are called, because the subject of a merge only has a number and a branch.
+titles() {
+  git log --first-parent --format='%s%x1f%b%x1e' "$@" | python3 -I -c '
+import sys
+for entry in sys.stdin.read().split("\x1e"):
+    subject, _, body = entry.strip().partition("\x1f")
+    if subject.startswith("Merge pull request") and body.strip():
+        subject = body.strip().splitlines()[0]
+    if subject:
+        print(subject.replace("[macos]", "").strip()[:200])'
+}
+[ "$title" ] || title=$(titles -1 "$commit")
+if [ -z "$notes" ]; then
+  last=$(in_store --json releases list rampe | python3 -I -c '
+import json, sys
+found = [r for r in json.load(sys.stdin)["releases"] if r["source"] == "local" and r["commit"]]
+print(found[0]["commit"]["id"] if found else "")')
+  notes="Installing it replaces Rampe in the Applications folder, closes this window and opens the new one. If the window stays open, quit Rampe and open it again."
+  # Launchers from before format 2 are also from before `rampe quit`.
+  [ "$revision" ] || notes="Installing it replaces Rampe in the Applications folder. The first version of Rampe can't restart by itself: when the install is finished, quit Rampe and open it again. Later versions do that on their own."
+  if [ "$last" ] && [ "$last" != "$commit" ] && git merge-base --is-ancestor "$last" "$commit" 2>/dev/null; then
+    changes=$(titles -50 "$last..$commit" | sed 's/^/- /')
+    notes="$changes"$'\n\n'"$notes"
+  fi
+fi
+
+into=$(in_store --json storage show | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["store"])')
+if [ ${#dry[@]} -gt 0 ]; then doing="Would publish"; else doing="Publishing"; fi
+echo "$doing Rampe $version, commit $commit, into the store $into"
+in_store publish --manifest "$work/source/rampe.toml" --version="$version" --title="$title" \
+  --notes="$notes" ${revision:+"--revision=$commit"} ${dry[@]+"${dry[@]}"}

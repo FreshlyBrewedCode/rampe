@@ -4,6 +4,7 @@
 mod downloads;
 mod network;
 mod output;
+mod version;
 #[cfg(feature = "ui")]
 mod window;
 
@@ -30,7 +31,7 @@ use output::Output;
 
 /// Publish, run and look after releases of apps that are still being made.
 #[derive(Parser)]
-#[command(version, arg_required_else_help = true)]
+#[command(version = version::LONG.as_str(), arg_required_else_help = true)]
 struct Cli {
     /// Print one JSON document instead of text.
     #[arg(long, global = true)]
@@ -80,6 +81,14 @@ enum Command {
     /// About being a build server.
     #[command(subcommand)]
     Server(network::Server),
+    /// Ask the open window to close, as its menu does, and wait until it has. It asks the person
+    /// first if an app is running.
+    #[cfg(feature = "ui")]
+    Quit {
+        /// Give up waiting after this time. The window may still close later.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        timeout: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,8 +285,15 @@ fn main() -> ExitCode {
 
 fn execute(cli: Cli) -> Result<(Output, u8)> {
     let root = cli.store.map_or_else(Store::default_root, Ok)?;
+    // Before the store is opened, which would create one.
+    #[cfg(feature = "ui")]
+    if let Command::Quit { timeout } = cli.command {
+        return Ok((window::quit(&root, Duration::from_secs(timeout))?, 0));
+    }
     let store = Store::open(&root)?;
     let output = match cli.command {
+        #[cfg(feature = "ui")]
+        Command::Quit { .. } => unreachable!("done above"),
         Command::Key(Key::Create) => output::key(&store.create_key()?),
         Command::Key(Key::Show) => output::key(&store.public_key()?),
         Command::Publish(args) => publish(&store, args)?,

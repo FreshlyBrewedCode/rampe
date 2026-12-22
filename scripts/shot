@@ -57,5 +57,5 @@ for appearance in light dark; do
   sleep 2
   maim --hidecursor "$out/window-$appearance.png"
   echo "$out/window-$appearance.png"
-  kill "$app"; wait "$app" 2>/dev/null || true
+  "$built/rampe" --store "$state/store" quit --timeout 20; wait "$app" || true
 done

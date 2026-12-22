@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Uses dist/Rampe.app like a person would, on a throwaway hosted runner, and writes what it saw to
-# proof/. Installs into /Applications and fills the default store: never run it on somebody's Mac.
+# Uses Rampe.app like a person would, on a throwaway hosted runner, and writes what it saw to
+# proof/. Installs older/Rampe.app with curl first and lets a release replace it by dist/Rampe.app.
+# Works in /Applications and the default store: never run it on somebody's Mac.
 set -uo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "only for a hosted runner" >&2; exit 1; }
 cd "$(dirname "$0")/.." || exit 1
@@ -16,7 +17,8 @@ check() { local what=$1; shift; if "$@"; then echo "PASS $what"; else echo "FAIL
 eventually() { for _ in $(seq 40); do "$@" && return 0; sleep 0.5; done; return 1; }
 logged() { grep -qF -- "$1" "$log" 2>/dev/null; }
 # The window, not a command of the CLI that is running at the same time.
-count() { pgrep -f "^$bin( rampe://.*)?$" | wc -l | tr -d ' '; }
+windows() { pgrep -f "^$bin( rampe://.*| --store $store)?$"; }
+count() { windows | wc -l | tr -d ' '; }
 is_count() { [ "$(count)" = "$1" ]; }
 is_front() { lsappinfo info -only name "$(lsappinfo front)" | grep -q '"Rampe"'; }
 shot() { screencapture -x "proof/$1.png" && echo "picture $1.png"; }
@@ -40,11 +42,13 @@ print(json.dumps(found[0] if isinstance(found, list) else next(iter(found.values
 run_says() { newest_run | grep -q "$1"; }
 
 say "machine"; sw_vers; system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal|Resolution'
+new=$PWD/dist/Rampe.app/Contents/MacOS/rampe
+"$PWD/older/Rampe.app/Contents/MacOS/rampe" --version; "$new" --version
 say "binary"; vtool -show-build dist/Rampe.app/Contents/MacOS/rampe; otool -L dist/Rampe.app/Contents/MacOS/rampe
 du -sh dist/Rampe.app dist/Rampe-macos-arm64.tar.gz; codesign -dv dist/Rampe.app
 
 say "install with curl and tar"
-(cd dist && exec python3 -m http.server 8931 --bind 127.0.0.1) >/dev/null 2>&1 & web=$!
+(cd older && exec python3 -m http.server 8931 --bind 127.0.0.1) >/dev/null 2>&1 & web=$!
 sleep 2
 curl -fsSL http://127.0.0.1:8931/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
 kill $web
@@ -89,6 +93,55 @@ sleep 2; shot source-link
 key 'key code 36'; sleep 2
 check "Enter trusts nothing" [ -z "$(ls "$store/sources" 2>/dev/null)" ]
 
+say "a new version arrives as a release and replaces this one"
+version() { "$bin" --version; }
+check "the old one says what it is" [ "$(version | grep -c older-build)" = 1 ]
+check "also in its window" logged "older-build"
+lab="$RUNNER_TEMP/the lab"
+"$new" --store "$lab" key create
+check "publish-self" scripts/publish-self --artifact dist --commit "$GITHUB_SHA" --store "$lab" --rampe "$new"
+"$new" --store "$lab" serve --listen 127.0.0.1:8932 --unauthenticated-for-development & server=$!
+field() { python3 -c "import json, sys; print(json.load(sys.stdin)$1)"; }
+"$bin" source add "$("$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name lab | field '["link"]')" --yes
+id=$("$new" --store "$lab" --json releases list | field '["releases"][0]["release"]')
+offered() { [ "$("$bin" --json releases show "$id" 2>/dev/null | field '["state"]' 2>/dev/null)" = "$1" ]; }
+check "it appears by itself" eventually offered available
+open "rampe://release?key=$("$new" --store "$lab" --json key show | field '["id"]')&app=rampe&release=$id"
+sleep 3; shot old-version
+click 395 200
+check "a click downloads it" eventually offered ready
+sleep 2; shot old-version-ready
+old_window=$(windows)
+click 395 200
+installed() { newest_run | grep -q '"app": "rampe"' && newest_run | grep -q '"code": 0'; }
+check "a click installs it" eventually installed
+sleep 0.5; shot installed
+another_window() { [ "$(count)" = 1 ] && [ "$(windows)" != "$old_window" ]; }
+check "a new window takes over" eventually another_window
+check "the app is the new one" [ "$(version)" = "rampe 0.1.0 ($GITHUB_SHA)" ]
+plutil -extract RampeRevision raw -o - /Applications/Rampe.app/Contents/Info.plist
+check "and so is its window" eventually logged "first instance, Rampe 0.1.0 · ${GITHUB_SHA:0:10}"
+check "which is up" eventually logged "window open"
+check "in front" eventually is_front
+sleep 3; shot new-version
+check "one process" is_count 1
+check "it verifies" codesign --verify --strict /Applications/Rampe.app
+check "nothing is left over" [ -z "$(ls -A /Applications | grep '^\.Rampe')" ]
+report=$("$new" --store "$lab" --json runs wait --release "$id" --timeout 20)
+echo "$report"
+echo "-- the log in the store that published it"; cat "$(field '["log"]' <<<"$report")"
+check "the report says what happened" grep -q "Installed Rampe 0.1.0 ($GITHUB_SHA) in /Applications/Rampe.app, in place of 0.1.0 (older-build)" \
+  "$(field '["log"]' <<<"$report")"
+echo "-- what took over"; cat "$HOME/Library/Logs/Rampe-install.log"
+
+say "a damaged one is refused by the real codesign"
+trial="$RUNNER_TEMP/a trial"; mkdir -p "$trial/apps"
+cp -R dist/Rampe.app packaging/macos/install-rampe "$trial/"
+echo >>"$trial/Rampe.app/Contents/Resources/Rampe.icns"
+RAMPE_TEST_APPLICATIONS="$trial/apps" "$trial/install-rampe"
+check "refused" [ $? = 1 ]
+check "nothing installed" [ -z "$(ls -A "$trial/apps")" ]
+
 say "Play"
 before=$("$bin" --json runs list | grep -c '"run":')
 open "$(link sunward "$newest")"; sleep 3
@@ -104,6 +157,13 @@ say "appearance changes while open"
 dark='tell appearance preferences to set dark mode to not dark mode'
 key "$dark"; sleep 3; shot appearance-flipped; key "$dark"
 
+say "rampe quit asks while something runs"
+"$bin" quit --timeout 3
+check "it says that the window is still open" [ $? = 8 ]
+shot quit-command-asks
+key 'key code 36'; sleep 2
+check "still there" is_count 1
+
 say "cmd-q asks while something runs"
 key 'keystroke "q" using command down'; sleep 2; shot quit-asks
 check "still there" is_count 1
@@ -114,7 +174,17 @@ click 652 174
 check "Stop and close ends it" eventually is_count 0
 check "and what it started" run_says '"signal": 15'
 newest_run
+"$bin" quit
+check "nothing to quit" [ $? = 3 ]
+
+say "a link opens the new version, not its copy in the store"
+open "$(link clock "$clock")"
+check "it arrives" eventually logged "release=$clock"
+check "at the installed one" is_count 1
+"$bin" quit
+check "and that closes when nothing runs" [ $? = 0 ]
 pkill TextEdit
+kill "$server"
 
 cp "$log" proof/ui.log
 exit $failed
