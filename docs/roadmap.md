@@ -28,14 +28,19 @@ What it taught:
 
 Roughly in this order. The first group is small and goes first.
 
-1. **Notes that arrive.** The report goes back at once, a note follows whenever it is written, and the window asks for one when a run ends.
-2. **A better manifest**, with a new record format: default and required variants, variants limited to actions, hidden actions, `rampe run … -- ARGS`, the app's own revision in the release.
+1. **Notes that arrive.** The report goes back at once, a note follows whenever it is written, and the window asks for one when a run ends. *Built.*
+2. **A better manifest**, with a new record format: default and required variants, variants limited to actions, hidden actions, `rampe run … -- ARGS`, the app's own revision in the release. *Built.* A release that uses none of this is still written as format 1, so launchers that weren't updated keep reading it.
 3. **Rampe as a release of itself**, so a new launcher arrives like any other release. *Built*: its action replaces the app and restarts it ([how](ui.md#a-new-version)). That a person still presses it stays until wave 3.
 4. **Settings**: sources (add by pasted link, rename, remove), per app what is prepared in the background (nothing, the newest release, all), the cleanup policy with an automatic mode, whether reports are sent. The same for a linked server where the server allows it. *Built.*
 5. **Background preparation** of builds, as the setting says. *Built.*
+
+Items 1 to 5 are built and reviewed, and the build server runs them. They wait for the second playtest on the user's Mac, which decides whether Settings does what was asked for.
+
 6. **Other sources**: GitHub releases and git branches, marked unsigned unless they carry Rampe signatures.
 7. **Source payloads and opt-in local builds**, including the fallback when a release has no build for this platform.
 
 ## Wave 3 · working copies
+
+**What works without it, since 2026-12-22:** an app can bring its own editor action. The first one is a game's workshop: its release carries a script that copies the project to a folder of the person's own, opens the editor on it and waits, and puts the changed files into the run's report when the editor closes. Rampe has no part in it beyond starting an action and sending a report. What it can't do is what this wave is for: Rampe knowing the working copy, changes as a branch, and opening a build server's work in progress.
 
 Open a release in its editor on a separate copy and send changes back as a branch, through git and GitHub: the user asked for "Open in Godot" as a secondary action, also for a build server's work in progress, "then handing changes back". Rampe stays ignorant of Godot: the app's manifest declares the editor action and what it needs. Rampe replaces itself when a newer release of it is there. Retire the earlier game launcher once this covers its daily use.
