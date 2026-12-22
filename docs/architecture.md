@@ -150,7 +150,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Everything that a request can make expensive is bounded, see [server.md](server.md#routes). Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-**Changes over the network** are reports and the notes about them, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
+**Changes over the network** are reports and the notes about them, pinning and removing for what was published there, cleaning up the store by its own policy, and changing that policy where `server.toml` allows it ([Storage](#storage)). The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
 
 ## Launcher
 
@@ -221,6 +221,8 @@ Both sides use the same store layout and the same policy.
 ```
 format                              layout version
 lock                                held while something is added or removed
+cleanup.lock                        held during a whole cleanup, so that there is one at a time
+cleanup.json                        when the last cleanup ran, and what it freed
 policy.toml                         optional, see below
 server.toml                         optional, whom `rampe serve` answers and under which name
 sources/<source>.toml               a build server: its address and pinned keys
@@ -232,7 +234,8 @@ partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
 runs/<run>/                         run.json, output.log, files/, lock. Also received reports
 downloads/<name>                    offered besides releases, unsigned, never cleaned up
-changes.log                         what was changed over the network
+changes.log                         what was changed over the network, and what the server removed
+                                    by itself
 tmp/                                work in progress, each with its own lock
 ```
 
@@ -242,8 +245,27 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its reports is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody is working on.
 
+**Automatic cleanup.** With `automatic = true` in `policy.toml` nobody has to ask. It is off by default, so nothing changes for a store that never asked for it. Agents publish many releases a day, and a build machine shouldn't fill up because nobody thought of it.
+
+- **When** is decided in one place, `Store::cleanup_due` in `rampe-core`, for `rampe serve` and for a window alike: when a release or a file of one came in since the last cleanup, or an hour after that. The server looks every ten seconds. `cleanup.json` holds what was there at the end of the last cleanup, so this survives a restart.
+- **Not in the first ten minutes after `policy.toml` changed.** A wrong number deletes work, so there is time to put it right.
+- **What goes** is what `storage clean` would remove, with one difference: the newest release of each app stays even with `keep_newest = 0`. Otherwise a release would go right after it was published.
+- **One at a time**, also across processes. An automatic one that finds another under way does nothing.
+- **Nobody waits for it.** It has a thread of its own. Lists, records and downloads need no lock. A change, a report or `/v1/storage` can wait for the moment in which it decides, about half a second for 100,000 files. Deleting happens after that. A download that is under way from this server ends well, because its file is open already, but it can't go on in a second attempt.
+- **Nothing goes that isn't in `changes.log` first**, with `"by": "server"`. If that can't be written, nothing is removed, also not to make room on a full disk. `rampe storage clean` on the machine isn't logged and doesn't need that.
+- If the server is stopped in the middle, the next start finds a cleanup due and does the rest.
+
 **Reports from other computers** have limits of their own, `max_reports` (1000) and `max_reports_mb` (5000) for the whole store, and never make a release go. When a new one arrives and there is no room, the oldest go, except those of pinned releases. If only such are left, the new one is refused. To keep the reports of a release, pin it. The oldest go rather than the new one, because the newest report is the one that somebody waits for. Two that arrive at the same moment can go over the limit until the next one.
 
 Expiring removes payloads and keeps the release record and its reports. Removal always follows references, so shared files survive. A record that can't be read hides which files it needs, so until it is removed no unreferenced file goes. Runs of this computer have a size limit each but no lifetime yet.
 
-The storage view covers this computer and every linked server. Each keeps its own policy: a launcher can ask a server to show its usage, pin, remove or clean up, but not change how long it keeps things.
+The storage view covers this computer and every linked server. Each keeps its own policy. A launcher can ask a server to show its usage, pin, remove or clean up.
+
+**Changing a server's policy from a launcher** needs `remote_policy = true` in the server's `server.toml`. The person who plays is often the one who knows what may go, and sits at another computer. But it decides what is deleted there later, for everybody, so whoever runs the server allows it first.
+
+- **There are limits**, because a wrong number deletes work: `keep_newest` 1 to 1000, `keep_days` 1 to 3650, `max_total_mb` 1000 to 10,000,000. The lower ones keep one request from emptying a server. 1000 MB also catches somebody who types 20 and means GB. The upper ones catch a few digits too many, with which nothing would ever go. On the machine itself they don't count.
+- **It is always the whole policy**, never one value. So two changes at the same moment leave one of them and no mix.
+- **It removes nothing.** The answer has a dry run under the new policy, so a person sees what would go. The next cleanup does it, whoever asks for that. With `automatic` that is ten minutes later at the earliest.
+- **The limits for reports stay out of reach.** They protect the server from those who send.
+- **A server that doesn't allow it says so** and is not mistaken for one that is too old. `/v1/storage` has `remote_policy`, so nobody has to try.
+- **The new values stand next to `policy` in all answers and not in it**, because older launchers refuse a policy with a field that they don't know.

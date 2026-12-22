@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rampe_core::Error;
-use rampe_core::cleanup::{Cleaned, Usage};
+use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
@@ -720,8 +720,73 @@ fn last_lines(log: &Path) -> String {
     quoted(&last.join("\n"))
 }
 
+/// What goes in a cleanup, and when there is one.
+fn policy_text(settings: &Settings, last: Option<&LastCleanup>) -> String {
+    let policy = &settings.policy;
+    let mut text = format!(
+        "policy: keep the newest {} per app and everything younger than {} days, at most {} without reports. At most {} reports with {}\n",
+        policy.keep_newest,
+        policy.keep_days,
+        size(policy.max_total_mb.saturating_mul(1_000_000)),
+        policy.max_reports,
+        size(policy.max_reports_mb.saturating_mul(1_000_000))
+    );
+    text.push_str(match settings.automatic {
+        true => "cleans up by itself\n",
+        false => "cleans up only when asked\n",
+    });
+    if let Some(last) = last {
+        let who = if last.automatic { ", by itself" } else { "" };
+        let what = match (last.expired, last.freed) {
+            (0, 0) => "nothing to remove".to_owned(),
+            (expired, freed) => format!("freed {}, releases expired: {expired}", size(freed)),
+        };
+        text.push_str(&format!("last cleanup {}{who}: {what}\n", time(last.at)));
+    }
+    text
+}
+
+/// How a store cleans up.
+pub struct Known {
+    pub place: String,
+    pub settings: Settings,
+    pub last: Option<LastCleanup>,
+    /// For a build server: whether it lets this computer change it, if it says so.
+    pub remote: Option<Option<bool>>,
+    /// After a change.
+    pub planned: Option<Cleaned>,
+}
+
+pub fn policy(known: &Known, changed: bool) -> Output {
+    let mut json = with(&known.settings, json!({"last_cleanup": known.last}));
+    let mut text = format!(
+        "{}\n{}",
+        known.place,
+        policy_text(&known.settings, known.last.as_ref())
+    );
+    if let Some(remote) = known.remote {
+        text.push_str(match remote {
+            Some(true) => "launchers can change this\n",
+            Some(false) => {
+                "launchers can't change this. `remote_policy = true` in `server.toml` there allows it\n"
+            }
+            None => "its Rampe is too old for changing this from here\n",
+        });
+        json = with(&json, json!({"remote_policy": remote}));
+    }
+    if let Some(planned) = &known.planned {
+        let planned = cleaned(planned);
+        text.push_str(match changed {
+            true => "\nchanged. Nothing was removed yet, a cleanup now would do this:\n",
+            false => "\nit was like that already. A cleanup now would do this:\n",
+        });
+        text.push_str(&planned.text);
+        json = with(&json, json!({"changed": changed, "planned": planned.json}));
+    }
+    Output::new(json, text)
+}
+
 pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
-    let policy = &usage.policy;
     let mut text = format!(
         "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n  downloads {}\n  reports from other computers {}\n",
         size(usage.total),
@@ -733,14 +798,7 @@ pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
         size(usage.downloads),
         size(usage.reports)
     );
-    text.push_str(&format!(
-        "policy: keep the newest {} per app and everything younger than {} days, at most {} without reports. At most {} reports with {}\n",
-        policy.keep_newest,
-        policy.keep_days,
-        size(policy.max_total_mb.saturating_mul(1_000_000)),
-        policy.max_reports,
-        size(policy.max_reports_mb.saturating_mul(1_000_000))
-    ));
+    text.push_str(&policy_text(&usage.settings(), usage.last_cleanup.as_ref()));
     let mut releases = usage.releases.clone();
     releases.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let rows: Vec<_> = releases

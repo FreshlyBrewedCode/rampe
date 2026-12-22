@@ -476,3 +476,63 @@ fn refused(machine: &Machine, id: &str, change: fn(&mut Value), reason: &str) {
     let listed = list["refused"][0]["reason"].as_str().unwrap();
     assert!(listed.contains(reason), "{listed}");
 }
+
+#[test]
+fn the_cleanup_policy_is_shown_and_changed() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    let old = machine.publish();
+    machine.change_app("new");
+    machine.publish();
+    let policy = |args: &[&str]| machine.json(0, &[&["storage", "policy"], args].concat());
+    let known = policy(&[]);
+    assert_eq!(known["policy"]["keep_newest"], 5);
+    assert_eq!(known["automatic"], false);
+    assert_eq!(known["last_cleanup"], Value::Null);
+    assert!(known.get("remote_policy").is_none() && known.get("changed").is_none());
+    assert!(!machine.path("store/policy.toml").exists());
+
+    // On this machine nothing keeps anybody from being strict.
+    let changed = policy(&[
+        "--keep-newest",
+        "1",
+        "--keep-days",
+        "0",
+        "--automatic",
+        "on",
+    ]);
+    assert_eq!(
+        (&changed["changed"], &changed["automatic"]),
+        (&true.into(), &true.into())
+    );
+    assert_eq!(changed["planned"]["releases"][1]["release"], *old);
+    assert_eq!(changed["planned"]["releases"][1]["keep"], false);
+    let text = fs::read_to_string(machine.path("store/policy.toml")).unwrap();
+    assert_eq!(text, "keep_newest = 1\nkeep_days = 0\nautomatic = true\n");
+    assert_eq!(policy(&["--automatic", "on"])["changed"], false);
+    let text = machine.text(0, &["storage", "policy", "--automatic", "off"]);
+    assert!(
+        text.contains("Nothing was removed yet") && text.contains("only when asked"),
+        "{text}"
+    );
+
+    machine.json(0, &["storage", "clean"]);
+    let last = machine.json(0, &["storage", "show"])["last_cleanup"].clone();
+    assert_eq!(
+        (&last["expired"], &last["automatic"]),
+        (&1.into(), &false.into())
+    );
+    assert!(last["freed"].as_u64().unwrap() > 0);
+    let text = machine.text(0, &["storage", "show"]);
+    assert!(text.contains("releases expired: 1"), "{text}");
+
+    for bad in [
+        &["--keep-newest", "-1"][..],
+        &["--keep-days", "1.5"],
+        &["--max-total-mb", "all"],
+        &["--automatic", "maybe"],
+        &["--automatic"],
+    ] {
+        machine.text(2, &[&["storage", "policy"], bad].concat());
+    }
+}

@@ -122,6 +122,8 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `runs wait --note RUN [--since TIME] [--timeout SECONDS]` | Waits for the note about a report that is here. One that is here already counts, with `--since` only one that changed after that time |
 | `quit [--timeout SECONDS]` | Only with the window: asks the one that is open on this store to close, as its menu does, and waits up to 60 seconds for that. The window asks first if an app is running. 3 if none is open, 8 if it is still open |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
+| `storage policy [--keep-newest N] [--keep-days N] [--max-total-mb N] [--automatic on\|off]` | Shows the policy, or changes what is given and keeps the rest. Removes nothing, and says what a cleanup would remove now. With `--automatic on`, `rampe serve` [cleans up by itself](architecture.md#storage). Comments in `policy.toml` are lost |
+| `storage policy --source NAME […]` | The same on a build server. Changing needs `remote_policy = true` in its [`server.toml`](server.md#keep-it-from-filling-up), and there are limits |
 | `storage show\|clean --source NAME` | On a build server. `clean` shows what would go and asks, unless `--dry-run` or `--yes` is given |
 
 `RELEASE` and `RUN` are ids or the unique start of one, and a whole id always means that one. `APP/RELEASE` and `SOURCE/APP/RELEASE` work too. If several sources have an app, `run` without a release needs `--source`. What was published on this machine is the source `local`.
@@ -136,8 +138,8 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 1 | `io` | The operating system refused something |
 | 2 | `invalid` | The command line or the manifest is wrong |
 | 3 | `not-found` | No such app, release, run, action, variant, key or download |
-| 4 | `refused` | A signature, hash, archive or stored report failed its check |
-| 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started |
+| 4 | `refused` | A signature, hash, archive or stored report failed its check, or a build server doesn't allow this |
+| 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
 | 6 | `build-failed` | A build command failed, nothing was published |
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use, or the window is still open |
@@ -169,8 +171,10 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
 | `runs send` | `{runs: [run]}`, those that it tried |
 | `quit` | `{closed: true}` |
-| `storage show` | `{store, policy, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there |
-| `storage show --source` | The same with `source` instead of `store` |
+| `storage show` | `{store, policy, automatic, last_cleanup, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases |
+| `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
+| `storage policy` | `{store, policy, automatic, last_cleanup}`. After a change also `changed`, which is `false` if it was like that already, and `planned`, a document like that of `storage clean --dry-run` |
+| `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
 
 A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.

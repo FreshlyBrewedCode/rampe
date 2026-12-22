@@ -141,6 +141,16 @@ impl Refusal {
         Self::new(StatusCode::FORBIDDEN, why)
     }
 
+    /// A change that this server knows and that its owner didn't allow. As JSON, unlike what a
+    /// server says that doesn't know the change, or that doesn't answer the login.
+    pub fn not_allowed(why: &str) -> Self {
+        let kind = Some(Kind::Refused);
+        Refusal {
+            kind,
+            ..Self::new(StatusCode::FORBIDDEN, why)
+        }
+    }
+
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "There is nothing here.")
     }

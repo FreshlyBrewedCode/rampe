@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Machine, check};
+use common::{Machine, check, until};
 use front::{Front, TOO_OLD};
 use serde_json::{Value, json};
 
@@ -710,6 +710,194 @@ fn a_servers_storage_is_managed_only_when_asked_to() {
     );
     let log = fs::read_to_string(there.path("store/changes.log")).unwrap();
     assert_eq!(log.matches("\"state\":\"done\"").count(), 4);
+}
+
+/// Publishes one release as if that had been `days` ago.
+fn publish_old(machine: &Machine, days: i64) -> String {
+    machine.change_app(&format!("{days} days old"));
+    let id = machine.publish();
+    let then = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+    machine.sign_changed(&id, |record| record["created"] = json!(then));
+    id
+}
+
+fn state_of(machine: &Machine, release: &str) -> Value {
+    machine.json(0, &["releases", "show", release])["state"].clone()
+}
+
+#[test]
+fn a_servers_policy_changes_only_where_the_server_allows_it() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    let [oldest, older, newest] = [9, 6, 0].map(|days| publish_old(&there, days));
+    let allow = |allowed: bool| {
+        let config = format!("remote_policy = {allowed}\n");
+        fs::write(there.path("store/server.toml"), config).unwrap();
+    };
+    allow(true);
+    let (server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let show = ["storage", "policy", "--source", "lab"];
+    let known = here.json(0, &show);
+    assert_eq!(known["source"], "lab");
+    assert_eq!(
+        (&known["policy"]["keep_newest"], &known["automatic"]),
+        (&json!(5), &json!(false))
+    );
+    assert_eq!(known["remote_policy"], true);
+    assert!(known.get("planned").is_none());
+    assert_eq!(
+        here.json(0, &["storage", "show", "--source", "lab"])["remote_policy"],
+        true
+    );
+
+    // Tighter. What isn't given stays, and nothing goes yet.
+    let tighten = ["--keep-newest", "1", "--keep-days", "7"];
+    let changed = here.json(0, &[&show[..], &tighten].concat());
+    assert_eq!(changed["changed"], true);
+    assert_eq!(
+        changed["policy"],
+        json!({"keep_newest": 1, "keep_days": 7, "max_total_mb": 20_000, "max_reports": 1000, "max_reports_mb": 5000})
+    );
+    let planned = changed["planned"]["releases"].as_array().unwrap();
+    let going: Vec<_> = planned.iter().filter(|r| r["keep"] == false).collect();
+    assert_eq!(going.len(), 1);
+    assert_eq!(going[0]["release"], *oldest);
+    assert_eq!(
+        there.json(0, &["storage", "policy"])["policy"],
+        changed["policy"]
+    );
+    assert_eq!(state_of(&there, &oldest), "ready");
+    here.json(0, &["storage", "clean", "--source", "lab", "--yes"]);
+    assert_eq!(state_of(&there, &oldest), "expired");
+    assert!(
+        [&older, &newest]
+            .iter()
+            .all(|r| state_of(&there, r) == "ready")
+    );
+    let last = here.json(0, &show)["last_cleanup"].clone();
+    assert_eq!(
+        (&last["expired"], &last["automatic"]),
+        (&json!(1), &json!(false))
+    );
+
+    let log = || {
+        let log = fs::read_to_string(there.path("store/changes.log")).unwrap();
+        let lines = log
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        lines.collect::<Vec<_>>()
+    };
+    let lines = log();
+    let words: Vec<_> = lines
+        .iter()
+        .map(|l| (l["change"].as_str().unwrap(), l["state"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        ("policy", "begun"),
+        ("policy", "done"),
+        ("clean", "begun"),
+        ("clean", "done"),
+    ];
+    assert_eq!(words, expected);
+    assert_eq!(
+        (
+            &lines[1]["old"]["keep_newest"],
+            &lines[1]["new"]["keep_newest"]
+        ),
+        (&json!(5), &json!(1))
+    );
+
+    // Below what the network may ask for.
+    for bad in [
+        ["--keep-newest", "0"],
+        ["--keep-days", "0"],
+        ["--max-total-mb", "20"],
+    ] {
+        assert_eq!(kind(&here.json(2, &[&show[..], &bad].concat())), "invalid");
+    }
+    // The server is asked to do the rest by itself, and to stop doing that.
+    for (word, on) in [("on", true), ("off", false)] {
+        let changed = here.json(0, &[&show[..], &["--automatic", word]].concat());
+        assert_eq!(
+            (&changed["automatic"], &changed["policy"]["keep_days"]),
+            (&json!(on), &json!(7))
+        );
+    }
+    drop(server);
+
+    allow(false);
+    let before = (fs::read(there.path("store/policy.toml")).unwrap(), log());
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "remove", "lab"]);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    assert_eq!(here.json(0, &show)["remote_policy"], false);
+    let error = here.json(4, &[&show[..], &["--keep-newest", "2"]].concat());
+    assert_eq!(kind(&error), "refused");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("remote_policy"), "{message}");
+    assert_eq!(
+        (fs::read(there.path("store/policy.toml")).unwrap(), log()),
+        before
+    );
+    assert_eq!(state_of(&there, &older), "ready");
+}
+
+#[test]
+fn a_server_that_is_killed_while_it_cleans_up_goes_on_at_the_next_start() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    // Many files take a while to remove.
+    let script = "mkdir -p out/bin; cp app.sh out/bin/app; chmod +x out/bin/app
+        for n in $(seq 600); do echo $n > out/$n; done";
+    fs::write(machine.path("project/build.sh"), script).unwrap();
+    let store = |name: &str| machine.path("store").join(name);
+    let count = |name: &str| fs::read_dir(store(name)).unwrap().count();
+    let begun = || {
+        let log = fs::read_to_string(store("changes.log")).unwrap_or_default();
+        log.matches("\"state\":\"begun\"").count()
+    };
+    let policy = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
+    fs::write(store("policy.toml"), policy).unwrap();
+    let file = fs::File::options().append(true).open(store("policy.toml"));
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    file.unwrap().set_modified(long_ago).unwrap();
+    let mut interrupted = 0;
+    for (round, pause) in [0, 2, 8].into_iter().enumerate() {
+        let mut newest = String::new();
+        for number in 0..2 {
+            machine.change_app(&format!("{round} {number}"));
+            newest = machine.publish();
+            // Unpacks it.
+            machine.json(0, &["run", "hello", &newest]);
+        }
+        let before = begun();
+        let (mut server, _) = serve(&machine);
+        let start = Instant::now();
+        while begun() == before {
+            assert!(start.elapsed() < Duration::from_secs(30), "it never begins");
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        interrupted += usize::from(count("tmp") > 0 || count("blobs") > 1);
+
+        // Whatever it left, each release is whole or gone.
+        let verified = machine.json(0, &["releases", "verify"]);
+        let releases = verified["releases"].as_array().unwrap();
+        assert!(releases.iter().all(|r| r["ok"] == true), "{verified}");
+        assert_eq!(state_of(&machine, &newest), "ready");
+
+        let (_server, _) = serve(&machine);
+        until("the rest goes", || {
+            count("tmp") == 0 && count("blobs") == 1 && count("builds") == 1
+        });
+        assert_eq!(state_of(&machine, &newest), "ready");
+        until("it has ended", || {
+            machine.json(0, &["storage", "show"])["last_cleanup"]["automatic"] == true
+        });
+    }
+    println!("interrupted {interrupted} of 3");
 }
 
 /// Puts a report into a store as it would be there, `change`d.

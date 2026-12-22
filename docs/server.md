@@ -17,7 +17,14 @@ tailscale serve --bg --https=8449 http://127.0.0.1:7960
 rampe server invite                                        # the link for `rampe source add`
 ```
 
-`--public-url`, `--allow-login` and `--listen` do the same on the command line of `serve` and win over the file. Prefer the file: `server invite` reads it too, so the link can't name an address that the server doesn't answer to. `server invite --url` with another address than the file's is refused.
+| `server.toml` | |
+| --- | --- |
+| `public_url` | How other computers reach it |
+| `allow_logins` | Whom it answers |
+| `listen` | Where it listens, `127.0.0.1:7960` if missing |
+| `remote_policy` | `true` lets linked launchers [change how it cleans up](architecture.md#storage). Off if missing |
+
+It is read when the server starts. `--public-url`, `--allow-login` and `--listen` do the same on the command line of `serve` and win over the file. Prefer the file: `server invite` reads it too, so the link can't name an address that the server doesn't answer to. `server invite --url` with another address than the file's is refused.
 
 ```ini
 # ~/.config/systemd/user/rampe.service
@@ -51,6 +58,19 @@ The paths are those of the default store, and it must exist, with its key, befor
 It can be stopped at any time. Publishing needs no restart and works without it. It prints its address when it starts, and errors that are its own fault. It keeps no access log.
 
 **Put nothing but `tailscale serve` in front of it.** That removes a `Tailscale-User-Login` header that the client made up, other proxies pass it on. Users with an account on the build machine itself can reach the port and claim any login.
+
+## Keep it from filling up
+
+```sh
+rampe storage policy --automatic on                        # and --keep-newest, --keep-days, --max-total-mb
+rampe storage show                                         # says when the last cleanup was and what it freed
+```
+
+The running server notices this by itself. From then on it [cleans up by the policy](architecture.md#storage) after something was published and about every hour, but not in the first ten minutes after the policy was changed. What it removed is in [`changes.log`](#what-the-log-holds). It only writes into the store, so the unit above needs no change.
+
+With `remote_policy = true` in `server.toml`, and after a restart, launchers can change these four values too.
+
+After an update of Rampe, restart the server before you switch this on. An older one doesn't know `automatic` in `policy.toml` and refuses reports and cleanups because of it. It also doesn't start with `remote_policy` in `server.toml`.
 
 ## Hand out the launcher
 
@@ -95,7 +115,7 @@ Reading, with GET:
 | `/v1/releases/APP/RELEASE/release.sig` | The signature |
 | `/v1/blobs/SHA256` | A payload file. Understands one `Range` |
 | `/downloads/NAME` | An offered file, to be saved and not shown. Understands one `Range` |
-| `/v1/storage` | Usage and policy, like `rampe storage show --json` |
+| `/v1/storage` | Usage and policy, like `rampe storage show --json`, and `remote_policy`: whether launchers may change the policy |
 
 Changing, with POST:
 
@@ -106,10 +126,11 @@ Changing, with POST:
 | `/v1/releases/APP/RELEASE/pinned` | `{"pinned": true}` or `false` |
 | `/v1/releases/APP/RELEASE/remove` | `{}` |
 | `/v1/storage/clean` | `{"dry_run": true}` or `false`. Answers like `rampe storage clean --json` |
+| `/v1/storage/policy` | `{"keep_newest": 5, "keep_days": 14, "max_total_mb": 20000, "automatic": true}`, all four and [within limits](architecture.md#storage). Answers `{policy, automatic, planned}`. `planned` is a dry run under the new policy, nothing was removed. Without `remote_policy = true` the answer is 403 with the kind `refused` |
 
 There is room for 200 connections at once, others wait. A client that is silent for 30 seconds has to go. Four reports can arrive at the same time, more get 503 and are sent again later. The answer to a report has `new`, which is `false` if it was here already. Equal questions that arrive together for `/`, `/v1/storage` and the list of releases share one look at the store, and measuring the store doesn't lock it.
 
-A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. A JSON body must be an object, a list with the right values is refused. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
+A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. A JSON body must be an object, a list with the right values is refused. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the limits for reports or reads runs.
 
 The note has a content type of its own because of older servers: they refuse one they don't know before they look at anything else, so a launcher can say "that Rampe is older" instead of guessing. For a run whose report isn't here the answer is 404, for a run of this machine or of another release 400.
 
@@ -117,21 +138,23 @@ What is served are the releases published into this store, not those synced from
 
 ## What the log holds
 
-`changes.log` in the store has two JSON lines per change over the network, one before it and one after it. Nothing removes old lines.
+`changes.log` in the store has two JSON lines per change over the network, and per automatic cleanup that removed something, one before it and one after it. Nothing removes old lines.
 
 ```json
 {"time":"2026-12-22T10:20:00Z","login":"someone@example.com","state":"begun","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
 {"time":"2026-12-22T10:20:01Z","login":"someone@example.com","state":"done","begun":"2026-12-22T10:20:00Z","change":"report","source":"local","app":"clock","release":"…","run":"…","bytes":5120}
 ```
 
-- `change` is `report`, `note`, `pin`, `unpin`, `remove` or `clean`. `login` is `null` in development mode.
+- `change` is `report`, `note`, `pin`, `unpin`, `remove`, `clean` or `policy`. `login` is `null` in development mode.
 - `state` is `begun`, then `done` or `failed` with `error`. `begun` in the second line is the time of the first.
 - `note` has `run` and `bytes`, and never what the note says.
 - A report that made older ones go has their ids in `pushed_out`. `clean` has `expired`, a list of releases, and `freed` bytes in its second line, and no release.
+- `policy` has the values before and after as `old` and `new`, each with `keep_newest`, `keep_days`, `max_total_mb` and `automatic`.
+- `"by": "server"` marks an automatic cleanup. Nobody asked for it, so `login` is `null`. It has `expired` and `freed` in both lines.
 - If the first line can't be written, for example on a full disk, nothing is changed. If only the second can't, the change stands and the server prints an error. So a `begun` without a second line may have happened.
 - Lines from before this format have no `state`. They were written after the change.
 
-Dry runs, requests that are refused before they reach the store, repeated reports and notes and everything that `rampe` does on the machine itself are not in it.
+Dry runs, requests that are refused before they reach the store, repeated reports and notes, a policy that is so already, automatic cleanups that found nothing and everything that `rampe` does on the machine itself are not in it.
 
 ## Try it
 

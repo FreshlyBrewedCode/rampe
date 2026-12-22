@@ -4,10 +4,10 @@ use std::fs;
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use rampe_core::cleanup::{Policy, Reason};
+use rampe_core::cleanup::{Pace, Policy, Reason, Settings};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
@@ -661,6 +661,226 @@ fn what_a_crash_leaves_is_cleaned_up() {
     assert_eq!(names(&root.join("partial")), ["ef".repeat(32)]);
     assert_eq!(names(&root.join("blobs")).len(), 1);
     assert!(machine.blob(&release).exists());
+}
+
+/// Makes `policy.toml` as old as if it had been written long ago.
+fn write_settled(store: &Store, text: &str) {
+    let path = store.root().join("policy.toml");
+    fs::write(&path, text).unwrap();
+    let file = fs::File::options().append(true).open(&path).unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    file.set_modified(long_ago).unwrap();
+}
+
+#[test]
+fn an_automatic_cleanup_is_due_when_something_came_in_or_time_has_passed() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let pace = Pace::default();
+    let after = |minutes: i64| now() + jiff::SignedDuration::from_mins(minutes);
+    let due = |at| store.cleanup_due(&pace, at).unwrap();
+    machine.publish();
+    // Nobody asked for it, whatever else the policy says.
+    assert!(!due(now()));
+    write_settled(store, "keep_newest = 1\nkeep_days = 0\n");
+    assert!(!due(now()));
+
+    // Just written, so there is time to put a wrong number right.
+    let on = "automatic = true\nkeep_newest = 1\nkeep_days = 0\n";
+    fs::write(store.root().join("policy.toml"), on).unwrap();
+    assert!(!due(now()) && !due(after(9)));
+    assert!(due(after(11)));
+    write_settled(store, on);
+    assert!(due(now()));
+    // Asking changes nothing, and a dry run is no cleanup.
+    store.clean(&STRICT, now(), true).unwrap();
+    assert!(due(now()));
+    assert_eq!(store.last_cleanup(), None);
+
+    let mut nothing = |_: &_| panic!("nothing goes");
+    let cleaned = store.clean_if_due(&pace, now(), &mut nothing).unwrap();
+    assert_eq!(cleaned.unwrap().freed(), 0);
+    let last = store.last_cleanup().unwrap();
+    assert!(last.automatic && last.expired == 0 && last.freed == 0);
+    assert!(!due(now()) && !due(after(59)) && due(after(61)));
+    // The clock was wrong then.
+    assert!(due(after(-61)));
+
+    machine.set_data("2");
+    machine.publish();
+    assert!(due(now()));
+    let mut planned = None;
+    let mut hear = |cleaned: &rampe_core::cleanup::Cleaned| {
+        planned = Some(cleaned.expired().count());
+        Ok(())
+    };
+    let cleaned = store.clean_if_due(&pace, now(), &mut hear).unwrap();
+    let cleaned = cleaned.unwrap();
+    assert_eq!((planned, cleaned.expired().count()), (Some(1), 1));
+    let last = store.last_cleanup().unwrap();
+    assert_eq!((last.expired, last.freed), (1, cleaned.freed()));
+    assert!(last.freed > 0 && !due(now()));
+    // The same files again, in a new release.
+    machine.publish();
+    assert!(due(now()));
+    // One that somebody asked for counts too.
+    store
+        .clean(&Policy::read(store).unwrap(), now(), false)
+        .unwrap();
+    assert!(!store.last_cleanup().unwrap().automatic && !due(now()));
+
+    // What can't be read is as good as none.
+    fs::write(store.root().join("cleanup.json"), "{").unwrap();
+    assert!(due(now()));
+    write_settled(store, "automatic = 1\n");
+    assert_eq!(
+        store.cleanup_due(&pace, now()).unwrap_err().kind,
+        Kind::Invalid
+    );
+}
+
+#[test]
+fn an_automatic_cleanup_leaves_the_newest_whatever_the_policy_says() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let old = machine.publish();
+    machine.set_data("2");
+    let new = machine.publish();
+    write_settled(
+        store,
+        "automatic = true\nkeep_newest = 0\nkeep_days = 0\nmax_total_mb = 0\n",
+    );
+
+    // Whoever writes it down can't, so nothing goes.
+    let mut refuse = |_: &_| Err(rampe_core::Error::invalid("the log is full"));
+    let error = store.clean_if_due(&Pace::default(), now(), &mut refuse);
+    assert!(error.unwrap_err().message.contains("the log is full"));
+    assert!(machine.blob(&old).exists() && store.last_cleanup().is_none());
+
+    let cleaned = store.clean_if_due(&Pace::default(), now(), &mut |_| Ok(()));
+    let cleaned = cleaned.unwrap().unwrap();
+    assert_eq!(cleaned.releases[0].reason, Reason::Newest);
+    assert!(!machine.blob(&old).exists() && machine.blob(&new).exists());
+    // Who asks for it gets what the policy says.
+    store
+        .clean(&Policy::read(store).unwrap(), now(), false)
+        .unwrap();
+    assert!(!machine.blob(&new).exists());
+}
+
+#[test]
+fn never_two_cleanups_at_once() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    write_settled(store, "automatic = true\nkeep_newest = 1\nkeep_days = 0\n");
+    let pace = Pace {
+        interval: Duration::ZERO,
+        settle: Duration::ZERO,
+    };
+    machine.publish();
+    machine.set_data("2");
+    machine.publish();
+    let mut second = None;
+    let first = store.clean_if_due(&pace, now(), &mut |_| {
+        // In the middle of one, another process looks whether it should.
+        let other = Store::open(store.root()).unwrap();
+        second = Some(
+            other
+                .clean_if_due(&pace, now(), &mut |_| Ok(()))
+                .unwrap()
+                .is_some(),
+        );
+        Ok(())
+    });
+    assert!(first.unwrap().is_some());
+    assert_eq!(second, Some(false));
+
+    let (at_once, most) = (AtomicU32::new(0), AtomicU32::new(0));
+    let done = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let own = Store::open(store.root()).unwrap();
+                while done.load(Ordering::Relaxed) < 1 {
+                    own.clean_if_due(&pace, now(), &mut |_| {
+                        most.fetch_max(
+                            at_once.fetch_add(1, Ordering::SeqCst) + 1,
+                            Ordering::SeqCst,
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                        at_once.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            });
+        }
+        for round in 0..10 {
+            machine.set_data(&format!("round {round}"));
+            machine.publish();
+        }
+        done.store(1, Ordering::Relaxed);
+    });
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+    store.clean_if_due(&pace, now(), &mut |_| Ok(())).unwrap();
+    assert_eq!(names(&store.root().join("blobs")).len(), 1);
+    let newest = machine.local().releases().unwrap().releases.remove(0);
+    assert!(machine.blob(&newest).exists());
+}
+
+#[test]
+fn changing_the_policy_leaves_the_rest_of_the_file() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let path = store.root().join("policy.toml");
+    let read = || fs::read_to_string(&path).unwrap();
+    let same = store.change_settings(|old| Ok(*old)).unwrap();
+    assert_eq!(same, Settings::default());
+    assert!(!path.exists());
+
+    fs::write(&path, "max_reports = 7\nkeep_days = 3\n").unwrap();
+    let new = |old: &Settings| Settings {
+        policy: Policy {
+            keep_newest: 2,
+            ..old.policy
+        },
+        automatic: true,
+    };
+    store.change_settings(|old| Ok(new(old))).unwrap();
+    assert_eq!(
+        read(),
+        "keep_newest = 2\nkeep_days = 3\nautomatic = true\nmax_reports = 7\n"
+    );
+    assert_eq!(names(&store.root().join("tmp")).len(), 0);
+    let error =
+        |change: &dyn Fn(&Settings) -> Result<Settings>| store.change_settings(change).unwrap_err();
+    error(&|_| Err(rampe_core::Error::invalid("no")));
+    assert!(read().starts_with("keep_newest = 2\n"));
+    // Whatever can be said can be read again.
+    let most = Settings {
+        policy: Policy {
+            keep_newest: usize::MAX,
+            keep_days: u32::MAX,
+            max_total_mb: u64::MAX,
+            ..Policy::default()
+        },
+        automatic: false,
+    };
+    store.change_settings(|_| Ok(most)).unwrap();
+    assert_eq!(Settings::read(store).unwrap(), most);
+    store.clean(&most.policy, now(), false).unwrap();
+
+    // What it doesn't understand it doesn't replace.
+    for bad in [
+        "surprise = 1\n",
+        "keep_days = -1\n",
+        "keep_days = \"1\"\n",
+        "[",
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(error(&|old| Ok(new(old))).kind, Kind::Invalid);
+        assert_eq!(read(), bad);
+    }
 }
 
 #[test]

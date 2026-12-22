@@ -4,20 +4,27 @@
 //! A file goes only when no kept release refers to it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::error::{At, Error, Result};
+use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::BlobId;
 use crate::store::{ReleaseRef, Store};
 
 /// A release stays if it is among the newest or young enough. If the store is still too large
-/// after that, the oldest go until it isn't. Read from `policy.toml` in the store.
+/// after that, the oldest go until it isn't.
+///
+/// Build servers send this, and launchers from before [`Settings`] refuse one with a field that
+/// they don't know. So nothing can be added here, only next to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct Policy {
     /// Per app and source.
     pub keep_newest: usize,
@@ -42,14 +49,80 @@ impl Default for Policy {
     }
 }
 
-impl Policy {
-    pub fn read(store: &Store) -> Result<Self> {
-        let path = store.root().join("policy.toml");
+/// All that `policy.toml` in the store says: what goes, and whether that needs somebody to ask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub policy: Policy,
+    /// Whoever looks after the store, `rampe serve` or the window, cleans up without being asked.
+    pub automatic: bool,
+}
+
+/// `policy.toml` as it is written. What isn't in it stays out of it when something else changes.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct PolicyFile {
+    keep_newest: Option<usize>,
+    keep_days: Option<u32>,
+    max_total_mb: Option<u64>,
+    automatic: Option<bool>,
+    max_reports: Option<usize>,
+    max_reports_mb: Option<u64>,
+}
+
+const POLICY: &str = "policy.toml";
+
+impl PolicyFile {
+    fn read(store: &Store) -> Result<Self> {
+        let path = store.root().join(POLICY);
         match std::fs::read_to_string(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
             text => toml::from_str(&text.at(&path)?)
                 .map_err(|e| Error::invalid(format!("{}: {e}", path.display()))),
         }
+    }
+
+    fn settings(&self) -> Settings {
+        let usual = Policy::default();
+        Settings {
+            policy: Policy {
+                keep_newest: self.keep_newest.unwrap_or(usual.keep_newest),
+                keep_days: self.keep_days.unwrap_or(usual.keep_days),
+                max_total_mb: self.max_total_mb.unwrap_or(usual.max_total_mb),
+                max_reports: self.max_reports.unwrap_or(usual.max_reports),
+                max_reports_mb: self.max_reports_mb.unwrap_or(usual.max_reports_mb),
+            },
+            automatic: self.automatic.unwrap_or_default(),
+        }
+    }
+
+    /// Says what `new` says, and leaves the lines about anything that stays the same as they are.
+    fn set(&mut self, new: &Settings) {
+        fn put<T: PartialEq>(field: &mut Option<T>, old: T, new: T) {
+            if old != new {
+                *field = Some(new);
+            }
+        }
+        let old = self.settings();
+        let (a, b) = (old.policy, new.policy);
+        put(&mut self.keep_newest, a.keep_newest, b.keep_newest);
+        put(&mut self.keep_days, a.keep_days, b.keep_days);
+        put(&mut self.max_total_mb, a.max_total_mb, b.max_total_mb);
+        put(&mut self.max_reports, a.max_reports, b.max_reports);
+        put(&mut self.max_reports_mb, a.max_reports_mb, b.max_reports_mb);
+        put(&mut self.automatic, old.automatic, new.automatic);
+    }
+}
+
+impl Settings {
+    pub fn read(store: &Store) -> Result<Self> {
+        PolicyFile::read(store).map(|file| file.settings())
+    }
+}
+
+impl Policy {
+    pub fn read(store: &Store) -> Result<Self> {
+        Settings::read(store).map(|settings| settings.policy)
     }
 
     fn max_bytes(&self) -> u64 {
@@ -202,10 +275,79 @@ pub struct Cleaned {
     pub over_limit: bool,
 }
 
+/// When an automatic cleanup is due.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// This long after the last one, also if nothing new came in. Things get old by themselves.
+    pub interval: Duration,
+    /// Not before `policy.toml` is this old. A wrong number in it can be put right until then.
+    pub settle: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace {
+            interval: Duration::from_secs(60 * 60),
+            settle: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+/// The last cleanup that wasn't a dry run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCleanup {
+    pub at: Timestamp,
+    /// Nobody asked for it.
+    pub automatic: bool,
+    /// How many releases lost their files.
+    pub expired: usize,
+    /// Bytes, with those that belonged to no release.
+    pub freed: u64,
+}
+
+/// `cleanup.json` in the store.
+#[derive(Serialize, Deserialize)]
+struct CleanupFile {
+    #[serde(flatten)]
+    last: LastCleanup,
+    /// What was there when it had ended, to tell whether something came in since.
+    contents: String,
+}
+
+const LAST_CLEANUP: &str = "cleanup.json";
+
+/// Held for a whole cleanup, longer than the store lock.
+struct Turn(File);
+
+// For the same reason as that of the store lock.
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    DryRun,
+    Asked,
+    Automatic,
+}
+
 /// How much the store holds, in bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Usage {
     pub policy: Policy,
+    /// Whether it cleans up by itself. Older servers don't, and don't say.
+    #[serde(default)]
+    pub automatic: bool,
+    /// Whether a launcher may change these two there, see
+    /// [`BuildServer::set_policy`](crate::server::BuildServer::set_policy). Only a build server
+    /// says it. `None` from one means that its Rampe is too old for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_policy: Option<bool>,
+    /// `None` if there was none yet, or if an older server doesn't say.
+    #[serde(default)]
+    pub last_cleanup: Option<LastCleanup>,
     pub total: u64,
     /// Compressed payloads, as published or downloaded.
     pub payloads: u64,
@@ -234,7 +376,45 @@ pub struct ReleaseUsage {
     pub bytes: u64,
 }
 
+impl Usage {
+    pub fn settings(&self) -> Settings {
+        Settings {
+            policy: self.policy,
+            automatic: self.automatic,
+        }
+    }
+}
+
+impl Cleaned {
+    pub fn expired(&self) -> impl Iterator<Item = &ReleaseRef> {
+        self.releases.iter().filter(|d| !d.keep).map(|d| &d.release)
+    }
+
+    pub fn freed(&self) -> u64 {
+        self.total_before.saturating_sub(self.total_after)
+    }
+}
+
 impl Store {
+    /// Changes `policy.toml` in one step. `change` gets what it says now, and nobody else can
+    /// change it in between. Cleans nothing. Comments in the file are lost.
+    pub fn change_settings(
+        &self,
+        change: impl FnOnce(&Settings) -> Result<Settings>,
+    ) -> Result<Settings> {
+        let lock = self.lock()?;
+        let mut file = PolicyFile::read(self)?;
+        let old = file.settings();
+        let new = change(&old)?;
+        if new != old {
+            file.set(&new);
+            let text = toml::to_string(&file)
+                .map_err(|e| Error::invalid(format!("can't write the policy: {e}")))?;
+            self.replace(&lock, &self.root().join(POLICY), text.as_bytes())?;
+        }
+        Ok(new)
+    }
+
     /// Measures without holding the store lock, because that takes a while and others can ask for
     /// it over the network. So what changes meanwhile may be counted or not.
     pub fn usage(&self) -> Result<Usage> {
@@ -258,8 +438,12 @@ impl Store {
             usage.in_use |= self.is_leased(&lock, &usage.release)?;
         }
         drop(lock);
+        let Settings { policy, automatic } = Settings::read(self)?;
         Ok(Usage {
-            policy: Policy::read(self)?,
+            policy,
+            automatic,
+            remote_policy: None,
+            last_cleanup: self.last_cleanup(),
             total: files::size(self.root()),
             payloads: part("blobs"),
             builds: part("builds"),
@@ -280,8 +464,114 @@ impl Store {
         files::size(&self.blob_path(blob)) + files::size(&self.build_path(blob))
     }
 
-    /// Applies the policy. A dry run decides the same and changes nothing.
+    fn cleanup_file(&self) -> Option<CleanupFile> {
+        // One that can't be read is as good as none. The next cleanup replaces it.
+        let bytes = files::read_small(&self.root().join(LAST_CLEANUP), 4096).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn last_cleanup(&self) -> Option<LastCleanup> {
+        self.cleanup_file().map(|file| file.last)
+    }
+
+    /// Changes when a release or a file of one comes or goes. Reads only names.
+    fn contents(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        for release in self.release_refs()? {
+            hash.update(format!("{}/{release}\n", release.source));
+        }
+        for dir in ["blobs", "builds"] {
+            for name in files::names(&self.root().join(dir))? {
+                hash.update(format!("{dir} {name}\n"));
+            }
+        }
+        Ok(hex::encode(&hash.finalize()[..16]))
+    }
+
+    /// Whether the store wants to be cleaned up by itself, and now: something came in since the
+    /// last cleanup, or that was a while ago. Reads a few small files and names, so it is cheap to
+    /// ask every few seconds.
+    pub fn cleanup_due(&self, pace: &Pace, now: Timestamp) -> Result<bool> {
+        self.is_due(&Settings::read(self)?, pace, now)
+    }
+
+    fn is_due(&self, settings: &Settings, pace: &Pace, now: Timestamp) -> Result<bool> {
+        if !settings.automatic {
+            return Ok(false);
+        }
+        // In both directions: a time in the future is from a clock that was wrong, and must not
+        // put this off until then.
+        let away = |at: Timestamp| now.duration_since(at).unsigned_abs();
+        let path = self.root().join(POLICY);
+        let written = path.metadata().and_then(|meta| meta.modified()).at(&path)?;
+        let written = Timestamp::try_from(written)
+            .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))?;
+        if away(written) < pace.settle {
+            return Ok(false);
+        }
+        let Some(file) = self.cleanup_file() else {
+            return Ok(true);
+        };
+        Ok(away(file.last.at) >= pace.interval || file.contents != self.contents()?)
+    }
+
+    /// Cleans up if that is [due](Store::cleanup_due), for whoever looks after the store while
+    /// nobody asks. Does nothing while another process cleans up. `before` hears what is about to
+    /// go and can prevent it with an error. It isn't called if nothing goes.
+    ///
+    /// Always keeps the newest release of each app, also if the policy says `keep_newest = 0`.
+    /// Otherwise a release would go right after it was published.
+    pub fn clean_if_due(
+        &self,
+        pace: &Pace,
+        now: Timestamp,
+        before: &mut dyn FnMut(&Cleaned) -> Result<()>,
+    ) -> Result<Option<Cleaned>> {
+        if !self.cleanup_due(pace, now)? {
+            return Ok(None);
+        }
+        let (path, file) = self.turn_file()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e).at(&path),
+        }
+        let _turn = Turn(file);
+        // Another process may just have done it.
+        let Settings { mut policy, .. } = match Settings::read(self)? {
+            settings if self.is_due(&settings, pace, now)? => settings,
+            _ => return Ok(None),
+        };
+        policy.keep_newest = policy.keep_newest.max(1);
+        self.apply(&policy, now, How::Automatic, before).map(Some)
+    }
+
+    fn turn_file(&self) -> Result<(PathBuf, File)> {
+        let path = self.root().join("cleanup.lock");
+        let file = files::lock_file(&path)?;
+        Ok((path, file))
+    }
+
+    /// Applies the policy. A dry run decides the same and changes nothing. If another cleanup is
+    /// under way, waits for its end.
     pub fn clean(&self, policy: &Policy, now: Timestamp, dry_run: bool) -> Result<Cleaned> {
+        if dry_run {
+            return self.apply(policy, now, How::DryRun, &mut |_| Ok(()));
+        }
+        let (path, file) = self.turn_file()?;
+        file.lock().at(&path)?;
+        let _turn = Turn(file);
+        self.apply(policy, now, How::Asked, &mut |_| Ok(()))
+    }
+
+    fn apply(
+        &self,
+        policy: &Policy,
+        now: Timestamp,
+        how: How,
+        before: &mut dyn FnMut(&Cleaned) -> Result<()>,
+    ) -> Result<Cleaned> {
+        let dry_run = how == How::DryRun;
         let lock = self.lock()?;
         if !dry_run {
             self.sweep(&lock)?;
@@ -353,17 +643,6 @@ impl Store {
         for item in kept {
             gone.retain(|blob| !item.blobs.contains(*blob));
         }
-        if !dry_run {
-            let workspace = self.workspace(&lock)?;
-            for blob in gone.iter().copied().chain(&orphans) {
-                self.discard_payload(&lock, &workspace, blob)?;
-            }
-            for path in &unfinished {
-                workspace.discard(path)?;
-            }
-            // Deleting many files takes a while. They are out of the way already.
-            drop(lock);
-        }
         let freed: u64 = gone.iter().map(|b| sizes[*b]).sum::<u64>() + unreferenced;
         releases.extend(unreadable.into_iter().map(|release| Decision {
             release,
@@ -372,7 +651,7 @@ impl Store {
             frees: 0,
         }));
         let total_after = total_before - freed;
-        Ok(Cleaned {
+        let cleaned = Cleaned {
             dry_run,
             policy: *policy,
             releases,
@@ -380,7 +659,45 @@ impl Store {
             total_before,
             total_after,
             over_limit: total_after.saturating_sub(reports) > policy.max_bytes(),
-        })
+        };
+        if dry_run {
+            return Ok(cleaned);
+        }
+
+        if !gone.is_empty() || unreferenced > 0 {
+            before(&cleaned)?;
+        }
+        let workspace = self.workspace(&lock)?;
+        for blob in gone.iter().copied().chain(&orphans) {
+            self.discard_payload(&lock, &workspace, blob)?;
+        }
+        for path in &unfinished {
+            workspace.discard(path)?;
+        }
+        // What comes in from here on is new to this cleanup.
+        let contents = self.contents()?;
+        // Deleting many files takes a while. They are out of the way already.
+        drop(lock);
+        drop(workspace);
+        let last = LastCleanup {
+            at: now,
+            automatic: how == How::Automatic,
+            expired: cleaned.expired().count(),
+            freed,
+        };
+        self.remember(&CleanupFile { last, contents })
+            .map_err(|e| {
+                let why = "the cleanup is done, but that couldn't be written down";
+                Error::new(e.kind, format!("{why}: {e}"))
+            })?;
+        Ok(cleaned)
+    }
+
+    fn remember(&self, file: &CleanupFile) -> Result<()> {
+        let bytes = serde_json::to_vec(file)
+            .map_err(|e| Error::invalid(format!("can't write {LAST_CLEANUP}: {e}")))?;
+        let lock = self.lock()?;
+        self.replace(&lock, &self.root().join(LAST_CLEANUP), &bytes)
     }
 
     /// Partly downloaded files that nobody is working on.

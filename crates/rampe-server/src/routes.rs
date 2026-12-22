@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode, header};
+use rampe_core::cleanup::Usage;
 use rampe_core::model::{BlobId, Id};
 use rampe_core::server::{HOLD, Offer};
 use rampe_core::source::{Directory, Source, TrustedSource};
@@ -99,7 +100,10 @@ fn read(
                 _ => ok("application/json", signed.signature),
             })
         }
-        ["v1", "storage"] => json(&shared.usage.get(asked, || store.usage())?),
+        ["v1", "storage"] => json(&Usage {
+            remote_policy: Some(shared.remote_policy),
+            ..shared.usage.get(asked, || store.usage())?
+        }),
         ["v1", "blobs", hash] => {
             let blob = published.file(&parse::<BlobId>(hash)?)?;
             file(blob, request.headers().get(header::RANGE))

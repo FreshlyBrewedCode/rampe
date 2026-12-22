@@ -3,7 +3,9 @@
 //! The server is not trusted: whatever it answers is bounded in size and time here and checked
 //! against pinned keys and signed hashes by the callers. `docs/server.md` lists the routes.
 
+use std::fmt::Display;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -13,7 +15,7 @@ use sha2::{Digest, Sha256};
 use ureq::http::{Response, StatusCode, header};
 use ureq::{Agent, Body, SendBody};
 
-use crate::cleanup::{Cleaned, Usage};
+use crate::cleanup::{Cleaned, Policy, Settings, Usage};
 use crate::error::{Error, Kind, Result};
 use crate::files;
 use crate::link::ServerUrl;
@@ -109,6 +111,81 @@ pub struct ReportAnswer {
     /// maybe with another note. Older servers don't say.
     #[serde(default)]
     pub new: Option<bool>,
+}
+
+/// The part of a server's cleanup policy that a launcher can change, always all of it. The limits
+/// for reports aren't in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRequest {
+    pub keep_newest: usize,
+    pub keep_days: u32,
+    pub max_total_mb: u64,
+    pub automatic: bool,
+}
+
+impl PolicyRequest {
+    // A wrong number deletes work, so what comes over the network can neither make a server keep
+    // next to nothing nor, with a few digits too many, everything until its disk is full. On the
+    // machine itself these don't count.
+    pub const KEEP_NEWEST: RangeInclusive<usize> = 1..=1000;
+    pub const KEEP_DAYS: RangeInclusive<u32> = 1..=3650;
+    /// 1 GB to 10 TB. So 20 for somebody who meant GB is refused.
+    pub const MAX_TOTAL_MB: RangeInclusive<u64> = 1000..=10_000_000;
+
+    /// Whether a server accepts these numbers.
+    pub fn check(&self) -> Result<()> {
+        fn within<T: PartialOrd + Display>(
+            name: &str,
+            value: T,
+            allowed: RangeInclusive<T>,
+        ) -> Result<()> {
+            if allowed.contains(&value) {
+                return Ok(());
+            }
+            let (least, most) = allowed.into_inner();
+            Err(Error::invalid(format!(
+                "`{name}` can be {least} to {most} when it is changed from another computer, not {value}"
+            )))
+        }
+        within("keep_newest", self.keep_newest, Self::KEEP_NEWEST)?;
+        within("keep_days", self.keep_days, Self::KEEP_DAYS)?;
+        within("max_total_mb", self.max_total_mb, Self::MAX_TOTAL_MB)
+    }
+
+    /// `settings` with this in it.
+    pub fn applied_to(&self, settings: &Settings) -> Settings {
+        Settings {
+            policy: Policy {
+                keep_newest: self.keep_newest,
+                keep_days: self.keep_days,
+                max_total_mb: self.max_total_mb,
+                ..settings.policy
+            },
+            automatic: self.automatic,
+        }
+    }
+}
+
+impl From<&Settings> for PolicyRequest {
+    fn from(settings: &Settings) -> Self {
+        PolicyRequest {
+            keep_newest: settings.policy.keep_newest,
+            keep_days: settings.policy.keep_days,
+            max_total_mb: settings.policy.max_total_mb,
+            automatic: settings.automatic,
+        }
+    }
+}
+
+/// The answer to a [`PolicyRequest`]. Nothing was removed yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyAnswer {
+    /// What counts from now on.
+    #[serde(flatten)]
+    pub settings: Settings,
+    /// A dry run: what a cleanup under the new policy would remove now.
+    pub planned: Cleaned,
 }
 
 /// The answer when there is nothing else to say.
@@ -348,6 +425,23 @@ impl BuildServer {
     /// Applies the server's own cleanup policy there, or says what that would do.
     pub fn clean(&self, dry_run: bool) -> Result<Cleaned> {
         self.change_json("/v1/storage/clean", &CleanRequest { dry_run })
+    }
+
+    /// Changes how the server cleans up. That removes nothing by itself. [`Usage::remote_policy`]
+    /// says beforehand whether the server allows it. The error is of the kind
+    ///
+    /// - `Refused` if it doesn't,
+    /// - `Unavailable` if its Rampe is too old to know this,
+    /// - `Invalid` if a number is out of [range](PolicyRequest::check).
+    pub fn set_policy(&self, policy: &PolicyRequest) -> Result<PolicyAnswer> {
+        let answer = self.change_json("/v1/storage/policy", policy);
+        answer.map_err(|e| match e.kind {
+            Kind::NotFound => Error::unavailable(format!(
+                "{}: the Rampe there is older and its cleanup can't be changed from here. Update it there first",
+                self.url
+            )),
+            _ => e,
+        })
     }
 
     pub fn set_pinned(&self, app: &Id, release: &Id, pinned: bool) -> Result<()> {

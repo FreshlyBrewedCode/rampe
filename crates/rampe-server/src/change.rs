@@ -1,6 +1,6 @@
 //! The few things that may be changed over the network: reports and their notes come in, and the
-//! owner of a login can pin, remove and clean up. Every change is written to `changes.log` in the
-//! store, before and after it happens.
+//! owner of a login can pin, remove, clean up and, where that is allowed, change the cleanup policy.
+//! Every change is written to `changes.log` in the store, before and after it happens.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -11,11 +11,11 @@ use std::time::Duration;
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::{HeaderMap, Request, StatusCode, header};
 use jiff::Timestamp;
-use rampe_core::cleanup::Policy;
+use rampe_core::cleanup::{Cleaned, Policy, Settings};
 use rampe_core::model::Id;
 use rampe_core::server::{
     CHANGE_HEADER, CHANGE_VALUE, CleanRequest, Done, NOTE_TYPE, NoteRequest, PinRequest,
-    REPORT_TYPE, RemoveRequest, ReportAnswer,
+    PolicyAnswer, PolicyRequest, REPORT_TYPE, RemoveRequest, ReportAnswer,
 };
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::{Error, Kind};
@@ -104,19 +104,20 @@ pub async fn change(
     let apply = move || {
         let _turn = turn;
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
-        apply(&shared.store, login, &path, length, body)
+        apply(&shared, login, &path, length, body)
     };
     let done = tokio::task::spawn_blocking(apply).await;
     done.unwrap_or_else(|_| Err(Refusal::broken()))
 }
 
 fn apply(
-    store: &Store,
+    shared: &Shared,
     login: Option<String>,
     path: &[&str],
     length: u64,
     body: BodyReader,
 ) -> Result<Answer, Refusal> {
+    let store = &shared.store;
     let failed = |e: Error| Refusal::change(&e);
     let release = |app: &str, release: &str| -> Result<ReleaseRef, Refusal> {
         Ok(ReleaseRef {
@@ -196,14 +197,55 @@ fn apply(
             };
             json(&logged(store, login.as_deref(), change, |change| {
                 let cleaned = clean()?;
-                let expired = cleaned.releases.iter().filter(|d| !d.keep);
-                change.expired = Some(expired.map(|d| d.release.clone()).collect());
-                change.freed = Some(cleaned.total_before - cleaned.total_after);
+                change.removes(&cleaned);
                 Ok(cleaned)
             })?)
         }
+        ["v1", "storage", "policy"] if !shared.remote_policy => Err(Refusal::not_allowed(
+            "it doesn't let launchers change its cleanup. `remote_policy = true` in `server.toml` there allows it",
+        )),
+        ["v1", "storage", "policy"] => {
+            let request: PolicyRequest = read_json(body, JSON_LIMIT)?;
+            request.check().map_err(failed)?;
+            set_policy(store, login.as_deref(), &request)
+        }
         _ => Err(Refusal::not_found()),
     }
+}
+
+fn set_policy(
+    store: &Store,
+    login: Option<&str>,
+    request: &PolicyRequest,
+) -> Result<Answer, Refusal> {
+    let failed = |e: Error| Refusal::change(&e);
+    // First, so that nothing is changed if this can't be answered.
+    let planned = Settings::read(store).and_then(|old| {
+        let policy = request.applied_to(&old).policy;
+        store.clean(&policy, Timestamp::now(), true)
+    });
+    let planned = planned.map_err(failed)?;
+    let mut change = Change {
+        change: "policy",
+        ..Change::default()
+    };
+    let mut begun = None;
+    // Written down while nobody else can change the policy, so the old values are those that
+    // really were there. Asking for what is there already is no change.
+    let result = store.change_settings(|old| {
+        let new = request.applied_to(old);
+        if new != *old {
+            change.old = Some(old.into());
+            change.new = Some(*request);
+            begun = Some(begin(store, login, &change)?);
+        }
+        Ok(new)
+    });
+    if let Some(begun) = begun {
+        end(store, login, begun, &change, result.as_ref().err());
+    }
+    let settings = result.map_err(failed)?;
+    json(&PolicyAnswer { settings, planned })
 }
 
 fn read_json<T: DeserializeOwned>(body: BodyReader, limit: u64) -> Result<T, Refusal> {
@@ -247,8 +289,11 @@ impl Read for BodyReader {
 
 /// What `changes.log` says about a change. What came out of it is only known at the end.
 #[derive(Default, Serialize)]
-struct Change {
+pub struct Change {
     change: &'static str,
+    /// Who did it if nobody asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'static str>,
     #[serde(flatten)]
     release: Option<ReleaseRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,6 +307,11 @@ struct Change {
     expired: Option<Vec<ReleaseRef>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     freed: Option<u64>,
+    /// The cleanup policy before and after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old: Option<PolicyRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new: Option<PolicyRequest>,
 }
 
 impl Change {
@@ -271,6 +321,20 @@ impl Change {
             release: Some(release.clone()),
             ..Change::default()
         }
+    }
+
+    /// One that the server makes by itself.
+    pub fn unasked(change: &'static str) -> Self {
+        Change {
+            change,
+            by: Some("server"),
+            ..Change::default()
+        }
+    }
+
+    pub fn removes(&mut self, cleaned: &Cleaned) {
+        self.expired = Some(cleaned.expired().cloned().collect());
+        self.freed = Some(cleaned.freed());
     }
 }
 
@@ -297,32 +361,48 @@ fn logged<T>(
     mut change: Change,
     act: impl FnOnce(&mut Change) -> rampe_core::Result<T>,
 ) -> Result<T, Refusal> {
+    let begun = begin(store, login, &change)?;
+    let result = act(&mut change);
+    end(store, login, begun, &change, result.as_ref().err());
+    result.map_err(|e| Refusal::change(&e))
+}
+
+/// Writes the first line, which says what is about to happen, and returns its time.
+pub fn begin(store: &Store, login: Option<&str>, change: &Change) -> rampe_core::Result<Timestamp> {
     let time = Timestamp::now();
-    let begin = Entry {
+    let entry = Entry {
         time,
         login,
         state: "begun",
         begun: None,
         error: None,
-        change: &change,
+        change,
     };
-    write_line(store, &begin)?;
-    let result = act(&mut change);
-    let error = result.as_ref().err();
-    let end = Entry {
+    write_line(store, &entry)?;
+    Ok(time)
+}
+
+/// Writes the second line, with what came of it.
+pub fn end(
+    store: &Store,
+    login: Option<&str>,
+    begun: Timestamp,
+    change: &Change,
+    error: Option<&Error>,
+) {
+    let entry = Entry {
         time: Timestamp::now(),
         login,
         state: if error.is_some() { "failed" } else { "done" },
-        begun: Some(time),
+        begun: Some(begun),
         // Can repeat a part of what the client sent.
         error: error.map(|e| e.message.chars().take(1000).collect()),
-        change: &change,
+        change,
     };
     // The change stands, and the first line tells of it.
-    if let Err(e) = write_line(store, &end) {
+    if let Err(e) = write_line(store, &entry) {
         eprintln!("error: {e}");
     }
-    result.map_err(|e| Refusal::change(&e))
 }
 
 fn write_line(store: &Store, entry: &Entry) -> rampe_core::Result<()> {
