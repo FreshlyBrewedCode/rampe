@@ -97,6 +97,7 @@ impl Machine {
             name: id(name),
             url: format!("http://{address}").parse().unwrap(),
             keys: vec![self.store.public_key().unwrap()],
+            reports: true,
         }
     }
 }

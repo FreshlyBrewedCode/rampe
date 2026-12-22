@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Action, Id, Target, Variant, check_text};
+use crate::report::{Received, Sending};
 use crate::store::{Build, ReleaseRef, Store};
 
 /// How long an app may take to end after it was asked to, before it is killed.
@@ -36,6 +37,8 @@ pub struct Request {
     pub action: Option<Id>,
     pub variant: Option<Id>,
     pub note: Option<String>,
+    /// Keep the report here, also if the release is from a build server.
+    pub keep_report: bool,
     pub limits: Limits,
 }
 
@@ -65,6 +68,9 @@ pub struct RunRecord {
     pub run: Id,
     #[serde(flatten)]
     pub release: ReleaseRef,
+    /// The fingerprint of the key that signed the release.
+    #[serde(default)]
+    pub key: Option<String>,
     pub target: Target,
     pub action: Id,
     pub variant: Option<Id>,
@@ -80,6 +86,12 @@ pub struct RunRecord {
     pub files: Vec<RunFile>,
     /// What it left there too, but went over a limit or was not a plain file. Not kept.
     pub files_dropped: Vec<RunFile>,
+    /// Whether this went back to the build server.
+    #[serde(default)]
+    pub report: Sending,
+    /// Set on a build server for a run on another computer.
+    #[serde(default)]
+    pub received: Option<Received>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +167,7 @@ pub fn start(
     let record = RunRecord {
         run: files::timed_id(started)?,
         release: ReleaseRef::from(build.release()),
+        key: Some(build.release().key().id()),
         target: build.target().clone(),
         action: action.id.clone(),
         variant: variant.map(|v| v.id.clone()),
@@ -166,6 +179,11 @@ pub fn start(
         output_dropped: 0,
         files: Vec::new(),
         files_dropped: Vec::new(),
+        report: match sends_reports(store, build.release().source())? && !request.keep_report {
+            true => Sending::Unsent,
+            false => Sending::Off,
+        },
+        received: None,
     };
     let (dir, lock) = create_run(store, &record)?;
 
@@ -213,6 +231,15 @@ pub fn start(
             let message = format!("{error} (recorded as run {run})");
             Err(Error::unavailable(message))
         }
+    }
+}
+
+/// Nothing goes anywhere but to the build server that a release came from.
+fn sends_reports(store: &Store, source: &Id) -> Result<bool> {
+    match store.source(source) {
+        Ok(linked) => Ok(linked.reports),
+        Err(e) if e.kind == Kind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -272,7 +299,7 @@ fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
     Ok((dir, lock))
 }
 
-fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
+pub(crate) fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
     let json = serde_json::to_vec_pretty(record)
         .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))?;
     files::replace(&dir.join("run.json"), &json)
@@ -541,7 +568,7 @@ impl Store {
         }
     }
 
-    fn read_run(&self, id: &Id) -> Result<RunRecord> {
+    pub(crate) fn read_run(&self, id: &Id) -> Result<RunRecord> {
         let dir = self.run_dir(id);
         let read = || -> Result<RunRecord> {
             let path = dir.join("run.json");
@@ -579,7 +606,7 @@ impl Store {
     pub(crate) fn settle_lost_runs(&self) -> Result<()> {
         for run in self.runs()? {
             let dir = self.run_dir(&run.run);
-            if run.outcome == Outcome::Lost {
+            if run.outcome == Outcome::Lost && run.received.is_none() {
                 let mut run = run;
                 run.output_bytes = files::size(&dir.join("output.log"));
                 finish(run, &dir, Outcome::Lost, None, &Limits::default())?;

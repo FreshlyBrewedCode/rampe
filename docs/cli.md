@@ -62,7 +62,15 @@ rampe run clock --fetch                                    # downloads the newes
 rampe watch --json                                         # one line per release as it appears
 ```
 
-Only `sync`, `watch`, `fetch` and `run --fetch` use the network.
+When the run ends, its log, files and note go back to the build machine. There, an agent waits for them:
+
+```sh
+rampe runs wait --release 20261222-1015 --timeout 3600 --json
+```
+
+It returns the first report for that release, also one that is there already. `--after RUN` gives the next one.
+
+The network is used by `sync`, `watch`, `fetch`, `run` for a release from a build server, `runs send`, and with `--source` or `--on-server`.
 
 ## Commands
 
@@ -72,7 +80,7 @@ Only `sync`, `watch`, `fetch` and `run --fetch` use the network.
 | `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
 | `server invite --url URL [--name NAME]` | Prints the link that adds this machine as a source |
 | `serve [--listen ADDR] [--allow-login LOGIN]…` | [The build server](server.md) |
-| `source add LINK [--name NAME] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
+| `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
 | `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
 | `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away |
@@ -82,9 +90,13 @@ Only `sync`, `watch`, `fetch` and `run --fetch` use the network.
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
-| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch]` | Starts it and waits for its end. Downloads only with `--fetch` |
-| `runs list [APP]`, `runs show RUN` | What happened |
+| `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
+| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report]` | Starts it and waits for its end. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
+| `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers |
+| `runs send [RUN]` | Sends the reports that are waiting, or this one in any case |
+| `runs wait [--app A] [--release R] [--after RUN] [--timeout SECONDS]` | Waits for a report from another computer. With `--release` or `--after`, one that is here already counts too |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
+| `storage show\|clean --source NAME` | On a build server. `clean` shows what would go and asks, unless `--dry-run` or `--yes` is given |
 
 `RELEASE` and `RUN` are ids or the unique start of one. `APP/RELEASE` and `SOURCE/APP/RELEASE` work too. If several sources have an app, `run` without a release needs `--source`. What was published on this machine is the source `local`.
 
@@ -104,6 +116,7 @@ Only `sync`, `watch`, `fetch` and `run --fetch` use the network.
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use |
 | 9 | `unreachable` | A build server didn't answer, broke off or doesn't accept the login |
+| 10 | `timeout` | `runs wait` saw no report in time |
 
 ## JSON
 
@@ -115,18 +128,19 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `publish`, `releases show`, `fetch` | A *release* |
 | `server invite` | `{link, key, id}` |
 | `serve` | `{listening}`, then nothing more |
-| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}]}` |
+| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports}` |
 | `source add\|remove` | `{source: source, done}` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
 | `publish --dry-run` | `{dry_run, app, version, title, notes, commit, builds: [{target, command, output}]}` |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
-| `releases pin\|unpin\|remove` | `{source, app, release, done}` |
-| `run`, `runs show` | A *run* |
-| `runs list` | `{runs: [run]}` |
+| `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
+| `run`, `runs show`, `runs wait` | A *run* |
+| `runs list`, `runs send` | `{runs: [run]}`. For `send` those that it tried |
 | `storage show` | `{store, policy, total, payloads, builds, runs, temporary, releases: [{source, app, release, pinned, in_use, bytes}]}` |
-| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}` |
+| `storage show --source` | The same with `source` instead of `store` |
+| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
 
 A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`.
 
@@ -135,14 +149,17 @@ A **run**:
 ```json
 {
   "run": "20261222-101530-d4e5f6",
-  "source": "local", "app": "clock", "release": "20261222-101500-a1b2c3",
+  "source": "local", "app": "clock", "release": "20261222-101500-a1b2c3", "key": "9f86d081…",
   "target": "linux-x86_64", "action": "play", "variant": null, "note": "smoke test",
   "started": "2026-12-22T10:15:30.120Z", "ended": "2026-12-22T10:15:31.480Z",
   "outcome": { "status": "exited", "code": 0 },
   "output_bytes": 24, "output_dropped": 0,
   "files": [{ "path": "result.txt", "bytes": 5 }], "files_dropped": [],
+  "report": { "state": "off" }, "received": null,
   "log": "/…/output.log", "files_dir": "/…/files"
 }
 ```
 
 `outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.
+
+`report.state` is `off`, `unsent`, `sent` with `at`, or `failed` with `at`, `reason` and `retry`, which says whether it is tried again by itself. On the build machine a report from another computer has `received: {at, login}`. A report that could not be sent doesn't change the exit code of `run`.

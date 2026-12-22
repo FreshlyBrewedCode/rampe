@@ -12,6 +12,9 @@ use rampe_core::link::{Link, ServerUrl};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
+use rampe_core::report::Sending;
+use rampe_core::run::RunRecord;
+use rampe_core::server::BuildServer;
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{Follow, Synced};
@@ -48,6 +51,9 @@ pub struct Add {
     /// What to call it on this computer. Default: what the link says, or the host name.
     #[arg(long)]
     name: Option<Id>,
+    /// Never send reports of runs there.
+    #[arg(long)]
+    no_reports: bool,
     /// Don't ask.
     #[arg(long)]
     yes: bool,
@@ -151,6 +157,7 @@ fn add(store: &Store, args: Add, json: bool) -> Result<Output> {
         name: name_for(&url, args.name.or(suggested))?,
         url,
         keys: vec![key],
+        reports: !args.no_reports,
     };
     if !args.yes {
         confirm(&linked, json)?;
@@ -164,16 +171,78 @@ fn confirm(linked: &Linked, json: bool) -> Result<()> {
     eprint!(
         "This computer will run what this build server signs:\n{details}Compare the fingerprint with `rampe key show` on that machine.\n"
     );
+    ask("Trust it?", json)
+}
+
+fn ask(question: &str, json: bool) -> Result<()> {
     if json || !std::io::stdin().is_terminal() {
         return Err(Error::invalid("nobody is there to confirm this, add --yes"));
     }
-    eprint!("Trust it? [y/N] ");
+    eprint!("{question} [y/N] ");
     let mut answer = String::new();
     let read = std::io::stdin().read_line(&mut answer);
     match read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes") {
         true => Ok(()),
-        false => Err(Error::invalid("not confirmed, nothing was added")),
+        false => Err(Error::invalid("not confirmed, nothing was changed")),
     }
+}
+
+/// The build server that a release is from.
+pub fn server_of(store: &Store, release: &ReleaseRef) -> Result<BuildServer> {
+    if release.source.as_str() == Store::LOCAL {
+        let message = format!("{release} was published on this computer, leave out --on-server");
+        return Err(Error::invalid(message));
+    }
+    Ok(store.source(&release.source)?.server())
+}
+
+pub fn usage(store: &Store, source: &Id) -> Result<Output> {
+    let linked = store.source(source)?;
+    let more = serde_json::json!({"source": source});
+    let place = format!("`{source}`, {}", linked.url);
+    Ok(output::usage(&place, more, &linked.server().usage()?))
+}
+
+pub fn clean(store: &Store, source: &Id, dry_run: bool, yes: bool, json: bool) -> Result<Output> {
+    let server = store.source(source)?.server();
+    if !dry_run && !yes {
+        let planned = output::cleaned(&server.clean(true)?);
+        eprint!("{}", output::printable(&planned.text));
+        ask(&format!("Clean up on `{source}`?"), json)?;
+    }
+    Ok(output::cleaned(&server.clean(dry_run)?).and("source", source))
+}
+
+/// Sends what is waiting for a source and says so on standard error.
+pub fn send_waiting(store: &Store, source: &Id) -> Result<Vec<RunRecord>> {
+    let tried = store.send_waiting(source)?;
+    for run in &tried {
+        eprint!("{}", output::printable(&output::sending_line(run)));
+    }
+    Ok(tried)
+}
+
+pub fn send(store: &Store, run: Option<String>) -> Result<(Output, u8)> {
+    let runs = match run {
+        Some(run) => vec![store.send_report(&store.run(&run)?.run)?],
+        None => {
+            let mut all = Vec::new();
+            for linked in store.sources()? {
+                all.extend(store.send_waiting(&linked.name)?);
+            }
+            all
+        }
+    };
+    let failed = runs.iter().find_map(|r| match r.report {
+        Sending::Failed { retry, .. } => Some(retry),
+        _ => None,
+    });
+    let code = match failed {
+        None => 0,
+        Some(true) => exit_code(Kind::Unreachable),
+        Some(false) => exit_code(Kind::Refused),
+    };
+    Ok((output::sent(store, &runs), code))
 }
 
 /// The source that was named, or all of them.
@@ -196,9 +265,12 @@ pub fn sync(store: &Store, source: Option<Id>) -> Result<(Output, u8)> {
         .into_iter()
         .map(|linked| {
             let result = sync::sync(store, &linked);
-            (linked, result)
+            if result.is_ok() {
+                send_waiting(store, &linked.name)?;
+            }
+            Ok((linked, result))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let failed = results.iter().find_map(|(_, result)| result.as_ref().err());
     let code = failed.map_or(0, |e| exit_code(e.kind));
     Ok((output::synced(store, &results), code))

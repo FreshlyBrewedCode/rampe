@@ -20,11 +20,29 @@ pub enum Kind {
     BuildFailed,
     /// A build server didn't answer, or not in a usable way.
     Unreachable,
+    /// What was waited for didn't happen in time.
+    Timeout,
     /// The operating system said no.
     Io,
 }
 
 impl Kind {
+    const ALL: [Kind; 9] = [
+        Kind::Invalid,
+        Kind::NotFound,
+        Kind::Refused,
+        Kind::Unavailable,
+        Kind::Busy,
+        Kind::BuildFailed,
+        Kind::Unreachable,
+        Kind::Timeout,
+        Kind::Io,
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Kind::Invalid => "invalid",
@@ -34,6 +52,7 @@ impl Kind {
             Kind::Busy => "busy",
             Kind::BuildFailed => "build-failed",
             Kind::Unreachable => "unreachable",
+            Kind::Timeout => "timeout",
             Kind::Io => "io",
         }
     }

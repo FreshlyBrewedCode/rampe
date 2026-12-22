@@ -14,6 +14,7 @@ use rampe_core::linked::Linked;
 use rampe_core::model::{Payload, ReleaseRecord, Target, size_text as size};
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
+use rampe_core::report::Sending;
 use rampe_core::run::{Outcome, RunRecord};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
@@ -32,9 +33,26 @@ impl Output {
         Output { json, text }
     }
 
+    /// With one more field.
+    pub fn and(mut self, name: &str, value: &impl Serialize) -> Self {
+        self.json = with(&self.json, json!({name: value}));
+        self
+    }
+
     pub fn json(&self) -> String {
         format!("{:#}\n", self.json)
     }
+}
+
+/// Text for a terminal. Reports and errors can come from other computers, and control characters
+/// could rewrite what the screen shows.
+pub fn printable(text: &str) -> String {
+    let visible = |c: char| match c {
+        '\n' | '\t' => c,
+        c if c.is_control() => char::REPLACEMENT_CHARACTER,
+        c => c,
+    };
+    text.chars().map(visible).collect()
 }
 
 fn to_json(value: &impl Serialize) -> Value {
@@ -84,9 +102,13 @@ pub fn key(key: &PublicKey) -> Output {
     Output::new(json, text)
 }
 
-pub fn done(release: &ReleaseRef, what: &str) -> Output {
-    let json = with(release, json!({"done": what}));
-    Output::new(json, format!("{what} {release}\n"))
+pub fn done(release: &ReleaseRef, what: &str, on_server: bool) -> Output {
+    let json = with(release, json!({"done": what, "on_server": on_server}));
+    let place = match on_server {
+        true => format!(" on `{}`", release.source),
+        false => String::new(),
+    };
+    Output::new(json, format!("{what} {release}{place}\n"))
 }
 
 pub fn plan(plan: &Plan) -> Output {
@@ -240,7 +262,7 @@ pub fn synced(store: &Store, results: &[(Linked, Result<Synced, Error>)]) -> Out
 fn source_json(source: &Linked) -> Value {
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
-    json!({"name": source.name, "url": source.url, "keys": keys})
+    json!({"name": source.name, "url": source.url, "keys": keys, "reports": source.reports})
 }
 
 pub fn sources(sources: &[Linked]) -> Output {
@@ -405,9 +427,46 @@ fn outcome(run: &RunRecord) -> String {
     what + &time.unwrap_or_default()
 }
 
+/// Whose computer it ran on.
+fn origin(run: &RunRecord) -> String {
+    match &run.received {
+        None => "here".to_owned(),
+        Some(received) => received.login.clone().unwrap_or("elsewhere".to_owned()),
+    }
+}
+
+fn sending(run: &RunRecord) -> String {
+    let source = &run.release.source;
+    match &run.report {
+        Sending::Off => "stays here".to_owned(),
+        Sending::Unsent => format!("not sent to `{source}` yet"),
+        Sending::Sent { at } => format!("sent to `{source}` {}", time(*at)),
+        Sending::Failed { reason, retry, .. } => {
+            let next = match retry {
+                true => "It is tried again with the next run or sync",
+                false => "It is not tried again by itself",
+            };
+            format!("could not be sent to `{source}`: {reason}. {next}")
+        }
+    }
+}
+
+pub fn sending_line(run: &RunRecord) -> String {
+    format!("report of {} {}\n", run.run, sending(run))
+}
+
+pub fn sent(store: &Store, runs: &[RunRecord]) -> Output {
+    let text = match runs.is_empty() {
+        true => "nothing is waiting to be sent\n".to_owned(),
+        false => runs.iter().map(sending_line).collect(),
+    };
+    let json: Vec<_> = runs.iter().map(|r| run_json(store, r)).collect();
+    Output::new(json!({"runs": json}), text)
+}
+
 pub fn runs(store: &Store, runs: &[RunRecord]) -> Output {
     let mut rows = vec![row([
-        "RUN", "RELEASE", "ACTION", "VARIANT", "OUTCOME", "NOTE",
+        "RUN", "RELEASE", "ACTION", "VARIANT", "FROM", "OUTCOME", "NOTE",
     ])];
     for run in runs {
         rows.push(row([
@@ -415,6 +474,7 @@ pub fn runs(store: &Store, runs: &[RunRecord]) -> Output {
             &run.release.to_string(),
             run.action.as_str(),
             run.variant.as_ref().map_or("-", |v| v.as_str()),
+            &origin(run),
             &outcome(run),
             run.note
                 .as_deref()
@@ -452,6 +512,13 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
         row(["variant", run.variant.as_ref().map_or("-", |v| v.as_str())]),
         row(["started", &time(run.started)]),
         row(["outcome", &outcome(run)]),
+        match &run.received {
+            Some(received) => row([
+                "received",
+                &format!("from {} {}", origin(run), time(received.at)),
+            ]),
+            None => row(["report", &sending(run)]),
+        },
         row(["note", run.note.as_deref().unwrap_or("-")]),
         row(["output", &log.display().to_string()]),
     ];
@@ -486,12 +553,12 @@ fn last_lines(log: &Path) -> String {
     last.iter().map(|line| format!("{line}\n")).collect()
 }
 
-pub fn usage(root: &Path, usage: &Usage) -> Output {
+pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     let policy = &usage.policy;
     let mut text = format!(
         "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n",
         size(usage.total),
-        root.display(),
+        place,
         size(usage.payloads),
         size(usage.builds),
         size(usage.runs),
@@ -516,7 +583,7 @@ pub fn usage(root: &Path, usage: &Usage) -> Output {
         })
         .collect();
     text.push_str(&table(rows));
-    Output::new(with(usage, json!({"store": root})), text)
+    Output::new(with(usage, more), text)
 }
 
 pub fn cleaned(cleaned: &Cleaned) -> Output {

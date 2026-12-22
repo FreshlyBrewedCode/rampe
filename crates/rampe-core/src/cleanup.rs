@@ -51,7 +51,7 @@ impl Policy {
 }
 
 /// Why a release keeps its files or loses them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     Pinned,
@@ -86,7 +86,7 @@ impl Reason {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     #[serde(flatten)]
     pub release: ReleaseRef,
@@ -176,7 +176,7 @@ fn plan(
 }
 
 /// What cleanup did, or would do.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cleaned {
     pub dry_run: bool,
     pub policy: Policy,
@@ -192,7 +192,7 @@ pub struct Cleaned {
 }
 
 /// How much the store holds, in bytes.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Usage {
     pub policy: Policy,
     pub total: u64,
@@ -207,7 +207,7 @@ pub struct Usage {
     pub releases: Vec<ReleaseUsage>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseUsage {
     #[serde(flatten)]
     pub release: ReleaseRef,

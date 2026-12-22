@@ -249,7 +249,7 @@ fn nothing_can_be_changed_and_other_sites_learn_nothing() {
             "Content-Length: 0",
         ];
         let answer = send(address, method, &path, &headers);
-        assert!(matches!(answer.status, 400 | 405), "{method}");
+        assert!(matches!(answer.status, 400 | 403 | 405), "{method}");
         assert!(
             !answer.head.to_lowercase().contains("access-control"),
             "{method}"

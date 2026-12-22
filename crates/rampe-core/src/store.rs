@@ -352,7 +352,7 @@ impl Store {
             .join(release.release.as_str())
     }
 
-    fn existing_dir(&self, release: &ReleaseRef) -> Result<PathBuf> {
+    pub(crate) fn existing_dir(&self, release: &ReleaseRef) -> Result<PathBuf> {
         let dir = self.release_dir(release);
         if !dir.is_dir() {
             let message = format!("there is no release {release}, see `rampe releases list`");

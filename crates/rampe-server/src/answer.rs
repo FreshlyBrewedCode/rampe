@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use hyper::body::{Bytes, Frame, SizeHint};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
+use rampe_core::server::{ErrorAnswer, ErrorText};
 use rampe_core::{Error, Kind};
 
 pub type Answer = Response<Body>;
@@ -103,12 +104,37 @@ pub fn json(value: &impl serde::Serialize) -> Result<Answer, Refusal> {
 pub struct Refusal {
     status: StatusCode,
     message: String,
+    /// Said as JSON, for launchers.
+    kind: Option<Kind>,
 }
 
 impl Refusal {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
         let message = message.into();
-        Refusal { status, message }
+        let kind = None;
+        Refusal {
+            status,
+            message,
+            kind,
+        }
+    }
+
+    /// Why something wasn't changed.
+    pub fn change(error: &Error) -> Self {
+        let status = match error.kind {
+            Kind::NotFound => StatusCode::NOT_FOUND,
+            Kind::Busy => StatusCode::CONFLICT,
+            Kind::Invalid | Kind::Refused => StatusCode::BAD_REQUEST,
+            _ => {
+                eprintln!("error: {error}");
+                return Self::broken();
+            }
+        };
+        Refusal {
+            status,
+            message: error.message.clone(),
+            kind: Some(error.kind),
+        }
     }
 
     pub fn forbidden(why: String) -> Self {
@@ -124,6 +150,18 @@ impl Refusal {
     }
 
     pub fn into_answer(self) -> Answer {
+        if let Some(kind) = self.kind {
+            let kind = kind.name().to_owned();
+            let message = self.message;
+            let error = ErrorText { kind, message };
+            return match json(&ErrorAnswer { error }) {
+                Ok(mut answer) => {
+                    *answer.status_mut() = self.status;
+                    answer
+                }
+                Err(broken) => broken.into_answer(),
+            };
+        }
         let text = self.message + "\n";
         let mut answer = answer(
             self.status,
@@ -131,7 +169,7 @@ impl Refusal {
             Body::Bytes(text.into()),
         );
         if self.status == StatusCode::METHOD_NOT_ALLOWED {
-            let methods = HeaderValue::from_static("GET, HEAD");
+            let methods = HeaderValue::from_static("GET, HEAD, POST");
             answer.headers_mut().insert(header::ALLOW, methods);
         }
         answer

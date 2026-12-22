@@ -25,6 +25,7 @@ pub mod manifest;
 pub mod model;
 pub mod publish;
 pub mod release;
+pub mod report;
 pub mod run;
 pub mod server;
 pub mod source;

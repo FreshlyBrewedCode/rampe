@@ -23,6 +23,8 @@ pub struct Linked {
     pub url: ServerUrl,
     /// Pinned when it was added. Nothing the server says changes them.
     pub keys: Vec<PublicKey>,
+    /// Whether reports of runs go back to it.
+    pub reports: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,13 +32,23 @@ pub struct Linked {
 struct SourceFile {
     url: ServerUrl,
     keys: Vec<String>,
+    #[serde(default = "yes")]
+    reports: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Linked {
     /// The server itself, over the network.
     pub fn online(&self) -> TrustedSource {
-        let server = BuildServer::new(self.url.clone());
-        TrustedSource::new(self.name.clone(), self.keys.clone(), server)
+        TrustedSource::new(self.name.clone(), self.keys.clone(), self.server())
+    }
+
+    /// For what a source can't do: reports and storage.
+    pub fn server(&self) -> BuildServer {
+        BuildServer::new(self.url.clone())
     }
 }
 
@@ -63,6 +75,7 @@ impl Store {
         let file = SourceFile {
             url: linked.url.clone(),
             keys: linked.keys.iter().map(ToString::to_string).collect(),
+            reports: linked.reports,
         };
         let text = toml::to_string(&file)
             .map_err(|e| Error::invalid(format!("can't write the source: {e}")))?;
@@ -99,6 +112,7 @@ impl Store {
         Ok(Linked {
             name: name.clone(),
             url: file.url,
+            reports: file.reports,
             keys: keys.map_err(|e| bad(e.message))?,
         })
     }
