@@ -1,4 +1,5 @@
-//! Model, manifest, signatures, store, sources, runs and cleanup. No UI and no HTTP server.
+//! Model, manifest, signatures, store, sources, runs and cleanup. No UI and no HTTP server, only
+//! the client of one.
 //!
 //! The way from a published release to a running app is a chain of types. Each one can only be
 //! made from the one before it, so nothing unverified can run:
@@ -19,12 +20,17 @@ pub mod cleanup;
 pub mod error;
 mod files;
 pub mod keys;
+pub mod link;
+pub mod linked;
 pub mod manifest;
 pub mod model;
 pub mod publish;
 pub mod release;
+pub mod report;
 pub mod run;
+pub mod server;
 pub mod source;
 pub mod store;
+pub mod sync;
 
 pub use error::{Error, Kind, Result};

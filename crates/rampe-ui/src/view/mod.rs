@@ -28,11 +28,12 @@ use gpui_kit::{
     px,
 };
 use jiff::Timestamp;
+use rampe_core::link::Link;
+use rampe_core::linked::Linked;
 use rampe_core::model::Id;
 use rampe_core::store::ReleaseRef;
 
-use crate::link::Link;
-use crate::model::{self, Intent, Library, Notice, Release, Run, Sending, Snapshot};
+use crate::model::{self, Intent, Library, Notice, Release, Run, Sending, Snapshot, Where};
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -101,9 +102,9 @@ pub struct Launcher {
     /// The variant chosen for a release, if any was.
     variants: BTreeMap<ReleaseRef, Id>,
     /// Apps whose releases are folded away.
-    folded: BTreeSet<Id>,
+    folded: BTreeSet<(Id, Id)>,
     rows: Vec<Row>,
-    /// A link that came before the releases were read.
+    /// A link that came before the releases were read, or before its build server answered.
     link: Option<Link>,
     search: Entity<InputState>,
     note: Entity<TextareaState>,
@@ -186,9 +187,7 @@ impl Launcher {
         let log_changed = self.data.log != data.log;
         self.data = data;
         self.arrange(cx);
-        if let Library::Open(_) = self.data.library
-            && let Some(link) = self.link.take()
-        {
+        if let Some(link) = self.link.take() {
             self.open(link, window, cx);
         }
         let known = |run: &Id| self.data.run(run).is_some();
@@ -214,31 +213,81 @@ impl Launcher {
         );
     }
 
-    /// Follows a link. It selects and never starts anything.
+    /// Follows a link. It selects or asks, and never starts or adds anything by itself.
     pub fn open(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.data.library, Library::Opening) {
+            self.link = Some(link);
+            return;
+        }
         let (key, app, release) = match link {
-            Link::Source => {
-                let text = "Adding a build server arrives with the server client.".into();
-                return self.tell(Notice { text, bad: false }, window, cx);
-            }
-            link if matches!(self.data.library, Library::Opening) => {
-                self.link = Some(link);
-                return;
+            Link::Source { url, key, name } => {
+                let linked = Linked {
+                    name,
+                    url,
+                    keys: vec![key],
+                    reports: true,
+                };
+                return self.offer_server(linked, window, cx);
             }
             Link::Release { key, app, release } => (key, app, release),
         };
+        let mut servers = self.data.servers.iter();
+        let server = servers.find(|server| server.keys.contains(&key));
         let found = self.data.releases().iter().find(|r| {
-            // A refused release has no key to compare. Showing why it is refused is safe.
-            let same_key = r.details.as_ref().is_none_or(|d| d.key == key);
+            let same_key = match &r.details {
+                Some(details) => details.key == key,
+                // Of a refused release only the source is known.
+                None => r.server() == server.map(|s| &s.name),
+            };
             r.id.app == app && r.id.release == release && same_key
         });
-        match found.map(|r| r.id.clone()) {
-            Some(id) => self.show_release(id, window, cx),
-            None => {
-                let text = format!("There is no release {app}/{release} from that source here.");
-                self.tell(Notice { text, bad: true }, window, cx);
-            }
+        if let Some(id) = found.map(|r| r.id.clone()) {
+            return self.show_release(id, window, cx);
         }
+        let text = match server.map(|s| (&s.name, &s.answer)) {
+            // It may be newer than what is here.
+            Some((_, None)) => {
+                self.link = Some(Link::Release { key, app, release });
+                return;
+            }
+            Some((name, Some(Ok(())))) => format!("{name} doesn't have the release {release}."),
+            Some((name, Some(Err(_)))) => {
+                format!("The release {release} isn't here, and {name} can't be reached.")
+            }
+            None => format!(
+                "The release {release} isn't here. If it is from another computer, open that one's invite link first."
+            ),
+        };
+        self.tell(Notice { text, bad: true }, window, cx);
+    }
+
+    /// Shows whose releases this computer would run, and adds the server only if that is agreed.
+    fn offer_server(&mut self, mut linked: Linked, window: &mut Window, cx: &mut Context<Self>) {
+        let same = |server: &&model::Server| {
+            server.url == linked.url.as_str()
+                && linked.keys.iter().all(|k| server.keys.contains(&k.id()))
+        };
+        if let Some(server) = self.data.servers.iter().find(same) {
+            let text = format!("{} is trusted already.", server.name);
+            return self.tell(Notice { text, bad: false }, window, cx);
+        }
+        let name = model::free_name(&linked.name, &self.data.servers);
+        let renamed = (name != linked.name).then(|| {
+            format!(
+                "It calls itself “{}”, which is taken on this computer.",
+                linked.name
+            )
+        });
+        linked.name = name;
+        let send = self.send.clone();
+        let agreed = linked.clone();
+        parts::confirm_server(
+            linked,
+            renamed,
+            move |_, _| send(Intent::AddServer(Box::new(agreed.clone()))),
+            window,
+            cx,
+        );
     }
 
     /// Notes that were typed and not saved, for whoever closes the window.
@@ -273,6 +322,9 @@ impl Launcher {
     // Moving around
 
     pub fn go(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if section == Section::Storage && self.section != section {
+            self.ask(Intent::Measure);
+        }
         self.section = section;
         self.follow_log();
         self.sync_note(window, cx);
@@ -283,7 +335,7 @@ impl Launcher {
         // It must not stay hidden behind a filter or a folded app.
         let hidden = !self.rows.iter().any(|row| self.is_row(row, &id));
         if hidden {
-            self.folded.remove(&id.app);
+            self.folded.remove(&(id.source.clone(), id.app.clone()));
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.arrange(cx);
         }
@@ -345,14 +397,12 @@ impl Launcher {
 
     /// The run that the page on the screen lets somebody write about.
     fn run_to_note(&self) -> Option<&Run> {
-        match self.section {
-            Section::Releases => self.latest_run().filter(|r| !r.is_running()),
-            Section::Runs => self
-                .data
-                .run(self.run.as_ref()?)
-                .filter(|r| !r.is_running()),
+        let run = match self.section {
+            Section::Releases => self.latest_run(),
+            Section::Runs => self.data.run(self.run.as_ref()?),
             Section::Storage => None,
-        }
+        };
+        run.filter(|r| !r.is_running() && r.from.is_none())
     }
 
     /// Puts the right note into the editor, without losing what is being typed.
@@ -385,15 +435,22 @@ impl Launcher {
         };
         match text.trim_end() == saved {
             true => self.drafts.remove(run),
-            false => self.drafts.insert(run.clone(), text),
+            false => {
+                self.ask(Intent::Writing(run.clone()));
+                self.drafts.insert(run.clone(), text)
+            }
         };
     }
 
     fn save_note(&mut self) {
-        if let Some((run, _)) = &self.note_of
-            && let Some(text) = self.drafts.get(run)
-        {
+        let Some((run, _)) = &self.note_of else {
+            return;
+        };
+        let waiting = |run: &Run| run.sending == Some(Sending::Waiting);
+        if let Some(text) = self.drafts.get(run) {
             self.ask(Intent::SaveNote(run.clone(), text.clone()));
+        } else if self.data.run(run).is_some_and(waiting) {
+            self.ask(Intent::Send(run.clone()));
         }
     }
 
@@ -572,7 +629,7 @@ impl Launcher {
             Library::Opening => Some(div().into_any_element()),
             Library::Missing(path) => {
                 let place = format!(
-                    "Releases will be kept in {}. To publish the first one, run:",
+                    "Releases will be kept in {}. To get them from another computer, open the invite link of its build server. To publish the first one here, run:",
                     path.display()
                 );
                 let lines = std::iter::once(line(place)).chain(first_steps());
@@ -594,7 +651,7 @@ impl Launcher {
                 cx,
             )),
             Library::Open(releases) if releases.is_empty() && self.section == Section::Releases => {
-                let text = "Releases appear here as soon as they are published. On this machine:";
+                let text = "Releases appear here as soon as they are published, here or on a build server that this computer trusts. On this machine:";
                 let lines = std::iter::once(line(text.into())).chain(first_steps());
                 Some(parts::empty(
                     Lucide::PackageOpen,
@@ -607,7 +664,7 @@ impl Launcher {
         }
     }
 
-    fn note_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn note_editor(&self, beside: Option<Button>, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{Disableable, input::Textarea};
         let unsaved = self
             .note_of
@@ -617,10 +674,37 @@ impl Launcher {
             .note_of
             .as_ref()
             .is_none_or(|(_, note)| note.is_empty());
-        let status = match (unsaved, empty) {
-            (true, _) => "Not saved yet.",
-            (false, true) => "Whoever published this can read it with the run.",
-            (false, false) => "Saved with the run.",
+        let run = self
+            .note_of
+            .as_ref()
+            .and_then(|(run, _)| self.data.run(run));
+        let sending = run.and_then(|r| r.sending.as_ref());
+        let server = run.map(|r| r.release.source.to_string());
+        let server = server.unwrap_or_default();
+        let status = match (sending, unsaved, empty) {
+            (Some(Sending::Waiting), true, _) => {
+                format!("Goes to {server} with the log and the files.")
+            }
+            (Some(Sending::Waiting), false, _) => {
+                format!(
+                    "Goes to {server} with the log. Without a note it goes by itself in 2 minutes."
+                )
+            }
+            (Some(Sending::Now), ..) => format!("Sending it to {server}."),
+            (Some(Sending::Sent), true, _) => {
+                format!("{server} has the report already. This change stays here.")
+            }
+            (Some(Sending::Sent), false, _) => format!("Sent to {server}."),
+            (_, true, _) => "Not saved yet.".into(),
+            (Some(_), false, _) => format!("Not sent to {server} yet."),
+            (None, false, true) => "Kept with the run.".into(),
+            (None, false, false) => "Saved with the run.".into(),
+        };
+        let (label, ready) = match sending {
+            Some(Sending::Waiting) if unsaved => ("Save and send", true),
+            Some(Sending::Waiting) => ("Send without a note", true),
+            Some(Sending::Now) => ("Sending", false),
+            _ => ("Save note", unsaved),
         };
         v_flex()
             .w_full()
@@ -633,48 +717,70 @@ impl Launcher {
             )
             .child(
                 h_flex()
+                    .w_full()
                     .gap_3()
                     .child(
                         Button::new("save-note")
                             .outline()
-                            .label("Save note")
-                            .disabled(!unsaved)
+                            .label(label)
+                            .disabled(!ready)
                             .on_click(cx.listener(|this, _, _, _| this.save_note())),
                     )
-                    .child(parts::muted(status, cx).text_size(px(13.))),
+                    .child(
+                        parts::muted(status, cx)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.)),
+                    )
+                    .children(beside),
             )
     }
 
-    /// Asks before a release is removed.
-    fn remove(&self, id: ReleaseRef, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks before a release is removed from this computer or from a build server.
+    fn remove(&self, at: Where, id: ReleaseRef, window: &mut Window, cx: &mut Context<Self>) {
         let release = self.data.release(&id);
         let named = release.filter(|r| r.details.is_some());
         let what = match named {
             Some(release) => format!("“{}”", release.title),
             None => id.release.to_string(),
         };
-        let places = self.data.storage.iter().flatten().flatten();
-        let mut items = places.flat_map(|p| &p.items);
-        let size = items.find(|i| i.release == id).map_or(0, |i| i.bytes);
-        let files = match size {
+        let size = match self.data.bytes_at(&at, &id) {
             0 => String::new(),
-            size => format!("its files, up to {}, ", model::bytes(size)),
+            size => format!(", up to {},", model::bytes(size)),
         };
+        let comma = if size.is_empty() { "," } else { &size };
         let runs = self.data.all_runs().iter().filter(|r| r.release == id);
         let stays = match runs.count() {
             0 => String::new(),
             1 => " Its run stays, with the log and your note.".to_owned(),
             n => format!(" Its {n} runs stay, with logs and your notes."),
         };
-        let text = format!(
-            "This removes {files}its description and its place in the list. It can't be undone.{stays}"
-        );
+        let (heading, text) = match (&at, model::server_of(&id)) {
+            (Where::Server(server), _) => (
+                format!("Remove {what} from {server}?"),
+                format!(
+                    "This removes it for everybody: its files{size} and its description. It can't be undone. Reports stay there, and files that are on this computer stay here."
+                ),
+            ),
+            (Where::Here, Some(server)) => (
+                format!("Remove {what} from this computer?"),
+                format!(
+                    "This removes its files{size} from here. As long as {server} has them, they can be downloaded again.{stays}"
+                ),
+            ),
+            (Where::Here, None) => (
+                format!("Remove {what}?"),
+                format!(
+                    "This removes its files{comma} its description and its place in the list. It can't be undone.{stays}"
+                ),
+            ),
+        };
         let send = self.send.clone();
         parts::confirm(
-            format!("Remove {what}?"),
+            heading,
             text,
             "Remove",
-            move |_, _| send(Intent::Remove(id.clone())),
+            move |_, _| send(Intent::Remove(at.clone(), id.clone())),
             window,
             cx,
         );

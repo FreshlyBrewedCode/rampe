@@ -23,6 +23,7 @@ impl Store {
         seen.look(&self.root().join("policy.toml"), 0)?;
         for (name, depth) in [
             ("keys", 0),
+            ("sources", 0),
             ("blobs", 0),
             ("builds", 0),
             ("runs", 1),

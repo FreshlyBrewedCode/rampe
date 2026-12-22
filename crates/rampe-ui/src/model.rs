@@ -6,19 +6,22 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rampe_core::cleanup::{Policy, Reason};
+use rampe_core::linked::Linked;
 use rampe_core::model::{Commit, Id};
 use rampe_core::run::{Outcome, RunFile};
-use rampe_core::store::ReleaseRef;
+use rampe_core::store::{ReleaseRef, Store};
 
 /// Everything there is to show at one moment. A part that can't be read says why, and the other
 /// parts still work.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub library: Library,
+    /// The build servers that this computer trusts, by name.
+    pub servers: Vec<Server>,
     /// Newest first.
     pub runs: Result<Vec<Run>, String>,
-    /// This computer, and later every linked server. `None` until it was measured.
-    pub storage: Option<Result<Vec<Place>, String>>,
+    /// This computer first, then every build server.
+    pub storage: Vec<Place>,
     /// The log of the run somebody is looking at.
     pub log: Option<(Id, String)>,
 }
@@ -27,8 +30,9 @@ impl Default for Snapshot {
     fn default() -> Self {
         Snapshot {
             library: Library::Opening,
+            servers: Vec::new(),
             runs: Ok(Vec::new()),
-            storage: None,
+            storage: Vec::new(),
             log: None,
         }
     }
@@ -53,6 +57,50 @@ impl Snapshot {
     pub fn run(&self, id: &Id) -> Option<&Run> {
         self.all_runs().iter().find(|r| r.id == *id)
     }
+
+    pub fn server(&self, name: &Id) -> Option<&Server> {
+        self.servers.iter().find(|s| s.name == *name)
+    }
+
+    /// What a release takes on this computer.
+    pub fn bytes_here(&self, id: &ReleaseRef) -> u64 {
+        self.bytes_at(&Where::Here, id)
+    }
+
+    pub fn bytes_at(&self, place: &Where, id: &ReleaseRef) -> u64 {
+        let place = self.storage.iter().find(|p| p.at == *place);
+        let kept = place.and_then(|p| p.kept.as_ref()?.as_ref().ok());
+        let item = kept.and_then(|k| k.items.iter().find(|i| i.release == *id));
+        item.map_or(0, |i| i.bytes)
+    }
+}
+
+/// A build server.
+#[derive(Clone, Debug)]
+pub struct Server {
+    pub name: Id,
+    pub url: String,
+    /// The fingerprints of the keys pinned for it.
+    pub keys: Vec<String>,
+    /// What came of asking it last. `None` until it was asked.
+    pub answer: Option<Result<(), String>>,
+}
+
+/// The build server that a release is from, if it isn't from this computer.
+pub fn server_of(release: &ReleaseRef) -> Option<&Id> {
+    Some(&release.source).filter(|name| name.as_str() != Store::LOCAL)
+}
+
+/// `wanted`, or that with a number if a server has the name already.
+pub fn free_name(wanted: &Id, servers: &[Server]) -> Id {
+    let taken = |name: &Id| {
+        name.as_str() == Store::LOCAL || servers.iter().any(|server| server.name == *name)
+    };
+    let numbered = (2..1000).filter_map(|n| format!("{wanted}-{n}").parse().ok());
+    std::iter::once(wanted.clone())
+        .chain(numbered)
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| wanted.clone())
 }
 
 #[derive(Clone, Debug)]
@@ -84,8 +132,17 @@ pub struct Release {
     /// Absent for a refused release: nothing it says about itself can be believed.
     pub details: Option<Details>,
     pub activity: Option<Activity>,
-    /// Why the last start from this window didn't work.
-    pub problem: Option<String>,
+    /// Why the last start or download from this window didn't work.
+    pub problem: Option<Problem>,
+    /// Whether it is in the store. A build server can offer a release that is refused, and
+    /// nothing of that is kept.
+    pub stored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub heading: &'static str,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -108,10 +165,13 @@ pub struct Details {
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Ready,
-    /// A build server has the files. Comes with the server client.
+    /// A build server has the files.
     Available,
-    /// In percent. Comes with the server client.
-    Downloading(f32),
+    Downloading {
+        have: u64,
+        size: u64,
+        stopping: bool,
+    },
     /// There is only source for this platform. Comes with local builds.
     NeedsBuilding,
     Expired,
@@ -126,7 +186,7 @@ impl State {
         match self {
             State::Ready => "Ready",
             State::Available => "Not downloaded",
-            State::Downloading(_) => "Downloading",
+            State::Downloading { .. } => "Downloading",
             State::NeedsBuilding => "Needs building",
             State::Expired => "Expired",
             State::OtherPlatform => "Not for this computer",
@@ -155,10 +215,24 @@ impl Release {
             (State::Ready, _) => "Ready. Starts in a few seconds.".into(),
             (State::Available, _) => {
                 let size = self.details.as_ref().map_or(0, |d| d.size);
-                format!("Not on this computer yet. The download is {}.", bytes(size))
+                let source = &self.id.source;
+                format!(
+                    "On {source}, not on this computer yet. The download is {}.",
+                    bytes(size)
+                )
             }
-            (State::Downloading(percent), _) => format!("Downloading, {percent:.0} %."),
+            (State::Downloading { stopping: true, .. }, _) => {
+                "Stopping. What is here already stays for the next time.".into()
+            }
+            (State::Downloading { have, size, .. }, _) => match have {
+                0 => format!("Asking {} for the files.", self.id.source),
+                _ => format!("{} of {}", bytes(*have), bytes(*size)),
+            },
             (State::NeedsBuilding, _) => "There is only source for this computer.".into(),
+            (State::Expired, _) if self.server().is_some() => format!(
+                "{} doesn't have its files any more. To get them back, it has to be published again.",
+                self.id.source
+            ),
             (State::Expired, _) => {
                 "Its files were cleaned up. To get them back, publish it again.".into()
             }
@@ -169,6 +243,16 @@ impl Release {
             }
             (State::Refused { reason }, _) => sentence(reason),
         }
+    }
+
+    pub fn server(&self) -> Option<&Id> {
+        server_of(&self.id)
+    }
+
+    /// Whether there is something to remove from this computer. What a build server offers comes
+    /// back by itself, so of that only the files can go.
+    pub fn removable(&self) -> bool {
+        self.stored && (self.server().is_none() || self.state == State::Ready)
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -211,16 +295,24 @@ pub struct Run {
     /// This window started it, so it can also stop it.
     pub here: bool,
     pub stopping: bool,
-    /// `None` if its release is from this computer, so there is nowhere to send it.
+    /// `None` if it stays here: its release is from this computer, or somebody said so.
     pub sending: Option<Sending>,
+    /// Who sent it, if it happened on another computer and this one is the build server.
+    pub from: Option<String>,
 }
 
-/// Where the report of a run is. Comes with the server client.
+/// Where the report of a run is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sending {
+    /// It has just ended here. The build server keeps only the first report of a run, so this one
+    /// waits a little for the note.
+    Waiting,
     Unsent,
+    Now,
     Sent,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 /// How something went, for its colour and icon.
@@ -287,11 +379,26 @@ fn stopped(signal: i32) -> bool {
     matches!(signal, 2 | 9 | 15)
 }
 
-/// One store and what is in it: this computer, or a server.
+/// On which computer something is or should be done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Where {
+    Here,
+    Server(Id),
+}
+
+/// A computer that keeps releases.
 #[derive(Clone, Debug)]
 pub struct Place {
+    pub at: Where,
     pub name: String,
     pub location: String,
+    /// `None` until it was measured.
+    pub kept: Option<Result<Kept, String>>,
+}
+
+/// What a store holds.
+#[derive(Clone, Debug)]
+pub struct Kept {
     pub total: u64,
     pub parts: Vec<(&'static str, u64)>,
     pub policy: Policy,
@@ -311,6 +418,8 @@ pub struct Item {
     pub bytes: u64,
     pub pinned: bool,
     pub in_use: bool,
+    /// A server can be asked only about what was published there.
+    pub changeable: bool,
     /// Whether the next cleanup leaves its files.
     pub keep: bool,
     pub why: String,
@@ -384,15 +493,23 @@ pub enum Intent {
         action: Id,
         variant: Option<Id>,
     },
-    /// Comes with the server client.
     Download(ReleaseRef),
+    StopDownload(ReleaseRef),
     Stop(Id),
-    Pin(ReleaseRef, bool),
-    Remove(ReleaseRef),
-    Clean,
+    Pin(Where, ReleaseRef, bool),
+    Remove(Where, ReleaseRef),
+    Clean(Where),
+    /// Also sends the report, if that was waiting for the note.
     SaveNote(Id, String),
-    /// Send a run's report again. Comes with the server client.
+    /// Somebody is writing the note, so the report should wait longer.
+    Writing(Id),
+    /// Send a run's report, for the first time or again.
     Send(Id),
+    /// Look what the build servers keep.
+    Measure,
+    /// Trust a build server from now on. Only after a person agreed.
+    AddServer(Box<Linked>),
+    ForgetServer(Id),
     /// Which run's log to keep reading.
     ShowLog(Option<Id>),
 }
@@ -545,6 +662,22 @@ mod tests {
     fn logs_lose_their_colours() {
         assert_eq!(plain("\u{1b}[1;31mred\u{1b}[0m\r\n\tok\u{7}"), "red\n\tok");
         assert_eq!(plain("cut \u{1b}[3"), "cut ");
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let id = |text: &str| -> Id { text.parse().unwrap() };
+        let server = |name: &str| Server {
+            name: id(name),
+            url: String::new(),
+            keys: Vec::new(),
+            answer: None,
+        };
+        let servers = [server("lab"), server("lab-2")];
+        assert_eq!(free_name(&id("attic"), &servers), id("attic"));
+        assert_eq!(free_name(&id("lab"), &servers), id("lab-3"));
+        // That is what was published here.
+        assert_eq!(free_name(&id("local"), &servers), id("local-2"));
     }
 
     #[test]

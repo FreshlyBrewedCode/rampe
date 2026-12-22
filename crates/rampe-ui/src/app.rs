@@ -13,13 +13,14 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
+use rampe_core::link::Link;
 use rampe_core::store::Store;
 
 use crate::assets::Assets;
 use crate::engine::{self, Engine};
 use crate::instance::{self, Claim};
 use crate::view::{self, CloseWindow, Launcher, shortcut};
-use crate::{link, model, theme};
+use crate::{model, theme};
 
 actions!(rampe_app, [Quit]);
 
@@ -89,7 +90,7 @@ pub fn run(root: PathBuf, link: Option<String>) -> ExitCode {
         cx.activate(true);
         cx.spawn(async move |cx| {
             let (window, launcher) = match opening.await {
-                Ok((window, launcher)) => (AnyWindowHandle::from(window), launcher),
+                Ok((window, launcher)) => (window, launcher),
                 Err(error) => {
                     log.line(&format!("no window: {error:#}"));
                     cx.update(|cx| cx.quit());
@@ -154,10 +155,10 @@ async fn follow_outside(
             cx.activate(true);
             window.activate_window();
             let Outside::Link(url) = event else { return };
-            launcher.update(cx, |view, cx| match link::parse(&url) {
-                Some(link) => view.open(link, window, cx),
-                None => {
-                    let text = "That is no link this version of Rampe knows.".into();
+            launcher.update(cx, |view, cx| match url.parse::<Link>() {
+                Ok(link) => view.open(link, window, cx),
+                Err(e) => {
+                    let text = model::sentence(&e.message);
                     view.tell(model::Notice { text, bad: true }, window, cx);
                 }
             });
@@ -169,7 +170,7 @@ async fn follow_outside(
 }
 
 /// Closing the window ends Rampe, and an app that Rampe started would lose its log then. So that
-/// is asked first, and notes that were typed are saved.
+/// is asked first. Notes that were typed are saved, and reports that waited for one are sent.
 fn ask_before_closing(
     window: &mut Window,
     engine: &Engine,
@@ -183,27 +184,36 @@ fn ask_before_closing(
             for note in launcher.read(cx).unsaved() {
                 engine.perform(note);
             }
-            let running = launcher.read(cx).running_here();
-            if running.is_empty() {
-                // One may be about to start.
-                engine.stop_all();
-                return true;
-            }
-            view::confirm_quit(&running, window, cx, {
+            let finish = {
                 let engine = engine.clone();
-                move |cx| {
+                move |cx: &mut App| {
                     let engine = engine.clone();
-                    let stopping = cx
+                    let finished = cx
                         .background_executor()
-                        .spawn(async move { engine.stop_all() });
+                        .spawn(async move { engine.finish() });
                     cx.spawn(async move |cx| {
-                        stopping.await;
+                        finished.await;
                         cx.update(|cx| cx.quit());
                     })
                     .detach();
                 }
-            });
-            false
+            };
+            let running = launcher.read(cx).running_here();
+            if !running.is_empty() {
+                view::confirm_quit(&running, window, cx, finish);
+                return false;
+            }
+            if engine.has_reports() {
+                let text = "Sending the last report, then Rampe closes.".into();
+                launcher.update(cx, |view, cx| {
+                    view.tell(model::Notice { text, bad: false }, window, cx);
+                });
+                finish(cx);
+                return false;
+            }
+            // One may be about to start.
+            engine.stop_all();
+            true
         })
     };
     window.on_window_should_close(cx, {

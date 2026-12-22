@@ -1,10 +1,12 @@
 //! What is kept, how large it is and why, for every place that keeps something.
 
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight,
+    AnyElement, Context, Div, ElementId, FontWeight, SharedString,
     assets::IconName as Lucide,
     component::{
-        ActiveTheme, Disableable, Icon, IconName, Sizable, button::Button, h_flex, v_flex,
+        ActiveTheme, Disableable, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex, v_flex,
     },
     div,
     prelude::*,
@@ -13,64 +15,118 @@ use gpui_kit::{
 
 use super::Launcher;
 use super::parts::{self, muted};
-use crate::model::{self, Intent, Item, Place};
+use crate::model::{self, Intent, Item, Kept, Place, Where};
 
 const SIZE: f32 = 84.;
 const BUTTONS: f32 = 164.;
 
+/// Ids on this computer's part are plain, and those of a server carry its name.
+fn named(place: &Place, what: &str) -> ElementId {
+    SharedString::from(match &place.at {
+        Where::Here => what.to_owned(),
+        Where::Server(name) => format!("{what}-{name}"),
+    })
+    .into()
+}
+
+fn numbered(place: &Place, what: &'static str, at: usize) -> ElementId {
+    match &place.at {
+        Where::Here => (what, at).into(),
+        Where::Server(name) => SharedString::from(format!("{what}-{name}-{at}")).into(),
+    }
+}
+
 impl Launcher {
     pub(super) fn storage_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let places = match &self.data.storage {
-            None => {
-                let line = muted("Large stores take a moment.", cx).into_any_element();
-                return parts::empty(IconName::HardDrive, "Measuring", [line], cx);
-            }
-            Some(Err(reason)) => {
-                let line = muted(reason.clone(), cx).into_any_element();
-                let icon = IconName::TriangleAlert;
-                return parts::empty(icon, "The storage can't be measured", [line], cx);
-            }
-            Some(Ok(places)) => places,
-        };
-        let places = places.iter().map(|place| self.place(place, cx));
+        let places = self.data.storage.iter().enumerate();
+        let places = places.map(|(at, place)| {
+            self.place(place, cx).when(at > 0, |this| {
+                this.pt_8().border_t_1().border_color(cx.theme().border)
+            })
+        });
         let places: Vec<_> = places.collect();
         parts::page("storage", parts::TABLE, v_flex().children(places))
     }
 
     fn place(&self, place: &Place, cx: &mut Context<Self>) -> Div {
-        v_flex()
+        let total = match &place.kept {
+            Some(Ok(kept)) => model::bytes(kept.total),
+            Some(Err(_)) => "Unknown".into(),
+            None => "Measuring".into(),
+        };
+        let head = h_flex()
             .w_full()
-            .gap_7()
+            .items_start()
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .child(muted(place.name.clone(), cx))
-                    .child(parts::title(model::bytes(place.total)))
+                    .child(muted(
+                        match &place.at {
+                            Where::Here => place.name.clone(),
+                            Where::Server(name) => format!("Build server {name}"),
+                        },
+                        cx,
+                    ))
+                    .child(parts::title(total))
                     .child(
                         parts::mono(place.location.clone(), cx)
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .child(self.shares(place, cx))
-            .child(self.cleanup(place, cx))
-            .when(!place.items.is_empty(), |this| {
-                this.child(self.items(place, cx))
-            })
-            .when(place.expired > 0, |this| {
-                let text = match place.expired {
-                    1 => "1 more release has expired. Only its description is left.".to_owned(),
-                    n => {
-                        format!("{n} more releases have expired. Only their descriptions are left.")
-                    }
-                };
-                this.child(muted(text, cx))
-            })
+            .children(self.forget(place));
+        let page = v_flex().w_full().gap_7().child(head);
+        match &place.kept {
+            None => page,
+            Some(Err(reason)) => {
+                page.child(parts::trouble("It can't be measured", reason.clone(), cx))
+            }
+            Some(Ok(kept)) => page
+                .child(self.shares(kept, cx))
+                .child(self.cleanup(place, kept, cx))
+                .when(!kept.items.is_empty(), |this| {
+                    this.child(self.items(place, kept, cx))
+                })
+                .when(kept.expired > 0, |this| {
+                    this.child(muted(without_files(&place.at, kept.expired), cx))
+                }),
+        }
+    }
+
+    /// The way back from trusting a build server.
+    fn forget(&self, place: &Place) -> Option<Button> {
+        let Where::Server(name) = &place.at else {
+            return None;
+        };
+        let (name, send) = (name.clone(), self.send.clone());
+        let releases = self.data.releases().iter();
+        let releases = releases.filter(|r| r.server() == Some(&name)).count();
+        Some(
+            Button::new(named(place, "forget"))
+                .ghost()
+                .label("Stop trusting it…")
+                .on_click(move |_, window, cx| {
+                    let (server, send) = (name.clone(), send.clone());
+                    parts::confirm(
+                        format!("Stop trusting {name}?"),
+                        format!(
+                            "Its {} and their files disappear from this computer. Your runs stay, and nothing changes on the server. To add it again you need its invite link.",
+                            model::count(releases, "release")
+                        ),
+                        "Stop trusting",
+                        move |_, _| send(Intent::ForgetServer(server.clone())),
+                        window,
+                        cx,
+                    );
+                }),
+        )
     }
 
     /// What the space goes to, in shades of the one accent colour.
-    fn shares(&self, place: &Place, cx: &mut Context<Self>) -> Div {
+    fn shares(&self, kept: &Kept, cx: &mut Context<Self>) -> Div {
         let accent = cx.theme().primary;
-        let parts: Vec<_> = place
+        let parts: Vec<_> = kept
             .parts
             .iter()
             .zip([1., 0.6, 0.35, 0.18])
@@ -108,8 +164,13 @@ impl Launcher {
             .child(h_flex().flex_wrap().gap_x_5().gap_y_1().children(legend))
     }
 
-    fn cleanup(&self, place: &Place, cx: &mut Context<Self>) -> Div {
-        let text = place.cleanup.explain();
+    fn cleanup(&self, place: &Place, kept: &Kept, cx: &mut Context<Self>) -> Div {
+        let text = kept.cleanup.explain();
+        let heading = match &place.at {
+            Where::Here => "Clean up this computer?".to_owned(),
+            Where::Server(name) => format!("Clean up {name}, for everybody?"),
+        };
+        let at = place.at.clone();
         let ask = text.clone();
         let send = self.send.clone();
         parts::panel(cx)
@@ -121,34 +182,34 @@ impl Launcher {
                     .child(
                         div().flex_1().min_w_0().child(
                             div()
-                                .id("cleanup")
+                                .id(named(place, "cleanup"))
                                 .role(gpui_kit::Role::Status)
                                 .aria_label(text.clone())
                                 .child(text),
                         ),
                     )
                     .child(
-                        Button::new("clean")
+                        Button::new(named(place, "clean"))
                             .outline()
                             .label("Clean now…")
-                            .disabled(place.cleanup.is_empty())
+                            .disabled(kept.cleanup.is_empty())
                             .on_click(move |_, window, cx| {
-                                let send = send.clone();
+                                let (send, at) = (send.clone(), at.clone());
                                 parts::confirm(
-                                    "Clean up this computer?".into(),
+                                    heading.clone(),
                                     ask.clone(),
                                     "Clean up",
-                                    move |_, _| send(Intent::Clean),
+                                    move |_, _| send(Intent::Clean(at.clone())),
                                     window,
                                     cx,
                                 );
                             }),
                     ),
             )
-            .child(muted(model::policy(&place.policy), cx).text_size(px(13.)))
+            .child(muted(model::policy(&kept.policy), cx).text_size(px(13.)))
     }
 
-    fn items(&self, place: &Place, cx: &mut Context<Self>) -> Div {
+    fn items(&self, place: &Place, kept: &Kept, cx: &mut Context<Self>) -> Div {
         let head = h_flex()
             .w_full()
             .gap_4()
@@ -160,12 +221,13 @@ impl Launcher {
             .child(div().flex_1().child("Release"))
             .child(div().w(px(SIZE)).flex_none().text_right().child("Size"))
             .child(div().w(px(BUTTONS)).flex_none());
-        let rows = place.items.iter().enumerate();
-        let rows: Vec<_> = rows.map(|(at, item)| self.item(at, item, cx)).collect();
+        let rows = kept.items.iter().enumerate();
+        let rows = rows.map(|(at, item)| self.item(place, at, item, cx));
+        let rows: Vec<_> = rows.collect();
         v_flex().w_full().child(head).children(rows)
     }
 
-    fn item(&self, at: usize, item: &Item, cx: &mut Context<Self>) -> Div {
+    fn item(&self, place: &Place, at: usize, item: &Item, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (pin, remove, show) = (
             item.release.clone(),
@@ -173,6 +235,8 @@ impl Launcher {
             item.release.clone(),
         );
         let pinned = item.pinned;
+        let (pin_at, remove_at) = (place.at.clone(), place.at.clone());
+        let known = self.data.release(&item.release).is_some();
         let about = match item.refused {
             // Its title can't be believed, so it needs its id to be told from others.
             true => format!("{} · {} · {}", item.app, item.release.release, item.why),
@@ -190,13 +254,15 @@ impl Launcher {
                     .min_w_0()
                     .child(
                         div()
-                            .id(("item", at))
+                            .id(numbered(place, "item", at))
                             .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme.primary))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show_release(show.clone(), window, cx);
-                            }))
+                            .when(known, |this| {
+                                this.cursor_pointer()
+                                    .hover(|s| s.text_color(theme.primary))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.show_release(show.clone(), window, cx);
+                                    }))
+                            })
                             .child(item.title.clone()),
                     )
                     .child(
@@ -222,8 +288,9 @@ impl Launcher {
                     .flex_none()
                     .gap_2()
                     .justify_end()
+                    .when(!item.changeable, |this| this.invisible())
                     .child(
-                        Button::new(("pin", at))
+                        Button::new(numbered(place, "pin", at))
                             .outline()
                             .small()
                             .icon(Icon::new(match pinned {
@@ -232,11 +299,11 @@ impl Launcher {
                             }))
                             .label(if pinned { "Unpin" } else { "Pin" })
                             .on_click(cx.listener(move |this, _, _, _| {
-                                this.ask(Intent::Pin(pin.clone(), !pinned));
+                                this.ask(Intent::Pin(pin_at.clone(), pin.clone(), !pinned));
                             })),
                     )
                     .child(
-                        Button::new(("remove", at))
+                        Button::new(numbered(place, "remove", at))
                             .outline()
                             .small()
                             .label("Remove…")
@@ -244,9 +311,22 @@ impl Launcher {
                             .when(pinned, |this| this.tooltip("Unpin it first"))
                             .when(item.in_use, |this| this.tooltip("It is in use"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove(remove.clone(), window, cx);
+                                this.remove(remove_at.clone(), remove.clone(), window, cx);
                             })),
                     ),
             )
+    }
+}
+
+fn without_files(at: &Where, releases: usize) -> String {
+    match (at, releases) {
+        (Where::Here, 1) => "1 more release has no files here, only its description.".into(),
+        (Where::Here, n) => {
+            format!("{n} more releases have no files here, only their descriptions.")
+        }
+        (Where::Server(_), 1) => "1 more release has expired. Only its description is left.".into(),
+        (Where::Server(_), n) => {
+            format!("{n} more releases have expired. Only their descriptions are left.")
+        }
     }
 }

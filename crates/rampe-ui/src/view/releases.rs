@@ -16,6 +16,7 @@ use gpui_kit::{
         radio::{Radio, RadioGroup},
         scroll::ScrollableElement,
         text::{TextView, TextViewStyle},
+        tooltip::Tooltip,
         v_flex, v_virtual_list,
     },
     div,
@@ -23,15 +24,17 @@ use gpui_kit::{
     px, rems, size,
 };
 use rampe_core::model::Id;
-use rampe_core::store::ReleaseRef;
+use rampe_core::store::{ReleaseRef, Store};
 
 use super::parts::{self, dot, fact, muted, part};
 use super::{Launcher, Section, is_selected};
-use crate::model::{self, Activity, Choice, Details, Intent, Release, Run, State};
+use crate::model::{self, Activity, Choice, Details, Intent, Release, Run, State, Where};
 
 /// A line of the list: an app, or one of its releases.
 pub enum Row {
+    /// The same app from another source is another app, because its key is another one.
     App {
+        source: Id,
         id: Id,
         name: String,
         count: usize,
@@ -61,16 +64,19 @@ impl Launcher {
             if !release.matches(&query) {
                 continue;
             }
-            match apps.iter_mut().find(|(r, _)| r.id.app == release.id.app) {
+            match apps.iter_mut().find(|(r, _)| is_same_app(r, release)) {
                 Some((_, found)) => found.push(at),
                 None => apps.push((release, vec![at])),
             }
         }
         let mut rows = Vec::new();
         for (first, found) in apps {
-            let id = first.id.app.clone();
-            let folded = self.folded.contains(&id) && !searching;
+            let (source, id) = (first.id.source.clone(), first.id.app.clone());
+            let app = (source, id);
+            let folded = self.folded.contains(&app) && !searching;
+            let (source, id) = app;
             rows.push(Row::App {
+                source,
                 id,
                 name: first.app.clone(),
                 count: found.len(),
@@ -170,16 +176,70 @@ impl Launcher {
                     .child(list)
                     .vertical_scrollbar(&self.releases_scroll),
             )
+            .children(self.servers(cx))
+    }
+
+    /// Where else releases come from, and whether that works at the moment.
+    fn servers(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.data.servers.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let lines = self.data.servers.iter().enumerate().map(|(at, server)| {
+            let (word, color) = match &server.answer {
+                None => ("connecting", theme.muted_foreground),
+                Some(Ok(())) => ("connected", theme.primary),
+                Some(Err(_)) => ("not reachable", theme.warning),
+            };
+            let why = match &server.answer {
+                Some(Err(why)) => why.clone(),
+                _ => server.url.clone(),
+            };
+            h_flex()
+                .id(("server", at))
+                .role(gpui_kit::Role::Status)
+                .aria_label(format!("{} {word}", server.name))
+                .test_support()
+                .gap_2()
+                .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+                .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                .child(div().truncate().child(server.name.to_string()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(word),
+                )
+        });
+        let lines: Vec<_> = lines.collect();
+        Some(
+            v_flex()
+                .w_full()
+                .flex_none()
+                .gap_1()
+                .px_5()
+                .py_3()
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .text_size(px(12.))
+                .children(lines),
+        )
     }
 
     fn release_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let release = match &self.rows[at] {
-            Row::App { id, name, count } => return self.app_row(id, name, *count, cx),
+            Row::App {
+                source,
+                id,
+                name,
+                count,
+            } => return self.app_row((source, id), name, *count, cx),
             Row::Release(at) => &self.data.releases()[*at],
         };
         let second = match (&release.details, release.activity) {
             (_, Some(Activity::Preparing)) => "Starting".to_owned(),
             (_, Some(Activity::Running)) => "Running".to_owned(),
+            _ if matches!(release.state, State::Downloading { .. }) => release.explain(),
             (Some(details), _) => model::ago(details.created, self.now()),
             (None, _) => release.id.release.to_string(),
         };
@@ -203,27 +263,41 @@ impl Launcher {
             is_selected(release, self.release.as_ref()),
             !matches!(
                 release.state,
-                State::Ready | State::Available | State::Downloading(_) | State::NeedsBuilding
+                State::Ready | State::Available | State::Downloading { .. } | State::NeedsBuilding
             ),
             move |this, window, cx| this.show_release(id.clone(), window, cx),
             cx,
         )
     }
 
-    fn app_row(&self, id: &Id, name: &str, count: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn app_row(
+        &self,
+        (source, id): (&Id, &Id),
+        name: &str,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
-        let folded = self.folded.contains(id);
+        let app = (source.clone(), id.clone());
+        let folded = self.folded.contains(&app);
+        let source = match source.as_str() {
+            Store::LOCAL => None,
+            source => Some(source.to_owned()),
+        };
         let chevron = match folded {
             true => IconName::ChevronRight,
             false => IconName::ChevronDown,
         };
-        let app = id.clone();
+        let row = match &source {
+            Some(source) => format!("app-{source}/{id}"),
+            None => format!("app-{id}"),
+        };
         div()
             .w_full()
             .px_2()
             .child(
                 h_flex()
-                    .id(SharedString::from(format!("app-{id}")))
+                    .id(SharedString::from(row))
                     .test_support()
                     .h(px(APP_HEIGHT))
                     .pt_2()
@@ -238,6 +312,13 @@ impl Launcher {
                             .child(name.to_owned()),
                     )
                     .child(count.to_string())
+                    .children(source.map(|source| {
+                        h_flex()
+                            .gap_1()
+                            .flex_none()
+                            .child(Icon::new(Lucide::Server).size_3())
+                            .child(source)
+                    }))
                     .child(div().flex_1())
                     .child(Icon::new(chevron).size_3())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -269,7 +350,7 @@ impl Launcher {
                 release
                     .problem
                     .as_ref()
-                    .map(|problem| parts::trouble("It didn't start", problem.clone(), cx)),
+                    .map(|problem| parts::trouble(problem.heading, problem.text.clone(), cx)),
             )
             .children(self.latest_run().map(|run| self.run_card(release, run, cx)))
             .children(
@@ -308,6 +389,11 @@ impl Launcher {
                 h_flex()
                     .gap_2()
                     .child(muted(release.app.clone(), cx))
+                    .children(
+                        release
+                            .server()
+                            .map(|name| parts::tag(format!("from {name}"), cx)),
+                    )
                     .when(release.pinned, |this| this.child(parts::tag("Pinned", cx))),
             )
             .child(parts::title(release.title.clone()))
@@ -325,13 +411,15 @@ impl Launcher {
             .w_full()
             .gap_4()
             .child(parts::trouble("Refused", text, cx))
-            .child(
-                h_flex().child(Button::new("remove").outline().label("Remove…").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.remove(id.clone(), window, cx);
-                    }),
-                )),
-            )
+            .when(release.stored, |this| {
+                this.child(
+                    h_flex().child(Button::new("remove").outline().label("Remove…").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.remove(Where::Here, id.clone(), window, cx);
+                        }),
+                    )),
+                )
+            })
             .into_any_element()
     }
 
@@ -351,9 +439,17 @@ impl Launcher {
         });
         let others: Vec<_> = others.collect();
         let progress = match release.state {
-            State::Downloading(percent) => Some(percent),
+            State::Downloading { have, size, .. } => Some(100. * have as f32 / size.max(1) as f32),
             _ => None,
         };
+        let state = div().text_color(cx.theme().muted_foreground).child(
+            div()
+                .id("state")
+                .role(gpui_kit::Role::Status)
+                .aria_label(release.explain())
+                .test_support()
+                .child(release.explain()),
+        );
         v_flex()
             .w_full()
             .gap_3()
@@ -368,27 +464,15 @@ impl Launcher {
                     .when(release.state == State::Ready, |this| this.children(others))
                     .child(self.more(release, cx)),
             )
-            .child(match progress {
-                Some(percent) => h_flex()
+            .children(progress.map(|percent| {
+                Progress::new("progress")
+                    .accessibility_label("Download")
+                    .value(percent)
+                    .small()
+                    .w_full()
                     .max_w(px(420.))
-                    .gap_3()
-                    .child(
-                        Progress::new("progress")
-                            .accessibility_label("Download")
-                            .value(percent)
-                            .small()
-                            .flex_1(),
-                    )
-                    .child(muted(format!("{percent:.0} %"), cx).w(px(44.))),
-                None => div().text_color(cx.theme().muted_foreground).child(
-                    div()
-                        .id("state")
-                        .role(gpui_kit::Role::Status)
-                        .aria_label(release.explain())
-                        .test_support()
-                        .child(release.explain()),
-                ),
-            })
+            }))
+            .child(state)
     }
 
     fn primary(&self, release: &Release, cx: &mut Context<Self>) -> Button {
@@ -411,6 +495,14 @@ impl Launcher {
                 .label("Download")
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.ask(Intent::Download(id.clone()));
+                })),
+            (State::Downloading { stopping, .. }, ..) => Button::new("stop-download")
+                .outline()
+                .large()
+                .label("Stop the download")
+                .disabled(*stopping)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.ask(Intent::StopDownload(id.clone()));
                 })),
             (state, ..) => button.label(state.word()).disabled(true),
         }
@@ -472,6 +564,11 @@ impl Launcher {
         let id = release.id.clone();
         let pinned = release.pinned;
         let running = release.activity.is_some();
+        let removable = release.removable();
+        let label = match release.server() {
+            Some(_) => "Remove from this computer…",
+            None => "Remove…",
+        };
         Button::new("more")
             .outline()
             .large()
@@ -480,7 +577,7 @@ impl Launcher {
             .dropdown_menu(move |menu, _, _| {
                 let (pin, remove) = (this.clone(), this.clone());
                 let (pin_id, remove_id) = (id.clone(), id.clone());
-                let (label, icon) = match pinned {
+                let (pin_label, icon) = match pinned {
                     true => ("Unpin", Lucide::PinOff),
                     false => ("Pin, so cleanup keeps it", Lucide::Pin),
                 };
@@ -489,19 +586,24 @@ impl Launcher {
                     (true, _) => Some("Remove… (unpin it first)"),
                     _ => None,
                 };
-                menu.item(PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(
-                    move |_, _, cx| {
-                        let intent = Intent::Pin(pin_id.clone(), !pinned);
-                        pin.update(cx, |this, _| this.ask(intent));
-                    },
-                ))
-                .item(
-                    PopupMenuItem::new(why_not.unwrap_or("Remove…"))
+                let menu = menu.item(
+                    PopupMenuItem::new(pin_label)
+                        .icon(Icon::new(icon))
+                        .on_click(move |_, _, cx| {
+                            let intent = Intent::Pin(Where::Here, pin_id.clone(), !pinned);
+                            pin.update(cx, |this, _| this.ask(intent));
+                        }),
+                );
+                if !removable {
+                    return menu;
+                }
+                menu.item(
+                    PopupMenuItem::new(why_not.unwrap_or(label))
                         .icon(Icon::new(Lucide::Trash))
                         .disabled(why_not.is_some())
                         .on_click(move |_, window, cx| {
                             remove.update(cx, |this, cx| {
-                                this.remove(remove_id.clone(), window, cx);
+                                this.remove(Where::Here, remove_id.clone(), window, cx);
                             });
                         }),
                 )
@@ -538,8 +640,8 @@ impl Launcher {
         if !run.is_running() {
             return card
                 .children(run.explain().map(|text| muted(text, cx)))
-                .child(self.note_editor(cx))
-                .child(h_flex().child(log.ml(rems(-0.75))))
+                .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)))
+                .child(self.note_editor(Some(log), cx))
                 .into_any_element();
         }
         let id = run.id.clone();
@@ -684,9 +786,9 @@ impl Launcher {
                     .gap_2()
                     .child(parts::mono(details.key.clone(), cx))
                     .child(muted(
-                        match release.id.source.as_str() {
-                            rampe_core::store::Store::LOCAL => "this computer".to_owned(),
-                            source => source.to_owned(),
+                        match release.server() {
+                            None => "this computer".to_owned(),
+                            Some(name) => name.to_string(),
                         },
                         cx,
                     )),
@@ -694,4 +796,8 @@ impl Launcher {
             ));
         part("Details", rows)
     }
+}
+
+fn is_same_app(one: &Release, other: &Release) -> bool {
+    one.id.source == other.id.source && one.id.app == other.id.app
 }

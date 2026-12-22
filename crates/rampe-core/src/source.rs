@@ -4,14 +4,16 @@
 //! the keys pinned for it and hands out nothing but verified [`Release`]s.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+
+use serde::Serialize;
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::keys::PublicKey;
-use crate::model::{BlobId, Id};
-use crate::release::{RECORD_LIMIT, Release, Unverified};
+use crate::model::{BlobId, Id, Payload};
+use crate::release::{RECORD_LIMIT, Release, SIGNATURE_LIMIT, Unverified};
 use crate::store::{ReleaseRef, Store};
 
 /// Fetches bytes. Implementations check nothing, everything they return is checked by the caller.
@@ -19,23 +21,43 @@ pub trait Source {
     /// The app and release ids on offer.
     fn releases(&self) -> Result<Vec<(Id, Id)>>;
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified>;
-    /// A payload file. The error kind `NotFound` means that the source no longer has it.
-    fn blob(&self, blob: &BlobId) -> Result<Box<dyn Read>>;
+    /// The bytes of a payload file from the position `from` on. The error kind `NotFound` means
+    /// that the source no longer has it.
+    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>>;
 }
 
-/// The releases published into a store on this machine.
+/// What a store on this machine has from one source: what was published into it, or what was
+/// synced from a build server.
 pub struct Directory {
     root: PathBuf,
+    source: Id,
 }
 
 impl Directory {
-    pub fn new(store_root: impl Into<PathBuf>) -> Self {
+    pub fn new(store_root: impl Into<PathBuf>, source: Id) -> Self {
         let root = store_root.into();
-        Directory { root }
+        Directory { root, source }
     }
 
-    fn published(&self) -> PathBuf {
-        self.root.join("releases").join(Store::LOCAL)
+    fn records(&self) -> PathBuf {
+        self.root.join("releases").join(self.source.as_str())
+    }
+
+    /// A payload file in the store.
+    pub fn file(&self, blob: &BlobId) -> Result<File> {
+        let path = self.root.join("blobs").join(blob.as_str());
+        match File::open(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
+            Ok(file) => Ok(file),
+            Err(_) if self.source.as_str() == Store::LOCAL => {
+                Err(Error::not_found(format!("no payload {blob}")))
+            }
+            // The build server may still have it, so nobody should hear that it has expired.
+            Err(_) => Err(Error::unavailable(format!(
+                "its files are not on this computer yet, get them from `{}` with `rampe fetch`",
+                self.source
+            ))),
+        }
     }
 }
 
@@ -43,11 +65,11 @@ impl Source for Directory {
     fn releases(&self) -> Result<Vec<(Id, Id)>> {
         let mut found = Vec::new();
         // Other names in there are not releases, a Finder file for example.
-        for app in files::names(&self.published())? {
+        for app in files::names(&self.records())? {
             let Ok(app_id) = app.parse::<Id>() else {
                 continue;
             };
-            for release in files::names(&self.published().join(app))? {
+            for release in files::names(&self.records().join(app))? {
                 if let Ok(release) = release.parse() {
                     found.push((app_id.clone(), release));
                 }
@@ -57,7 +79,7 @@ impl Source for Directory {
     }
 
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
-        let dir = self.published().join(app.as_str()).join(release.as_str());
+        let dir = self.records().join(app.as_str()).join(release.as_str());
         read_signed(&dir).map_err(|e| {
             if dir.is_dir() {
                 return e;
@@ -68,14 +90,10 @@ impl Source for Directory {
         })
     }
 
-    fn blob(&self, blob: &BlobId) -> Result<Box<dyn Read>> {
-        let path = self.root.join("blobs").join(blob.as_str());
-        match File::open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err(Error::not_found(format!("no payload {blob}")))
-            }
-            file => Ok(Box::new(file.at(&path)?)),
-        }
+    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+        let mut file = self.file(&payload.sha256)?;
+        file.seek(SeekFrom::Start(from)).at(&self.root)?;
+        Ok(Box::new(file))
     }
 }
 
@@ -83,13 +101,14 @@ impl Source for Directory {
 pub(crate) fn read_signed(dir: &std::path::Path) -> Result<Unverified> {
     Ok(Unverified {
         record: files::read_small(&dir.join("release.json"), RECORD_LIMIT)?,
-        signature: files::read_small(&dir.join("release.sig"), 4096)?,
+        signature: files::read_small(&dir.join("release.sig"), SIGNATURE_LIMIT)?,
     })
 }
 
 /// A release that a source offers and that must not run, with the reason.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Refused {
+    pub source: Id,
     pub app: Id,
     pub release: Id,
     pub reason: String,
@@ -100,6 +119,25 @@ pub struct Refused {
 pub struct Listing {
     pub releases: Vec<Release>,
     pub refused: Vec<Refused>,
+}
+
+impl Listing {
+    fn sort(&mut self) {
+        let key = |r: &Release| (r.record().created, r.record().release.clone());
+        self.releases.sort_by_key(|r| std::cmp::Reverse(key(r)));
+    }
+
+    /// One listing of several sources.
+    pub fn merged(sources: &[TrustedSource]) -> Result<Self> {
+        let mut all = Listing::default();
+        for source in sources {
+            let listing = source.releases()?;
+            all.releases.extend(listing.releases);
+            all.refused.extend(listing.refused);
+        }
+        all.sort();
+        Ok(all)
+    }
 }
 
 /// A source and the keys pinned for it.
@@ -122,48 +160,50 @@ impl TrustedSource {
             Err(e) if e.kind == Kind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let id = Store::LOCAL.parse()?;
-        Ok(Self::new(id, keys, Directory::new(store.root())))
+        let id: Id = Store::LOCAL.parse()?;
+        let directory = Directory::new(store.root(), id.clone());
+        Ok(Self::new(id, keys, directory))
     }
 
     pub fn id(&self) -> &Id {
         &self.id
     }
 
+    /// Without the name in the error, for callers that say it themselves.
+    pub(crate) fn verified(&self, app: &Id, release: &Id) -> Result<Release> {
+        let signed = self.source.signed_record(app, release)?;
+        signed.verify(&self.id, &self.keys, app, release)
+    }
+
     pub fn release(&self, app: &Id, release: &Id) -> Result<Release> {
-        self.source
-            .signed_record(app, release)?
-            .verify(&self.id, &self.keys, app, release)
-            .map_err(|e| Error::new(e.kind, format!("{app}/{release} is refused: {e}")))
+        self.verified(app, release).map_err(|e| match e.kind {
+            Kind::Refused => Error::refused(format!("{app}/{release} is refused: {e}")),
+            _ => e,
+        })
     }
 
     pub fn releases(&self) -> Result<Listing> {
         let mut listing = Listing::default();
         for (app, release) in self.source.releases()? {
-            let verified = self
-                .source
-                .signed_record(&app, &release)
-                .and_then(|signed| signed.verify(&self.id, &self.keys, &app, &release));
-            match verified {
+            match self.verified(&app, &release) {
                 Ok(release) => listing.releases.push(release),
                 // Removed since the names were read.
                 Err(e) if e.kind == Kind::NotFound => {}
+                Err(e) if e.kind == Kind::Unreachable => return Err(e),
                 Err(e) => listing.refused.push(Refused {
+                    source: self.id.clone(),
                     app,
                     release,
                     reason: e.message,
                 }),
             }
         }
-        listing.releases.sort_by(|a, b| {
-            let key = |r: &Release| (r.record().created, r.record().release.clone());
-            key(b).cmp(&key(a))
-        });
+        listing.sort();
         Ok(listing)
     }
 
-    pub(crate) fn blob(&self, blob: &BlobId) -> Result<Box<dyn Read>> {
-        self.source.blob(blob)
+    pub(crate) fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+        self.source.blob(payload, from)
     }
 }
 

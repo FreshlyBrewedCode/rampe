@@ -186,7 +186,7 @@ pub fn state_icon(state: &State, cx: &App) -> AnyElement {
     match state {
         State::Ready => icon(IconName::CircleCheck, theme.primary),
         State::Available => icon(Lucide::Download, quiet),
-        State::Downloading(_) => return busy(cx),
+        State::Downloading { .. } => return busy(cx),
         State::NeedsBuilding => icon(Lucide::Hammer, quiet),
         State::Expired => icon(Lucide::Archive, quiet),
         State::OtherPlatform => icon(Lucide::MonitorOff, quiet),
@@ -237,6 +237,74 @@ pub fn confirm(
                 done(window, cx);
                 true
             })
+    });
+}
+
+/// Asks whether to trust a build server. Other than in [`confirm`], the Enter key only closes it:
+/// this opens by itself when somebody follows a link, maybe while typing something else.
+pub fn confirm_server(
+    linked: rampe_core::linked::Linked,
+    renamed: Option<String>,
+    done: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::{
+        WindowExt,
+        button::{Button, ButtonVariants},
+        dialog::DialogFooter,
+    };
+    let done = std::rc::Rc::new(done);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let keys = linked.keys.iter().map(|key| {
+            fact(
+                "Key",
+                mono(key.id(), cx)
+                    .id("fingerprint")
+                    .role(Role::Label)
+                    .aria_label(key.id())
+                    .test_support(),
+                cx,
+            )
+        });
+        let keys: Vec<_> = keys.collect();
+        let text = "This computer will show and run what this build server signs. Add it only if \
+                    you know whose it is, and if this key is the one that `rampe key show` prints \
+                    there.";
+        let done = done.clone();
+        dialog
+            .width(px(480.))
+            .title(format!("Trust the build server “{}”?", linked.name))
+            .child(
+                v_flex()
+                    .gap_4()
+                    .child(muted(text, cx))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(fact("Address", mono(linked.url.to_string(), cx), cx))
+                            .children(keys),
+                    )
+                    .children(renamed.clone().map(|text| muted(text, cx))),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel")
+                            .outline()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("trust")
+                            .primary()
+                            .label("Trust and add")
+                            .on_click(move |_, window, cx| {
+                                done(window, cx);
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
     });
 }
 

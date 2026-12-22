@@ -4,12 +4,8 @@ use gpui_kit::{
     AnyElement, Context, Div, SharedString, TestSupportExt,
     assets::IconName as Lucide,
     component::{
-        ActiveTheme, Icon, IconName,
-        button::Button,
-        clipboard::Clipboard,
-        h_flex,
-        scroll::ScrollableElement,
-        v_flex,
+        ActiveTheme, Icon, IconName, button::Button, clipboard::Clipboard, h_flex,
+        scroll::ScrollableElement, v_flex,
     },
     div,
     prelude::*,
@@ -65,13 +61,16 @@ impl Launcher {
     fn run_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let run = &self.data.all_runs()[at];
         let mut second = model::ago(run.started, self.now());
-        if let Some(variant) = &run.variant {
-            second = format!("{second} · {variant}");
-        }
-        if let Some(sending) = &run.sending
-            && *sending != Sending::Sent
-        {
-            second = format!("{second} · {}", sending_word(sending));
+        let sending = match &run.sending {
+            Some(Sending::Unsent) => Some("not sent"),
+            Some(Sending::Now) => Some("sending"),
+            Some(Sending::Failed { .. }) => Some("sending failed"),
+            _ => None,
+        };
+        // There is room for one more thing, so the more urgent one.
+        let more = sending.or(run.variant.as_deref());
+        if let Some(more) = more.or(run.from.as_deref()) {
+            second = format!("{second} · {more}");
         }
         let id = run.id.clone();
         self.row(
@@ -94,14 +93,17 @@ impl Launcher {
         v_flex()
             .child(self.run_header(run, cx))
             .children(explain)
-            .children(
-                run.sending
-                    .as_ref()
-                    .map(|sending| self.sending(run, sending, cx)),
-            )
-            .child(match run.is_running() {
-                true => muted("The note can be written when it has ended.", cx).into_any_element(),
-                false => part("Your note", self.note_editor(cx)).into_any_element(),
+            .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)))
+            .children(match (&run.from, run.is_running()) {
+                (Some(_), _) if run.note.is_empty() => None,
+                (Some(_), _) => Some(part("Note", run.note.clone()).into_any_element()),
+                (None, true) => {
+                    let text = "The note can be written when it has ended.";
+                    Some(muted(text, cx).into_any_element())
+                }
+                (None, false) => {
+                    Some(part("Your note", self.note_editor(None, cx)).into_any_element())
+                }
             })
             .child(part("Log", self.log(run, cx)))
             .when(!run.files.is_empty() || run.files_dropped > 0, |this| {
@@ -149,40 +151,50 @@ impl Launcher {
             )
     }
 
-    /// Whether the report has reached the one who published the release.
-    fn sending(&self, run: &Run, sending: &Sending, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the report has reached the one who published the release, if that isn't said with
+    /// the note already.
+    pub(super) fn sending(
+        &self,
+        run: &Run,
+        sending: &Sending,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if run.is_running() {
+            return None;
+        }
         let id = run.id.clone();
-        let again = |label: &'static str| {
+        let button = |label: &'static str| {
             Button::new("send")
                 .outline()
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, _| this.ask(Intent::Send(id.clone()))))
         };
+        let server = &run.release.source;
         match sending {
-            Sending::Sent => h_flex()
-                .gap_2()
-                .child(parts::icon(IconName::Check, cx.theme().primary))
-                .child(muted("Sent to whoever published it.", cx))
-                .into_any_element(),
-            Sending::Unsent => h_flex()
-                .gap_3()
-                .child(again("Send now"))
-                .child(muted(
-                    "Not sent yet. It waits until the server answers.",
-                    cx,
-                ))
-                .into_any_element(),
-            Sending::Failed { reason } => v_flex()
-                .w_full()
-                .gap_3()
-                .items_start()
-                .child(parts::trouble(
-                    "Sending failed",
-                    model::sentence(reason),
-                    cx,
-                ))
-                .child(again("Send again"))
-                .into_any_element(),
+            Sending::Waiting | Sending::Now | Sending::Sent => None,
+            Sending::Unsent => Some(
+                h_flex()
+                    .gap_3()
+                    .child(button("Send now"))
+                    .child(muted(
+                        format!("The report goes to {server} as soon as that answers."),
+                        cx,
+                    ))
+                    .into_any_element(),
+            ),
+            Sending::Failed { reason } => Some(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .child(parts::trouble(
+                        "The report wasn't sent",
+                        model::sentence(reason),
+                        cx,
+                    ))
+                    .child(button("Send again"))
+                    .into_any_element(),
+            ),
         }
     }
 
@@ -318,6 +330,7 @@ impl Launcher {
                 .child(fact("Release", release, cx))
                 .child(fact("Action", run.action.clone(), cx))
                 .child(fact("Started", model::date(run.started), cx))
+                .children(run.from.clone().map(|from| fact("Sent by", from, cx)))
                 .child(fact("Run", parts::mono(run.id.to_string(), cx), cx))
                 .child(
                     h_flex().pt_1().child(
@@ -329,13 +342,5 @@ impl Launcher {
                     ),
                 ),
         )
-    }
-}
-
-fn sending_word(sending: &Sending) -> &'static str {
-    match sending {
-        Sending::Unsent => "not sent",
-        Sending::Sent => "sent",
-        Sending::Failed { .. } => "sending failed",
     }
 }

@@ -8,7 +8,6 @@ pub mod app;
 pub mod assets;
 pub mod engine;
 pub mod instance;
-pub mod link;
 pub mod load;
 pub mod model;
 pub mod theme;
