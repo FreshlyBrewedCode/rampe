@@ -170,7 +170,65 @@ async fn follow_outside(
 }
 
 /// Closing the window ends Rampe, and an app that Rampe started would lose its log then. So that
-/// is asked first. Notes that were typed are saved and sent, and so are the last reports.
+/// is asked first. Notes that were typed are saved and sent, and so are the last reports. The
+/// result says whether the window may close now. If not, it closes later by itself, unless
+/// somebody wants to stay.
+pub fn closer(
+    engine: Engine,
+    launcher: Entity<Launcher>,
+) -> impl Fn(&mut Window, &mut App) -> bool + 'static {
+    let save = {
+        let (engine, launcher) = (engine.clone(), launcher.clone());
+        move |cx: &mut App| {
+            for note in launcher.read(cx).unsaved() {
+                engine.perform(note);
+            }
+        }
+    };
+    move |window, cx| {
+        save(cx);
+        if launcher.read(cx).is_closing() {
+            return false;
+        }
+        let finish = {
+            let (engine, launcher, save) = (engine.clone(), launcher.clone(), save.clone());
+            move |cx: &mut App| {
+                launcher.update(cx, |view, _| view.close_soon());
+                let (stopping, sending) = (engine.clone(), engine.clone());
+                let save = save.clone();
+                cx.spawn(async move |cx| {
+                    let background = cx.background_executor().clone();
+                    background.spawn(async move { stopping.stop_all() }).await;
+                    // The window is still there, and so is whoever types in it.
+                    cx.update(|cx| save(cx));
+                    background.spawn(async move { sending.finish() }).await;
+                    cx.update(|cx| {
+                        save(cx);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            }
+        };
+        let running = launcher.read(cx).running_here();
+        if !running.is_empty() {
+            view::confirm_quit(&running, window, cx, finish);
+            return false;
+        }
+        if engine.is_sending() {
+            let text = "Sending the last report or note, then Rampe closes.".into();
+            launcher.update(cx, |view, cx| {
+                view.tell(model::Notice { text, bad: false }, window, cx);
+            });
+            finish(cx);
+            return false;
+        }
+        // One may be about to start.
+        engine.stop_all();
+        true
+    }
+}
+
 fn ask_before_closing(
     window: &mut Window,
     engine: &Engine,
@@ -178,44 +236,7 @@ fn ask_before_closing(
     cx: &mut App,
 ) {
     let handle = window.window_handle();
-    let may_close = {
-        let (engine, launcher) = (engine.clone(), launcher.clone());
-        Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
-            for note in launcher.read(cx).unsaved() {
-                engine.perform(note);
-            }
-            let finish = {
-                let engine = engine.clone();
-                move |cx: &mut App| {
-                    let engine = engine.clone();
-                    let finished = cx
-                        .background_executor()
-                        .spawn(async move { engine.finish() });
-                    cx.spawn(async move |cx| {
-                        finished.await;
-                        cx.update(|cx| cx.quit());
-                    })
-                    .detach();
-                }
-            };
-            let running = launcher.read(cx).running_here();
-            if !running.is_empty() {
-                view::confirm_quit(&running, window, cx, finish);
-                return false;
-            }
-            if engine.is_sending() {
-                let text = "Sending the last report or note, then Rampe closes.".into();
-                launcher.update(cx, |view, cx| {
-                    view.tell(model::Notice { text, bad: false }, window, cx);
-                });
-                finish(cx);
-                return false;
-            }
-            // One may be about to start.
-            engine.stop_all();
-            true
-        })
-    };
+    let may_close = Rc::new(closer(engine.clone(), launcher.clone()));
     window.on_window_should_close(cx, {
         let may_close = may_close.clone();
         move |window, cx| may_close(window, cx)

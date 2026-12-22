@@ -1,7 +1,7 @@
 //! Does what the window asks for, on threads of its own, and tells it what the store and the
 //! build servers look like now. The window never waits for any of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +16,11 @@ use rampe_core::cleanup::{Cleaned, Policy, Usage};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
+use rampe_core::report::Effort;
 use rampe_core::source::Refused;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::sync::{self, Follow, Synced};
-use rampe_core::{Error, Result, run};
+use rampe_core::{Error, Kind, Result, run};
 
 use crate::load;
 use crate::model::{
@@ -84,10 +85,19 @@ struct Live {
     /// All runs this window started, also those that have ended.
     started: BTreeSet<Id>,
     problems: BTreeMap<ReleaseRef, Problem>,
-    /// Runs whose report or note is on its way.
-    sending: BTreeSet<Id>,
+    /// What goes to each build server. Gone when there is nothing left.
+    outboxes: BTreeMap<Id, Outbox>,
     servers: BTreeMap<Id, Followed>,
     log: Option<Id>,
+}
+
+/// Reports and notes for one build server. They go one after the other, because several large ones
+/// at once only take each other's time.
+#[derive(Default)]
+struct Outbox {
+    queue: VecDeque<(Id, Effort)>,
+    /// The run that something is being sent of.
+    now: Option<Id>,
 }
 
 struct Download {
@@ -191,7 +201,6 @@ impl Work {
                     self.aside(move |work| work.measure(&name));
                 }
             }
-            Intent::Send(run) => self.send_soon(run, true),
             Intent::Play {
                 release,
                 action,
@@ -254,8 +263,12 @@ impl Work {
             Intent::SaveNote(run, note) => {
                 let record = store.set_note(&run, &note)?;
                 if record.is_waiting() {
-                    self.send_soon(run, false);
+                    self.send_soon(&record.release.source, run, Effort::Waiting);
                 }
+            }
+            Intent::Send(run) => {
+                let record = store.run(run.as_str())?;
+                self.send_soon(&record.release.source, run, Effort::Asked);
             }
             Intent::AddServer(linked) => {
                 store.add_source(&linked)?;
@@ -270,7 +283,6 @@ impl Work {
             | Intent::Download(_)
             | Intent::StopDownload(_)
             | Intent::Stop(_)
-            | Intent::Send(_)
             | Intent::Measure
             | Intent::ShowLog(_) => {}
         }
@@ -327,8 +339,7 @@ impl Work {
             Ok(running) => running,
             Err(e) => {
                 // That it couldn't be started is what its author needs to hear.
-                let server = id.source.clone();
-                self.aside(move |work| work.send_waiting(&server));
+                self.send_waiting(&id.source, Effort::Waiting);
                 return Err(e);
             }
         };
@@ -342,8 +353,8 @@ impl Work {
         self.wake(Wake::Read);
         let ended = running.wait(stop)?;
         if ended.is_waiting() {
-            // Marked before this counts as over, so that a window that closes waits for it.
-            self.send_soon(ended.run, false);
+            // Before this counts as over, so that a window that closes waits for it.
+            self.send_soon(&id.source, ended.run, Effort::Waiting);
         }
         Ok(())
     }
@@ -433,13 +444,13 @@ impl Work {
     fn follow(&self, linked: Linked, gone: &Flag, alive: &Weak<()>) {
         let name = linked.name.clone();
         let mut follow = Follow::new(linked);
-        let mut pause = LOOK;
+        // When it is there again it may be a newer one that knows more.
+        let mut away = true;
         loop {
             let result = Store::open(&self.root).and_then(|store| follow.next(&store));
             if gone.load(Ordering::Relaxed) || alive.strong_count() == 0 {
                 return;
             }
-            let failed = result.is_err();
             let changed = {
                 let mut live = locked(&self.live);
                 let Some(server) = live.servers.get_mut(&name) else {
@@ -452,20 +463,23 @@ impl Work {
             };
             match result {
                 Ok(synced) => {
-                    pause = LOOK;
-                    self.learned(&name, synced);
+                    let effort = match std::mem::take(&mut away) {
+                        true => Effort::TooOldToo,
+                        false => Effort::Waiting,
+                    };
+                    self.learned(&name, synced, effort);
                 }
-                Err(_) if changed => self.wake(Wake::Read),
-                Err(_) => {}
-            }
-            if failed {
-                thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_secs(30));
+                Err(_) => {
+                    away = true;
+                    if changed {
+                        self.wake(Wake::Read);
+                    }
+                }
             }
         }
     }
 
-    fn learned(&self, name: &Id, synced: Synced) {
+    fn learned(&self, name: &Id, synced: Synced, effort: Effort) {
         let measured = {
             let mut live = locked(&self.live);
             let Some(server) = live.servers.get_mut(name) else {
@@ -482,7 +496,7 @@ impl Work {
         }
         let name = name.clone();
         self.aside(move |work| {
-            work.send_waiting(&name);
+            work.send_waiting(&name, effort);
             if measured {
                 work.measure(&name);
             }
@@ -502,69 +516,94 @@ impl Work {
         self.wake(Wake::Show);
     }
 
-    /// Sends what is waiting of a run without waiting for that. `asked` also sends what isn't.
-    fn send_soon(&self, run: Id, asked: bool) {
-        // Whoever is sending it already looks again at the end.
-        if locked(&self.live).sending.insert(run.clone()) {
-            self.wake(Wake::Show);
-            self.aside(move |work| work.send_run(&run, asked));
-        }
-    }
-
-    /// Sends a run that is marked as being sent, and returns whether the server could be reached.
-    fn send_run(&self, run: &Id, mut asked: bool) -> bool {
-        loop {
-            let sent = Store::open(&self.root).and_then(|store| match asked {
-                true => store.send_report(run),
-                false => store.send_waiting_run(run),
-            });
-            asked = false;
-            let (reached, told) = match sent {
-                Ok(record) => (!record.is_waiting(), None),
-                Err(e) => (false, Some(e)),
-            };
-            locked(&self.live).sending.remove(run);
-            self.wake(Wake::Read);
-            if let Some(e) = told {
-                self.tell(words(&e), true);
-            }
-            // A note may have been saved after the last look and before the mark was gone.
-            let more = reached && self.has_waiting(run);
-            if !more || !locked(&self.live).sending.insert(run.clone()) {
-                return reached;
-            }
-        }
-    }
-
-    fn has_waiting(&self, run: &Id) -> bool {
-        let store = Store::open(&self.root);
-        let run = store.and_then(|store| store.run(run.as_str()));
-        run.is_ok_and(|run| run.is_waiting())
+    /// Sends something of a run without waiting for that, before anything else that waits.
+    fn send_soon(&self, server: &Id, run: Id, effort: Effort) {
+        self.put_into_outbox(server, |outbox| {
+            // It may be on its way right now, and have changed since. Then it goes once more, and
+            // that finds out whether there is something left to send.
+            let known = outbox.queue.iter().position(|(queued, _)| *queued == run);
+            let known = known.and_then(|at| outbox.queue.remove(at));
+            let effort = known.map_or(effort, |(_, known)| known.max(effort));
+            outbox.queue.push_front((run, effort));
+        });
     }
 
     /// Sends what an earlier attempt or an earlier window left.
-    fn send_waiting(&self, server: &Id) {
-        let runs = Store::open(&self.root).and_then(|store| store.waiting_runs(server));
-        for run in runs.unwrap_or_default() {
-            let free = locked(&self.live).sending.insert(run.run.clone());
-            if free {
-                self.wake(Wake::Show);
-                if !self.send_run(&run.run, false) {
-                    return;
+    fn send_waiting(&self, server: &Id, effort: Effort) {
+        let runs = Store::open(&self.root).and_then(|store| store.runs_to_send(server, effort));
+        let runs = runs.unwrap_or_default();
+        if runs.is_empty() {
+            return;
+        }
+        self.put_into_outbox(server, |outbox| {
+            for run in runs {
+                let known = outbox
+                    .queue
+                    .iter_mut()
+                    .find(|(queued, _)| *queued == run.run);
+                match known {
+                    Some((_, known)) => *known = effort.max(*known),
+                    None if outbox.now.as_ref() == Some(&run.run) => {}
+                    None => outbox.queue.push_back((run.run, effort)),
                 }
             }
+        });
+    }
+
+    fn put_into_outbox(&self, server: &Id, put: impl FnOnce(&mut Outbox)) {
+        let mut live = locked(&self.live);
+        let idle = !live.outboxes.contains_key(server);
+        put(live.outboxes.entry(server.clone()).or_default());
+        drop(live);
+        if idle {
+            let server = server.clone();
+            self.aside(move |work| work.empty_outbox(&server));
         }
+    }
+
+    /// Sends one after the other until nothing is left. There is one thread for each outbox.
+    fn empty_outbox(&self, server: &Id) {
+        loop {
+            let (run, effort) = {
+                let mut live = locked(&self.live);
+                let next = live.outboxes.get_mut(server).and_then(|outbox| {
+                    let next = outbox.queue.pop_front();
+                    outbox.now = next.as_ref().map(|(run, _)| run.clone());
+                    next
+                });
+                let Some(next) = next else {
+                    live.outboxes.remove(server);
+                    break;
+                };
+                next
+            };
+            self.wake(Wake::Show);
+            let sent = Store::open(&self.root).and_then(|store| store.send_run(&run, effort));
+            let reached = match sent {
+                Ok(attempt) => attempt.reached,
+                Err(e) => {
+                    self.tell(words(&e), true);
+                    e.kind != Kind::Unreachable
+                }
+            };
+            if !reached && let Some(outbox) = locked(&self.live).outboxes.get_mut(server) {
+                // The others would find nobody there either. They stay unsent, and go when the
+                // server is back. Who asked for one wants to see what comes of it.
+                outbox.queue.retain(|(_, effort)| *effort == Effort::Asked);
+            }
+            self.wake(Wake::Read);
+        }
+        self.wake(Wake::Read);
     }
 
     /// Whether [`finish`](Work::finish) has to wait for something that is being sent.
     pub fn is_sending(&self) -> bool {
-        !locked(&self.live).sending.is_empty()
+        !locked(&self.live).outboxes.is_empty()
     }
 
-    /// Before the window closes: stops what runs, and gives the last reports and notes some time
-    /// to go.
+    /// Before the window closes, after [`stop_all`](Work::stop_all): gives the last reports and
+    /// notes some time to go.
     pub fn finish(&self) {
-        self.stop_all();
         let deadline = Instant::now() + LAST_REPORTS;
         while self.is_sending() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
@@ -653,7 +692,8 @@ impl Watch {
         for (name, server) in &live.servers {
             if server.answer == Some(Ok(())) && unsent.contains(name) {
                 let name = name.clone();
-                self.work.aside(move |work| work.send_waiting(&name));
+                self.work
+                    .aside(move |work| work.send_waiting(&name, Effort::Waiting));
             }
         }
     }
@@ -793,7 +833,8 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
             run.here = live.started.contains(&run.id);
             let stop = live.running.get(&run.id);
             run.stopping = stop.is_some_and(|(_, stop)| stop.load(Ordering::Relaxed));
-            if live.sending.contains(&run.id) {
+            let outbox = live.outboxes.get(&run.release.source);
+            if outbox.is_some_and(|outbox| outbox.now.as_ref() == Some(&run.id)) {
                 // Once the report is there, only the note can be on its way.
                 let what = match run.sending {
                     Some(Sending::Sent) => &mut run.note_sending,

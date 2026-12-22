@@ -211,6 +211,10 @@ fn read_json<T: DeserializeOwned>(body: BodyReader, limit: u64) -> Result<T, Ref
     let read = body.take(limit).read_to_end(&mut bytes);
     let bad = |e: String| Refusal::change(&Error::invalid(format!("can't read the request: {e}")));
     read.map_err(|e| bad(e.to_string()))?;
+    // A list with the right values in the right order would do for serde.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(bad("it is not a JSON object".to_owned()));
+    }
     serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))
 }
 

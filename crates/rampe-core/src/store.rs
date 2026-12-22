@@ -26,6 +26,7 @@ use crate::source::{TrustedSource, read_signed};
 /// The layout this version reads and writes.
 const FORMAT: &str = "1\n";
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -236,6 +237,15 @@ impl Store {
         let held = files::lock_file(&path)?;
         held.lock().at(&path)?;
         Ok(Workspace { dir, _lock: held })
+    }
+
+    /// Replaces a file in one step. What a crash leaves of the new one is in `tmp`.
+    pub(crate) fn replace(&self, lock: &StoreLock, path: &Path, bytes: &[u8]) -> Result<()> {
+        let workspace = self.workspace(lock)?;
+        let new = workspace.path("new");
+        files::write_synced(&new, bytes)?;
+        fs::rename(&new, path).at(path)?;
+        path.parent().map_or(Ok(()), files::sync_dir)
     }
 
     /// Removes the workspaces of processes that are gone.

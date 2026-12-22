@@ -100,14 +100,14 @@ Changing, with POST:
 | Path | Body |
 | --- | --- |
 | `/v1/releases/APP/RELEASE/runs/RUN` | A [report](architecture.md#reports), `application/x-rampe-report` |
-| `/v1/releases/APP/RELEASE/runs/RUN/note` | `{"note": "…", "written": "2026-12-22T10:40:12.345Z"}`, `application/x-rampe-note+json`. Changes the note of a report that is here, an empty one removes it. `written` orders the versions: one from before the note that is here is refused |
+| `/v1/releases/APP/RELEASE/runs/RUN/note` | `{"note": "…", "written": "2026-12-22T10:40:12.345Z"}`, `application/x-rampe-note+json`. Changes the note of a report that is here, an empty one removes it. `written` orders the versions: one from before the note that is here is refused, and one from more than five minutes ahead counts as from now |
 | `/v1/releases/APP/RELEASE/pinned` | `{"pinned": true}` or `false` |
 | `/v1/releases/APP/RELEASE/remove` | `{}` |
 | `/v1/storage/clean` | `{"dry_run": true}` or `false`. Answers like `rampe storage clean --json` |
 
 There is room for 200 connections at once, others wait. A client that is silent for 30 seconds has to go. Four reports can arrive at the same time, more get 503 and are sent again later. The answer to a report has `new`, which is `false` if it was here already. Equal questions that arrive together for `/`, `/v1/storage` and the list of releases share one look at the store, and measuring the store doesn't lock it.
 
-A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
+A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. A JSON body must be an object, a list with the right values is refused. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
 
 The note has a content type of its own because of older servers: they refuse one they don't know before they look at anything else, so a launcher can say "that Rampe is older" instead of guessing. For a run whose report isn't here the answer is 404, for a run of this machine or of another release 400.
 

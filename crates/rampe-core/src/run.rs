@@ -22,7 +22,7 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
-use crate::store::{Build, ReleaseRef, Store};
+use crate::store::{Build, ReleaseRef, Store, StoreLock};
 
 /// How long an app may take to end after it was asked to, before it is killed.
 const STOP_TIME: Duration = Duration::from_secs(5);
@@ -148,6 +148,7 @@ impl Outcome {
 
 /// An app that was started. Call [`wait`](Running::wait) to record how it ends.
 pub struct Running {
+    store: Store,
     record: RunRecord,
     dir: PathBuf,
     limits: Limits,
@@ -236,6 +237,7 @@ pub fn start(
     let log = Arc::new(Mutex::new(Log::new(log, request.limits.output)));
     match spawn(command, &lock, log.clone(), echo) {
         Ok((child, drained)) => Ok(Running {
+            store: store.clone(),
             record,
             dir,
             limits: request.limits,
@@ -251,7 +253,8 @@ pub fn start(
                 error: error.clone(),
             };
             let run = record.run.clone();
-            finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
+            let record = finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
+            store.write_run(&store.lock()?, &record)?;
             let message = format!("{error} (recorded as run {run})");
             Err(Error::unavailable(message))
         }
@@ -376,17 +379,17 @@ fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
     fs::create_dir_all(new.join("files")).at(&new)?;
     let lock = files::lock_file(&new.join("lock"))?;
     lock.lock().at(&new)?;
-    write_record(&new, record)?;
+    files::write_synced(&new.join("run.json"), &json(record)?)?;
     let dir = store.runs_dir().join(record.run.as_str());
     fs::rename(&new, &dir).at(&dir)?;
     files::sync_dir(&store.runs_dir())?;
     Ok((dir, lock))
 }
 
-pub(crate) fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
-    let json = serde_json::to_vec_pretty(record)
-        .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))?;
-    files::replace(&dir.join("run.json"), &json)
+/// What `run.json` says.
+pub(crate) fn json(record: &RunRecord) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(record)
+        .map_err(|e| Error::new(Kind::Io, format!("can't write the run record: {e}")))
 }
 
 fn spawn(
@@ -460,7 +463,9 @@ impl Running {
             },
         };
         let ended = Some(files::now());
-        finish(self.record, &self.dir, outcome, ended, &self.limits)
+        let record = finish(self.record, &self.dir, outcome, ended, &self.limits)?;
+        self.store.write_run(&self.store.lock()?, &record)?;
+        Ok(record)
     }
 
     fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<ExitStatus> {
@@ -488,7 +493,7 @@ impl Running {
     }
 }
 
-/// Records the end of a run, whoever notices it.
+/// The record of a run that has ended, whoever notices it. Drops the files that can't be kept.
 fn finish(
     mut record: RunRecord,
     dir: &Path,
@@ -502,7 +507,6 @@ fn finish(
     record.files_dropped = found.dropped;
     record.outcome = outcome;
     record.ended = ended;
-    write_record(dir, &record)?;
     Ok(record)
 }
 
@@ -643,6 +647,12 @@ impl Store {
         self.runs_dir().join(run.as_str())
     }
 
+    /// Replaces the record of a run that is here.
+    pub(crate) fn write_run(&self, lock: &StoreLock, record: &RunRecord) -> Result<()> {
+        let path = self.run_dir(&record.run).join("run.json");
+        self.replace(lock, &path, &json(record)?)
+    }
+
     fn run_ids(&self) -> Result<Vec<Id>> {
         let names = files::names(&self.runs_dir())?;
         Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
@@ -714,9 +724,8 @@ impl Store {
     pub fn set_note(&self, run: &Id, note: &str) -> Result<RunRecord> {
         let note = note.trim_end();
         check_text("the note", note, NOTE_LIMIT)?;
-        let _lock = self.lock()?;
-        let dir = self.run_dir(run);
-        if !dir.is_dir() {
+        let lock = self.lock()?;
+        if !self.run_dir(run).is_dir() {
             return Err(Error::not_found(format!("there is no run {run}")));
         }
         let mut record = self.read_run(run)?;
@@ -737,14 +746,18 @@ impl Store {
             record.note_written = Some(files::now_after(record.note_written));
         }
         // Saving the same text again is a wish to try again.
-        if changed || matches!(record.note_report, Sending::Failed { .. }) {
+        let failed = matches!(
+            record.note_report,
+            Sending::Failed { .. } | Sending::ServerTooOld { .. }
+        );
+        if changed || failed {
             let stays = record.report == Sending::Off || !self.wants_reports(&record);
             record.note_report = match stays {
                 true => Sending::Off,
                 false => Sending::Unsent,
             };
         }
-        write_record(&dir, &record)?;
+        self.write_run(&lock, &record)?;
         Ok(record)
     }
 
@@ -783,6 +796,9 @@ impl Store {
             }
         }
         record.complete_note();
+        if record.is_unsettled() && !self.wants_reports(&record) {
+            record.stay_here();
+        }
         if record.received.is_some() {
             record.check_texts().map_err(|e| {
                 Error::refused(format!(
@@ -811,7 +827,7 @@ impl Store {
     }
 
     /// Writes down what is known about lost runs and applies the limits to their files.
-    pub(crate) fn settle_lost_runs(&self) -> Result<()> {
+    pub(crate) fn settle_lost_runs(&self, lock: &StoreLock) -> Result<()> {
         for run in self.run_ids()? {
             if self.is_received(&run) {
                 continue;
@@ -823,7 +839,8 @@ impl Store {
             let dir = self.run_dir(&run.run);
             if run.outcome == Outcome::Lost {
                 run.output_bytes = files::size(&dir.join("output.log"));
-                finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
+                let run = finish(run, &dir, Outcome::Lost, None, &Limits::default())?;
+                self.write_run(lock, &run)?;
             }
         }
         Ok(())

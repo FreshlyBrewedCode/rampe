@@ -49,12 +49,7 @@ impl Output {
 /// Text for a terminal. Reports and errors can come from other computers, and control characters
 /// could rewrite what the screen shows.
 pub fn printable(text: &str) -> String {
-    let visible = |c: char| match c {
-        '\n' | '\t' => c,
-        c if is_deceptive(c) => char::REPLACEMENT_CHARACTER,
-        c => c,
-    };
-    text.chars().map(visible).collect()
+    rampe_core::model::printable(text)
 }
 
 /// JSON may have such characters as they are inside of strings, and then a terminal obeys them.
@@ -560,6 +555,9 @@ fn sending(run: &RunRecord, what: &Sending) -> String {
             };
             format!("could not be sent to `{source}`: {reason}. {next}")
         }
+        Sending::ServerTooOld { reason, .. } => format!(
+            "could not be sent to `{source}`: {reason}. It is tried again with the next sync"
+        ),
     }
 }
 
@@ -594,6 +592,26 @@ pub fn sending_lines(run: &RunRecord) -> String {
     let mut lines = line("report", &run.report);
     if matches!(run.report, Sending::Sent { .. }) && run.note_report != Sending::Off {
         lines.push_str(&line("note", &run.note_report));
+    }
+    lines
+}
+
+/// The same for all that were tried for one source. Many old notes can wait for one update.
+pub fn all_sending_lines(runs: &[RunRecord]) -> String {
+    let too_old = |run: &&RunRecord| matches!(run.note_report, Sending::ServerTooOld { .. });
+    let (old, others): (Vec<_>, Vec<_>) = runs.iter().partition(too_old);
+    let mut lines: String = others.into_iter().map(sending_lines).collect();
+    match &old[..] {
+        [] => {}
+        [one] => lines.push_str(&sending_lines(one)),
+        [first, ..] => {
+            let state = continued(&sending(first, &first.note_report));
+            lines.push_str(&format!(
+                "{} notes, one of them of {} {state}\n",
+                old.len(),
+                first.run
+            ));
+        }
     }
     lines
 }

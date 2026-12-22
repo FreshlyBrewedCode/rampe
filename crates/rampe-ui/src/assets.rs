@@ -10,6 +10,7 @@ gpui_kit::assets::icon_assets!(
         FolderOpen,
         Hammer,
         MonitorOff,
+        NotebookPen,
         PackageOpen,
         Pin,
         PinOff,

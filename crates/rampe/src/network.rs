@@ -13,7 +13,7 @@ use rampe_core::link::{Link, ServerUrl};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
-use rampe_core::report::Sending;
+use rampe_core::report::{Effort, Sending};
 use rampe_core::run::RunRecord;
 use rampe_core::server::BuildServer;
 use rampe_core::source::Listing;
@@ -262,12 +262,10 @@ pub fn clean(store: &Store, source: &Id, dry_run: bool, yes: bool, json: bool) -
 }
 
 /// Sends what is waiting for a source and says so on standard error.
-pub fn send_waiting(store: &Store, source: &Id) -> Result<Vec<RunRecord>> {
-    let tried = store.send_waiting(source)?;
-    for run in &tried {
-        eprint!("{}", output::printable(&output::sending_lines(run)));
-    }
-    Ok(tried)
+pub fn send_waiting(store: &Store, source: &Id, effort: Effort) -> Result<()> {
+    let tried = store.send_all(source, effort)?;
+    eprint!("{}", output::printable(&output::all_sending_lines(&tried)));
+    Ok(())
 }
 
 /// The same for one run.
@@ -283,7 +281,7 @@ pub fn send(store: &Store, run: Option<String>) -> Result<(Output, u8)> {
         None => {
             let mut all = Vec::new();
             for linked in store.sources()? {
-                all.extend(store.send_waiting(&linked.name)?);
+                all.extend(store.send_all(&linked.name, Effort::TooOldToo)?);
             }
             all
         }
@@ -291,6 +289,7 @@ pub fn send(store: &Store, run: Option<String>) -> Result<(Output, u8)> {
     let mut states = runs.iter().flat_map(|r| [&r.report, &r.note_report]);
     let failed = states.find_map(|state| match state {
         Sending::Failed { retry, .. } => Some(*retry),
+        Sending::ServerTooOld { .. } => Some(false),
         _ => None,
     });
     let code = match failed {
@@ -322,7 +321,7 @@ pub fn sync(store: &Store, source: Option<Id>) -> Result<(Output, u8)> {
         .map(|linked| {
             let result = sync::sync(store, &linked);
             if result.is_ok() {
-                send_waiting(store, &linked.name)?;
+                send_waiting(store, &linked.name, Effort::TooOldToo)?;
             }
             Ok((linked, result))
         })
@@ -392,7 +391,6 @@ pub fn watch(store: Store, source: Option<Id>, json: bool) -> Result<(Output, u8
 fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
     let name = linked.name.clone();
     let mut follow = Follow::new(linked);
-    let mut pause = Duration::from_secs(1);
     let mut failing = false;
     loop {
         match follow.next(store) {
@@ -400,7 +398,7 @@ fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
                 if failing {
                     eprintln!("`{name}` is back");
                 }
-                (failing, pause) = (false, Duration::from_secs(1));
+                failing = false;
                 if news.send(synced).is_err() {
                     return;
                 }
@@ -411,8 +409,6 @@ fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
                     eprintln!("warning: `{name}`: {why}. Trying again until it works");
                 }
                 failing = true;
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_secs(30));
             }
         }
     }

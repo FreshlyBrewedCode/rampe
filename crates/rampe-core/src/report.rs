@@ -41,6 +41,9 @@ const LOOK: Duration = Duration::from_millis(300);
 /// How often one attempt sends what was written while it was sending.
 const ROUNDS: usize = 5;
 
+/// How far the clock of the computer that a note is from may be ahead of the one here.
+const AHEAD: Duration = Duration::from_secs(5 * 60);
+
 /// Whether the report of a run, or its note, went back to where its release came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -58,12 +61,61 @@ pub enum Sending {
         /// The next run or sync tries again by itself. Otherwise the server doesn't want it.
         retry: bool,
     },
+    /// Only of a note: the build server is from before notes could follow. That ends when it is
+    /// updated, so each sync and each new window tries again, and nothing else does by itself.
+    ServerTooOld {
+        at: Timestamp,
+        reason: String,
+    },
+}
+
+/// What to send, from what goes by itself all the time to what somebody asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    /// What [is waiting](RunRecord::is_waiting).
+    Waiting,
+    /// Also notes that the server was too old for the last time.
+    TooOldToo,
+    /// Also what was not going to be sent. If the server has the report, only the note.
+    Asked,
+}
+
+/// What came of sending something about a run.
+#[derive(Clone, Debug)]
+pub struct Attempt {
+    pub run: RunRecord,
+    /// Whether it makes sense to go on with the next run. A server that can't be reached is away
+    /// for all of them.
+    pub reached: bool,
+}
+
+/// When a note was written, as far as that can be believed when it arrives. A time that is too far
+/// ahead counts as now. Otherwise one wrong clock would decide for ever which note is the latest.
+fn believable(written: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    let latest = now.checked_add(AHEAD).unwrap_or(now);
+    written.map(|written| if written > latest { now } else { written })
+}
+
+fn is_away(e: &Error) -> bool {
+    e.kind == Kind::Unreachable && !e.answered
 }
 
 impl Sending {
     /// Whether it still has to go, and will by itself.
     pub fn is_waiting(&self) -> bool {
         matches!(self, Sending::Unsent | Sending::Failed { retry: true, .. })
+    }
+
+    fn is_too_old(&self) -> bool {
+        matches!(self, Sending::ServerTooOld { .. })
+    }
+
+    /// When the last attempt was, if it failed.
+    fn failed_at(&self) -> Option<Timestamp> {
+        match self {
+            Sending::Failed { at, .. } | Sending::ServerTooOld { at, .. } => Some(*at),
+            _ => None,
+        }
     }
 
     fn failed(reason: String, retry: bool) -> Self {
@@ -111,7 +163,10 @@ enum NoteAnswer {
     Taken,
     /// The server doesn't have the report any more.
     NoReport,
-    Failed,
+    /// `away` if the server can't be reached.
+    Failed {
+        away: bool,
+    },
 }
 
 /// A report ready to be read into a request.
@@ -195,11 +250,27 @@ impl RunRecord {
         matches!(self.report, Sending::Sent { .. })
     }
 
-    /// Whether the last attempt to send something failed for a reason that will fail the others too.
-    fn is_stuck(&self) -> bool {
-        [&self.report, &self.note_report]
-            .iter()
-            .any(|sending| matches!(sending, Sending::Failed { retry: true, .. }))
+    /// Whether it says that something will be sent by itself.
+    pub(crate) fn is_unsettled(&self) -> bool {
+        self.received.is_none()
+            && [&self.report, &self.note_report]
+                .iter()
+                .any(|sending| sending.is_waiting() || sending.is_too_old())
+    }
+
+    /// Nothing that waits will be sent, because the source is gone or gets no reports.
+    pub(crate) fn stay_here(&mut self) {
+        for sending in [&mut self.report, &mut self.note_report] {
+            if sending.is_waiting() || sending.is_too_old() {
+                *sending = Sending::Off;
+            }
+        }
+    }
+
+    /// Whether `effort` has something to send without being asked for this run.
+    fn is_due(&self, effort: Effort) -> bool {
+        let again = effort >= Effort::TooOldToo && self.is_sent() && self.note_report.is_too_old();
+        self.is_waiting() || again
     }
 
     /// Whether there is or was a note that somebody may want to hear of.
@@ -456,6 +527,7 @@ impl Store {
             write_part(&mut body, &path, file.bytes)?;
         }
         let mut record = head.run;
+        record.note_written = believable(record.note_written, files::now());
         record.release = release.clone();
         record.report = Sending::Off;
         record.note_report = Sending::Off;
@@ -465,7 +537,7 @@ impl Store {
             note: None,
         });
         record.complete_note();
-        crate::run::write_record(&new, &record)?;
+        files::write_synced(&new.join("run.json"), &crate::run::json(&record)?)?;
 
         // Looks at many files, so not while everybody else waits for the lock. Two reports that
         // arrive at the same time may go over the limit together. The next one makes up for it.
@@ -490,8 +562,7 @@ impl Store {
     }
 
     fn settle(&self) -> Result<()> {
-        let _lock = self.lock()?;
-        self.settle_lost_runs()
+        self.settle_lost_runs(&self.lock()?)
     }
 
     /// The report that a note is for, with that note. `None` if it has exactly that already.
@@ -509,7 +580,13 @@ impl Store {
         check_text("the note", note, NOTE_LIMIT)?;
         let note = (!note.is_empty()).then(|| note.to_owned());
         let mut record = self.read_run(run)?;
-        if request.written < record.note_written {
+        let now = files::now();
+        // A time that this clock says is far ahead orders nothing. It is from before the clock
+        // was corrected.
+        let known = record.note_written;
+        let known = known.filter(|_| believable(known, now) == known);
+        let written = believable(request.written, now);
+        if written < known {
             let message = format!("there is a later note about run {run} already");
             return Err(Error::refused(message));
         }
@@ -523,7 +600,7 @@ impl Store {
             received.note = Some(NoteReceived { at, login });
         }
         record.note = note;
-        record.note_written = request.written;
+        record.note_written = written;
         Ok(Some(record))
     }
 
@@ -542,27 +619,29 @@ impl Store {
         login: Option<String>,
         note: &NoteRequest,
     ) -> Result<()> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         match self.with_note(release, run, login, note)? {
-            Some(record) => crate::run::write_record(&self.run_dir(run), &record),
+            Some(record) => self.write_run(&lock, &record),
             None => Ok(()),
         }
     }
 
     /// Changes the record of a run that has ended.
     fn update_run(&self, run: &Id, change: impl FnOnce(&mut RunRecord)) -> Result<RunRecord> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let mut record = self.read_run(run)?;
         change(&mut record);
-        crate::run::write_record(&self.run_dir(run), &record)?;
+        self.write_run(&lock, &record)?;
         Ok(record)
     }
 
     /// Whether something about this run may go to its build server without somebody asking for it.
-    /// That a source is gone is for the attempt to say.
-    pub(crate) fn wants_reports(&self, run: &RunRecord) -> bool {
-        self.source(&run.release.source)
-            .map_or(true, |linked| linked.reports)
+    pub fn wants_reports(&self, run: &RunRecord) -> bool {
+        match self.source(&run.release.source) {
+            Ok(linked) => linked.reports,
+            // One that can't be read is for the attempt to complain about.
+            Err(e) => e.kind != Kind::NotFound,
+        }
     }
 
     /// The server that a run's release came from.
@@ -582,15 +661,15 @@ impl Store {
     /// be sent. If the server has the report, sends only the note. The returned record says whether
     /// that worked.
     pub fn send_report(&self, run: &Id) -> Result<RunRecord> {
-        self.send_run(run, true)
+        Ok(self.send_run(run, Effort::Asked)?.run)
     }
 
     /// The same for what [is waiting](RunRecord::is_waiting) of one run, and nothing else.
     pub fn send_waiting_run(&self, run: &Id) -> Result<RunRecord> {
-        self.send_run(run, false)
+        Ok(self.send_run(run, Effort::Waiting)?.run)
     }
 
-    fn send_run(&self, run: &Id, asked: bool) -> Result<RunRecord> {
+    pub fn send_run(&self, run: &Id, effort: Effort) -> Result<Attempt> {
         self.settle()?;
         let mut record = self.read_run(run)?;
         if record.outcome == Outcome::Running {
@@ -601,15 +680,14 @@ impl Store {
                 "{run} is a run of a release that was published here, so there is nowhere to send it"
             )));
         }
-        if !asked && !self.wants_reports(&record) {
-            return Ok(record);
-        }
+        let asked = effort == Effort::Asked;
         let mut whole = asked && !(record.is_sent() && record.has_had_note());
-        let mut note = asked && !whole;
+        let mut note = !whole && (asked || record.is_due(effort) && !record.is_waiting());
+        let mut reached = true;
         // The note may change while something is on its way.
         for _ in 0..ROUNDS {
             if whole || record.report.is_waiting() {
-                record = self.send_whole(&record)?;
+                (record, reached) = self.send_whole(&record)?;
                 (whole, note) = (false, false);
             } else if note || record.is_sent() && record.note_report.is_waiting() {
                 let answer;
@@ -618,7 +696,11 @@ impl Store {
                 match answer {
                     NoteAnswer::Taken => {}
                     NoteAnswer::NoReport if asked => whole = true,
-                    NoteAnswer::NoReport | NoteAnswer::Failed => break,
+                    NoteAnswer::NoReport => break,
+                    NoteAnswer::Failed { away } => {
+                        reached = !away;
+                        break;
+                    }
                 }
             } else {
                 break;
@@ -627,10 +709,12 @@ impl Store {
                 break;
             }
         }
-        Ok(record)
+        let run = record;
+        Ok(Attempt { run, reached })
     }
 
-    fn send_whole(&self, sent: &RunRecord) -> Result<RunRecord> {
+    /// Also returns whether the server could be reached.
+    fn send_whole(&self, sent: &RunRecord) -> Result<(RunRecord, bool)> {
         let answer = self
             .server_of(sent)
             .and_then(|server| server.send(self.report(sent)?));
@@ -639,20 +723,22 @@ impl Store {
             // Sent stays sent, so the record can't tell.
             Err(e) if sent.is_sent() => return Err(e),
             Err(e) => {
-                let retry = matches!(e.kind, Kind::Unreachable | Kind::Io);
+                let retry = self.tries_again(sent, &e);
+                let reached = !is_away(&e);
                 let reason = match e.kind {
                     Kind::NotFound => "the release or the source is gone".to_owned(),
                     _ => e.message,
                 };
-                return self.update_run(&sent.run, |run| {
+                let tried = self.update_run(&sent.run, |run| {
                     // Another process may have been faster.
                     if !run.is_sent() {
                         run.report = Sending::failed(reason, retry);
                     }
                 });
+                return Ok((tried?, reached));
             }
         };
-        self.update_run(&sent.run, |run| {
+        let record = self.update_run(&sent.run, |run| {
             let at = files::now();
             if !run.is_sent() {
                 run.report = Sending::Sent { at };
@@ -666,7 +752,13 @@ impl Store {
                 true => Sending::Sent { at },
                 false => Sending::Unsent,
             };
-        })
+        })?;
+        Ok((record, true))
+    }
+
+    /// Whether what failed goes again by itself.
+    fn tries_again(&self, run: &RunRecord, e: &Error) -> bool {
+        matches!(e.kind, Kind::Unreachable | Kind::Io) && self.wants_reports(run)
     }
 
     fn send_note(&self, sent: &RunRecord) -> Result<(RunRecord, NoteAnswer)> {
@@ -681,12 +773,18 @@ impl Store {
         let outcome = match &answer {
             Ok(()) => NoteAnswer::Taken,
             Err(e) if known && e.kind == Kind::NotFound => NoteAnswer::NoReport,
-            Err(_) => NoteAnswer::Failed,
+            Err(e) => NoteAnswer::Failed { away: is_away(e) },
         };
         let state = match answer {
             Ok(()) => Sending::Sent { at: files::now() },
+            Err(e) if e.kind == Kind::Unavailable && self.wants_reports(sent) => {
+                Sending::ServerTooOld {
+                    at: files::now(),
+                    reason: e.message,
+                }
+            }
             Err(e) => {
-                let retry = matches!(e.kind, Kind::Unreachable | Kind::Io);
+                let retry = self.tries_again(sent, &e);
                 let reason = match e.kind {
                     Kind::NotFound if known => {
                         "the report is not there any more. Sending it again brings both".to_owned()
@@ -706,25 +804,29 @@ impl Store {
         Ok((record, outcome))
     }
 
-    /// The runs of a source that have something to send, newest first.
-    pub fn waiting_runs(&self, source: &Id) -> Result<Vec<RunRecord>> {
+    /// The runs of a source that have something to send without being asked. What failed the last
+    /// time comes last, so that it never keeps the others from going. Otherwise the newest is first.
+    pub fn runs_to_send(&self, source: &Id, effort: Effort) -> Result<Vec<RunRecord>> {
         self.settle()?;
         let mut runs = self.runs()?;
-        runs.retain(|run| {
-            run.release.source == *source && run.is_waiting() && self.wants_reports(run)
-        });
+        runs.retain(|run| run.release.source == *source && run.is_due(effort));
+        runs.sort_by_key(|run| run.report.failed_at().max(run.note_report.failed_at()));
         Ok(runs)
     }
 
-    /// Sends what is waiting for a source, newest first. Stops at the first one that fails for a
-    /// reason that will fail the others too.
+    /// Sends what is waiting for a source. One that the server fails with doesn't stop the others,
+    /// but one that finds nobody there does.
     pub fn send_waiting(&self, source: &Id) -> Result<Vec<RunRecord>> {
+        self.send_all(source, Effort::Waiting)
+    }
+
+    /// The same with as much `effort` as somebody wants.
+    pub fn send_all(&self, source: &Id, effort: Effort) -> Result<Vec<RunRecord>> {
         let mut tried = Vec::new();
-        for run in self.waiting_runs(source)? {
-            let run = self.send_waiting_run(&run.run)?;
-            let stop = run.is_stuck();
-            tried.push(run);
-            if stop {
+        for run in self.runs_to_send(source, effort)? {
+            let attempt = self.send_run(&run.run, effort)?;
+            tried.push(attempt.run);
+            if !attempt.reached {
                 break;
             }
         }

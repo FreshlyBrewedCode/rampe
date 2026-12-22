@@ -15,7 +15,7 @@ use gpui_kit::{
     test::TestWindowExt,
 };
 use rampe_core::link::Link;
-use rampe_core::model::Target;
+use rampe_core::model::{Id, Target};
 use rampe_core::store::ReleaseRef;
 use rampe_ui::app;
 use rampe_ui::model::{Intent, Library, Sending, Server, Snapshot, State, Where};
@@ -97,6 +97,22 @@ impl<'a> Screen<'a> {
 
     fn section(&mut self) -> Section {
         self.launcher.read_with(self.cx, |view, _| view.section())
+    }
+
+    /// Nobody does anything for a while.
+    fn rest(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_secs(6));
+        self.cx.run_until_parked();
+    }
+
+    fn unsaved(&mut self) -> Vec<Intent> {
+        self.launcher.read_with(self.cx, |view, _| view.unsaved())
+    }
+
+    /// Where somebody is: the page, the release, and whether a question is open.
+    fn place(&mut self) -> (Section, Option<ReleaseRef>, bool) {
+        let dialog = self.has("cancel");
+        (self.section(), self.selected(), dialog)
     }
 
     /// What was asked for since the last time, without looking at logs and sizes.
@@ -551,15 +567,19 @@ fn a_report_that_was_not_sent_can_be_sent_again(cx: &mut TestAppContext) {
         let first = &mut data.runs.as_mut().unwrap()[0];
         first.note = "Too dark.".into();
         first.sending = Some(Sending::Sent);
-        first.note_sending = Some(Sending::Failed {
+        first.reports = true;
+        first.note_sending = Some(Sending::ServerTooOld {
             reason: "the Rampe there is older".into(),
-            again: false,
         });
         data
     };
     screen.show(&data);
     assert_eq!(screen.label("trouble"), "The Rampe there is older.");
-    assert!(screen.label("note-state").contains("doesn't have it"));
+    assert!(
+        screen
+            .label("note-state")
+            .contains("when the Rampe there is updated")
+    );
     screen.click("send");
     assert_eq!(screen.asked(), [Intent::Send(run)]);
 }
@@ -602,6 +622,7 @@ fn a_run_that_ends_comes_to_the_front_and_asks_for_a_note(cx: &mut TestAppContex
     let data = play(&second);
     screen.show(&data);
     assert_eq!(screen.selected().as_ref(), Some(&first));
+    assert_eq!(screen.label("later"), "Painted garden ended, write a note");
     screen.type_text(".");
 
     // A note that nobody goes on with is saved by itself.
@@ -617,6 +638,269 @@ fn a_run_that_ends_comes_to_the_front_and_asks_for_a_note(cx: &mut TestAppContex
     };
     // Coming back by a click puts the cursor where it was clicked.
     assert_eq!((of, text.len()), (&run, "Slower, please.".len()));
+}
+
+/// Two releases, and a run of the older one that has just asked for its note.
+struct Ending {
+    machine: Machine,
+    desk: Desk,
+    first: ReleaseRef,
+    second: ReleaseRef,
+    data: Snapshot,
+}
+
+impl Ending {
+    fn new() -> Self {
+        let machine = Machine::new();
+        let first = machine.publish("Softer shadows");
+        let second = machine.publish("Painted garden");
+        let (desk, data) = open_data(&machine, 2);
+        Ending {
+            machine,
+            desk,
+            first,
+            second,
+            data,
+        }
+    }
+
+    /// Lets a release run until it ends. Says which run it was.
+    fn play(&mut self, release: &ReleaseRef) -> Id {
+        let before = self.machine.store.runs().unwrap().len();
+        self.desk.play(release, "play", None);
+        self.data = self.desk.until("ended", |d| {
+            d.all_runs().len() > before && !d.all_runs()[0].is_running()
+        });
+        self.data.all_runs()[0].id.clone()
+    }
+
+    /// The second release ends while somebody is at something else. That stays as it is, and the
+    /// run can be found when there is time for it.
+    fn is_held_back(&mut self, screen: &mut Screen) -> Id {
+        let place = screen.place();
+        let second = self.second.clone();
+        let run = self.play(&second);
+        screen.show(&self.data);
+        assert_eq!(screen.place(), place);
+        assert_eq!(screen.label("later"), "Painted garden ended, write a note");
+        // It doesn't come later by itself either.
+        screen.rest();
+        screen.show(&self.data);
+        assert_eq!(screen.place(), place);
+        run
+    }
+
+    /// The way back to it.
+    fn is_found(&self, screen: &mut Screen, run: Id) {
+        screen.click("later");
+        screen.type_text("Fine.");
+        let unsaved = screen.unsaved();
+        assert!(
+            unsaved.contains(&Intent::SaveNote(run, "Fine.".into())),
+            "{unsaved:?}"
+        );
+        assert!(!screen.has("later"));
+        assert_eq!(screen.asked(), []);
+    }
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_leaves_a_search_alone(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    screen.click(("release", 2usize));
+    screen.click("search");
+    screen.type_text("sof");
+    // Also when it takes long to think of the next letter.
+    screen.rest();
+    let run = ending.is_held_back(&mut screen);
+    screen.type_text("ter");
+    assert_eq!(screen.unsaved(), []);
+    assert_eq!(screen.label(("release", 1usize)), "Softer shadows");
+    assert!(!screen.has(("release", 2usize)));
+    // The search stays as it was typed, so the run is shown on its own page.
+    ending.is_found(&mut screen, run);
+    assert_eq!(screen.section(), Section::Runs);
+    screen.view(|view, window, cx| view.go(Section::Releases, window, cx));
+    assert!(!screen.has(("release", 2usize)));
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_leaves_a_note_alone(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    let first = ending.first.clone();
+    let run = ending.play(&first);
+    screen.show(&ending.data);
+    screen.type_text("Slower");
+    screen.click("save-note");
+    let save = Intent::SaveNote(run.clone(), "Slower".into());
+    assert_eq!(screen.asked(), std::slice::from_ref(&save));
+    ending.desk.engine.send(save);
+    ending.data = ending
+        .desk
+        .until("saved", |d| d.run(&run).is_some_and(|r| r.note == "Slower"));
+    screen.show(&ending.data);
+    assert!(screen.disabled("save-note"));
+    // Whoever has just saved may go on with it.
+    let next = ending.is_held_back(&mut screen);
+    screen.click("note-area");
+    screen.type_text(", please");
+    let [Intent::SaveNote(of, _)] = &screen.unsaved()[..] else {
+        panic!()
+    };
+    assert_eq!(of, &run);
+
+    // The same release runs again, started from somewhere else on the screen.
+    let again = ending.play(&first);
+    screen.show(&ending.data);
+    screen.type_text("!");
+    let [Intent::SaveNote(of, text)] = &screen.unsaved()[..] else {
+        panic!()
+    };
+    assert_eq!((of, text.len()), (&run, "Slower, please!".len()));
+    assert_eq!(
+        screen.label("later"),
+        "Softer shadows and 1 more ended, write a note"
+    );
+    screen.click("later");
+    screen.type_text("Better.");
+    assert!(
+        screen
+            .unsaved()
+            .contains(&Intent::SaveNote(again, "Better.".into()))
+    );
+    ending.is_found(&mut screen, next);
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_leaves_a_question_alone(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    screen.view(|view, window, cx| view.go(Section::Storage, window, cx));
+    screen.click(("remove", 0usize));
+    screen.rest();
+    let run = ending.is_held_back(&mut screen);
+    // It is still the question that gets the keys.
+    screen.with(|window, cx| window.press("escape", cx));
+    screen.rest();
+    assert!(!screen.has("ok"));
+    ending.is_found(&mut screen, run);
+    assert_eq!(screen.selected(), Some(ending.second));
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_waits_for_whoever_has_just_clicked(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    let actions: [fn(&mut Screen); 3] = [
+        |screen| screen.click(("release", 2usize)),
+        |screen| screen.with(|window, cx| window.press("ctrl-3", cx)),
+        |screen| {
+            let far = gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 1.));
+            screen.with(|window, cx| window.scroll(("release", 1usize), far, cx));
+        },
+    ];
+    for act in actions {
+        screen.click(("release", 2usize));
+        screen.rest();
+        act(&mut screen);
+        let run = ending.is_held_back(&mut screen);
+        ending.is_found(&mut screen, run);
+        screen.view(|view, window, cx| view.go(Section::Releases, window, cx));
+    }
+    // Who only starts an app waits for nothing else.
+    screen.click(("release", 1usize));
+    screen.click("primary");
+    assert_eq!(screen.asked().len(), 1);
+    screen.view(|view, window, cx| view.go(Section::Storage, window, cx));
+    let second = ending.second.clone();
+    let run = ending.play(&second);
+    screen.show(&ending.data);
+    assert_eq!(screen.section(), Section::Releases);
+    screen.type_text("Again.");
+    let save = Intent::SaveNote(run, "Again.".into());
+    assert!(screen.unsaved().contains(&save));
+}
+
+#[gpui_kit::test]
+fn a_store_that_cannot_be_read_for_a_moment_changes_nothing(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    let first = ending.first.clone();
+    let run = ending.play(&first);
+    screen.show(&ending.data);
+    screen.type_text("Slo");
+    let mut unreadable = ending.data.clone();
+    unreadable.runs = Err("It is busy.".into());
+    let broken = Snapshot {
+        library: Library::Broken {
+            store: "/tmp/bad".into(),
+            reason: "It is damaged.".into(),
+        },
+        ..Snapshot::default()
+    };
+    // Whoever is writing goes on writing.
+    for bad in [&unreadable, &broken] {
+        screen.show(bad);
+        screen.show(&ending.data);
+        assert_eq!(screen.selected().as_ref(), Some(&first));
+        screen.type_text("w");
+    }
+    assert_eq!(screen.unsaved(), [Intent::SaveNote(run, "Sloww".into())]);
+    // And whoever is somewhere else stays there. The runs are not new only because they are back.
+    for section in [Section::Storage, Section::Runs] {
+        screen.view(|view, window, cx| view.go(section, window, cx));
+        for bad in [&unreadable, &broken] {
+            screen.rest();
+            screen.show(bad);
+            screen.show(&ending.data);
+            assert_eq!(screen.section(), section);
+            assert!(!screen.has("later"));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn what_is_typed_while_the_window_closes_is_kept(cx: &mut TestAppContext) {
+    let mut ending = Ending::new();
+    let mut screen = Screen::open(cx);
+    screen.show(&ending.data);
+    let (first, second) = (ending.first.clone(), ending.second.clone());
+    let run = ending.play(&first);
+    screen.show(&ending.data);
+    screen.type_text("Slower");
+    ending.desk.play(&second, "wait", None);
+    let running = |d: &Snapshot| d.all_runs()[0].is_running();
+    ending.data = ending.desk.until("running", running);
+    screen.show(&ending.data);
+    screen.rest();
+
+    let close = app::closer(ending.desk.engine.clone(), screen.launcher.clone());
+    screen.with(|window, cx| assert!(!close(window, cx), "it asks first"));
+    let saved = |run: &Id| ending.machine.store.run(run.as_str()).unwrap();
+    assert_eq!(saved(&run).note.as_deref(), Some("Slower"));
+    // The app needs a moment to end, and somebody uses that.
+    screen.with(|window, cx| {
+        window.click("ok", cx);
+        window.render_frame(cx);
+        window.click("note-area", cx);
+        window.press("ctrl-a", cx);
+        window.input("Much slower", cx);
+    });
+    assert_eq!(saved(&run).note.as_deref(), Some("Much slower"));
+    // What ended because of that doesn't ask for anything any more.
+    ending.data = ending.desk.until("stopped", |d| !running(d));
+    screen.rest();
+    screen.view(|view, window, cx| view.go(Section::Storage, window, cx));
+    screen.show(&ending.data);
+    assert_eq!(screen.section(), Section::Storage);
+    assert!(!screen.has("later"));
 }
 
 #[gpui_kit::test]

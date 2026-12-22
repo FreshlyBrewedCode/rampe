@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rampe_core::cleanup::{Policy, Reason};
 use rampe_core::linked::Linked;
-use rampe_core::model::{Commit, Id};
+use rampe_core::model::{Commit, Id, is_deceptive};
 use rampe_core::run::{Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
 
@@ -378,6 +378,8 @@ pub struct Run {
     pub sending: Option<Sending>,
     /// Where the note is, as it is now. `None` if there never was one or if it stays here.
     pub note_sending: Option<Sending>,
+    /// Whether what is new about it goes to its build server by itself.
+    pub reports: bool,
     /// On the build server: when the note arrived or last changed.
     pub note_arrived: Option<Timestamp>,
     /// Who sent it, if it happened on another computer and this one is the build server.
@@ -394,6 +396,10 @@ pub enum Sending {
         reason: String,
         /// Whether it is tried again by itself.
         again: bool,
+    },
+    /// Only of a note. It goes when the server is updated.
+    ServerTooOld {
+        reason: String,
     },
 }
 
@@ -440,9 +446,14 @@ impl Run {
 
     /// Whether the report or the note still has to get to the build server.
     pub fn is_unsent(&self) -> bool {
-        let unsent =
-            |s: &Option<Sending>| matches!(s, Some(Sending::Unsent | Sending::Failed { .. }));
+        let unsent = |s: &Option<Sending>| {
+            matches!(
+                s,
+                Some(Sending::Unsent | Sending::Failed { .. } | Sending::ServerTooOld { .. })
+            )
+        };
         !self.is_running()
+            && self.reports
             && (unsent(&self.sending)
                 || self.sending == Some(Sending::Sent) && unsent(&self.note_sending))
     }
@@ -458,15 +469,30 @@ impl Run {
                 _ => "Saved with the run.".into(),
             };
         };
+        if !self.reports && *sending != Sending::Now {
+            return match (&self.note_sending, sending) {
+                _ if unsaved => "Not saved yet.".into(),
+                (Some(Sending::Sent), Sending::Sent) if !empty => {
+                    format!("{server} has the note.")
+                }
+                (_, Sending::Sent) if empty => {
+                    format!("{server} has the report. A note stays on this computer.")
+                }
+                (_, _) if empty => "Kept with the run.".into(),
+                _ => "Saved with the run. It stays on this computer.".into(),
+            };
+        }
         if unsaved {
             return format!("Not saved yet. Saving also sends it to {server}.");
         }
         match (sending, &self.note_sending) {
             (Sending::Now, _) => format!("Sending the report to {server}."),
-            (Sending::Unsent | Sending::Failed { .. }, _) => match empty {
-                true => format!("{server} doesn't have the report yet. A note goes with it."),
-                false => format!("Saved. It goes to {server} with the report."),
-            },
+            (Sending::Unsent | Sending::Failed { .. } | Sending::ServerTooOld { .. }, _) => {
+                match empty {
+                    true => format!("{server} doesn't have the report yet. A note goes with it."),
+                    false => format!("Saved. It goes to {server} with the report."),
+                }
+            }
             (Sending::Sent, Some(Sending::Now)) => format!("Sending the note to {server}."),
             (Sending::Sent, Some(Sending::Sent)) => match empty {
                 true => format!("Removed, also on {server}."),
@@ -474,6 +500,9 @@ impl Run {
             },
             (Sending::Sent, Some(Sending::Unsent | Sending::Failed { again: true, .. })) => {
                 format!("Saved. It goes to {server} as soon as that answers.")
+            }
+            (Sending::Sent, Some(Sending::ServerTooOld { .. })) => {
+                format!("Saved. It goes to {server} when the Rampe there is updated.")
             }
             (Sending::Sent, Some(Sending::Failed { .. })) => {
                 format!("Saved here. {server} doesn't have it.")
@@ -728,7 +757,8 @@ pub fn sentence(text: &str) -> String {
     }
 }
 
-/// Output without the escape codes that colour it in a terminal.
+/// Output without the escape codes that colour it in a terminal, and without what would turn the
+/// direction of reading.
 pub fn plain(log: &str) -> String {
     let mut text = String::with_capacity(log.len());
     let mut chars = log.chars().peekable();
@@ -739,6 +769,7 @@ pub fn plain(log: &str) -> String {
             }
             '\n' | '\t' => text.push(c),
             c if c.is_control() => {}
+            c if is_deceptive(c) => text.push(char::REPLACEMENT_CHARACTER),
             c => text.push(c),
         }
     }
@@ -927,6 +958,7 @@ mod tests {
             stopping: false,
             sending: None,
             note_sending: None,
+            reports: true,
             note_arrived: None,
             from: None,
         };
@@ -947,6 +979,14 @@ mod tests {
             ),
             (sent.clone(), failed(true), true, "as soon as that answers"),
             (sent.clone(), failed(false), true, "lab doesn't have it"),
+            (
+                sent.clone(),
+                Some(Sending::ServerTooOld {
+                    reason: "the Rampe there is older".into(),
+                }),
+                true,
+                "when the Rampe there is updated",
+            ),
             (sent.clone(), sent.clone(), false, "lab has the note"),
             (sent.clone(), None, false, "stays on this computer"),
         ] {
@@ -956,6 +996,21 @@ mod tests {
             assert_eq!(run.is_unsent(), unsent, "{state}");
             assert!(run.note_state(true).contains("Saving also sends it to lab"));
         }
+        // Nothing goes there any more, so nothing says so.
+        run.reports = false;
+        for (report, note, text) in [
+            (sent.clone(), None, "It stays on this computer."),
+            (failed(false), None, "It stays on this computer."),
+            (sent.clone(), sent.clone(), "lab has the note."),
+        ] {
+            (run.sending, run.note_sending) = (report, note);
+            assert!(run.note_state(false).ends_with(text));
+            assert_eq!(run.note_state(true), "Not saved yet.");
+            assert!(!run.is_unsent());
+        }
+        run.note.clear();
+        (run.sending, run.note_sending) = (sent, None);
+        assert!(run.note_state(false).contains("A note stays on this"));
     }
 
     #[test]

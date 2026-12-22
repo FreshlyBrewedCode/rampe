@@ -6,9 +6,10 @@ use jiff::Timestamp;
 use rampe_core::Result;
 use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::linked::Linked;
-use rampe_core::model::{Id, ReleaseRecord, Target};
+use rampe_core::model::{Id, ReleaseRecord, Target, printable};
 use rampe_core::release::Release as Verified;
 use rampe_core::report::Sending;
+use rampe_core::run::Outcome;
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
@@ -139,13 +140,24 @@ fn sending(state: &Sending) -> Option<model::Sending> {
             reason: model::plain(reason),
             again: *retry,
         }),
+        Sending::ServerTooOld { reason, .. } => Some(model::Sending::ServerTooOld {
+            reason: model::plain(reason),
+        }),
     }
 }
 
 /// All runs, newest first, with the names from the releases that are still there.
 pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
     let known: BTreeMap<_, _> = releases.iter().map(|r| (&r.id, r)).collect();
-    let runs = store.runs()?.into_iter().map(|record| {
+    let runs = store.runs()?.into_iter().map(|mut record| {
+        // What another computer wrote is made harmless. What was written here goes into an editor
+        // and back, so it stays as it is.
+        if record.received.is_some() {
+            record.note = record.note.as_deref().map(printable);
+            if let Outcome::Failed { error } = &mut record.outcome {
+                *error = printable(error);
+            }
+        }
         let release = known.get(&record.release);
         let details = release.and_then(|r| r.details.as_ref());
         let action = details.and_then(|d| d.actions.iter().find(|a| a.id == record.action));
@@ -154,6 +166,7 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
             found.map_or_else(|| id.to_string(), |v| v.label.clone())
         };
         Run {
+            reports: store.wants_reports(&record),
             app: app_name(releases, &record.release),
             title: match (release, details) {
                 (Some(release), Some(_)) => release.title.clone(),

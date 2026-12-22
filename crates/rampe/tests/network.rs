@@ -2,6 +2,8 @@
 //! through the real command.
 
 mod common;
+#[path = "../../rampe-server/tests/common/front.rs"]
+mod front;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
@@ -9,10 +11,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Machine, check};
+use front::{Front, TOO_OLD};
 use serde_json::{Value, json};
 
 /// Ends with the test, also with a failed one.
@@ -576,6 +579,66 @@ fn a_note_reaches_whoever_waits_for_it_however_late() {
     there.json(3, &["runs", "wait", "--note", "nothing", "--timeout", "0"]);
     for bad in [&["--since", at][..], &["--note", id, "--app", "hello"]] {
         there.text(2, &[&["runs", "wait"], bad].concat());
+    }
+}
+
+#[test]
+fn notes_go_with_the_first_sync_after_their_server_was_updated() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    there.publish();
+    let (_server, address, link) = serve_at(&there, "127.0.0.1:0");
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let old = Arc::new(AtomicBool::new(true));
+    let front = {
+        let old = old.clone();
+        Front::start(address.parse().unwrap(), Duration::ZERO, move |line| {
+            (line.contains("/note ") && old.load(Ordering::SeqCst)).then_some(TOO_OLD)
+        })
+    };
+    let source = here.path("store/sources/lab.toml");
+    let config = fs::read_to_string(&source).unwrap();
+    let config = config.replace(&address, &front.address.to_string());
+    fs::write(&source, &config).unwrap();
+
+    let ids: Vec<_> = ["too dark", "too bright"]
+        .iter()
+        .map(|note| {
+            let run = here.json(0, &["run", "hello", "--fetch"]);
+            assert_eq!(run["report"]["state"], "sent");
+            let id = run["run"].as_str().unwrap().to_owned();
+            let noted = here.json(0, &["runs", "note", &id, note]);
+            assert_eq!(noted["note_report"]["state"], "server-too-old");
+            id
+        })
+        .collect();
+    let text = here.text(0, &["runs", "show", &ids[0]]);
+    assert!(text.contains("tried again with the next sync"), "{text}");
+    // Said once for all of them, and only by what tries it.
+    let asked = front.asked("/note ");
+    here.text(0, &["run", "hello"]);
+    assert_eq!(front.asked("/note "), asked);
+    let output = here.command(&["sync"]).output().unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("2 notes") && said.contains("older"), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    here.json(4, &["runs", "send"]);
+
+    // Nothing says that they will go when they won't.
+    let off = config.replace("reports = true", "reports = false");
+    fs::write(&source, off).unwrap();
+    let text = here.text(0, &["runs", "show", &ids[0]]);
+    assert!(text.contains("\nnote state  stays here"), "{text}");
+    fs::write(&source, &config).unwrap();
+
+    old.store(false, Ordering::SeqCst);
+    here.json(0, &["sync"]);
+    for id in &ids {
+        let run = here.json(0, &["runs", "show", id]);
+        assert_eq!(run["note_report"]["state"], "sent");
+        let there = there.json(0, &["runs", "show", id]);
+        assert_eq!(there["note"], run["note"]);
     }
 }
 

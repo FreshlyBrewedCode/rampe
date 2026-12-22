@@ -6,16 +6,19 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
+use common::front::Front;
 use common::{Answer, LOGIN, Machine, id, raw, send};
 use rampe_core::Kind;
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
-use rampe_core::report::{Sending, Wanted};
+use rampe_core::report::{Effort, Sending, Wanted};
 use rampe_core::run::{self, RunRecord};
+use rampe_core::server::NoteRequest;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::sync;
 use rampe_server::{Access, Limits};
@@ -761,6 +764,7 @@ fn storage_can_be_managed_from_afar() {
         "{}",
         "{\"dry_run\":1}",
         "{\"dry_run\":false,\"force\":true}",
+        "[true]",
     ] {
         let address = url.trim_start_matches("http://").parse().unwrap();
         assert_eq!(
@@ -1146,7 +1150,7 @@ fn bad_notes_change_nothing() {
 
     let path = format!("{good}/note");
     let text = |text: &str| json!({"note": text}).to_string().into_bytes();
-    let bodies: [(Vec<u8>, &str); 17] = [
+    let bodies: [(Vec<u8>, &str); 20] = [
         (text(&"n".repeat(65_537)), "longer than"),
         (text(&"\u{1f33f}".repeat(65_537)), "longer than"),
         (vec![b' '; 300_000], "bytes are more"),
@@ -1159,6 +1163,13 @@ fn bad_notes_change_nothing() {
         (b"{}".to_vec(), "can't read"),
         (br#"{"note":null}"#.to_vec(), "can't read"),
         (br#"{"note":["brighter"]}"#.to_vec(), "can't read"),
+        // The right values in the right order, but no object.
+        (br#"["brighter",null]"#.to_vec(), "not a JSON object"),
+        (
+            br#" ["brighter","2026-12-22T12:00:00Z"]"#.to_vec(),
+            "not a JSON object",
+        ),
+        (br#"[{"note":"brighter"}]"#.to_vec(), "not a JSON object"),
         (br#"{"note":"a","note":"b"}"#.to_vec(), "can't read"),
         (br#"{"note":"a"} {"note":"b"}"#.to_vec(), "can't read"),
         (br#"{"note":"a","written":"soon"}"#.to_vec(), "can't read"),
@@ -1397,6 +1408,307 @@ fn a_note_stays_where_the_report_stays() {
     assert_eq!(reason, "the source is gone");
 }
 
+#[test]
+fn nothing_says_it_will_be_sent_when_it_will_not() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let launcher = Launcher::new(&machine, machine.serve_openly());
+    let run = launcher.run(false).run;
+    launcher.store.send_waiting(&lab()).unwrap();
+    let at = "2026-12-22T10:00:00Z";
+    let states = [
+        json!({"state": "unsent"}),
+        json!({"state": "failed", "at": at, "reason": "?", "retry": true}),
+        json!({"state": "server-too-old", "at": at, "reason": "?"}),
+        // From before notes could follow.
+        Value::Null,
+    ];
+    let path = launcher.store.root().join("sources/lab.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let off = config.replace("reports = true", "reports = false");
+    for state in states {
+        patch(&launcher.store, &run, |record| {
+            record["note"] = json!("too dark");
+            match state {
+                Value::Null => {
+                    let fields = record.as_object_mut().unwrap();
+                    fields.remove("note_report");
+                    fields.remove("note_written");
+                }
+                _ => record["note_report"] = state.clone(),
+            }
+        });
+        let look = || launcher.store.run(run.as_str()).unwrap();
+        let due = || {
+            let due = launcher.store.runs_to_send(&lab(), Effort::TooOldToo);
+            due.unwrap().len()
+        };
+        assert_ne!(look().note_report, Sending::Off, "{state}");
+        assert_eq!(due(), 1, "{state}");
+        for gone in [false, true] {
+            match gone {
+                true => fs::remove_file(&path).unwrap(),
+                false => fs::write(&path, &off).unwrap(),
+            }
+            assert_eq!(look().note_report, Sending::Off, "{state}");
+            assert!(is_sent(&look().report) && !look().is_waiting(), "{state}");
+            assert_eq!(due(), 0, "{state}");
+        }
+        // Nothing was forgotten when it is switched on again.
+        fs::write(&path, &config).unwrap();
+        assert_ne!(look().note_report, Sending::Off, "{state}");
+    }
+    launcher.store.set_note(&run, "too bright").unwrap();
+    let sent = launcher.store.send_waiting(&lab()).unwrap();
+    assert!(is_sent(&sent[0].note_report), "{:?}", sent[0].note_report);
+
+    // The same for a report that hasn't gone.
+    let run = launcher.run(false).run;
+    fs::write(&path, &off).unwrap();
+    let look = || launcher.store.run(run.as_str()).unwrap();
+    assert_eq!(look().report, Sending::Off);
+    fs::write(&path, &config).unwrap();
+    assert_eq!(look().report, Sending::Unsent);
+}
+
+#[test]
+fn a_run_that_the_server_fails_with_does_not_stop_the_others() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut launcher = Launcher::new(&machine, address);
+    let runs = [0; 3].map(|_| launcher.run(false).run);
+    let newest = runs[2].clone();
+    let fails = Arc::new(AtomicBool::new(true));
+    let front = {
+        let (newest, fails) = (newest.to_string(), fails.clone());
+        Front::start(address, Duration::ZERO, move |line| {
+            let bad = line.contains(&newest) && fails.load(Ordering::SeqCst);
+            bad.then_some("500 Internal Server Error")
+        })
+    };
+    launcher.move_source(front.address);
+    let names = |tried: &[RunRecord]| -> Vec<Id> { tried.iter().map(|r| r.run.clone()).collect() };
+    let tried = launcher.store.send_waiting(&lab()).unwrap();
+    assert_eq!(names(&tried).len(), 3);
+    assert_eq!(names(&tried)[0], newest);
+    assert!(matches!(
+        tried[0].report,
+        Sending::Failed { retry: true, .. }
+    ));
+    assert!(tried[1..].iter().all(|r| is_sent(&r.report)));
+
+    // It is not forgotten, but others go first.
+    let latest = launcher.run(false).run;
+    let tried = launcher.store.send_waiting(&lab()).unwrap();
+    assert_eq!(names(&tried), [latest, newest.clone()]);
+    fails.store(false, Ordering::SeqCst);
+    let tried = launcher.store.send_waiting(&lab()).unwrap();
+    assert_eq!(names(&tried), std::slice::from_ref(&newest));
+    assert_eq!(machine.store.runs().unwrap().len(), 4);
+
+    // The same for notes.
+    fails.store(true, Ordering::SeqCst);
+    for run in &runs {
+        launcher.store.set_note(run, "too dark").unwrap();
+    }
+    let tried = launcher.store.send_waiting(&lab()).unwrap();
+    let sent = tried.iter().filter(|r| is_sent(&r.note_report)).count();
+    assert_eq!((tried.len(), sent), (3, 2));
+
+    // But when nobody is there, one attempt is enough.
+    for answer in ["502 Bad Gateway", "503 Service Unavailable"] {
+        for run in &runs {
+            launcher.store.set_note(run, answer).unwrap();
+        }
+        let away = Front::start(address, Duration::ZERO, move |_| Some(answer));
+        launcher.move_source(away.address);
+        assert_eq!(launcher.store.send_waiting(&lab()).unwrap().len(), 1);
+        assert_eq!(away.asked("POST"), 1);
+    }
+}
+
+#[test]
+fn a_wrong_clock_does_not_decide_for_ever() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut run = run_json(&release);
+    let soon = |seconds: i64| {
+        let seconds = jiff::SignedDuration::from_secs(seconds);
+        jiff::Timestamp::now().checked_add(seconds).unwrap()
+    };
+    let note = |text: &str, written: jiff::Timestamp| {
+        let note = json!({"note": text, "written": written});
+        change_note(address, &release, &note).status
+    };
+    let kept = || machine.store.run(RUN).unwrap();
+    let far = "9999-12-30T00:00:00Z";
+    run["note_written"] = json!(far);
+    let body = report(&run, b"file");
+    let path = path_of(&release);
+    assert_eq!(change(address, &path, REPORT, &body).status, 200);
+    // It counts as written when it arrived, so the next one is later and an old one is not.
+    assert!(kept().note_written.unwrap() <= jiff::Timestamp::now());
+    assert_eq!(note("from a while ago", soon(-3600)), 400);
+    assert_eq!(note("from the right clock", soon(0)), 200);
+    assert_eq!(note("from the wrong one", far.parse().unwrap()), 200);
+    assert_eq!(kept().note.as_deref(), Some("from the wrong one"));
+    assert!(kept().note_written.unwrap() <= jiff::Timestamp::now());
+    assert_eq!(note("from a while ago", soon(-3600)), 400);
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(note("from the right one again", soon(0)), 200);
+
+    // Clocks are never quite the same. A little ahead is as good as right.
+    assert_eq!(note("a minute ahead", soon(60)), 200);
+    assert_eq!(note("before that", soon(30)), 400);
+    assert_eq!(note("after that", soon(61)), 200);
+    assert_eq!(kept().note.as_deref(), Some("after that"));
+
+    // One that was kept before this was looked at doesn't hold others up either.
+    patch(&machine.store, &id(RUN), |record| {
+        record["note_written"] = json!(far);
+    });
+    assert_eq!(note("at last", soon(0)), 200);
+    assert_eq!(kept().note.as_deref(), Some("at last"));
+}
+
+#[test]
+fn notes_at_the_same_moment_leave_one_of_them() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let body = report(&run_json(&release), b"file");
+    let path = path_of(&release);
+    assert_eq!(change(address, &path, REPORT, &body).status, 200);
+    let before = stored(&machine.store, RUN);
+    let now = jiff::Timestamp::now();
+    for (round, step) in [(0, 0), (1, 1)] {
+        let barrier = Barrier::new(4);
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let send = |at: u64| {
+                let written = now + Duration::from_millis(round * 100 + at * step);
+                let note = json!({"note": format!("{round} {at}"), "written": written});
+                let (barrier, release) = (&barrier, &release);
+                scope.spawn(move || {
+                    barrier.wait();
+                    change_note(address, release, &note)
+                })
+            };
+            let all: Vec<_> = (0..4).map(send).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for answer in &answers {
+            let late = answer.status == 400 && answer.text().contains("later note");
+            assert!(answer.status == 200 || step == 1 && late, "{}", answer.head);
+        }
+        let mut after = stored(&machine.store, RUN);
+        let note = after["note"].as_str().unwrap().to_owned();
+        match step {
+            // As good as each other, but whole and only one.
+            0 => assert!((0..4).any(|at| note == format!("0 {at}")), "{note}"),
+            _ => assert_eq!(note, "1 3"),
+        }
+        for field in ["note", "note_written"] {
+            after[field] = before[field].clone();
+        }
+        after["received"]["note"] = before["received"]["note"].clone();
+        assert_eq!(after, before);
+    }
+    assert_eq!(count(&machine.store.run_dir(&id(RUN))), 3);
+    let begun = log(&machine)
+        .iter()
+        .filter(|e| e["state"] == "begun")
+        .count();
+    let ended = log(&machine)
+        .iter()
+        .filter(|e| e["state"] != "begun")
+        .count();
+    assert_eq!(begun, ended);
+}
+
+#[test]
+fn a_new_note_is_never_half_there() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let body = report(&run_json(&release), b"file");
+    let name = ReleaseRef::from(&release);
+    let store = &machine.store;
+    store
+        .receive_report(&name, &id(RUN), None, body.len() as u64, &body[..])
+        .unwrap();
+    let dir = store.run_dir(&id(RUN));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let name = entry.unwrap().file_name();
+                    let known = ["files", "output.log", "run.json"];
+                    assert!(known.iter().any(|k| name == *k), "{name:?}");
+                }
+                store.run(RUN).unwrap();
+            }
+        });
+        for at in 0..100 {
+            let note = NoteRequest {
+                note: format!("{at}"),
+                written: Some(jiff::Timestamp::now()),
+            };
+            store.receive_note(&name, &id(RUN), None, &note).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(count(&store.root().join("tmp")), 0);
+}
+
+#[test]
+fn a_server_that_only_fails_to_hold_a_question_is_left_alone() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let launcher = Launcher::new(&machine, address);
+    let works = Arc::new(AtomicBool::new(false));
+    let front = {
+        let works = works.clone();
+        Front::start(address, Duration::ZERO, move |line| {
+            let fails = line.contains("?after=") && !works.load(Ordering::SeqCst);
+            fails.then_some("500 Internal Server Error")
+        })
+    };
+    let mut linked = launcher.linked.clone();
+    linked.url = format!("http://{}", front.address).parse().unwrap();
+    let mut follow = sync::Follow::new(linked);
+    let start = Instant::now();
+    let mut results = Vec::new();
+    for _ in 0..7 {
+        results.push(follow.next(&launcher.store).is_ok());
+    }
+    // That it answers the short question each time doesn't make it well.
+    assert_eq!(results, [true, false, true, false, true, false, true]);
+    let rests = Duration::from_secs(1 + 2 + 4);
+    assert!(start.elapsed() >= rests, "{:?}", start.elapsed());
+    assert_eq!(front.asked("?after="), 3);
+    assert_eq!(front.asked("GET /v1/releases"), 7);
+
+    // It holds the question now, and then something is new.
+    works.store(true, Ordering::SeqCst);
+    let new = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            machine.publish("demo", "Second", b"more");
+        });
+        follow.next(&launcher.store).unwrap().new.len()
+    });
+    assert_eq!(new, 1);
+    // All is well again, so the next rest is a short one.
+    works.store(false, Ordering::SeqCst);
+    assert!(follow.next(&launcher.store).is_err());
+    let start = Instant::now();
+    assert!(follow.next(&launcher.store).is_ok());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
 /// Answers every request like this, after reading it.
 fn always(answer: &'static str) -> SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1412,7 +1724,7 @@ fn always(answer: &'static str) -> SocketAddr {
 }
 
 #[test]
-fn a_server_that_does_not_know_notes_is_said_so_once() {
+fn a_note_goes_when_its_server_has_been_updated() {
     let machine = Machine::new();
     machine.publish("demo", "First", b"data");
     let address = machine.serve_openly();
@@ -1427,17 +1739,17 @@ fn a_server_that_does_not_know_notes_is_said_so_once() {
         launcher.move_source(always(answer));
         launcher.store.set_note(&run, &answer[9..12]).unwrap();
         let tried = launcher.store.send_waiting(&lab()).unwrap().remove(0);
-        let Sending::Failed {
-            retry: false,
-            reason,
-            ..
-        } = &tried.note_report
-        else {
+        let Sending::ServerTooOld { reason, .. } = &tried.note_report else {
             panic!("{:?}", tried.note_report);
         };
         assert!(reason.contains("older"), "{reason}");
         assert!(is_sent(&tried.report));
+        // Not with everything that goes on, but once with each sync.
+        assert!(!tried.is_waiting());
         assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+        let again = launcher.store.send_all(&lab(), Effort::TooOldToo).unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(matches!(again[0].note_report, Sending::ServerTooOld { .. }));
     }
     // One that says too little about a report has it all the same.
     launcher.move_source(always(
@@ -1447,10 +1759,14 @@ fn a_server_that_does_not_know_notes_is_said_so_once() {
     let sent = launcher.store.send_waiting_run(&second).unwrap();
     assert!(is_sent(&sent.report) && is_sent(&sent.note_report));
 
-    // Updated there, and sent again by hand.
+    // Updated there. One sync is enough.
     launcher.move_source(address);
-    let sent = launcher.store.send_report(&run).unwrap();
-    assert!(is_sent(&sent.note_report));
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+    let sent = launcher.store.send_all(&lab(), Effort::TooOldToo).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(is_sent(&sent[0].note_report));
+    let more = launcher.store.send_all(&lab(), Effort::TooOldToo).unwrap();
+    assert!(more.is_empty());
     let there = machine.store.run(run.as_str()).unwrap();
     assert_eq!(there.note.as_deref(), Some("404"));
 }
@@ -1468,7 +1784,7 @@ fn waiting_ends_with_the_note() {
         .receive_report(&name, &id(RUN), None, body.len() as u64, &body[..])
         .unwrap();
     let note = |text: &str| {
-        let note = rampe_core::server::NoteRequest {
+        let note = NoteRequest {
             note: text.into(),
             written: Some(jiff::Timestamp::now()),
         };

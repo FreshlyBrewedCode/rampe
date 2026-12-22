@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, SharedString, StyleRefinement, TestSupportExt,
+    AnyElement, Context, Div, FontWeight, SharedString, StyleRefinement, TestSupportExt, Window,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -28,7 +28,7 @@ use rampe_core::store::{ReleaseRef, Store};
 
 use super::parts::{self, dot, fact, muted, part};
 use super::{Launcher, Section, is_selected};
-use crate::model::{self, Action, Activity, Details, Intent, Release, Run, State, Where};
+use crate::model::{self, Action, Activity, Details, Intent, Library, Release, Run, State, Where};
 
 /// A line of the list: an app, or one of its releases.
 pub enum Row {
@@ -87,7 +87,7 @@ impl Launcher {
         }
 
         let still_there = old.is_some_and(|id| self.data.release(id).is_some());
-        if !still_there {
+        if !still_there && matches!(self.data.library, Library::Open(_)) {
             // After a removal the next one takes its place.
             let from = old_place.unwrap_or(0).min(rows.len());
             let (before, after) = rows.split_at(from);
@@ -116,6 +116,10 @@ impl Launcher {
     /// started from this window, because that is what somebody has just looked at.
     pub(super) fn latest_run(&self) -> Option<&Run> {
         let release = self.release.as_ref()?;
+        let writing = self.writing.as_ref().and_then(|run| self.data.run(run));
+        if let Some(run) = writing.filter(|run| run.release == *release) {
+            return Some(run);
+        }
         let mut runs = self
             .data
             .all_runs()
@@ -525,7 +529,9 @@ impl Launcher {
             .large()
             .label(action.label.clone())
             .disabled(!release.can_start() || !action.can_start(picked))
-            .on_click(cx.listener(move |this, _, _, _| this.play(&id, &first, &action_id)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.play(&id, &first, &action_id, window, cx);
+            }))
     }
 
     fn primary(&self, release: &Release, cx: &mut Context<Self>) -> Button {
@@ -542,8 +548,8 @@ impl Launcher {
                     .icon(Icon::new(IconName::Play).size_3p5())
                     .label(action.label.clone())
                     .disabled(!action.can_start(self.picked(&id, action)))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.play(&id, &action_id, &action_id);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play(&id, &action_id, &action_id, window, cx);
                     }))
             }
             (State::Available, ..) => button
@@ -569,7 +575,14 @@ impl Launcher {
         self.variants.get(&(release.clone(), first.id.clone()))
     }
 
-    fn play(&mut self, release: &ReleaseRef, first: &Id, action: &Id) {
+    fn play(
+        &mut self,
+        release: &ReleaseRef,
+        first: &Id,
+        action: &Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The button may be older than the data.
         let Some(found) = self.data.release(release).filter(|r| r.can_start()) else {
             return;
@@ -582,11 +595,13 @@ impl Launcher {
         if !action.can_start(picked) {
             return;
         }
-        self.ask(Intent::Play {
+        let play = Intent::Play {
             release: release.clone(),
             action: action.id.clone(),
             variant: action.variant(picked).cloned(),
-        });
+        };
+        self.turn_to_app(window, cx);
+        self.ask(play);
     }
 
     /// The variants for an action, if it has any. `named` says for which one, where another button
@@ -748,7 +763,8 @@ impl Launcher {
                                 .icon(Icon::new(Lucide::Square).size_3p5())
                                 .label(if run.stopping { "Stopping" } else { "Stop" })
                                 .disabled(run.stopping)
-                                .on_click(cx.listener(move |this, _, _, _| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.turn_to_app(window, cx);
                                     this.ask(Intent::Stop(id.clone()));
                                 })),
                         )

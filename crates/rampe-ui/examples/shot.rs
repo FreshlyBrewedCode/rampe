@@ -279,6 +279,14 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     });
     // The run has just ended, so this looks for itself: at its release, with the cursor in the note.
     scenes.push(scene("20-asks-for-a-note", &ended, Box::new(|_, _, _| {})));
+    // It ends while somebody writes about another one, and leaves them alone.
+    let both = only_latest(ended.clone(), 2);
+    let running = only_latest(running, 2);
+    scenes.push(scene(
+        "32-ended-meanwhile",
+        &running,
+        Box::new(move |view, window, cx| view.show(both.clone(), window, cx)),
+    ));
     let run = last_run(&ended).expect("a run").id;
     engine.send(Intent::ShowLog(Some(run.clone())));
     let with_run = |data: &Snapshot, change: &dyn Fn(&mut Run)| {
@@ -303,21 +311,20 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         d.run(&run)
             .is_some_and(|r| r.note_sending == Some(Sending::Sent))
     });
-    scenes.push(scene("24-note-sent", &noted, on_run(run.clone())));
+    scenes.push(scene("28-note-sent", &noted, on_run(run.clone())));
     let away = with_run(&noted, &|run| {
         run.note_sending = Some(Sending::Failed {
             reason: "lab didn't answer within 10 seconds".into(),
             again: true,
         });
     });
-    scenes.push(scene("25-note-waits", &away, on_run(run.clone())));
-    let failed = with_run(&noted, &|run| {
-        run.note_sending = Some(Sending::Failed {
+    scenes.push(scene("29-note-waits", &away, on_run(run.clone())));
+    let old = with_run(&noted, &|run| {
+        run.note_sending = Some(Sending::ServerTooOld {
             reason: "the Rampe there is older and can't do this yet. Update it there first".into(),
-            again: false,
         });
     });
-    scenes.push(scene("26-note-failed", &failed, on_run(run.clone())));
+    scenes.push(scene("30-server-too-old", &old, on_run(run.clone())));
     // The same run as the build server shows it.
     let (there, news) = Engine::start(served.to_owned());
     there.send(Intent::ShowLog(Some(run.clone())));
@@ -325,7 +332,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         d.run(&run).is_some_and(|r| r.note_arrived.is_some())
             && d.log.as_ref().is_some_and(|(id, _)| *id == run)
     });
-    scenes.push(scene("27-note-arrived", &arrived, on_run(run.clone())));
+    scenes.push(scene("31-note-arrived", &arrived, on_run(run.clone())));
     let mut away = data.clone();
     let reason = "Can't reach lab.example.com. Is that computer on, and Tailscale connected here?";
     away.servers[0].answer = Some(Err(reason.into()));
@@ -368,6 +375,9 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
 
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
+        if scene.name != "32-ended-meanwhile" {
+            scene.data = only_latest(scene.data.clone(), 1);
+        }
         for server in &mut scene.data.servers {
             server.url = URL.into();
         }
@@ -379,6 +389,14 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         }
     }
     scenes
+}
+
+/// All scenes come from one engine, which has started more than somebody would who sees them. Only
+/// its last runs count as started from the window.
+fn only_latest(mut data: Snapshot, count: usize) -> Snapshot {
+    let runs = data.runs.iter_mut().flatten().filter(|r| r.here);
+    runs.skip(count).for_each(|r| r.here = false);
+    data
 }
 
 fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {

@@ -3,6 +3,9 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[path = "../../../rampe-server/tests/common/front.rs"]
+pub mod front;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

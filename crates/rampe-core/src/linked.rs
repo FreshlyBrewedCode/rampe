@@ -65,7 +65,7 @@ impl Store {
                 "`{name}` is what was published on this computer, choose another name"
             )));
         }
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let path = self.source_path(name);
         if path.exists() {
             return Err(Error::invalid(format!(
@@ -81,7 +81,7 @@ impl Store {
             .map_err(|e| Error::invalid(format!("can't write the source: {e}")))?;
         let dir = self.root().join("sources");
         fs::create_dir_all(&dir).at(&dir)?;
-        files::replace(&path, text.as_bytes())
+        self.replace(&lock, &path, text.as_bytes())
     }
 
     /// All build servers, by name.

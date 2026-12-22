@@ -18,7 +18,7 @@ use clap::{Args, Parser, Subcommand};
 use rampe_core::cleanup::Policy;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
-use rampe_core::report::Wanted;
+use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
 use rampe_core::store::{FileState, State, Store};
@@ -519,7 +519,7 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
     // Nothing is lost if this is interrupted. The next run or sync sends it.
     ended.store(true, Ordering::Relaxed);
     // Also if the app couldn't be started: that is what its author needs to hear.
-    network::send_waiting(store, release.source())?;
+    network::send_waiting(store, release.source(), Effort::Waiting)?;
     let record = store.run(record?.run.as_str())?;
     let code = match record.outcome.is_success() {
         true => 0,

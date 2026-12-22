@@ -229,6 +229,11 @@ impl BuildServer {
                 "it doesn't go by this name. Start `rampe serve` there with this address as --public-url",
             ),
             s if s.is_redirection() => self.failed("it redirects elsewhere, which is not followed"),
+            // These say that nobody has the time, or that `tailscale serve` finds no server.
+            s if s.is_server_error() && !matches!(s.as_u16(), 502..=504) => Error {
+                answered: true,
+                ..self.failed(format!("it answered {status}"))
+            },
             _ => self.failed(format!("it answered {status}")),
         })
     }

@@ -65,9 +65,7 @@ impl Launcher {
             (Some(Sending::Unsent), _) => Some("not sent"),
             (Some(Sending::Now), _) | (_, Some(Sending::Now)) => Some("sending"),
             (Some(Sending::Failed { .. }), _) => Some("sending failed"),
-            (Some(Sending::Sent), Some(Sending::Unsent | Sending::Failed { .. })) => {
-                Some("note not sent")
-            }
+            _ if run.is_unsent() => Some("note not sent"),
             _ => None,
         };
         // There is room for one more thing, so the more urgent one.
@@ -186,9 +184,10 @@ impl Launcher {
                 return Some(row.child(muted(text, cx)).into_any_element());
             }
             (Sending::Failed { reason, .. }, _) => ("The report wasn't sent", reason),
-            (Sending::Sent, Some(Sending::Failed { reason, .. })) => {
-                ("The note wasn't sent", reason)
-            }
+            (
+                Sending::Sent,
+                Some(Sending::Failed { reason, .. } | Sending::ServerTooOld { reason }),
+            ) => ("The note wasn't sent", reason),
             _ => return None,
         };
         let failed = v_flex()

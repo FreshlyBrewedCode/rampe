@@ -63,12 +63,19 @@ impl Kind {
 pub struct Error {
     pub kind: Kind,
     pub message: String,
+    /// A build server is there and only this one request went wrong in it. So this says nothing
+    /// about the next request.
+    pub(crate) answered: bool,
 }
 
 impl Error {
     pub fn new(kind: Kind, message: impl Into<String>) -> Self {
         let message = message.into();
-        Error { kind, message }
+        Error {
+            kind,
+            message,
+            answered: false,
+        }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
