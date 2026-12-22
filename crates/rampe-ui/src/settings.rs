@@ -9,7 +9,7 @@ use rampe_core::linked::Preparation;
 use rampe_core::model::Id;
 use rampe_core::server::PolicyRequest;
 
-use crate::model::{self, Release, Server, State, Where, bytes, count};
+use crate::model::{self, Ahead, Release, Server, State, Where, bytes, count};
 
 /// One thing that somebody changed about a cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,8 @@ pub struct App {
     pub prepare: Preparation,
     /// The downloads for this computer that the server still has or that are here, newest first.
     pub sizes: Vec<u64>,
+    /// The size limit of this computer keeps the next one from being downloaded.
+    pub no_room: bool,
 }
 
 /// The apps of a build server by name, with what is prepared of them.
@@ -186,10 +188,12 @@ pub fn apps(server: &Server, releases: &[Release]) -> Vec<App> {
                     name: release.app.clone(),
                     prepare: server.preparing.of(&release.id.app),
                     sizes: Vec::new(),
+                    no_room: false,
                 });
                 apps.len() - 1
             }
         };
+        apps[at].no_room |= release.ahead == Some(Ahead::NoRoom);
         let there = matches!(
             release.state,
             State::Ready | State::Available | State::Downloading { .. }
@@ -210,7 +214,7 @@ impl App {
         };
         let newest = bytes(*newest);
         let all = bytes(self.sizes.iter().sum());
-        match (self.prepare, self.sizes.len()) {
+        let text = match (self.prepare, self.sizes.len()) {
             (Preparation::Nothing, 1) => {
                 format!("A release is downloaded when you ask for it. The newest is {newest}.")
             }
@@ -226,6 +230,12 @@ impl App {
             (Preparation::All, n) => {
                 format!("Every release is downloaded. There are {n} now, with {all} together.")
             }
+        };
+        match self.no_room {
+            true => {
+                format!("{text} The next one doesn't fit below the size limit of this computer.")
+            }
+            false => text,
         }
     }
 }

@@ -120,20 +120,43 @@ impl PolicyFile {
 }
 
 impl Settings {
-    /// What an automatic cleanup goes by.
-    fn unasked(mut self) -> Policy {
-        self.policy.keep_newest = self.policy.keep_newest.max(1);
-        self.policy
-    }
-
     pub fn read(store: &Store) -> Result<Self> {
         PolicyFile::read(store).map(|file| file.settings())
     }
+
+    /// What the next cleanup goes by. One that nobody asks for always keeps the newest release of
+    /// each app, also if the policy says `keep_newest = 0`. Otherwise a release would go right
+    /// after it was published.
+    pub(crate) fn applied(&self) -> Policy {
+        let mut policy = self.policy;
+        if self.automatic {
+            policy.keep_newest = policy.keep_newest.max(1);
+        }
+        policy
+    }
+}
+
+/// Whether something new fits below the size limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Room {
+    Enough,
+    /// If an automatic cleanup makes room first.
+    AfterCleanup,
+    Missing,
 }
 
 impl Policy {
     pub fn read(store: &Store) -> Result<Self> {
         Settings::read(store).map(|settings| settings.policy)
+    }
+
+    /// The same with room for so many bytes more, if there can be that.
+    fn with_room_for(&self, bytes: u64) -> Option<Policy> {
+        let max_total_mb = self.max_total_mb.checked_sub(bytes.div_ceil(1_000_000))?;
+        Some(Policy {
+            max_total_mb,
+            ..*self
+        })
     }
 
     fn max_bytes(&self) -> u64 {
@@ -481,6 +504,13 @@ impl OverLimit {
 
 const RUNS: &str = "runs";
 
+/// What `max_total_mb` is about. Nothing removes runs, so counting them would let releases go for
+/// good.
+fn counted(parts: &BTreeMap<String, u64>) -> u64 {
+    let counted = parts.iter().filter(|(name, _)| *name != RUNS);
+    counted.map(|(_, bytes)| bytes).sum()
+}
+
 /// What a store holds, as far as it matters for a cleanup.
 struct Survey {
     /// Each whose record can be read, also without files.
@@ -506,13 +536,6 @@ struct Planned {
 }
 
 impl Survey {
-    /// What `max_total_mb` is about. Nothing removes runs, so counting them would let releases go
-    /// for good.
-    fn counted(&self) -> u64 {
-        let counted = self.parts.iter().filter(|(name, _)| *name != RUNS);
-        counted.map(|(_, bytes)| bytes).sum()
-    }
-
     fn plan(&self, policy: &Policy, now: Timestamp) -> Planned {
         let with_files = self.releases.iter().filter(|item| !item.blobs.is_empty());
         let mut items: Vec<Item> = with_files.cloned().collect();
@@ -638,7 +661,11 @@ enum How<'a> {
         policy: Option<&'a Policy>,
         dry_run: bool,
     },
-    Automatic(&'a Pace),
+    Automatic {
+        pace: &'a Pace,
+        /// For so many bytes that are about to come in, whether or not it is due.
+        room: Option<u64>,
+    },
 }
 
 /// How much the store holds, in bytes.
@@ -759,10 +786,7 @@ impl Store {
         releases.sort_by(|a, b| a.release.cmp(&b.release));
 
         let settings = Settings::read(self)?;
-        let policy = match settings.automatic {
-            true => settings.unasked(),
-            false => settings.policy,
-        };
+        let policy = settings.applied();
         let planned = survey.plan(&policy, now);
         let over = OverLimit::measure(
             &policy,
@@ -774,7 +798,7 @@ impl Store {
         let goes = planned.gone.iter().map(|b| survey.sizes[b]).sum::<u64>() + survey.orphaned;
         // Over the limit now, whether or not it still is after the next cleanup.
         let limit = policy.max_bytes();
-        let by = (survey.counted()).saturating_sub(limit);
+        let by = counted(&survey.parts).saturating_sub(limit);
         let over = (by > 0).then(|| OverLimit {
             limit,
             by,
@@ -855,27 +879,17 @@ impl Store {
             false => BTreeSet::new(),
         };
         let orphaned: u64 = orphans.iter().map(|b| self.payload_bytes(b)).sum();
-        // Work in progress comes and goes, and what it leaves for good is counted then. If it
-        // counted, a report on its way or a build being packed would make releases go. The same
-        // for what another cleanup is still deleting.
-        let mut parts = BTreeMap::new();
-        for name in files::names(self.root())? {
-            if !matches!(name.as_str(), "tmp" | "partial") {
-                let bytes = files::size(&self.root().join(&name));
-                parts.insert(name, bytes);
-            }
-        }
         let mut survey = Survey {
             releases,
             unreadable,
             sizes,
             orphans,
             orphaned,
-            parts,
+            parts: self.parts()?,
             other: 0,
         };
         let known: u64 = survey.sizes.values().sum();
-        survey.other = survey.counted().saturating_sub(known + orphaned);
+        survey.other = counted(&survey.parts).saturating_sub(known + orphaned);
         Ok(survey)
     }
 
@@ -941,12 +955,17 @@ impl Store {
         self.is_due(&Settings::read(self)?, pace, now)
     }
 
-    fn is_due(&self, settings: &Settings, pace: &Pace, now: Timestamp) -> Result<bool> {
+    /// Whether something may go without anybody asking.
+    fn is_allowed(&self, settings: &Settings, pace: &Pace, now: Timestamp) -> Result<bool> {
         if !settings.automatic {
             return Ok(false);
         }
         let mut changed = self.policy_times()?.into_iter();
-        if changed.any(|at| apart(now, at) < pace.settle) {
+        Ok(!changed.any(|at| apart(now, at) < pace.settle))
+    }
+
+    fn is_due(&self, settings: &Settings, pace: &Pace, now: Timestamp) -> Result<bool> {
+        if !self.is_allowed(settings, pace, now)? {
             return Ok(false);
         }
         let CleanupFile { last, contents, .. } = self.cleanup_file();
@@ -1057,7 +1076,54 @@ impl Store {
             Err(TryLockError::Error(e)) => return Err(e).at(&path),
         }
         let _turn = Turn(file);
-        self.apply(How::Automatic(pace), now, before)
+        self.apply(How::Automatic { pace, room: None }, now, before)
+    }
+
+    /// Whether `bytes` more fit, for a release from `created`. Room is only made for it if the
+    /// store cleans up by itself, and if what has to go is older.
+    pub(crate) fn room_for(
+        &self,
+        bytes: u64,
+        created: Timestamp,
+        pace: &Pace,
+        now: Timestamp,
+    ) -> Result<Room> {
+        let settings = Settings::read(self)?;
+        let policy = settings.applied();
+        // With what is held, unlike a cleanup: the disk fills up all the same.
+        let total = counted(&self.parts()?);
+        if total.saturating_add(bytes) <= policy.max_bytes() {
+            return Ok(Room::Enough);
+        }
+        if !self.is_allowed(&settings, pace, now)? {
+            return Ok(Room::Missing);
+        }
+        let Some(policy) = policy.with_room_for(bytes) else {
+            return Ok(Room::Missing);
+        };
+        let planned = self.clean(&policy, now, true)?;
+        let mut for_size = planned.releases.iter();
+        let is_newer = for_size.any(|d| {
+            let record = self.unchecked_record(&d.release);
+            d.reason == Reason::OverSize && record.is_ok_and(|r| r.created >= created)
+        });
+        Ok(match planned.over_limit || is_newer {
+            true => Room::Missing,
+            false => Room::AfterCleanup,
+        })
+    }
+
+    /// Cleans up so far that `bytes` more fit. Returns whether it could.
+    pub(crate) fn clean_for(&self, bytes: u64, pace: &Pace, now: Timestamp) -> Result<bool> {
+        let (path, file) = self.turn_file()?;
+        file.lock().at(&path)?;
+        let _turn = Turn(file);
+        let how = How::Automatic {
+            pace,
+            room: Some(bytes),
+        };
+        let cleaned = self.apply(how, now, &mut |_| Ok(()))?;
+        Ok(cleaned.is_some_and(|cleaned| !cleaned.over_limit))
     }
 
     fn turn_file(&self) -> Result<(PathBuf, File)> {
@@ -1115,15 +1181,19 @@ impl Store {
                 Some(policy) => (*policy, dry_run),
                 None => (Policy::read(self)?, dry_run),
             },
-            How::Automatic(pace) => {
-                let settings = match Settings::read(self)? {
-                    settings if self.is_due(&settings, pace, now)? => settings,
-                    _ => return Ok(None),
+            How::Automatic { pace, room } => {
+                let settings = Settings::read(self)?;
+                let wanted = match room {
+                    None => self.is_due(&settings, pace, now)?,
+                    Some(_) => self.is_allowed(&settings, pace, now)?,
                 };
-                if self.doubts_clock(&lock, pace, now)? {
+                if !wanted || self.doubts_clock(&lock, pace, now)? {
                     return Ok(None);
                 }
-                (settings.unasked(), false)
+                match settings.applied().with_room_for(room.unwrap_or(0)) {
+                    Some(policy) => (policy, false),
+                    None => return Ok(None),
+                }
             }
         };
         if !dry_run {
@@ -1189,7 +1259,7 @@ impl Store {
         drop(workspace);
         let last = LastCleanup {
             at: now,
-            automatic: matches!(how, How::Automatic(_)),
+            automatic: matches!(how, How::Automatic { .. }),
             expired: cleaned.expired().count(),
             freed,
         };
@@ -1205,6 +1275,19 @@ impl Store {
                 Error::new(e.kind, format!("{why}: {e}"))
             })?;
         Ok(Some(cleaned))
+    }
+
+    /// The bytes of everything but work in progress. That comes and goes, and what it leaves for
+    /// good is counted then. If it counted, a report on its way or a build being packed would make
+    /// releases go. The same for what another cleanup is still deleting.
+    fn parts(&self) -> Result<BTreeMap<String, u64>> {
+        let mut names = files::names(self.root())?;
+        names.retain(|name| !matches!(name.as_str(), "tmp" | "partial"));
+        let parts = names.into_iter().map(|name| {
+            let bytes = files::size(&self.root().join(&name));
+            (name, bytes)
+        });
+        Ok(parts.collect())
     }
 
     fn remember(&self, lock: &StoreLock, file: &CleanupFile) -> Result<()> {

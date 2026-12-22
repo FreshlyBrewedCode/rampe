@@ -28,6 +28,8 @@ use crate::source::{TrustedSource, read_signed};
 /// The layout this version reads and writes.
 const FORMAT: &str = "1\n";
 
+const REMOVED: &str = ".removed";
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
@@ -476,6 +478,15 @@ impl Store {
         self.mark(&self.lock()?, release, "pinned", pinned)
     }
 
+    /// Whether it was downloaded before anybody asked for it, and nobody has started it since.
+    pub fn is_prepared(&self, release: &ReleaseRef) -> bool {
+        self.release_dir(release).join("prepared").exists()
+    }
+
+    pub(crate) fn set_prepared(&self, release: &ReleaseRef) -> Result<()> {
+        self.mark(&self.lock()?, release, "prepared", true)
+    }
+
     /// Whether the build server had lost the files the last time it was asked.
     pub(crate) fn is_expired_there(&self, release: &ReleaseRef) -> bool {
         self.release_dir(release).join("expired").exists()
@@ -516,10 +527,51 @@ impl Store {
     }
 
     /// Removes a release with its record and the files that no other release uses. Its runs stay.
+    /// If its build server still has it, the next answer brings the record back, but nothing
+    /// downloads the files again until somebody asks for that.
     pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
-        self.remove_release(&self.lock()?, release)
+        let lock = self.lock()?;
+        self.remove_release(&lock, release)?;
+        match self.has_source(&release.source) {
+            true => files::write_synced(&self.removed_path(release), b""),
+            false => Ok(()),
+        }
     }
 
+    /// Beside the directory of the release. It has no name of a release itself.
+    fn removed_path(&self, release: &ReleaseRef) -> PathBuf {
+        let name = format!("{}{REMOVED}", release.release);
+        self.release_dir(release).with_file_name(name)
+    }
+
+    /// Whether somebody removed it from this computer and hasn't asked for it since.
+    pub fn was_removed(&self, release: &ReleaseRef) -> bool {
+        self.removed_path(release).exists()
+    }
+
+    /// Forgets what somebody removed of a source, except for what is `still` offered there.
+    pub(crate) fn forget_removed(
+        &self,
+        _lock: &StoreLock,
+        source: &Id,
+        still: &dyn Fn(&Id, &Id) -> bool,
+    ) -> Result<()> {
+        let root = self.root.join("releases").join(source.as_str());
+        for app in files::names(&root)? {
+            let Ok(app) = app.parse::<Id>() else { continue };
+            let dir = root.join(app.as_str());
+            for name in files::names(&dir)? {
+                let id = name.strip_suffix(REMOVED).and_then(|id| id.parse().ok());
+                if id.is_some_and(|id| !still(&app, &id)) {
+                    let path = dir.join(name);
+                    fs::remove_file(&path).at(&path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`remove`](Store::remove) when nobody chose this one.
     pub(crate) fn remove_release(&self, lock: &StoreLock, release: &ReleaseRef) -> Result<()> {
         let dir = self.existing_dir(release)?;
         self.check_removable(lock, release)?;
@@ -667,6 +719,16 @@ impl Store {
         let file = files::lock_file(&path)?;
         file.lock_shared().at(&path)?;
         file.set_modified(SystemTime::now()).at(&path)?;
+        // Somebody wants it. When nobody does, `prepare_ahead` says so once it is there.
+        for mark in [
+            self.release_dir(&name).join("prepared"),
+            self.removed_path(&name),
+        ] {
+            match fs::remove_file(&mark) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&mark),
+                _ => {}
+            }
+        }
         Ok(Lease { file })
     }
 

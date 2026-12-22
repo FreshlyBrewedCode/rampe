@@ -15,14 +15,16 @@ use gpui_kit::{
     platform, px, size,
     test::TestWindowExt,
 };
-use jiff::Timestamp;
-use rampe_core::cleanup::OverLimit;
+use jiff::{SignedDuration, Timestamp};
+use rampe_core::cleanup::{LastCleanup, OverLimit};
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::Id;
 use rampe_core::store::Store;
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event};
-use rampe_ui::model::{Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where};
+use rampe_ui::model::{
+    Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where,
+};
 use rampe_ui::settings::{Changing, Saving};
 use rampe_ui::view::{Launcher, Section};
 use rampe_ui::{app, assets::Assets};
@@ -253,6 +255,51 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         "18-downloading",
         &download,
         on_release(&download, "Rain on"),
+    ));
+    // What happens to it while nobody asks.
+    let ahead = |ahead: Ahead, state: State| {
+        let mut data = data.clone();
+        if let Library::Open(releases) = &mut data.library {
+            let found = releases.iter_mut().find(|r| r.id == rain.id);
+            let found = found.expect("the release");
+            (found.ahead, found.state) = (Some(ahead), state);
+        }
+        data
+    };
+    for (name, what, state) in [
+        (
+            "47-preparing",
+            Ahead::Now {
+                have: 9_200_000,
+                size: 14_800_000,
+            },
+            State::Available,
+        ),
+        ("48-prepared", Ahead::Done, State::Ready),
+        ("49-no-room", Ahead::NoRoom, State::Available),
+        (
+            "50-not-prepared",
+            Ahead::Failed("The build server didn't answer in time.".into()),
+            State::Available,
+        ),
+    ] {
+        let data = ahead(what, state);
+        scenes.push(scene(name, &data, on_release(&data, "Rain on")));
+    }
+    let mut cleaned = data.clone();
+    if let Some(Ok(kept)) = &mut cleaned.storage[0].kept {
+        kept.settings.automatic = true;
+        kept.last_cleanup = Some(LastCleanup {
+            at: Timestamp::now() - SignedDuration::from_mins(12),
+            automatic: true,
+            expired: 3,
+            freed: 214_000_000,
+        });
+    }
+    scenes.push(scene(
+        "51-storage-by-itself",
+        &cleaned,
+        on_section(Section::Storage),
     ));
     let trust = format!("rampe://source?url={URL}&key={key}&name=workshop");
     let trust: rampe_core::link::Link = trust.parse().expect("a link");

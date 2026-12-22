@@ -31,8 +31,8 @@ Roughly in this order. The first group is small and goes first.
 1. **Notes that arrive.** The report goes back at once, a note follows whenever it is written, and the window asks for one when a run ends.
 2. **A better manifest**, with a new record format: default and required variants, variants limited to actions, hidden actions, `rampe run … -- ARGS`, the app's own revision in the release.
 3. **Rampe as a release of itself**, so a new launcher arrives like any other release. *Built*: its action replaces the app and restarts it ([how](ui.md#a-new-version)). That a person still presses it stays until wave 3.
-4. **Settings**: sources (add by pasted link, rename, remove), per app what is prepared in the background (nothing, the newest release, all), the cleanup policy with an automatic mode, whether reports are sent. The same for a linked server where the server allows it.
-5. **Background preparation** of builds, as the setting says.
+4. **Settings**: sources (add by pasted link, rename, remove), per app what is prepared in the background (nothing, the newest release, all), the cleanup policy with an automatic mode, whether reports are sent. The same for a linked server where the server allows it. *Built.*
+5. **Background preparation** of builds, as the setting says. *Built.*
 6. **Other sources**: GitHub releases and git branches, marked unsigned unless they carry Rampe signatures.
 7. **Source payloads and opt-in local builds**, including the fallback when a release has no build for this platform.
 

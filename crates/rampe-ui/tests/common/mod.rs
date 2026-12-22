@@ -18,7 +18,7 @@ use rampe_core::publish;
 use rampe_core::release::Release;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, Server};
-use rampe_ui::engine::{Engine, Event};
+use rampe_ui::engine::{Engine, Event, Pace};
 use rampe_ui::model::{Intent, Notice, Snapshot, State};
 
 pub fn id(text: &str) -> Id {
@@ -166,7 +166,11 @@ pub struct Desk {
 
 impl Desk {
     pub fn at(root: PathBuf) -> Self {
-        let (engine, events) = Engine::start(root);
+        Self::with(root, Pace::default())
+    }
+
+    pub fn with(root: PathBuf, pace: Pace) -> Self {
+        let (engine, events) = Engine::start_at(root, pace);
         Desk {
             engine,
             events,

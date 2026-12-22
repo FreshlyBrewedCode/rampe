@@ -280,6 +280,65 @@ fn watching_ends_with_the_name_that_was_watched() {
 }
 
 #[test]
+fn releases_are_prepared_when_asked_for_and_never_started() {
+    let (there, here) = (Machine::new(), Machine::new());
+    there.text(0, &["key", "create"]);
+    let old = publish_old(&there, 2);
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let sync = ["sync", "--prepare"];
+    let releases = |value: &Value| -> Vec<String> {
+        let list = value.as_array().unwrap().iter();
+        list.map(|r| r["release"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Nothing is, unless somebody said so.
+    assert_eq!(here.json(0, &sync)["prepared"], json!([]));
+    assert_eq!(state_of(&here, &old), "available");
+    let set = |what: &str| here.text(0, &["source", "set", "lab", "--prepare", what]);
+    set("hello=newest");
+    assert_eq!(here.json(0, &["sync"]).get("prepared"), None);
+    there.change_app("new");
+    let new = there.publish();
+    let synced = here.json(0, &sync);
+    assert_eq!(releases(&synced["prepared"]), std::slice::from_ref(&new));
+    assert_eq!(synced["prepared"][0]["state"], "ready");
+    assert_eq!(state_of(&here, &old), "available");
+    assert_eq!(here.json(0, &["runs", "list"])["runs"], json!([]));
+
+    // Something that is no release fills the store.
+    fs::create_dir(here.path("store/downloads")).unwrap();
+    let big = here.path("store/downloads/big");
+    fs::write(&big, vec![0; 3_000_000]).unwrap();
+    fs::write(here.path("store/policy.toml"), "max_total_mb = 3\n").unwrap();
+    there.change_app("newer");
+    let newer = there.publish();
+    let synced = here.json(0, &sync);
+    assert_eq!(synced["prepared"], json!([]));
+    assert_eq!(
+        releases(&synced["not_prepared"]),
+        std::slice::from_ref(&newer)
+    );
+    let why = synced["not_prepared"][0]["error"]["message"].as_str();
+    assert!(why.unwrap().contains("size limit"), "{why:?}");
+    fs::remove_file(&big).unwrap();
+    assert_eq!(
+        releases(&here.json(0, &sync)["prepared"]),
+        std::slice::from_ref(&newer)
+    );
+
+    // What somebody removes is not brought back.
+    here.text(0, &["releases", "remove", &newer]);
+    set("hello=all");
+    assert_eq!(releases(&here.json(0, &sync)["prepared"]), [old]);
+    assert_eq!(state_of(&here, &newer), "available");
+    here.json(0, &["fetch", &newer]);
+    assert_eq!(state_of(&here, &newer), "ready");
+    let nothing = here.text(0, &sync);
+    assert!(nothing.contains("nothing to prepare"), "{nothing}");
+}
+
+#[test]
 fn a_record_changed_on_the_server_is_refused() {
     let [here, there] = [Machine::new(), Machine::new()];
     there.text(0, &["key", "create"]);

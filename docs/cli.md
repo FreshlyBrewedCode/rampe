@@ -107,7 +107,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
 | `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later |
-| `sync [SOURCE]` | Asks sources what they have and keeps the verified records |
+| `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads what `source set --prepare` says, as the window [does by itself](architecture.md#states). Starts nothing |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
 | `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
@@ -163,7 +163,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `serve` | `{listening}`, then nothing more |
 | `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports, prepare, prepare_new_apps}`. `prepare` has an entry per app, such as `{"hello": "newest"}` |
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
-| `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error |
+| `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit leaves no room for is among the latter and is no error for the exit code |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
 | `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}]}` |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |

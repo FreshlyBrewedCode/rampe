@@ -25,6 +25,8 @@ use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::network::Prepared;
+
 #[derive(Debug)]
 pub struct Output {
     json: Value,
@@ -441,6 +443,43 @@ pub fn invite(link: &Link, key: &PublicKey) -> Output {
         json!({"link": link, "key": key.to_string(), "id": key.id()}),
         text,
     )
+}
+
+/// Adds to the output of `sync` what was downloaded ahead of time, and what wasn't.
+pub fn prepared_ahead(store: &Store, prepared: &Prepared, output: &mut Output) {
+    let Prepared {
+        done,
+        failed,
+        no_room,
+    } = prepared;
+    let mut not = Vec::new();
+    for (name, e) in failed {
+        output.text += &format!("{name} couldn't be prepared: {}\n", continued(&e.message));
+        let error = json!({"kind": e.kind.name(), "message": e.message});
+        not.push(not_prepared(name, error));
+    }
+    for release in no_room {
+        let name = ReleaseRef::from(release);
+        let why = "the size limit of the store leaves no room for it, see `rampe storage policy`";
+        output.text += &format!("{name} wasn't prepared: {why}\n");
+        not.push(not_prepared(
+            &name,
+            json!({"kind": "unavailable", "message": why}),
+        ));
+    }
+    for release in done {
+        output.text += &format!("prepared {}", release_line(store, release));
+    }
+    if (done.len(), not.len()) == (0, 0) {
+        output.text += "nothing to prepare\n";
+    }
+    let done: Vec<_> = done.iter().map(|r| release_json(store, r)).collect();
+    output.json["prepared"] = done.into();
+    output.json["not_prepared"] = not.into();
+}
+
+fn not_prepared(name: &ReleaseRef, error: Value) -> Value {
+    json!({"source": name.source, "app": name.app, "release": name.release, "error": error})
 }
 
 pub fn fetched(store: &Store, release: &Release, new: bool) -> Output {
