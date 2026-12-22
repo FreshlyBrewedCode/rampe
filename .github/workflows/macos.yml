@@ -1,0 +1,53 @@
+name: macos
+# Hosted macOS minutes are limited: only by hand, or for a push whose last commit says [macos].
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: build and bundle
+        id: bundle
+        run: time scripts/bundle-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rampe-macos-arm64
+          path: dist/Rampe-macos-arm64.tar.gz
+          retention-days: 14
+      - name: use it
+        run: scripts/prove-macos
+        timeout-minutes: 6
+      - name: tests
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: time cargo test --release --workspace --locked --no-fail-fast
+      - name: pictures on Metal
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: time SHOT_PROFILE=release scripts/shot proof/pictures
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof
+          path: proof
+          retention-days: 14

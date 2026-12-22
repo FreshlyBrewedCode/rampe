@@ -6,6 +6,8 @@ For agents and scripts. `rampe COMMAND --help` has the rest.
 nix develop -c cargo build --release -p rampe     # target/release/rampe
 ```
 
+Built with `--features ui`, `rampe` without a command opens [the window](ui.md), and `rampe 'rampe://…'` opens a link in it.
+
 ## Publish something
 
 Once per machine:

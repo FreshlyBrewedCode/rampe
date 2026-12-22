@@ -109,7 +109,7 @@ A build server is added with its address and key and gets a name on this compute
 
 ### Links
 
-*Built, except for opening them.* `rampe://source?url=…&key=…&name=…` adds a build server, `rampe://release?key=<fingerprint>&app=…&release=…` shows a release. The fingerprint says which source is meant, because every launcher names its sources itself. A link with an unknown, missing or repeated part is refused.
+*Built.* `rampe://source?url=…&key=…&name=…` adds a build server, `rampe://release?key=<fingerprint>&app=…&release=…` shows a release. The fingerprint says which source is meant, because every launcher names its sources itself. A link with an unknown, missing or repeated part is refused. No link starts anything or trusts anybody: a person presses Play, and a person confirms a build server.
 
 ## Build server
 
@@ -125,7 +125,15 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login, and if that can't be opened, nothing is changed.
 
-## Launcher states
+## Launcher
+
+*Built.* [ui.md](ui.md) says how it is made, tested and packaged.
+
+One window with Releases, Runs and Storage, on GPUI. It is a layer over `rampe-core`: an engine without GPUI reads the store and the build servers on its own threads and hands the view plain data, and the view hands back what a person asked for. Another process that changes the store is noticed in about a second. One window per store. A second start gives its link to the first and ends.
+
+The window ends its apps when it closes, after asking. Runs that were started elsewhere are shown and can't be stopped from it.
+
+### States
 
 *Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.
 
@@ -143,7 +151,7 @@ An app runs in its own process group. Stopping sends SIGTERM to the group and SI
 
 ### Reports
 
-The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
+The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. The window holds a report back for a while so that the note can go with it, see [ui.md](ui.md#behaviour-worth-knowing). A note can be changed once the run has ended, but the server keeps what it got first. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
 
 On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. Links are not followed, also not those that appear after the run ended.
 

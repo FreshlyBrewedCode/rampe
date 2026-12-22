@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -361,7 +362,9 @@ fn release_of(source: &TrustedSource, release: &Release) -> Release {
 fn download(launcher: &Launcher, source: &TrustedSource, release: &Release) -> Result<(), Error> {
     launcher
         .store
-        .download(source, release, &Target::current(), &mut |_| {})
+        .download(source, release, &Target::current(), &mut |_| {
+            ControlFlow::Continue(())
+        })
 }
 
 #[test]
@@ -451,7 +454,8 @@ fn a_download_goes_on_where_it_stopped() {
     let store = &launcher.store;
     store
         .download(&source, &release, &Target::current(), &mut |b| {
-            heard.push(b)
+            heard.push(b);
+            ControlFlow::Continue(())
         })
         .unwrap();
     let asked = working.asked_for("/v1/blobs/");
