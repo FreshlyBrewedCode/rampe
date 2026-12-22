@@ -155,8 +155,16 @@ impl Store {
     }
 
     pub fn offered(&self, name: &DownloadName) -> Result<Download> {
-        let path = self.root().join(DIR).join(name.as_str());
-        Download::open(name.clone(), &path)
+        let dir = self.root().join(DIR);
+        // Where the file system ignores case, as on a Mac, another spelling would open the same
+        // file. Only the name as it was offered counts.
+        if !files::names(&dir)?
+            .iter()
+            .any(|known| known == name.as_str())
+        {
+            return Err(Error::not_found(format!("there is no download `{name}`")));
+        }
+        Download::open(name.clone(), &dir.join(name.as_str()))
     }
 
     /// Copies a file to the downloads, in place of one with the same name. Without a name it
