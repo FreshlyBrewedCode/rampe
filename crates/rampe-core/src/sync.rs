@@ -1,0 +1,138 @@
+//! Learning what a build server has, now and as it changes.
+//!
+//! Only verified records are kept. The files stay on the server until somebody wants them.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use crate::error::{Kind, Result};
+use crate::linked::Linked;
+use crate::model::{Id, Target};
+use crate::release::Release;
+use crate::server::{BuildServer, Offer};
+use crate::source::{Refused, TrustedSource};
+use crate::store::{ReleaseRef, Store};
+
+/// Asked again at most this often, whatever the server answers.
+const PAUSE: Duration = Duration::from_millis(500);
+
+/// More than anybody publishes. Each one costs two requests.
+const MOST_RELEASES: usize = 10_000;
+
+/// What was learned.
+#[derive(Clone, Debug, Default)]
+pub struct Synced {
+    /// Verified and not known here before.
+    pub new: Vec<Release>,
+    pub refused: Vec<Refused>,
+}
+
+/// Asks a build server once and keeps what is new.
+pub fn sync(store: &Store, linked: &Linked) -> Result<Synced> {
+    let mut follow = Follow::new(linked.clone());
+    follow.next(store)
+}
+
+/// Follows a build server. The first [`next`](Follow::next) answers at once.
+pub struct Follow {
+    linked: Linked,
+    server: BuildServer,
+    source: TrustedSource,
+    token: Option<String>,
+    asked: Option<Instant>,
+}
+
+impl Follow {
+    pub fn new(linked: Linked) -> Self {
+        Follow {
+            server: BuildServer::new(linked.url.clone()),
+            source: linked.online(),
+            linked,
+            token: None,
+            asked: None,
+        }
+    }
+
+    pub fn source(&self) -> &Linked {
+        &self.linked
+    }
+
+    /// Waits until the server has something else than the last time, and keeps what is new. After
+    /// an error it can be called again. Waiting before that is up to the caller.
+    pub fn next(&mut self, store: &Store) -> Result<Synced> {
+        loop {
+            if let Some(asked) = self.asked {
+                std::thread::sleep(PAUSE.saturating_sub(asked.elapsed()));
+            }
+            self.asked = Some(Instant::now());
+            let Some(offer) = self.server.offer(self.token.as_deref())? else {
+                continue;
+            };
+            let synced = self.keep(store, &offer)?;
+            // Not before everything was read: after an error the next call must read it again.
+            self.token = Some(offer.token);
+            return Ok(synced);
+        }
+    }
+
+    fn keep(&self, store: &Store, offer: &Offer) -> Result<Synced> {
+        let mut known = store.trusted(&self.linked.name)?.releases()?.releases;
+        let have: BTreeSet<(Id, Id)> = known.iter().map(name).collect();
+        let mut synced = Synced::default();
+        for offered in offer.releases.iter().take(MOST_RELEASES) {
+            let (app, release) = (offered.app.clone(), offered.release.clone());
+            if have.contains(&(app.clone(), release.clone())) {
+                continue;
+            }
+            let kept = self.source.verified(&app, &release);
+            match kept.and_then(|r| store.keep_record(&r).map(|()| r)) {
+                Ok(release) => synced.new.push(release),
+                // Removed since the names were read.
+                Err(e) if e.kind == Kind::NotFound && store.has_source(&self.linked.name) => {}
+                Err(e) if e.kind == Kind::Refused => synced.refused.push(Refused {
+                    source: self.linked.name.clone(),
+                    app,
+                    release,
+                    reason: e.message,
+                }),
+                Err(e) => return Err(e),
+            }
+        }
+        known.extend(synced.new.iter().cloned());
+        update_states(store, offer, &known)?;
+        Ok(synced)
+    }
+}
+
+fn name(release: &Release) -> (Id, Id) {
+    let record = release.record();
+    (record.app.id.clone(), record.release.clone())
+}
+
+/// Notes which files the server has lost, and forgets releases that are neither there nor here.
+fn update_states(store: &Store, offer: &Offer, known: &[Release]) -> Result<()> {
+    let offered = offer
+        .releases
+        .iter()
+        .map(|r| (r.app.clone(), r.release.clone()));
+    let offered: BTreeSet<_> = offered.collect();
+    let files: BTreeSet<_> = offer.payloads.iter().collect();
+    for release in known {
+        let id = ReleaseRef::from(release);
+        let payloads = &release.record().payloads;
+        let is_offered = offered.contains(&name(release));
+        let done = if !is_offered && !payloads.iter().any(|p| store.has_payload(&p.sha256)) {
+            store.remove(&id)
+        } else {
+            let build = release.record().build(&Target::current());
+            let there = is_offered && build.is_none_or(|p| files.contains(&p.sha256));
+            store.set_expired_there(&id, !there)
+        };
+        match done {
+            // Pinned, in use, or removed by somebody else meanwhile.
+            Err(e) if matches!(e.kind, Kind::Busy | Kind::NotFound) => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}

@@ -1,6 +1,7 @@
 //! The `rampe` command. Parses arguments, calls `rampe-core` and prints. `docs/cli.md` documents
 //! the commands, the JSON and the exit codes.
 
+mod network;
 mod output;
 
 use std::io::Write;
@@ -11,10 +12,10 @@ use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Parser, Subcommand};
 use rampe_core::cleanup::Policy;
-use rampe_core::model::{Id, Target};
+use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
-use rampe_core::source::TrustedSource;
-use rampe_core::store::{FileState, Store};
+use rampe_core::source::{Listing, TrustedSource};
+use rampe_core::store::{FileState, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -42,9 +43,24 @@ enum Command {
     Key(Key),
     /// Build an app from its manifest and add it as a signed release.
     Publish(Publish),
-    /// What was published.
+    /// What was published here or synced from build servers.
     #[command(subcommand)]
     Releases(Releases),
+    /// The build servers that this computer trusts.
+    #[command(subcommand)]
+    Source(network::Source),
+    /// Ask build servers what they have and keep the verified records.
+    Sync {
+        /// Default: all sources.
+        source: Option<Id>,
+    },
+    /// Print releases as they appear on build servers, until interrupted.
+    Watch {
+        /// Default: all sources.
+        source: Option<Id>,
+    },
+    /// Download the build for this platform. Goes on where an earlier attempt stopped.
+    Fetch { release: String },
     /// Start a release and record its output, files and exit status.
     Run(Run),
     /// What happened when releases were run.
@@ -53,6 +69,11 @@ enum Command {
     /// How much is kept, and cleaning up.
     #[command(subcommand)]
     Storage(Storage),
+    /// Show this store to launchers on other computers, through `tailscale serve`.
+    Serve(network::Serve),
+    /// About being a build server.
+    #[command(subcommand)]
+    Server(network::Server),
 }
 
 #[derive(Subcommand)]
@@ -113,6 +134,12 @@ struct Run {
     /// Kept with the run.
     #[arg(long)]
     note: Option<String>,
+    /// Where the app is from, if several sources have it.
+    #[arg(long, value_name = "NAME")]
+    source: Option<Id>,
+    /// Download the build first if it isn't here yet.
+    #[arg(long)]
+    fetch: bool,
 }
 
 #[derive(Subcommand)]
@@ -147,6 +174,7 @@ fn exit_code(kind: Kind) -> u8 {
         Kind::Unavailable => 5,
         Kind::BuildFailed => 6,
         Kind::Busy => 8,
+        Kind::Unreachable => 9,
     }
 }
 
@@ -177,6 +205,12 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Key(Key::Show) => output::key(&store.public_key()?),
         Command::Publish(args) => publish(&store, args)?,
         Command::Releases(command) => return releases(&store, command),
+        Command::Source(command) => network::source(&store, command, cli.json)?,
+        Command::Sync { source } => return network::sync(&store, source),
+        Command::Watch { source } => return network::watch(store, source, cli.json),
+        Command::Fetch { release } => network::fetch(&store, &release)?,
+        Command::Serve(args) => return network::serve(store, args, cli.json),
+        Command::Server(command) => network::server(&store, command)?,
         Command::Run(args) => return run(&store, args, cli.json),
         Command::Runs(Runs::List { app }) => {
             let mut runs = store.runs()?;
@@ -217,20 +251,20 @@ fn publish(store: &Store, args: Publish) -> Result<Output> {
 }
 
 fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
-    let source = TrustedSource::local(store)?;
     let output = match command {
         Releases::List { app } => {
-            let mut listing = source.releases()?;
+            let mut listing = Listing::merged(&store.all_trusted()?)?;
             let wanted = |id: &Id| app.as_ref().is_none_or(|app| app == id);
             listing.releases.retain(|r| wanted(&r.record().app.id));
             listing.refused.retain(|r| wanted(&r.app));
-            output::releases(store, &source, &listing)
+            output::releases(store, &listing)
         }
         Releases::Show { release } => {
             let found = store.find(&release)?;
+            let source = store.trusted(&found.source)?;
             output::release(store, &source.release(&found.app, &found.release)?)
         }
-        Releases::Verify { release } => return verify(store, &source, release),
+        Releases::Verify { release } => return verify(store, release),
         Releases::Pin { release } => {
             let found = store.find(&release)?;
             store.set_pinned(&found, true)?;
@@ -250,16 +284,14 @@ fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
     Ok((output, 0))
 }
 
-fn verify(store: &Store, source: &TrustedSource, only: Option<String>) -> Result<(Output, u8)> {
+fn verify(store: &Store, only: Option<String>) -> Result<(Output, u8)> {
     let refs = match only {
         Some(text) => vec![store.find(&text)?],
         None => store.release_refs()?,
     };
     let mut results = Vec::new();
     for found in refs {
-        if found.source != *source.id() {
-            continue;
-        }
+        let source = store.trusted(&found.source)?;
         let mut files = Vec::new();
         let mut reason = None;
         match source.release(&found.app, &found.release) {
@@ -287,15 +319,25 @@ fn verify(store: &Store, source: &TrustedSource, only: Option<String>) -> Result
 }
 
 fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
-    let source = TrustedSource::local(store)?;
     let target = Target::current();
-    let release = match args.release {
+    let release = match &args.release {
         Some(text) => {
-            let found = store.find(&format!("{}/{text}", args.app))?;
+            let start = args
+                .source
+                .as_ref()
+                .map(|s| format!("{s}/"))
+                .unwrap_or_default();
+            let found = store.find(&format!("{start}{}/{text}", args.app))?;
+            let source = store.trusted(&found.source)?;
             source.release(&found.app, &found.release)?
         }
-        None => newest(&source, &args.app, &target)?,
+        None => newest(store, args.source.as_ref(), &args.app, &target)?,
     };
+    if args.fetch {
+        network::download(store, &release)?;
+    }
+    check_downloaded(store, &release, &target)?;
+    let source = store.trusted(release.source())?;
 
     // From here on a signal ends the app and records that, instead of ending only Rampe.
     let stop = Arc::new(AtomicBool::new(false));
@@ -320,10 +362,34 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
     Ok((output::run(store, &record), code))
 }
 
+/// Downloading something large is the user's decision, so running doesn't do it silently.
+fn check_downloaded(store: &Store, release: &Release, target: &Target) -> Result<()> {
+    let name = rampe_core::store::ReleaseRef::from(release);
+    let source = release.source();
+    match store.state(release, target) {
+        State::Available => {
+            let size = release.record().build(target).map_or(0, |p| p.size);
+            Err(Error::unavailable(format!(
+                "{name} is on `{source}` and not on this computer yet ({}). Add --fetch, or run `rampe fetch {name}` first",
+                size_text(size)
+            )))
+        }
+        State::Expired if source.as_str() != Store::LOCAL => Err(Error::unavailable(format!(
+            "the files of {name} have expired on `{source}`. Publish it again there, and pin what should stay"
+        ))),
+        // Preparing it has the message for the rest.
+        _ => Ok(()),
+    }
+}
+
 /// The newest release of an app. Never an older one instead because the newest doesn't run here:
 /// the caller would believe that they saw the newest.
-fn newest(source: &TrustedSource, app: &Id, target: &Target) -> Result<Release> {
-    let mut listing = source.releases()?;
+fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Result<Release> {
+    let sources: Vec<TrustedSource> = match source {
+        Some(source) => vec![store.trusted(source)?],
+        None => store.all_trusted()?,
+    };
+    let mut listing = Listing::merged(&sources)?;
     listing.releases.retain(|r| r.record().app.id == *app);
     for refused in listing.refused.iter().filter(|r| r.app == *app) {
         let id = &refused.release;
@@ -334,6 +400,18 @@ fn newest(source: &TrustedSource, app: &Id, target: &Target) -> Result<Release> 
             "there is no verified release of `{app}`, see `rampe releases list`"
         )));
     };
+    // Which of them is meant is not for the clock to decide: each source is trusted for itself.
+    if let Some(other) = listing
+        .releases
+        .iter()
+        .find(|r| r.source() != newest.source())
+    {
+        return Err(Error::invalid(format!(
+            "`{app}` is offered by `{}` and `{}`, choose one with --source",
+            newest.source(),
+            other.source()
+        )));
+    }
     if newest.record().build(target).is_none() {
         let id = &newest.record().release;
         let older = listing.releases.iter().map(Release::record);
