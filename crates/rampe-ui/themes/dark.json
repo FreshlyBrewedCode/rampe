@@ -51,6 +51,7 @@
     "tab_bar.background": "#1d1c1b",
     "tab_bar.segmented.background": "#111110",
     "title_bar.background": "#1d1c1b",
+    "switch.background": "#4b4742",
     "title_bar.border": "#302e2b",
     "selection.background": "#7dbfa940",
     "success.background": "#7dbfa9"

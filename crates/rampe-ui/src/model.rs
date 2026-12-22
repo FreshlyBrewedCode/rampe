@@ -5,11 +5,13 @@ use std::path::PathBuf;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rampe_core::cleanup::{Policy, Reason};
-use rampe_core::linked::Linked;
+use rampe_core::cleanup::{Decision, Detail, LastCleanup, OverLimit, Policy, Reason, Settings};
+use rampe_core::linked::{Linked, Preparation, Preparing};
 use rampe_core::model::{Commit, Id, is_deceptive};
 use rampe_core::run::{Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
+
+use crate::settings::{Changing, PolicyChange, Saving};
 
 /// Everything there is to show at one moment. A part that can't be read says why, and the other
 /// parts still work.
@@ -84,6 +86,11 @@ pub struct Server {
     pub keys: Vec<String>,
     /// What came of asking it last. `None` until it was asked.
     pub answer: Option<Result<(), String>>,
+    /// When it last did, as far as this window has seen it.
+    pub answered: Option<Timestamp>,
+    /// Whether reports and notes go to it.
+    pub reports: bool,
+    pub preparing: Preparing,
 }
 
 /// The build server that a release is from, if it isn't from this computer.
@@ -538,7 +545,7 @@ fn stopped(signal: i32) -> bool {
 }
 
 /// On which computer something is or should be done.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Where {
     Here,
     Server(Id),
@@ -552,6 +559,10 @@ pub struct Place {
     pub location: String,
     /// `None` until it was measured.
     pub kept: Option<Result<Kept, String>>,
+    /// Why `kept` is from some time ago, if it is.
+    pub outdated: Option<String>,
+    /// What became of the last change of its cleanup policy from this window.
+    pub saving: Option<Saving>,
 }
 
 /// What a store holds.
@@ -559,7 +570,9 @@ pub struct Place {
 pub struct Kept {
     pub total: u64,
     pub parts: Vec<(&'static str, u64)>,
-    pub policy: Policy,
+    pub settings: Settings,
+    pub changing: Changing,
+    pub last_cleanup: Option<LastCleanup>,
     /// Releases that have files, the largest first.
     pub items: Vec<Item>,
     /// Releases that keep only their record.
@@ -592,6 +605,10 @@ pub struct Cleanup {
     pub leftovers: u64,
     /// Whether what stays is more than the policy allows.
     pub over_limit: bool,
+    /// By how much, and what keeps it there. Older servers don't say.
+    pub over: Option<OverLimit>,
+    /// Releases whose record can't be read. They could need any file, so none goes.
+    pub blocked_by: Vec<ReleaseRef>,
 }
 
 impl Cleanup {
@@ -600,35 +617,52 @@ impl Cleanup {
     }
 
     pub fn explain(&self) -> String {
-        let limit = match self.over_limit {
-            true => {
-                " Even then the store is over its limit: the rest is pinned, in use, the newest of its app, or runs."
-            }
-            false => "",
+        let over = match self.over {
+            Some(over) => Some(over.explain()),
+            None if self.over_limit => Some("the store is over its limit".to_owned()),
+            None => None,
         };
+        let and = |start: &str| match &over {
+            Some(over) => format!("{start} {over}."),
+            None => String::new(),
+        };
+        if let Some(first) = self.blocked_by.first() {
+            let more = match self.blocked_by.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            return format!(
+                "No release can be cleaned up, because the record of {first}{more} can't be read and could need any of the files. If a newer Rampe wrote it, update the Rampe there. Otherwise remove it in Storage.{}",
+                and(" At the moment")
+            );
+        }
         let what = match (self.releases, self.leftovers) {
-            _ if self.is_empty() => return format!("There is nothing to clean up.{limit}"),
+            _ if self.is_empty() && over.is_some() => {
+                return format!("There is nothing to clean up{}", and(", but"));
+            }
+            _ if self.is_empty() => return "There is nothing to clean up.".into(),
             (0, _) => "leftovers that belong to no release".to_owned(),
             (n, 0) => format!("the files of {}", count(n, "release")),
             (n, _) => format!("the files of {} and some leftovers", count(n, "release")),
         };
         let bytes = bytes(self.frees);
-        format!("Cleaning up now removes {what} and frees {bytes}. Notes and runs stay.{limit}")
+        format!(
+            "Cleaning up now removes {what} and frees {bytes}. Notes and runs stay.{}",
+            and(" After that")
+        )
     }
 }
 
-pub fn policy(policy: &Policy) -> String {
-    format!(
-        "Keeps the newest {} of each app and everything younger than {}, up to {}. Pinned releases always stay. Cleanup runs only when you ask for it.",
-        policy.keep_newest,
-        count(policy.keep_days as usize, "day"),
-        bytes(policy.max_total_mb.saturating_mul(1_000_000)),
-    )
-}
-
 /// Why a release stays or goes.
-pub fn why(reason: Reason, policy: &Policy) -> String {
-    match reason {
+pub fn why(decision: &Decision, policy: &Policy) -> String {
+    match decision.detail {
+        Some(Detail::UsedLately) => return "Stays, downloaded or run in the last 24 hours".into(),
+        Some(Detail::Shared) => return "Stays, its files belong to one that stays".into(),
+        Some(Detail::Blocked) => return "Stays while another record can't be read".into(),
+        Some(Detail::Other) => return "Stays".into(),
+        None => {}
+    }
+    match decision.reason {
         Reason::Pinned => "Stays, pinned".into(),
         Reason::InUse => "Stays, in use".into(),
         Reason::Newest if policy.keep_newest == 1 => "Stays, the newest of its app".into(),
@@ -666,6 +700,15 @@ pub enum Intent {
     /// Trust a build server from now on. Only after a person agreed.
     AddServer(Box<Linked>),
     ForgetServer(Id),
+    /// Give a build server another name on this computer.
+    RenameServer(Id, Id),
+    /// Whether reports and notes go to a build server.
+    SetReports(Id, bool),
+    /// What to download of an app of a build server before somebody asks for it.
+    Prepare(Id, Id, Preparation),
+    /// The same for apps that appear there from now on.
+    PrepareNewApps(Id, Preparation),
+    ChangePolicy(Where, PolicyChange),
     /// Which run's log to keep reading.
     ShowLog(Option<Id>),
 }
@@ -739,18 +782,19 @@ pub fn platform(target: &str) -> &str {
 
 /// Messages from core start small and have no full stop, because they follow an `error:`.
 pub fn sentence(text: &str) -> String {
-    let mut chars = text.trim().chars();
-    let first = chars.next().map(|c| c.to_uppercase().to_string());
-    let mut text = first.unwrap_or_default();
     // Backticks are for terminals.
     let mut open = false;
-    text.extend(chars.map(|c| match c {
+    let quoted = text.trim().chars().map(|c| match c {
         '`' => {
             open = !open;
             if open { '“' } else { '”' }
         }
         c => c,
-    }));
+    });
+    let quoted: String = quoted.collect();
+    let mut chars = quoted.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    let text = first.unwrap_or_default() + chars.as_str();
     match text.ends_with(['.', '!', '?']) || text.is_empty() {
         true => text,
         false => text + ".",
@@ -823,6 +867,7 @@ mod tests {
         assert_eq!(sentence("it is pinned"), "It is pinned.");
         assert_eq!(sentence("Already fine."), "Already fine.");
         assert_eq!(sentence("no `play` in `x`"), "No “play” in “x”.");
+        assert_eq!(sentence("`play` isn't `x`"), "“play” isn't “x”.");
         assert_eq!(sentence(""), "");
     }
 
@@ -1021,6 +1066,9 @@ mod tests {
             url: String::new(),
             keys: Vec::new(),
             answer: None,
+            answered: None,
+            reports: true,
+            preparing: Preparing::default(),
         };
         let servers = [server("lab"), server("lab-2")];
         assert_eq!(free_name(&id("attic"), &servers), id("attic"));
@@ -1040,6 +1088,31 @@ mod tests {
         cleanup.over_limit = true;
         let text = cleanup.explain();
         assert!(text.contains("the files of 1 release and some leftovers and frees 5.0 MB"));
-        assert!(text.contains("over its limit"));
+        assert!(text.ends_with(" After that the store is over its limit."));
+        cleanup.over = Some(OverLimit {
+            limit: 30_000_000,
+            by: 10_000_000,
+            used_lately: 24_000_000,
+            ..OverLimit::default()
+        });
+        let why = "the store is 10.0 MB over its limit of 30.0 MB. Nothing more goes: 24.0 MB were fetched or run in the last 24 hours.";
+        assert!(cleanup.explain().ends_with(&format!(" After that {why}")));
+        let nothing = Cleanup {
+            over: cleanup.over,
+            ..Cleanup::default()
+        };
+        assert_eq!(
+            nothing.explain(),
+            format!("There is nothing to clean up, but {why}")
+        );
+        cleanup.blocked_by.push(ReleaseRef {
+            source: "lab".parse().unwrap(),
+            app: "court".parse().unwrap(),
+            release: "r1".parse().unwrap(),
+        });
+        let text = cleanup.explain();
+        assert!(text.contains("the record of lab/court/r1 can't be read"));
+        assert!(text.contains("remove it in Storage. At the moment the store is 10.0 MB over"));
+        assert!(!text.contains("nothing to clean up"));
     }
 }

@@ -1,6 +1,8 @@
 //! The window without a display: real components, clicks and keys, on real temporary stores.
 
 mod common;
+#[path = "window/settings.rs"]
+mod settings;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,11 +12,12 @@ use common::{Desk, Machine, action, id, state, there, variant};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, TestAppContext, Window, WindowHandle,
     base::Root,
-    component::{ActiveTheme, Theme, ThemeMode},
+    component::{ActiveTheme, Theme, ThemeMode, WindowExt},
     px, size,
     test::TestWindowExt,
 };
 use rampe_core::link::Link;
+use rampe_core::linked::Preparing;
 use rampe_core::model::{Id, Target};
 use rampe_core::store::ReleaseRef;
 use rampe_ui::app;
@@ -32,11 +35,15 @@ struct Screen<'a> {
 
 impl<'a> Screen<'a> {
     fn open(cx: &'a mut TestAppContext) -> Self {
+        Self::open_tall(cx, 1400.)
+    }
+
+    fn open_tall(cx: &'a mut TestAppContext, height: f32) -> Self {
         cx.update(app::prepare);
         let asked = Rc::<RefCell<Vec<Intent>>>::default();
         let list = asked.clone();
         let mut launcher = None;
-        let window = cx.open_window(size(px(1080.), px(1400.)), |window, cx| {
+        let window = cx.open_window(size(px(1080.), px(height)), |window, cx| {
             let send = Rc::new(move |intent| list.borrow_mut().push(intent));
             let view = cx.new(|cx| Launcher::new(send, window, cx));
             launcher = Some(view.clone());
@@ -107,6 +114,11 @@ impl<'a> Screen<'a> {
 
     fn unsaved(&mut self) -> Vec<Intent> {
         self.launcher.read_with(self.cx, |view, _| view.unsaved())
+    }
+
+    /// How many messages are in the corner.
+    fn notices(&mut self) -> usize {
+        self.with(|window, cx| window.notifications(cx).len())
     }
 
     /// Where somebody is: the page, the release, and whether a question is open.
@@ -471,6 +483,9 @@ fn a_link_to_a_new_release_waits_for_its_server(cx: &mut TestAppContext) {
             url: linked.url.to_string(),
             keys: vec![linked.keys[0].id()],
             answer: None,
+            answered: None,
+            reports: true,
+            preparing: Preparing::default(),
         }],
         ..Snapshot::default()
     };
@@ -519,6 +534,9 @@ fn a_server_is_trusted_only_after_a_click(cx: &mut TestAppContext) {
         url: "https://other.example.com".into(),
         keys: vec!["0".repeat(32)],
         answer: None,
+        answered: None,
+        reports: true,
+        preparing: Preparing::default(),
     }];
     screen.show(&data);
     screen.view(|view, window, cx| view.open(link.clone(), window, cx));

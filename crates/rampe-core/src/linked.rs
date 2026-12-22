@@ -2,8 +2,16 @@
 //!
 //! Each is a file `sources/<name>.toml`. The name is chosen on this computer and also names the
 //! directory with the source's releases, so a key only ever counts for its own source.
+//!
+//! What is prepared of a source is in `prepare/<name>.toml`. Older versions of Rampe refuse a
+//! source file with a field that they don't know, and with it the whole store.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +22,7 @@ use crate::link::ServerUrl;
 use crate::model::Id;
 use crate::server::BuildServer;
 use crate::source::{Directory, TrustedSource};
-use crate::store::{ReleaseRef, Store};
+use crate::store::{Store, StoreLock};
 
 /// A build server that somebody added to this store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,8 +33,78 @@ pub struct Linked {
     pub keys: Vec<PublicKey>,
     /// Whether reports of runs go back to it.
     pub reports: bool,
+    pub preparing: Preparing,
 }
 
+/// Which releases of an app a launcher downloads before anybody asks for them. It never starts one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preparation {
+    #[default]
+    Nothing,
+    Newest,
+    All,
+}
+
+impl Preparation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Preparation::Nothing => "nothing",
+            Preparation::Newest => "newest",
+            Preparation::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for Preparation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Preparation {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let all = [Preparation::Nothing, Preparation::Newest, Preparation::All];
+        let found = all.into_iter().find(|one| one.as_str() == text);
+        found.ok_or_else(|| {
+            let text = text.escape_debug();
+            Error::invalid(format!("`{text}` is not `nothing`, `newest` or `all`"))
+        })
+    }
+}
+
+/// What is prepared of a build server's apps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preparing {
+    /// For apps that nothing was said about.
+    pub new_apps: Preparation,
+    pub apps: BTreeMap<Id, Preparation>,
+}
+
+impl Preparing {
+    pub fn of(&self, app: &Id) -> Preparation {
+        self.apps.get(app).copied().unwrap_or(self.new_apps)
+    }
+
+    /// Forgets what is said about an app that would be so anyway.
+    fn tidy(&mut self) {
+        let new_apps = self.new_apps;
+        self.apps.retain(|_, what| *what != new_apps);
+    }
+}
+
+/// What to change about a source. What isn't given stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceChange {
+    pub reports: Option<bool>,
+    /// For apps that appear from now on. Those that are known go on as they are.
+    pub new_apps: Option<Preparation>,
+    pub apps: BTreeMap<Id, Preparation>,
+}
+
+/// `sources/<name>.toml`. Never gets another field: every version of Rampe has to read it, and the
+/// older ones refuse what they don't know.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceFile {
@@ -34,13 +112,88 @@ struct SourceFile {
     keys: Vec<String>,
     #[serde(default = "yes")]
     reports: bool,
+    /// Versions that were never released wrote these two here. They are moved, never written.
+    #[serde(default, skip_serializing)]
+    prepare_new_apps: Option<Preparation>,
+    #[serde(default, skip_serializing)]
+    prepare: Option<BTreeMap<Id, Preparation>>,
 }
+
+/// `prepare/<name>.toml`, only while something is prepared. It says for which server, because an
+/// older Rampe removes a source and gives its name to another one without knowing this file.
+#[derive(Serialize, Deserialize)]
+struct PrepareFile {
+    url: ServerUrl,
+    keys: Vec<String>,
+    #[serde(default)]
+    new_apps: Preparation,
+    #[serde(default)]
+    apps: BTreeMap<Id, Preparation>,
+}
+
+/// `rename.json` in the store, from the first step of a rename to the last.
+#[derive(Serialize, Deserialize)]
+struct Rename {
+    from: Id,
+    to: Id,
+}
+
+const RENAME: &str = "rename.json";
+
+/// More than any file about a source needs.
+const LARGEST_FILE: u64 = 64 * 1024;
 
 fn yes() -> bool {
     true
 }
 
+/// Moves a file or directory, unless that was done before. Never onto something else.
+fn move_once(from: &Path, to: &Path) -> Result<()> {
+    let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    match (is_there(from), is_there(to)) {
+        (true, true) => Err(in_the_way(to)),
+        (true, false) => {
+            fs::rename(from, to).at(to)?;
+            to.parent().map_or(Ok(()), files::sync_dir)
+        }
+        (false, _) => Ok(()),
+    }
+}
+
+pub(crate) fn gone(name: &Id) -> Error {
+    Error::not_found(format!(
+        "the source `{name}` was removed, or has another name now"
+    ))
+}
+
+fn in_the_way(path: &Path) -> Error {
+    Error::invalid(format!(
+        "{} is in the way. Move it away, or choose another name",
+        path.display()
+    ))
+}
+
 impl Linked {
+    /// As somebody adds it who changes nothing about it.
+    pub fn new(name: Id, url: ServerUrl, keys: Vec<PublicKey>) -> Self {
+        Linked {
+            name,
+            url,
+            keys,
+            reports: true,
+            preparing: Preparing::default(),
+        }
+    }
+
+    fn key_texts(&self) -> Vec<String> {
+        self.keys.iter().map(ToString::to_string).collect()
+    }
+
+    /// Whether it is the same server with the same keys under the same name, however it is used.
+    pub fn is_same_server(&self, other: &Linked) -> bool {
+        (&self.name, &self.url, &self.keys) == (&other.name, &other.url, &other.keys)
+    }
+
     /// The server itself, over the network.
     pub fn online(&self) -> TrustedSource {
         TrustedSource::new(self.name.clone(), self.keys.clone(), self.server())
@@ -53,47 +206,319 @@ impl Linked {
 }
 
 impl Store {
-    fn source_path(&self, name: &Id) -> std::path::PathBuf {
+    fn source_path(&self, name: &Id) -> PathBuf {
         self.root().join("sources").join(format!("{name}.toml"))
+    }
+
+    fn prepare_path(&self, name: &Id) -> PathBuf {
+        self.root().join("prepare").join(format!("{name}.toml"))
+    }
+
+    fn releases_of(&self, name: &Id) -> PathBuf {
+        self.root().join("releases").join(name.as_str())
+    }
+
+    /// The store lock, for something that is only right while this source is what it was when it
+    /// was read. Between a question to a server and its answer another one can get its name.
+    pub(crate) fn lock_for(&self, linked: &Linked) -> Result<StoreLock> {
+        let lock = self.lock()?;
+        self.finish_rename(&lock)?;
+        let name = &linked.name;
+        match self.source(name) {
+            Ok(now) if now.is_same_server(linked) => Ok(lock),
+            Err(e) if e.kind != Kind::NotFound => Err(e),
+            _ => Err(gone(name)),
+        }
+    }
+
+    /// Whether this source is still here under its name. If not, whatever its server says now is
+    /// about nothing in this store. One that can't be read is not gone.
+    pub fn still_has(&self, linked: &Linked) -> bool {
+        match self.source(&linked.name) {
+            Ok(now) => now.is_same_server(linked),
+            Err(e) => e.kind != Kind::NotFound,
+        }
+    }
+
+    /// Fails if a release with one of these keys isn't trusted under this name any more.
+    pub(crate) fn check_trusted(&self, name: &Id, keys: &[PublicKey]) -> Result<()> {
+        if name.as_str() == Store::LOCAL {
+            return Ok(());
+        }
+        match self.source(name) {
+            Ok(now) if now.keys == keys => Ok(()),
+            Err(e) if e.kind != Kind::NotFound => Err(e),
+            _ => Err(gone(name)),
+        }
     }
 
     /// Trusts a build server from now on.
     pub fn add_source(&self, linked: &Linked) -> Result<()> {
-        let name = &linked.name;
+        let lock = self.lock()?;
+        self.finish_rename(&lock)?;
+        self.check_free(&linked.name)?;
+        let dir = self.root().join("sources");
+        fs::create_dir_all(&dir).at(&dir)?;
+        self.write_preparing(&lock, linked)?;
+        self.write_source(&lock, linked)
+    }
+
+    /// Whether a source can get this name.
+    fn check_free(&self, name: &Id) -> Result<()> {
         if name.as_str() == Store::LOCAL {
             return Err(Error::invalid(format!(
                 "`{name}` is what was published on this computer, choose another name"
             )));
         }
-        let lock = self.lock()?;
-        let path = self.source_path(name);
-        if path.exists() {
+        if self.has_source(name) {
             return Err(Error::invalid(format!(
                 "there is a source `{name}` already. Choose another name, or remove it with `rampe source remove {name}`"
             )));
         }
+        Ok(())
+    }
+
+    fn write_source(&self, lock: &StoreLock, linked: &Linked) -> Result<()> {
         let file = SourceFile {
             url: linked.url.clone(),
-            keys: linked.keys.iter().map(ToString::to_string).collect(),
+            keys: linked.key_texts(),
             reports: linked.reports,
+            prepare_new_apps: None,
+            prepare: None,
         };
-        let text = toml::to_string(&file)
-            .map_err(|e| Error::invalid(format!("can't write the source: {e}")))?;
-        let dir = self.root().join("sources");
+        self.write_toml(lock, &self.source_path(&linked.name), &file)
+    }
+
+    /// Writes down what is prepared of a source. No file says that nothing is.
+    fn write_preparing(&self, lock: &StoreLock, linked: &Linked) -> Result<()> {
+        let path = self.prepare_path(&linked.name);
+        let mut preparing = linked.preparing.clone();
+        preparing.tidy();
+        if preparing == Preparing::default() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
+                _ => Ok(()),
+            };
+        }
+        let file = PrepareFile {
+            url: linked.url.clone(),
+            keys: linked.key_texts(),
+            new_apps: preparing.new_apps,
+            apps: preparing.apps,
+        };
+        let dir = self.root().join("prepare");
         fs::create_dir_all(&dir).at(&dir)?;
-        self.replace(&lock, &path, text.as_bytes())
+        self.write_toml(lock, &path, &file)
+    }
+
+    fn write_toml(&self, lock: &StoreLock, path: &Path, file: &impl Serialize) -> Result<()> {
+        let text = toml::to_string(file)
+            .map_err(|e| Error::invalid(format!("can't write {}: {e}", path.display())))?;
+        self.replace(lock, path, text.as_bytes())
+    }
+
+    /// Takes what is prepared out of source files that an unreleased version wrote it into, so that
+    /// older versions can read them again.
+    pub(crate) fn move_preparing(&self) -> Result<()> {
+        let is_old = |name: &Id| self.read_source(name).is_ok_and(|(_, is_old)| is_old);
+        if !self.source_names()?.iter().any(is_old) {
+            return Ok(());
+        }
+        let lock = self.lock()?;
+        for name in self.source_names()? {
+            if let Ok((linked, true)) = self.read_source(&name) {
+                self.write_preparing(&lock, &linked)?;
+                self.write_source(&lock, &linked)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The apps of a source that have a release here.
+    pub fn apps_of(&self, source: &Id) -> Result<BTreeSet<Id>> {
+        let refs = self.release_refs()?.into_iter();
+        Ok(refs
+            .filter(|r| r.source == *source)
+            .map(|r| r.app)
+            .collect())
+    }
+
+    /// Changes how a source is used. Where it is and which keys it has never changes. Comments in
+    /// a file that has to be written again are lost.
+    pub fn change_source(&self, name: &Id, change: &SourceChange) -> Result<Linked> {
+        let lock = self.lock()?;
+        self.finish_rename(&lock)?;
+        let (old, is_old) = self.read_source(name)?;
+        let mut new = old.clone();
+        let known = self.apps_of(name)?;
+        for app in change.apps.keys() {
+            if !known.contains(app) && !old.preparing.apps.contains_key(app) {
+                return Err(Error::not_found(format!(
+                    "`{name}` has no app `{app}`, see `rampe releases list`"
+                )));
+            }
+        }
+        if let Some(new_apps) = change.new_apps {
+            for app in known {
+                let as_before = old.preparing.of(&app);
+                new.preparing.apps.entry(app).or_insert(as_before);
+            }
+            new.preparing.new_apps = new_apps;
+        }
+        let apps = change.apps.iter().map(|(app, what)| (app.clone(), *what));
+        new.preparing.apps.extend(apps);
+        new.preparing.tidy();
+        new.reports = change.reports.unwrap_or(old.reports);
+        if is_old || new.preparing != old.preparing {
+            self.write_preparing(&lock, &new)?;
+        }
+        if is_old || new.reports != old.reports {
+            self.write_source(&lock, &new)?;
+        }
+        Ok(new)
+    }
+
+    /// Gives a source another name on this computer. Its releases and its runs go with it. Fails
+    /// before it changes anything if the name is taken, if something lies where its releases have
+    /// to go, or if something of it runs or is being fetched, because whoever does that knows it by
+    /// the old name.
+    ///
+    /// That takes several steps. A file says so before the first one, and whoever next locks the
+    /// store after a crash does the rest.
+    pub fn rename_source(&self, from: &Id, to: &Id) -> Result<Linked> {
+        let lock = self.lock()?;
+        self.finish_rename(&lock)?;
+        self.source(from)?;
+        self.check_free(to)?;
+        let refs = self.release_refs()?;
+        // Of a source that was removed while something crashed. No key counts for these now, and
+        // the one of this source must not start to.
+        if refs.iter().any(|r| r.source == *to) {
+            return Err(Error::invalid(format!(
+                "there are still releases of an earlier source `{to}`. Choose another name, or remove them with `rampe releases remove`"
+            )));
+        }
+        self.clear_name(to)?;
+        let mut live = self.live_releases()?;
+        live.retain(|r| r.source == *from);
+        for release in refs.into_iter().filter(|r| r.source == *from) {
+            if self.is_leased(&lock, &release)? {
+                live.insert(release);
+            }
+        }
+        if let Some(release) = live.first() {
+            return Err(Error::busy(format!(
+                "`{from}` can't be renamed now, {release} is running or being fetched"
+            )));
+        }
+        let rename = Rename {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        let bytes = serde_json::to_vec(&rename)
+            .map_err(|e| Error::invalid(format!("can't write {RENAME}: {e}")))?;
+        self.replace(&lock, &self.root().join(RENAME), &bytes)?;
+        self.finish_rename(&lock)?;
+        self.source(to)
+    }
+
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.root().join(RENAME).exists()
+    }
+
+    /// Removes what is nobody's from where a source with this name will have its things, and fails
+    /// if something else is there. No source may have the name.
+    fn clear_name(&self, name: &Id) -> Result<()> {
+        let releases = self.releases_of(name);
+        // Removing releases leaves the directories that they were in.
+        files::remove_empty(&releases);
+        if let Some(path) = files::first_in(&releases) {
+            return Err(in_the_way(&path));
+        }
+        // What was prepared of a source that is gone.
+        let path = self.prepare_path(name);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
+            _ => Ok(()),
+        }
+    }
+
+    /// Does what is left of a rename. Each step is done or not, so it can start anywhere.
+    ///
+    /// Until the source file has its new name all of it can be taken back, and is if a step can't
+    /// be done. After that only the runs are left.
+    pub(crate) fn finish_rename(&self, lock: &StoreLock) -> Result<()> {
+        let path = self.root().join(RENAME);
+        let bytes = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other.at(&path)?,
+        };
+        let done = || {
+            fs::remove_file(&path).at(&path)?;
+            files::sync_dir(self.root())
+        };
+        // It is written in one step. So one that can't be read is nobody's rename.
+        let Ok(Rename { from, to }) = serde_json::from_slice(&bytes) else {
+            return done();
+        };
+        if self.has_source(&from)
+            && let Err(e) = self.move_source(&from, &to)
+        {
+            self.move_back(&from, &to)?;
+            done()?;
+            return Err(e);
+        }
+        match self.source(&to) {
+            Ok(linked) => self.rename_runs(lock, &from, &linked)?,
+            // Somebody removed it by hand.
+            Err(e) if e.kind == Kind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        done()
+    }
+
+    /// The source file goes last. Until then its releases have no key and are refused.
+    fn move_source(&self, from: &Id, to: &Id) -> Result<()> {
+        if self.has_source(to) {
+            return Err(in_the_way(&self.source_path(to)));
+        }
+        files::remove_empty(&self.releases_of(to));
+        move_once(&self.releases_of(from), &self.releases_of(to))?;
+        move_once(&self.prepare_path(from), &self.prepare_path(to))?;
+        move_once(&self.source_path(from), &self.source_path(to))
+    }
+
+    /// Takes back what was moved. What is still in its place wasn't.
+    fn move_back(&self, from: &Id, to: &Id) -> Result<()> {
+        for path in [Self::releases_of, Self::prepare_path] {
+            let (old, new) = (path(self, from), path(self, to));
+            if !old.exists() {
+                move_once(&new, &old)?;
+            }
+        }
+        Ok(())
     }
 
     /// All build servers, by name.
     pub fn sources(&self) -> Result<Vec<Linked>> {
+        let names = self.source_names()?;
+        names.iter().map(|name| self.source(name)).collect()
+    }
+
+    fn source_names(&self) -> Result<Vec<Id>> {
         let names = files::names(&self.root().join("sources"))?;
         let ids = names
             .iter()
             .filter_map(|n| n.strip_suffix(".toml")?.parse().ok());
-        ids.map(|id| self.source(&id)).collect()
+        Ok(ids.collect())
     }
 
     pub fn source(&self, name: &Id) -> Result<Linked> {
+        Ok(self.read_source(name)?.0)
+    }
+
+    /// Also says whether what is prepared was still in the source file.
+    fn read_source(&self, name: &Id) -> Result<(Linked, bool)> {
         let path = self.source_path(name);
         if !path.exists() {
             return Err(Error::not_found(format!(
@@ -101,7 +526,7 @@ impl Store {
             )));
         }
         let bad = |e: String| Error::invalid(format!("{}: {e}", path.display()));
-        let text = files::read_small(&path, 64 * 1024)?;
+        let text = files::read_small(&path, LARGEST_FILE)?;
         let file: SourceFile =
             toml::from_str(&String::from_utf8_lossy(&text)).map_err(|e| bad(e.to_string()))?;
         let keys = file
@@ -109,11 +534,33 @@ impl Store {
             .iter()
             .map(|key| key.parse())
             .collect::<Result<_>>();
-        Ok(Linked {
+        let mut linked = Linked {
             name: name.clone(),
             url: file.url,
             reports: file.reports,
+            preparing: Preparing::default(),
             keys: keys.map_err(|e| bad(e.message))?,
+        };
+        let is_old = file.prepare_new_apps.is_some() || file.prepare.is_some();
+        linked.preparing = match is_old {
+            true => Preparing {
+                new_apps: file.prepare_new_apps.unwrap_or_default(),
+                apps: file.prepare.unwrap_or_default(),
+            },
+            false => self.preparing_of(&linked).unwrap_or_default(),
+        };
+        Ok((linked, is_old))
+    }
+
+    /// Nothing if the file is about another server or can't be read, for example because a newer
+    /// Rampe wrote it. Then nothing is prepared, and everything else about the source works.
+    fn preparing_of(&self, linked: &Linked) -> Option<Preparing> {
+        let text = files::read_small(&self.prepare_path(&linked.name), LARGEST_FILE).ok()?;
+        let file: PrepareFile = toml::from_str(std::str::from_utf8(&text).ok()?).ok()?;
+        let is_its = file.url == linked.url && file.keys == linked.key_texts();
+        is_its.then_some(Preparing {
+            new_apps: file.new_apps,
+            apps: file.apps,
         })
     }
 
@@ -124,21 +571,23 @@ impl Store {
     /// Forgets a source with its key and its releases. Its runs stay. Fails before it changes
     /// anything if a release is pinned or in use.
     pub fn remove_source(&self, name: &Id) -> Result<()> {
-        self.source(name)?;
-        let of_source = || -> Result<Vec<ReleaseRef>> {
-            let mut refs = self.release_refs()?;
-            refs.retain(|r| r.source == *name);
-            Ok(refs)
-        };
         let lock = self.lock()?;
-        for release in of_source()? {
-            self.check_removable(&lock, &release)?;
+        self.finish_rename(&lock)?;
+        self.source(name)?;
+        let mut releases = self.release_refs()?;
+        releases.retain(|r| r.source == *name);
+        for release in &releases {
+            self.check_removable(&lock, release)?;
         }
-        let path = self.source_path(name);
-        fs::remove_file(&path).at(&path)?;
-        drop(lock);
-        for release in of_source()? {
-            self.remove(&release)?;
+        for path in [self.source_path(name), self.prepare_path(name)] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&path),
+                _ => {}
+            }
+        }
+        // Under the same lock, or they could be those of another server that got the name.
+        for release in &releases {
+            self.remove_release(&lock, release)?;
         }
         Ok(())
     }

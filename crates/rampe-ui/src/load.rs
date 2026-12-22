@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use rampe_core::Result;
-use rampe_core::cleanup::{Cleaned, Usage};
+use rampe_core::cleanup::{Cleaned, Reason, Usage};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, ReleaseRecord, Target, printable};
 use rampe_core::release::Release as Verified;
@@ -16,6 +16,7 @@ use rampe_core::store::{self, ReleaseRef, Store};
 use crate::model::{
     self, Action, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where,
 };
+use crate::settings::Changing;
 
 /// All releases, newest first, with the refused ones among them. `offered` are those that build
 /// servers have and that were refused before anything of them was kept.
@@ -208,7 +209,7 @@ fn app_name(releases: &[Release], id: &ReleaseRef) -> String {
 /// What the store holds and what its policy would do now.
 pub fn measure(store: &Store, now: Timestamp) -> Result<(Usage, Cleaned)> {
     let usage = store.usage()?;
-    let cleaned = store.clean(&usage.policy, now, true)?;
+    let cleaned = store.clean_by_policy(now, true)?;
     Ok((usage, cleaned))
 }
 
@@ -224,6 +225,7 @@ pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) 
     let decisions: BTreeMap<_, _> = cleaned.releases.iter().map(|d| (&d.release, d)).collect();
     let mut expired = 0;
     let mut items = Vec::new();
+    let mut unreadable = Vec::new();
     for used in &usage.releases {
         // Cleanup has nothing to say about a release without files.
         let Some(decision) = decisions.get(&used.release) else {
@@ -250,11 +252,18 @@ pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) 
             in_use: used.in_use,
             changeable: known,
             keep: decision.keep,
-            why: model::why(decision.reason, policy),
-            release: id,
+            why: model::why(decision, policy),
+            release: id.clone(),
         });
+        if decision.reason == Reason::Unreadable {
+            unreadable.push(id);
+        }
     }
-    items.sort_by_key(|item| std::cmp::Reverse((item.bytes, item.release.release.clone())));
+    // One whose record can't be read has no size, and is the first that needs somebody.
+    let blocks = |item: &Item| unreadable.contains(&item.release);
+    items.sort_by_key(|item| {
+        std::cmp::Reverse((blocks(item), item.bytes, item.release.release.clone()))
+    });
     Kept {
         total: usage.total,
         parts: vec![
@@ -263,7 +272,13 @@ pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) 
             ("Runs", usage.runs),
             ("Unfinished work", usage.temporary),
         ],
-        policy: *policy,
+        settings: usage.settings(),
+        changing: match (at, usage.remote_policy) {
+            (Where::Here, _) | (_, Some(true)) => Changing::Allowed,
+            (_, Some(false)) => Changing::NotAllowed,
+            (_, None) => Changing::TooOld,
+        },
+        last_cleanup: usage.last_cleanup.clone(),
         items,
         expired,
         cleanup: Cleanup {
@@ -271,6 +286,8 @@ pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) 
             frees: cleaned.total_before.saturating_sub(cleaned.total_after),
             leftovers: cleaned.unreferenced,
             over_limit: cleaned.over_limit,
+            over: cleaned.over,
+            blocked_by: cleaned.blocked_by.clone(),
         },
     }
 }

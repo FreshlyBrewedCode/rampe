@@ -3,31 +3,20 @@
 use gpui_kit::{
     AnyElement, Context, Div, ElementId, FontWeight, SharedString,
     assets::IconName as Lucide,
-    component::{
-        ActiveTheme, Disableable, Icon, Sizable,
-        button::{Button, ButtonVariants},
-        h_flex, v_flex,
-    },
+    component::{ActiveTheme, Disableable, Icon, Sizable, button::Button, h_flex, v_flex},
     div,
     prelude::*,
     px, relative,
 };
+use jiff::Timestamp;
 
 use super::Launcher;
-use super::parts::{self, muted};
+use super::parts::{self, muted, named};
 use crate::model::{self, Intent, Item, Kept, Place, Where};
+use crate::settings;
 
 const SIZE: f32 = 84.;
 const BUTTONS: f32 = 164.;
-
-/// Ids on this computer's part are plain, and those of a server carry its name.
-fn named(place: &Place, what: &str) -> ElementId {
-    SharedString::from(match &place.at {
-        Where::Here => what.to_owned(),
-        Where::Server(name) => format!("{what}-{name}"),
-    })
-    .into()
-}
 
 fn numbered(place: &Place, what: &'static str, at: usize) -> ElementId {
     match &place.at {
@@ -54,28 +43,23 @@ impl Launcher {
             Some(Err(_)) => "Unknown".into(),
             None => "Measuring".into(),
         };
-        let head = h_flex()
-            .w_full()
-            .items_start()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(muted(
-                        match &place.at {
-                            Where::Here => place.name.clone(),
-                            Where::Server(name) => format!("Build server {name}"),
-                        },
-                        cx,
-                    ))
-                    .child(parts::title(total))
-                    .child(
-                        parts::mono(place.location.clone(), cx)
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            )
-            .children(self.forget(place));
+        let head = h_flex().w_full().items_start().child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(muted(
+                    match &place.at {
+                        Where::Here => place.name.clone(),
+                        Where::Server(name) => format!("Build server {name}"),
+                    },
+                    cx,
+                ))
+                .child(parts::title(total))
+                .child(
+                    parts::mono(place.location.clone(), cx).text_color(cx.theme().muted_foreground),
+                ),
+        );
         let page = v_flex().w_full().gap_7().child(head);
         match &place.kept {
             None => page,
@@ -83,6 +67,10 @@ impl Launcher {
                 page.child(parts::trouble("It can't be measured", reason.clone(), cx))
             }
             Some(Ok(kept)) => page
+                .children(place.outdated.as_ref().map(|reason| {
+                    let text = format!("{reason} What is below is from before that.");
+                    parts::trouble("It can't be measured now", text, cx)
+                }))
                 .child(self.shares(kept, cx))
                 .child(self.cleanup(place, kept, cx))
                 .when(!kept.items.is_empty(), |this| {
@@ -92,35 +80,6 @@ impl Launcher {
                     this.child(muted(without_files(&place.at, kept.expired), cx))
                 }),
         }
-    }
-
-    /// The way back from trusting a build server.
-    fn forget(&self, place: &Place) -> Option<Button> {
-        let Where::Server(name) = &place.at else {
-            return None;
-        };
-        let (name, send) = (name.clone(), self.send.clone());
-        let releases = self.data.releases().iter();
-        let releases = releases.filter(|r| r.server() == Some(&name)).count();
-        Some(
-            Button::new(named(place, "forget"))
-                .ghost()
-                .label("Stop trusting it…")
-                .on_click(move |_, window, cx| {
-                    let (server, send) = (name.clone(), send.clone());
-                    parts::confirm(
-                        format!("Stop trusting {name}?"),
-                        format!(
-                            "Its {} and their files disappear from this computer. Your runs stay, and nothing changes on the server. To add it again you need its invite link.",
-                            model::count(releases, "release")
-                        ),
-                        "Stop trusting",
-                        move |_, _| send(Intent::ForgetServer(server.clone())),
-                        window,
-                        cx,
-                    );
-                }),
-        )
     }
 
     /// What the space goes to, in shades of the one accent colour.
@@ -182,14 +141,14 @@ impl Launcher {
                     .child(
                         div().flex_1().min_w_0().child(
                             div()
-                                .id(named(place, "cleanup"))
+                                .id(named(&place.at, "cleanup"))
                                 .role(gpui_kit::Role::Status)
                                 .aria_label(text.clone())
                                 .child(text),
                         ),
                     )
                     .child(
-                        Button::new(named(place, "clean"))
+                        Button::new(named(&place.at, "clean"))
                             .outline()
                             .label("Clean now…")
                             .disabled(kept.cleanup.is_empty())
@@ -206,7 +165,7 @@ impl Launcher {
                             }),
                     ),
             )
-            .child(muted(model::policy(&kept.policy), cx).text_size(px(13.)))
+            .child(muted(policy(kept, self.now()), cx).text_size(px(13.)))
     }
 
     fn items(&self, place: &Place, kept: &Kept, cx: &mut Context<Self>) -> Div {
@@ -316,6 +275,23 @@ impl Launcher {
                     ),
             )
     }
+}
+
+/// The policy, when it is applied, and when it last was.
+fn policy(kept: &Kept, now: Timestamp) -> String {
+    let when = match kept.settings.automatic {
+        true => "Cleanup runs by itself.",
+        false => "Cleanup runs only when you ask for it.",
+    };
+    let mut text = format!("{} {when}", settings::policy(&kept.settings));
+    if let Some(last) = &kept.last_cleanup {
+        let ago = model::ago(last.at, now);
+        text += &format!(
+            " The last one was {ago} and freed {}.",
+            model::bytes(last.freed)
+        );
+    }
+    text
 }
 
 fn without_files(at: &Where, releases: usize) -> String {

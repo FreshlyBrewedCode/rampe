@@ -5,8 +5,11 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
+
 use crate::error::{Error, Kind, Result};
-use crate::linked::Linked;
+use crate::files;
+use crate::linked::{Linked, gone};
 use crate::model::{Id, Target};
 use crate::release::Release;
 use crate::server::{BuildServer, Offer};
@@ -62,6 +65,7 @@ pub struct Follow {
     source: TrustedSource,
     token: Option<String>,
     asked: Option<Instant>,
+    answered: Option<Timestamp>,
     /// After an error: how long to wait before the next question.
     due: Duration,
     /// How long that is after the next error.
@@ -81,6 +85,7 @@ impl Follow {
             linked,
             token: None,
             asked: None,
+            answered: None,
             due: Duration::ZERO,
             rest: FIRST_REST,
             bounds,
@@ -91,9 +96,17 @@ impl Follow {
         &self.linked
     }
 
+    /// When the server last answered, also if it had nothing new to say.
+    pub fn answered(&self) -> Option<Timestamp> {
+        self.answered
+    }
+
     /// Waits until the server has something else than the last time, and keeps what is new. After
     /// an error it can be called again at once: it leaves a server that fails alone for a while,
     /// and says when it is back, also if that has nothing new.
+    ///
+    /// Fails for good once the source was removed or has another name, see
+    /// [`Store::still_has`]. Nothing is kept under a name that belongs to another server now.
     pub fn next(&mut self, store: &Store) -> Result<Synced> {
         std::thread::sleep(std::mem::take(&mut self.due));
         let start = Instant::now();
@@ -111,6 +124,9 @@ impl Follow {
 
     fn wait(&mut self, store: &Store) -> Result<Synced> {
         loop {
+            if !store.still_has(&self.linked) {
+                return Err(gone(&self.linked.name));
+            }
             if let Some(asked) = self.asked {
                 std::thread::sleep(PAUSE.saturating_sub(asked.elapsed()));
             }
@@ -119,6 +135,7 @@ impl Follow {
             // and nobody would hear that it is back.
             let token = self.token.take();
             let offer = self.server.offer(token.as_deref())?;
+            self.answered = Some(files::now());
             let Some(offer) = offer else {
                 self.token = token;
                 self.rest = FIRST_REST;
@@ -154,11 +171,17 @@ impl Follow {
                 )));
             }
             asked += 1;
-            let kept = self.source.verified(&app, &release);
-            match kept.and_then(|r| store.keep_record(&r).map(|()| r)) {
+            let kept = match self.source.verified(&app, &release) {
+                Ok(release) => {
+                    let lock = store.lock_for(&self.linked)?;
+                    store.keep_record(&lock, &release).map(|()| release)
+                }
+                Err(e) => Err(e),
+            };
+            match kept {
                 Ok(release) => synced.new.push(release),
                 // Removed since the names were read.
-                Err(e) if e.kind == Kind::NotFound && store.has_source(&self.linked.name) => {}
+                Err(e) if e.kind == Kind::NotFound => {}
                 Err(e) if e.kind == Kind::Refused => synced.refused.push(Refused {
                     source: self.linked.name.clone(),
                     app,
@@ -169,7 +192,7 @@ impl Follow {
             }
         }
         known.extend(synced.new.iter().cloned());
-        update_states(store, offer, &known)?;
+        update_states(store, &self.linked, offer, &known)?;
         Ok(synced)
     }
 }
@@ -180,7 +203,9 @@ fn name(release: &Release) -> (Id, Id) {
 }
 
 /// Notes which files the server has lost, and forgets releases that are neither there nor here.
-fn update_states(store: &Store, offer: &Offer, known: &[Release]) -> Result<()> {
+fn update_states(store: &Store, linked: &Linked, offer: &Offer, known: &[Release]) -> Result<()> {
+    // Also if there is nothing to do: what was read may be of another server already.
+    store.lock_for(linked)?;
     let offered = offer
         .releases
         .iter()
@@ -191,12 +216,15 @@ fn update_states(store: &Store, offer: &Offer, known: &[Release]) -> Result<()> 
         let id = ReleaseRef::from(release);
         let payloads = &release.record().payloads;
         let is_offered = offered.contains(&name(release));
-        let done = if !is_offered && !payloads.iter().any(|p| store.has_payload(&p.sha256)) {
-            store.remove(&id)
+        let build = release.record().build(&Target::current());
+        let is_there = is_offered && build.is_none_or(|p| files.contains(&p.sha256));
+        let has_files = || payloads.iter().any(|p| store.has_payload(&p.sha256));
+        let done = if !is_offered && !has_files() {
+            store.remove_release(&store.lock_for(linked)?, &id)
+        } else if store.is_expired_there(&id) == is_there {
+            store.set_expired_there(&store.lock_for(linked)?, &id, !is_there)
         } else {
-            let build = release.record().build(&Target::current());
-            let there = is_offered && build.is_none_or(|p| files.contains(&p.sha256));
-            store.set_expired_there(&id, !there)
+            continue;
         };
         match done {
             // Pinned, in use, or removed by somebody else meanwhile.

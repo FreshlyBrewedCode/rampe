@@ -113,12 +113,8 @@ impl Machine {
 
     /// How a launcher knows this machine when it is reached at `address`.
     pub fn linked(&self, name: &str, address: SocketAddr) -> Linked {
-        Linked {
-            name: id(name),
-            url: format!("http://{address}").parse().unwrap(),
-            keys: vec![self.store.public_key().unwrap()],
-            reports: true,
-        }
+        let url = format!("http://{address}").parse().unwrap();
+        Linked::new(id(name), url, vec![self.store.public_key().unwrap()])
     }
 }
 

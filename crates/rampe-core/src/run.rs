@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::linked::Linked;
 use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
 use crate::store::{Build, ReleaseRef, Store, StoreLock};
@@ -824,6 +825,28 @@ impl Store {
             }
         }
         Ok(live)
+    }
+
+    /// Runs of releases from `now`, which was called `before`, get its new name. Those with another
+    /// key are from another server that once had the old one, and keep it.
+    pub(crate) fn rename_runs(&self, lock: &StoreLock, before: &Id, now: &Linked) -> Result<()> {
+        for run in self.run_ids()? {
+            if self.is_received(&run) {
+                continue;
+            }
+            // As it is written: `read_run` looks at the source, and that has no such name any more.
+            let read = fs::read(self.run_dir(&run).join("run.json")).ok();
+            let record = read.and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok());
+            let Some(mut record) = record.filter(|r| r.release.source == *before) else {
+                continue;
+            };
+            let is_its_key = |key: &String| now.keys.iter().any(|k| k.id() == *key);
+            if record.key.as_ref().is_none_or(is_its_key) {
+                record.release.source = now.name.clone();
+                self.write_run(lock, &record)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes down what is known about lost runs and applies the limits to their files.
