@@ -131,6 +131,8 @@ impl Unverified {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn record() -> ReleaseRecord {
@@ -246,6 +248,131 @@ mod tests {
         refused(renamed, "signed as demo/r1");
     }
 
+    /// Signs whatever it gets, as a publisher could that has the key and another program.
+    fn sign_anything(key: &SecretKey, record: &impl Serialize) -> Unverified {
+        let bytes = serde_json::to_vec(record).unwrap();
+        let signature = SignatureFile {
+            key: key.public().id(),
+            signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
+        };
+        Unverified {
+            signature: serde_json::to_vec(&signature).unwrap(),
+            record: bytes,
+        }
+    }
+
+    /// A record that uses everything of format 2.
+    fn newer_record() -> Value {
+        let mut json = serde_json::to_value(record()).unwrap();
+        let run = json["actions"][0]["run"].clone();
+        json["format"] = json!(2);
+        json["revision"] = json!("dusk-study 4f2a1c9");
+        json["actions"][0]["default_variant"] = json!("split");
+        json["actions"][0]["requires_variant"] = json!(true);
+        json["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "bench", "label": "Benchmark", "hidden": true, "run": run}));
+        json["variants"] = json!([
+            {"id": "split", "label": "Split"},
+            {"id": "long", "label": "Long", "actions": ["bench"]},
+        ]);
+        json
+    }
+
+    #[test]
+    fn format_2_is_read_and_checked() {
+        let key = SecretKey::generate().unwrap();
+        let good = newer_record();
+        let release = verify(sign_anything(&key, &good), &[key.public()]).unwrap();
+        assert_eq!(release.record().lowest_format(), 2);
+        // What `sign` writes is the same.
+        let again = sign(release.record(), &key).unwrap();
+        verify(again, &[key.public()]).unwrap();
+        // Format 2 without anything new in it is unusual and harmless.
+        let mut plain = serde_json::to_value(record()).unwrap();
+        plain["format"] = json!(2);
+        verify(sign_anything(&key, &plain), &[key.public()]).unwrap();
+
+        let long = "r".repeat(101);
+        for (pointer, value, reason) in [
+            ("/actions/0/default_variant", json!("ivy"), "doesn't exist"),
+            (
+                "/actions/0/default_variant",
+                json!("long"),
+                "not for that action",
+            ),
+            (
+                "/actions/0/default_variant",
+                json!("../x"),
+                "not a valid id",
+            ),
+            ("/actions/0/requires_variant", json!(1), "can't be read"),
+            ("/actions/0/hidden", json!(true), "are hidden"),
+            ("/actions/0/secret", json!(true), "unknown field"),
+            ("/variants/1/actions", json!([]), "for no action"),
+            ("/variants/1/actions", json!(["tour"]), "not an action"),
+            ("/variants/1/actions", json!(["bench", "bench"]), "twice"),
+            ("/variants/1/action", json!("bench"), "unknown field"),
+            ("/revision", json!(""), "is empty"),
+            ("/revision", json!(long), "longer than 100"),
+            ("/revision", json!("one\ntwo"), "single line"),
+            ("/revision", json!("a\u{1b}[2J"), "control characters"),
+            ("/revision", json!("a\tb"), "how text is shown"),
+            ("/revision", json!("a\u{202e}b"), "how text is shown"),
+            ("/surprise", json!(1), "unknown field"),
+            ("/format", json!(1), "came with format 2"),
+            ("/format", json!(3), "update Rampe"),
+        ] {
+            let mut bad = good.clone();
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            refused(verify(sign_anything(&key, &bad), &[key.public()]), reason);
+        }
+        // Nothing is left for the action that needs one.
+        let mut bad = good.clone();
+        let play = bad["actions"][0].as_object_mut().unwrap();
+        play.remove("default_variant");
+        bad["variants"].as_array_mut().unwrap().remove(0);
+        refused(
+            verify(sign_anything(&key, &bad), &[key.public()]),
+            "requires a variant",
+        );
+    }
+
+    #[test]
+    fn format_1_cannot_carry_what_came_later() {
+        let key = SecretKey::generate().unwrap();
+        let mut good = serde_json::to_value(record()).unwrap();
+        good["variants"] = json!([{"id": "split", "label": "Split"}]);
+        verify(sign_anything(&key, &good), &[key.public()]).unwrap();
+        // Also what says nothing: a launcher that knows only format 1 refuses the name.
+        for (parent, name, value) in [
+            ("", "revision", json!("4f2a1c9")),
+            ("", "revision", Value::Null),
+            ("/actions/0", "default_variant", json!("split")),
+            ("/actions/0", "default_variant", Value::Null),
+            ("/actions/0", "requires_variant", json!(true)),
+            ("/actions/0", "requires_variant", json!(false)),
+            ("/actions/0", "hidden", json!(true)),
+            ("/actions/0", "hidden", json!(false)),
+            ("/variants/0", "actions", json!(["play"])),
+            ("/variants/0", "actions", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            refused(
+                verify(sign_anything(&key, &bad), &[key.public()]),
+                &format!("`{name}`, which came with format 2"),
+            );
+        }
+        // And this program doesn't write one.
+        let mut lying = record();
+        lying.revision = Some("4f2a1c9".into());
+        let error = sign(&lying, &key).unwrap_err();
+        assert!(error.message.contains("needs 2"), "{error}");
+    }
+
     #[test]
     fn refuses_a_signed_record_that_breaks_the_rules() {
         let key = SecretKey::generate().unwrap();
@@ -255,23 +382,14 @@ mod tests {
         let mut empty = good.clone();
         empty.payloads.clear();
         let mut newer = good;
-        newer.format = 2;
+        newer.format = 3;
         for (bad, reason) in [
             (titled, "control characters"),
             (empty, "no payload"),
             (newer, "update Rampe"),
         ] {
             // `sign` would refuse them too.
-            let bytes = serde_json::to_vec(&bad).unwrap();
-            let signature = SignatureFile {
-                key: key.public().id(),
-                signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
-            };
-            let signed = Unverified {
-                signature: serde_json::to_vec(&signature).unwrap(),
-                record: bytes,
-            };
-            refused(verify(signed, &[key.public()]), reason);
+            refused(verify(sign_anything(&key, &bad), &[key.public()]), reason);
         }
     }
 }

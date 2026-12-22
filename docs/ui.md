@@ -30,6 +30,8 @@ The window never waits for the engine. A release becomes something to start only
 
 - **Links start nothing.** `rampe://release?…` selects a release, and waits for its build server if it isn't here yet. `rampe://source?…` shows address and fingerprint and asks. Enter only closes that question, because it can come up while somebody types. On a Mac the app registers for links. On Linux nothing is installed, `rampe 'rampe://…'` does the same.
 - **A refused release** shows its id and the reason, and nothing it says about itself.
+- **Variants belong to actions.** Only those for the action are shown, and its default is picked. If one is required and none is the default, Play waits for a pick. Buttons with the same variants share one choice, others have their own below. "Default" is offered only where an action also runs without a variant. Hidden actions are not shown.
+- **The revision** of the app, if the release has one, stands before the packaging commit.
 - **Download comes before Play**, and nothing starts by itself when a download ends. A stopped download goes on where it was.
 - **A report waits for the note.** The build server keeps only the first report of a run. So when a run ends in the window, its report goes when the note is saved, when somebody chooses to send it without one, after two minutes, or when the window closes. Typing gives it ten more minutes. A note that is changed after that stays on this computer.
 - **Closing** with something running asks first, because its log would end there.

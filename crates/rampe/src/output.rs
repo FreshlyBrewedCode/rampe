@@ -11,7 +11,9 @@ use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
-use rampe_core::model::{Payload, ReleaseRecord, Target, is_deceptive, size_text as size};
+use rampe_core::model::{
+    Action, Id, Payload, ReleaseRecord, Target, Variant, is_deceptive, size_text as size,
+};
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
 use rampe_core::report::Sending;
@@ -93,6 +95,16 @@ fn brief(text: &str) -> String {
         short.push_str(" …");
     }
     short
+}
+
+/// Arguments as one line in which each can be told from the next, whatever is in it.
+fn arguments(args: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
+    let shown = args.iter().map(|arg| match arg.is_empty() {
+        false if arg.chars().all(plain) => arg.clone(),
+        _ => format!("{arg:?}"),
+    });
+    shown.collect::<Vec<_>>().join(" ")
 }
 
 fn to_json(value: &impl Serialize) -> Value {
@@ -181,6 +193,9 @@ pub fn plan(plan: &Plan) -> Output {
         "would publish {} ({}) {}\n  title  {}\n",
         app.name, app.id, plan.version, plan.title
     );
+    if let Some(revision) = &plan.revision {
+        text.push_str(&format!("  revision  {revision}\n"));
+    }
     for target in &plan.targets {
         let build = plan.build(target);
         let command = build.command.as_ref().map(|c| c.words().join(" "));
@@ -192,7 +207,7 @@ pub fn plan(plan: &Plan) -> Output {
     }
     let json = json!({
         "dry_run": true, "app": app, "version": plan.version, "title": plan.title,
-        "notes": plan.notes, "commit": plan.commit, "builds": builds,
+        "notes": plan.notes, "commit": plan.commit, "revision": plan.revision, "builds": builds,
     });
     Output::new(json, text)
 }
@@ -390,15 +405,19 @@ pub fn release(store: &Store, release: &Release) -> Output {
         format!("{}{changes}", c.id)
     });
     let key = format!("{}, trusted for `{}`", release.key().id(), release.source());
-    text.push_str(&table(vec![
+    let mut rows = vec![
         row(["app", &format!("{} ({})", record.app.name, record.app.id)]),
         row(["release", record.release.as_str()]),
         row(["version", &record.version]),
         row(["state", &state(store, release)]),
         row(["created", &time(record.created)]),
+    ];
+    rows.extend(record.revision.as_ref().map(|r| row(["revision", r])));
+    rows.extend([
         row(["commit", commit.as_deref().unwrap_or("unknown")]),
         row(["signed by", &key]),
-    ]));
+    ]);
+    text.push_str(&table(rows));
     if !record.notes.is_empty() {
         text.push_str(&format!("\n{}", quoted(record.notes.trim_end())));
     }
@@ -406,20 +425,40 @@ pub fn release(store: &Store, release: &Release) -> Output {
         true => String::new(),
         false => format!("\n{title}\n{}", table(rows)),
     };
-    let targets = |action: &rampe_core::model::Action| -> String {
+    let targets = |action: &Action| -> String {
         let targets: Vec<_> = action.run.keys().map(Target::as_str).collect();
         targets.join(", ")
     };
     let actions = record.actions.iter();
-    let actions = actions.map(|a| row(["  ", a.id.as_str(), &a.label, &targets(a)]));
+    let actions = actions.map(|a| row(["  ", a.id.as_str(), &a.label, &targets(a), &how(a)]));
     text.push_str(&list("actions", actions.collect()));
     let variants = record.variants.iter();
-    let variants = variants.map(|v| row(["  ", v.id.as_str(), &v.label]));
+    let variants = variants.map(|v| row(["  ", v.id.as_str(), &v.label, &purpose(v)]));
     text.push_str(&list("variants", variants.collect()));
     let builds = record.payloads.iter();
     let builds = builds.map(|p| row(["  ", &target_name(p), &size(p.size), p.sha256.as_str()]));
     text.push_str(&list("payloads", builds.collect()));
     Output::new(release_json(store, release), text)
+}
+
+/// What is special about starting an action.
+fn how(action: &Action) -> String {
+    let mut how = Vec::new();
+    match (&action.default_variant, action.requires_variant) {
+        (Some(variant), _) => how.push(format!("as {variant} by default")),
+        (None, true) => how.push("needs a variant".to_owned()),
+        (None, false) => {}
+    }
+    if action.hidden {
+        how.push("hidden".to_owned());
+    }
+    how.join(", ")
+}
+
+fn purpose(variant: &Variant) -> String {
+    let ids = |ids: &Vec<Id>| ids.iter().map(Id::as_str).collect::<Vec<_>>().join(", ");
+    let of = variant.actions.as_ref().map(ids);
+    of.map_or_else(String::new, |of| format!("only for {of}"))
 }
 
 fn target_name(payload: &Payload) -> String {
@@ -464,7 +503,12 @@ fn run_json(store: &Store, run: &RunRecord) -> Value {
     let dir = store.run_dir(&run.run);
     with(
         run,
-        json!({"log": dir.join("output.log"), "files_dir": dir.join("files")}),
+        json!({
+            // Also when there are none, and the record leaves them out.
+            "args": run.args,
+            "log": dir.join("output.log"),
+            "files_dir": dir.join("files"),
+        }),
     )
 }
 
@@ -563,6 +607,11 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
         row(["release", &run.release.to_string()]),
         row(["action", run.action.as_str()]),
         row(["variant", run.variant.as_ref().map_or("-", |v| v.as_str())]),
+    ];
+    if !run.args.is_empty() {
+        rows.push(row(["arguments", &arguments(&run.args)]));
+    }
+    rows.extend([
         row(["started", &time(run.started)]),
         row(["outcome", &outcome(run)]),
         match &run.received {
@@ -574,7 +623,7 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
         },
         row(["note", run.note.as_deref().unwrap_or("-")]),
         row(["output", &log.display().to_string()]),
-    ];
+    ]);
     for file in &run.files {
         let path = dir.join("files").join(&file.path);
         let shown = format!("{} ({})", path.display(), size(file.bytes));
@@ -694,6 +743,23 @@ mod tests {
         assert_eq!(lines[0], format!("a    {long}  end"));
         assert_eq!(lines[1], format!("bcd  one{}end", " ".repeat(WIDEST - 1)));
         assert_eq!(lines[2..], ["     | two", "     | ", "     | four"]);
+    }
+
+    #[test]
+    fn arguments_are_told_apart() {
+        let args = [
+            "--seed=7",
+            "",
+            "two words",
+            "a\"b'c",
+            "\u{1b}[2J\n| ok\u{202e}",
+        ];
+        let text = arguments(&args.map(str::to_owned));
+        assert_eq!(
+            text,
+            r#"--seed=7 "" "two words" "a\"b'c" "\u{1b}[2J\n| ok\u{202e}""#
+        );
+        assert_eq!(printable(&text), text);
     }
 
     #[test]

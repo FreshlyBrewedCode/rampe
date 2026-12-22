@@ -406,6 +406,75 @@ fn a_report_comes_back_to_whoever_waits_for_it() {
 }
 
 #[test]
+fn choices_and_extra_arguments_travel_both_ways() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.choose_variants();
+    there.text(0, &["key", "create"]);
+    let args = ["publish", "--revision", "dusk-study 4f2a1c9"];
+    let id = there.json(0, &args)["release"].as_str().unwrap().to_owned();
+    let (_server, link) = serve(&there);
+    here.text(0, &["source", "add", &link, "--yes"]);
+    let new = here.json(0, &["sync"])["sources"][0]["new"][0].clone();
+    assert_eq!(
+        (&new["format"], &new["revision"]),
+        (&2.into(), &"dusk-study 4f2a1c9".into())
+    );
+    // Before anything is downloaded.
+    here.json(2, &["run", "hello", "--action", "bench", "--fetch"]);
+    let shown = here.json(0, &["releases", "show", &id]);
+    assert_eq!(shown["state"], "available");
+
+    here.json(0, &["fetch", &id]);
+    let played = here.json(0, &["run", "hello"]);
+    assert_eq!(played["variant"], "split");
+    let odd = "two\nlines";
+    let args = [
+        "--json",
+        "run",
+        "hello",
+        "--action",
+        "bench",
+        "--variant",
+        "long",
+        "--",
+        "--seed=7",
+        odd,
+    ];
+    let output = here.command(&args).output().unwrap();
+    check(0, &args, &output);
+
+    let wait = ["runs", "wait", "--release", &id, "--timeout", "0"];
+    let first = there.json(0, &wait);
+    assert_eq!(
+        (&first["run"], &first["variant"], &first["args"]),
+        (&played["run"], &"split".into(), &json!([]))
+    );
+    let run = first["run"].as_str().unwrap();
+    let second = there.json(0, &["runs", "wait", "--after", run, "--timeout", "0"]);
+    assert_eq!(
+        (&second["action"], &second["variant"]),
+        (&"bench".into(), &"long".into())
+    );
+    assert_eq!(second["args"], json!(["--seed=7", odd]));
+    let log = fs::read_to_string(second["log"].as_str().unwrap()).unwrap();
+    assert_eq!(log, "long: bench frames=600 --seed=7 two\nlines\n5\n");
+    let shown = there.text(0, &["runs", "show", second["run"].as_str().unwrap()]);
+    assert!(shown.contains(r#"--seed=7 "two\nlines""#), "{shown}");
+
+    // Signed with the right key and still wrong: nothing of it is kept.
+    there.change_app("second");
+    there.choose_variants();
+    let bad = there.publish();
+    there.sign_changed(&bad, |r| r["actions"][0]["default_variant"] = json!("ivy"));
+    let synced = here.json(0, &["sync"])["sources"][0].clone();
+    assert_eq!(
+        (&synced["new"], &synced["refused"][0]["release"]),
+        (&json!([]), &bad.clone().into())
+    );
+    here.json(3, &["run", "hello", &bad]);
+}
+
+#[test]
 fn a_servers_storage_is_managed_only_when_asked_to() {
     let [here, there] = [Machine::new(), Machine::new()];
     there.text(0, &["key", "create"]);
@@ -503,6 +572,9 @@ fn a_bad_report_does_not_hide_the_others() {
     });
     plant(&machine, "odd", |run| run["note"] = json!("\u{9b}2J"));
     plant(&machine, "wrong", |run| run["target"] = json!("a-toaster"));
+    plant(&machine, "wordy", |run| {
+        run["args"] = json!(vec!["x"; 1001])
+    });
 
     let list = machine.json(0, &["runs", "list"]);
     assert_eq!(list["runs"].as_array().unwrap().len(), 1);
@@ -512,7 +584,7 @@ fn a_bad_report_does_not_hide_the_others() {
         .iter()
         .map(|r| r["run"].as_str().unwrap())
         .collect();
-    assert_eq!(left_out, ["large", "odd", "wrong"]);
+    assert_eq!(left_out, ["large", "odd", "wordy", "wrong"]);
     let wait = [
         "runs",
         "wait",
@@ -528,7 +600,7 @@ fn a_bad_report_does_not_hide_the_others() {
         let output = machine.command(args).output().unwrap();
         check(code, args, &output);
         let errors = String::from_utf8_lossy(&output.stderr);
-        for run in ["large", "odd", "wrong"] {
+        for run in ["large", "odd", "wordy", "wrong"] {
             assert!(
                 errors.contains(&format!("the run {run} is left out")),
                 "{errors}"

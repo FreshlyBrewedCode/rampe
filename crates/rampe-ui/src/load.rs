@@ -12,7 +12,9 @@ use rampe_core::report::Sending;
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
-use crate::model::{self, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where};
+use crate::model::{
+    self, Action, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where,
+};
 
 /// All releases, newest first, with the refused ones among them. `offered` are those that build
 /// servers have and that were refused before anything of them was kept.
@@ -69,10 +71,23 @@ pub fn releases(store: &Store, offered: Vec<Refused>) -> Result<Vec<Release>> {
 fn release(store: &Store, release: &Verified, target: &Target) -> Release {
     let record = release.record();
     let id = ReleaseRef::from(release);
-    let runs_here = record.actions.iter().filter(|a| a.run.contains_key(target));
-    let choice = |id: &Id, label: &str| Choice {
-        id: id.clone(),
-        label: label.to_owned(),
+    let for_people = |a: &&rampe_core::model::Action| !a.hidden && a.run.contains_key(target);
+    // All of them, or those for one action.
+    let variants = |action: Option<&Id>| {
+        let variants = record.variants.iter();
+        let variants = variants.filter(|v| action.is_none_or(|a| v.applies_to(a)));
+        let choice = |v: &rampe_core::model::Variant| Choice {
+            id: v.id.clone(),
+            label: v.label.clone(),
+        };
+        variants.map(choice).collect::<Vec<_>>()
+    };
+    let action = |a: &rampe_core::model::Action| Action {
+        id: a.id.clone(),
+        label: a.label.clone(),
+        variants: variants(Some(&a.id)),
+        default_variant: a.default_variant.clone(),
+        requires_variant: a.requires_variant,
     };
     Release {
         app: record.app.name.clone(),
@@ -89,14 +104,16 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             notes: record.notes.clone(),
             created: record.created,
             commit: record.commit.clone(),
+            revision: record.revision.clone(),
             key: release.key().id(),
             size: size(record, target),
-            actions: runs_here.map(|a| choice(&a.id, &a.label)).collect(),
-            variants: record
-                .variants
+            actions: record
+                .actions
                 .iter()
-                .map(|v| choice(&v.id, &v.label))
+                .filter(for_people)
+                .map(action)
                 .collect(),
+            variants: variants(None),
             targets: record.targets().map(Target::to_string).collect(),
         }),
         activity: None,
@@ -119,9 +136,10 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
     let runs = store.runs()?.into_iter().map(|record| {
         let release = known.get(&record.release);
         let details = release.and_then(|r| r.details.as_ref());
-        let label = |choices: Option<&Vec<Choice>>, id: &Id| {
-            let found = choices.into_iter().flatten().find(|c| c.id == *id);
-            found.map_or_else(|| id.to_string(), |c| c.label.clone())
+        let action = details.and_then(|d| d.actions.iter().find(|a| a.id == record.action));
+        let variant = |id: &Id| {
+            let found = details.and_then(|d| d.variants.iter().find(|v| v.id == *id));
+            found.map_or_else(|| id.to_string(), |v| v.label.clone())
         };
         Run {
             app: app_name(releases, &record.release),
@@ -129,11 +147,8 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
                 (Some(release), Some(_)) => release.title.clone(),
                 _ => record.release.release.to_string(),
             },
-            action: label(details.map(|d| &d.actions), &record.action),
-            variant: record
-                .variant
-                .as_ref()
-                .map(|id| label(details.map(|d| &d.variants), id)),
+            action: action.map_or_else(|| record.action.to_string(), |a| a.label.clone()),
+            variant: record.variant.as_ref().map(variant),
             note: record.note.unwrap_or_default(),
             started: record.started,
             ended: record.ended,

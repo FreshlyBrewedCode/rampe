@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::{LOGIN, Machine, get, id, noise, raw, send};
 use rampe_core::Kind;
+use rampe_core::model::Target;
 use rampe_core::server::Offer;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, ConfigFile, Limits, Server};
@@ -278,6 +279,42 @@ fn nothing_can_be_changed_and_other_sites_learn_nothing() {
     );
     assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
     assert!(machine.record_dir(&release).join("release.json").exists());
+}
+
+#[test]
+fn pages_leave_out_what_is_not_for_people() {
+    let machine = Machine::new();
+    let target = Target::current();
+    let action = |id: &str, more: &str| {
+        format!(
+            "[[action]]\nid = \"{id}\"\nlabel = \"The {id}\"\n{more}\nrun.{target}.command = [\"app\"]\n"
+        )
+    };
+    let variant =
+        |id: &str, more: &str| format!("[[variant]]\nid = \"{id}\"\nlabel = \"As {id}\"\n{more}\n");
+    let more = [
+        action("tour", ""),
+        action("bench", "hidden = true"),
+        variant("split", ""),
+        variant("slow", "actions = [\"tour\", \"bench\"]"),
+        variant("long", "actions = [\"bench\"]"),
+    ]
+    .concat();
+    let release = machine.publish_as("demo", "First", b"data", &more, Some("<b>dusk</b> 4f2a"));
+    let path = format!("/releases/demo/{}", release.record().release);
+    let page = get(machine.serve_openly(), &path).text();
+    assert!(
+        page.contains("revision &lt;b&gt;dusk&lt;/b&gt; 4f2a<br>"),
+        "{page}"
+    );
+    assert!(page.contains("As split<small>split</small>"), "{page}");
+    assert!(
+        page.contains("As slow<small>slow · only for The tour</small>"),
+        "{page}"
+    );
+    for hidden in ["bench", "As long"] {
+        assert!(!page.contains(hidden), "{hidden}: {page}");
+    }
 }
 
 #[test]

@@ -85,7 +85,7 @@ Reading, with GET:
 | Path | Answer |
 | --- | --- |
 | `/` | A page with all releases and downloads |
-| `/releases/APP/RELEASE` | A page with title, notes, variants, targets and a `rampe://release?…` link |
+| `/releases/APP/RELEASE` | A page with title, notes, variants, targets, revision, commit and a `rampe://release?…` link. Hidden actions, and variants only for them, are left out |
 | `/health` | `{"ok": true}` |
 | `/v1/releases` | `{token, releases: [{app, release}], payloads: [sha256]}`. Only names |
 | `/v1/releases?after=TOKEN` | The same as soon as it differs from what `TOKEN` stands for, or 204 after 25 seconds |

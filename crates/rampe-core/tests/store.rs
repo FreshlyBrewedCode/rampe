@@ -180,9 +180,138 @@ fn a_release_travels_from_a_source_and_runs() {
     let read = store.run(record.run.as_str()).unwrap();
     assert_eq!(read.note.as_deref(), Some("looks fine"));
 
+    // Extra arguments come last, exactly as they were given, and never through a shell.
+    let args = [
+        "",
+        "--seed=7",
+        "a b",
+        "$(id) `id`",
+        "RAMPE_RUN_DIR=/",
+        "\u{1b}é\n",
+    ];
+    let request = run::Request {
+        variant: Some(id("garden")),
+        args: args.map(str::to_owned).to_vec(),
+        ..run::Request::default()
+    };
+    let build = store.prepare(&source, release, &Target::current()).unwrap();
+    let running = run::start(&store, build, request, None).unwrap();
+    let record = running.wait(&AtomicBool::new(false)).unwrap();
+    assert_eq!(record.args, args);
+    assert_eq!(store.run(record.run.as_str()).unwrap().args, args);
+    // Into the run's own directory, whatever an argument says.
+    assert_eq!(record.files[0].path, "state.txt");
+    let log = fs::read_to_string(store.run_dir(&record.run).join("output.log")).unwrap();
+    let expected = format!("args:  look=garden {}\nvariant: garden", args.join(" "));
+    assert!(log.starts_with(&expected), "{log:?}");
+    for bad in [
+        vec!["a\0b".to_owned()],
+        vec![String::new(); 1001],
+        vec!["x".repeat(65_537)],
+    ] {
+        let request = run::Request {
+            args: bad,
+            ..run::Request::default()
+        };
+        let build = store.prepare(&source, release, &Target::current()).unwrap();
+        let error = run::start(&store, build, request, None).err().unwrap();
+        assert_eq!(error.kind, Kind::Invalid);
+    }
+    assert_eq!(store.runs().unwrap().len(), 2);
+
     // The source may go away, what is prepared still runs.
     fs::remove_file(machine.blob(release)).unwrap();
     store.prepare(&source, release, &Target::current()).unwrap();
+}
+
+/// A project whose release `main` published before format 2 existed: `tests/format-1` has its
+/// manifest, and the record, signature and public key that came of it.
+fn older_project(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let out = dir.join("dist");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("sunward"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+    fs::set_permissions(out.join("sunward"), fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = dir.join("rampe.toml");
+    fs::write(&manifest, include_str!("format-1/rampe.toml")).unwrap();
+    manifest
+}
+
+const OLDER_RECORD: &str = include_str!("format-1/release.json");
+
+#[test]
+fn a_release_without_new_things_is_written_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("store")).unwrap();
+    store.create_key().unwrap();
+    let older: serde_json::Value = serde_json::from_str(OLDER_RECORD).unwrap();
+    let text = |name: &str| older[name].as_str().unwrap().to_owned();
+    let mut plan = publish::plan(publish::Request {
+        manifest: older_project(&dir.path().join("project")),
+        title: Some(text("title")),
+        notes: text("notes"),
+        version: Some(text("version")),
+        ..publish::Request::default()
+    })
+    .unwrap();
+    // There is no repository around it.
+    assert_eq!(plan.commit, None);
+    plan.commit = serde_json::from_value(older["commit"].clone()).unwrap();
+    let release = publish::publish(&store, &plan, &mut |_| {}).unwrap();
+    let record = release.record();
+    let path = format!("releases/local/sunward/{}/release.json", record.release);
+    let written = fs::read_to_string(store.root().join(path)).unwrap();
+
+    // Only its name and time are its own.
+    let written = written
+        .replace(record.release.as_str(), &text("release"))
+        .replace(&record.created.to_string(), &text("created"));
+    assert_eq!(written, OLDER_RECORD);
+}
+
+#[test]
+fn an_older_release_is_still_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    Store::open(&root).unwrap();
+    let release = root.join("releases/lab/sunward/20261222-174634-cbaa60");
+    fs::create_dir_all(&release).unwrap();
+    fs::write(release.join("release.json"), OLDER_RECORD).unwrap();
+    let signature = include_bytes!("format-1/release.sig");
+    fs::write(release.join("release.sig"), signature).unwrap();
+    let key = include_str!("format-1/publish.pub").trim().parse().unwrap();
+    let source = TrustedSource::new(id("lab"), vec![key], Directory::new(&root, id("lab")));
+    let listing = source.releases().unwrap();
+    assert!(listing.refused.is_empty(), "{:?}", listing.refused);
+    assert_eq!(listing.releases[0].record().format, 1);
+}
+
+#[test]
+fn publishing_for_one_platform_leaves_no_loose_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("store")).unwrap();
+    store.create_key().unwrap();
+    let manifest = older_project(&dir.path().join("project"));
+    // The tour is only for Macs, and so is what is only for the tour.
+    let text = include_str!("format-1/rampe.toml")
+        .replace("id = \"flat\"", "id = \"flat\"\nactions = [\"tour\"]")
+        .replace("args = [", "actions = [\"tour\", \"play\"]\nargs = [");
+    fs::write(&manifest, text).unwrap();
+    let publish = |targets: &[&str]| {
+        let plan = publish::plan(publish::Request {
+            manifest: manifest.clone(),
+            targets: targets.iter().map(|t| t.parse().unwrap()).collect(),
+            ..publish::Request::default()
+        });
+        publish::publish(&store, &plan.unwrap(), &mut |_| {}).unwrap()
+    };
+    let all = publish(&[]);
+    assert_eq!((all.record().format, all.record().variants.len()), (2, 2));
+    let linux = publish(&["linux-x86_64"]);
+    let [garden] = &linux.record().variants[..] else {
+        panic!("{:?}", linux.record().variants)
+    };
+    assert_eq!(garden.actions, Some(vec![id("play")]));
 }
 
 #[test]

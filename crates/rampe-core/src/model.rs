@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path};
 use std::str::FromStr;
 
@@ -12,8 +13,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 
-/// The record format this version writes and reads. Any change to its shape raises it.
-pub const FORMAT: u32 = 1;
+/// The record formats this version reads. Any change to the shape of a record adds one. A record is
+/// written in the [lowest that can express it](ReleaseRecord::lowest_format).
+pub const FORMATS: RangeInclusive<u32> = 1..=2;
 
 /// A checked string: `FromStr` holds the rule, serde and `Display` follow from it.
 macro_rules! checked_string {
@@ -247,7 +249,20 @@ pub struct App {
 pub struct Action {
     pub id: Id,
     pub label: String,
+    /// Used when nobody chooses one. Format 2, like the next two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_variant: Option<Id>,
+    /// It makes no sense without a variant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_variant: bool,
+    /// For agents and scripts: started only by its id, and no button anywhere.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
     pub run: BTreeMap<Target, Launch>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,11 +276,20 @@ pub struct Launch {
 pub struct Variant {
     pub id: Id,
     pub label: String,
+    /// The actions it is for. All of them if not given. Format 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<Id>>,
     /// Added after the action's own arguments.
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+impl Variant {
+    pub fn applies_to(&self, action: &Id) -> bool {
+        self.actions.as_ref().is_none_or(|a| a.contains(action))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,7 +333,11 @@ pub struct ReleaseRecord {
     pub title: String,
     pub notes: String,
     pub created: Timestamp,
+    /// Where the manifest is. That may be another repository than the app's own.
     pub commit: Option<Commit>,
+    /// What people call the state of the app that this was made from. Format 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub actions: Vec<Action>,
     pub variants: Vec<Variant>,
     pub payloads: Vec<Payload>,
@@ -324,18 +352,43 @@ impl ReleaseRecord {
         }
         let unreadable = |e| Error::refused(format!("the release record can't be read: {e}"));
         let Format { format } = serde_json::from_slice(bytes).map_err(unreadable)?;
-        if format != FORMAT {
+        if !FORMATS.contains(&format) {
             return Err(Error::refused(format!(
-                "the release record has format {format} and this Rampe reads format {FORMAT}, update Rampe"
+                "the release record has format {format} and this Rampe reads {} to {}, update Rampe",
+                FORMATS.start(),
+                FORMATS.end()
             )));
+        }
+        if format < 2 {
+            refuse_newer_fields(&serde_json::from_slice(bytes).map_err(unreadable)?)?;
         }
         let record: Self = serde_json::from_slice(bytes).map_err(unreadable)?;
         record.check()?;
         Ok(record)
     }
 
-    /// The rules that the types alone don't express.
+    /// The oldest format that has everything this record says. Launchers that don't know a newer
+    /// one can still read what doesn't need it.
+    pub fn lowest_format(&self) -> u32 {
+        let newer = self.revision.is_some()
+            || self
+                .actions
+                .iter()
+                .any(|a| a.default_variant.is_some() || a.requires_variant || a.hidden)
+            || self.variants.iter().any(|v| v.actions.is_some());
+        if newer { 2 } else { 1 }
+    }
+
+    /// The rules that the types alone don't express. The publisher checks them before it signs,
+    /// and every reader checks them again.
     pub fn check(&self) -> Result<()> {
+        if self.format < self.lowest_format() {
+            return Err(Error::invalid(format!(
+                "the release record says format {} and needs {}",
+                self.format,
+                self.lowest_format()
+            )));
+        }
         check_line("the app name", &self.app.name, 100)?;
         check_line("the version", &self.version, 100)?;
         check_line("the title", &self.title, 200)?;
@@ -345,8 +398,12 @@ impl ReleaseRecord {
         {
             return Err(Error::invalid("the commit is not a git commit id"));
         }
+        if let Some(revision) = &self.revision {
+            check_revision(revision)?;
+        }
         check_actions(&self.actions)?;
         check_variants(&self.variants)?;
+        check_choices(&self.actions, &self.variants)?;
         if self.payloads.is_empty() {
             return Err(Error::invalid("the release has no payload"));
         }
@@ -376,6 +433,91 @@ impl ReleaseRecord {
     }
 }
 
+/// A record of format 1 that carries something of format 2 was made by nothing that we know. The
+/// launchers that read only format 1 refuse it, and so does everybody else. This looks at what is
+/// written, because `"hidden": false` and a missing one are the same once they are parsed.
+fn refuse_newer_fields(record: &serde_json::Value) -> Result<()> {
+    let list = |name: &str| record[name].as_array().into_iter().flatten();
+    let action_fields = ["default_variant", "requires_variant", "hidden"];
+    let revision = record.get("revision").map(|_| "revision");
+    let of_action = list("actions")
+        .find_map(|action| action_fields.into_iter().find(|f| action.get(f).is_some()));
+    let of_variant = list("variants").find_map(|v| v.get("actions").map(|_| "actions"));
+    match revision.or(of_action).or(of_variant) {
+        None => Ok(()),
+        Some(field) => Err(Error::refused(format!(
+            "the release record says format 1 and has `{field}`, which came with format 2"
+        ))),
+    }
+}
+
+pub(crate) fn check_revision(revision: &str) -> Result<()> {
+    check_line("the revision", revision, 100)?;
+    if revision.chars().any(is_deceptive) {
+        return Err(Error::invalid(
+            "the revision has characters that change how text is shown",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether actions and variants fit together, so that everything that is offered can be started.
+pub(crate) fn check_choices(actions: &[Action], variants: &[Variant]) -> Result<()> {
+    for Variant {
+        id, actions: of, ..
+    } in variants
+    {
+        let Some(of) = of else { continue };
+        if of.is_empty() {
+            return Err(Error::invalid(format!(
+                "variant `{id}` is for no action, leave `actions` out if it is for all"
+            )));
+        }
+        if unique("action", of.iter()).is_err() {
+            return Err(Error::invalid(format!(
+                "variant `{id}` names an action twice"
+            )));
+        }
+        if let Some(unknown) = of.iter().find(|of| !actions.iter().any(|a| a.id == **of)) {
+            return Err(Error::invalid(format!(
+                "variant `{id}` is for `{unknown}`, which is not an action"
+            )));
+        }
+    }
+    for action in actions {
+        let id = &action.id;
+        if let Some(default) = &action.default_variant {
+            let Some(variant) = variants.iter().find(|v| v.id == *default) else {
+                return Err(Error::invalid(format!(
+                    "the default variant `{default}` of action `{id}` doesn't exist"
+                )));
+            };
+            if !variant.applies_to(id) {
+                return Err(Error::invalid(format!(
+                    "the default variant `{default}` of action `{id}` is not for that action"
+                )));
+            }
+        }
+        if action.requires_variant && !variants.iter().any(|v| v.applies_to(id)) {
+            return Err(Error::invalid(format!(
+                "action `{id}` requires a variant, but there is none for it"
+            )));
+        }
+        // Otherwise there would be a build that is offered to people and has nothing to press.
+        for target in action.run.keys() {
+            if !actions
+                .iter()
+                .any(|a| !a.hidden && a.run.contains_key(target))
+            {
+                return Err(Error::invalid(format!(
+                    "all actions for {target} are hidden, one must be for people"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_actions(actions: &[Action]) -> Result<()> {
     unique("action", actions.iter().map(|a| &a.id))?;
     if actions.is_empty() {
@@ -398,6 +540,7 @@ pub(crate) fn check_variants(variants: &[Variant]) -> Result<()> {
         label,
         args,
         env,
+        actions: _,
     } in variants
     {
         check_line("a variant label", label, 100)?;
@@ -536,7 +679,10 @@ mod tests {
 
     #[test]
     fn a_newer_record_asks_for_an_update() {
-        let error = ReleaseRecord::parse(br#"{"format":2,"surprise":true}"#).unwrap_err();
-        assert!(error.message.contains("update Rampe"), "{error}");
+        for format in [0, 3] {
+            let record = format!(r#"{{"format":{format},"surprise":true}}"#);
+            let error = ReleaseRecord::parse(record.as_bytes()).unwrap_err();
+            assert!(error.message.contains("update Rampe"), "{error}");
+        }
     }
 }

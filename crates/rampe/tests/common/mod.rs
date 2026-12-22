@@ -132,6 +132,76 @@ label = "Loud"
         release["release"].as_str().unwrap().to_owned()
     }
 
+    /// Replaces the manifest by one of format 2: `play` is started as `split` if nobody chooses,
+    /// and the variant `long` is only for the hidden action `bench`.
+    pub fn choose_variants(&self) {
+        let target = target();
+        let manifest = format!(
+            r#"
+[app]
+id = "hello"
+name = "Hello"
+
+[build.{target}]
+command = ["sh", "build.sh"]
+output = "out"
+
+[[action]]
+id = "play"
+label = "Play"
+default_variant = "split"
+[action.run.{target}]
+command = ["bin/app", "play"]
+
+[[action]]
+id = "bench"
+label = "Benchmark"
+requires_variant = true
+hidden = true
+[action.run.{target}]
+command = ["bin/app", "bench"]
+
+[[variant]]
+id = "split"
+label = "Split"
+actions = ["play"]
+args = ["look=split"]
+
+[[variant]]
+id = "long"
+label = "Long"
+actions = ["bench"]
+args = ["frames=600"]
+"#
+        );
+        fs::write(self.path("project/rampe.toml"), manifest).unwrap();
+        let script = "#!/bin/sh\necho \"${RAMPE_VARIANT-plain}: $*\"\nenv | grep -c ^RAMPE_\n";
+        fs::write(self.path("project/app.sh"), script).unwrap();
+    }
+
+    pub fn record(&self, release: &str) -> PathBuf {
+        let dir = self.path("store/releases/local/hello").join(release);
+        dir.join("release.json")
+    }
+
+    /// Changes a record and signs it again with this machine's key, as another program could.
+    pub fn sign_changed(&self, release: &str, change: impl FnOnce(&mut Value)) {
+        use ed25519_dalek::Signer;
+        let path = self.record(release);
+        let mut record = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        change(&mut record);
+        let record = record.to_string();
+        let key = fs::read_to_string(self.path("store/keys/publish.key")).unwrap();
+        let (_, seed) = key.trim().rsplit_once(':').unwrap();
+        let seed: [u8; 32] = hex::decode(seed).unwrap().try_into().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let signed = key.sign(format!("rampe release v1\0{record}").as_bytes());
+        let id = self.json(0, &["key", "show"])["id"].clone();
+        let signature = serde_json::json!({"key": id, "signature": hex::encode(signed.to_bytes())});
+        fs::write(path.with_file_name("release.sig"), signature.to_string()).unwrap();
+        fs::write(path, record).unwrap();
+    }
+
     /// Starts `rampe run hello --action wait` and returns when the app is up.
     pub fn start_waiting(&self) -> (std::process::Child, String) {
         let args = ["run", "hello", "--action", "wait", "--json"];

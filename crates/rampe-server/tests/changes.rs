@@ -200,11 +200,15 @@ fn a_report_is_kept_once_as_what_it_says() {
     // Claims about itself that are the server's to make.
     run["received"] = json!({"at": "2000-01-01T00:00:00Z", "login": "stranger@example.com"});
     run["report"] = json!({"state": "unsent"});
+    run["args"] = json!(["--seed=7", "", "a\u{1b}b"]);
+    // From a launcher that knows more than this server: the rest is kept.
+    run["surprise"] = json!(1);
     assert_eq!(send(&report(&run, b"file")).status, 200);
 
     let kept = machine.store.run(RUN).unwrap();
     assert_eq!(kept.release, ReleaseRef::from(&release));
     assert_eq!(kept.note.as_deref(), Some("too dark"));
+    assert_eq!(kept.args, ["--seed=7", "", "a\u{1b}b"]);
     assert_eq!(kept.report, Sending::Off);
     let received = kept.received.clone().unwrap();
     assert_eq!(received.login.as_deref(), Some(LOGIN));
@@ -325,6 +329,19 @@ fn bad_reports_leave_nothing() {
         (
             report(&with("outcome", failed("\u{9b}2J".into())), b"file"),
             "control characters",
+        ),
+        (
+            report(&with("args", json!(vec![""; 1001])), b"file"),
+            "extra arguments",
+        ),
+        (
+            report(&with("args", json!(["x".repeat(65_537)])), b"file"),
+            "extra arguments",
+        ),
+        (report(&with("args", json!(["a\0b"])), b"file"), "NUL"),
+        (
+            report(&with("args", json!("a b")), b"file"),
+            "can't be read",
         ),
         (
             report(&with("key", json!("abc")), b"file"),

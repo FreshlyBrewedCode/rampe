@@ -313,6 +313,23 @@ fn scenes(root: &Path, key: &str) -> Vec<Scene> {
         ..scene("23-storage-away", &away, on_section(Section::Storage))
     });
 
+    // Choosing a variant.
+    scenes.push(scene(
+        "24-variant-default",
+        &data,
+        on_release(&data, "One lantern"),
+    ));
+    scenes.push(scene(
+        "25-variant-required",
+        &data,
+        on_release(&data, "Which one"),
+    ));
+    scenes.push(scene(
+        "26-variant-per-action",
+        &data,
+        on_release(&data, "The camera looks"),
+    ));
+
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
         for server in &mut scene.data.servers {

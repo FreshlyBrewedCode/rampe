@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{Action, Id, Target, Variant, check_text};
+use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
 use crate::store::{Build, ReleaseRef, Store};
 
@@ -34,11 +34,19 @@ const DRAIN_TIME: Duration = Duration::from_secs(1);
 /// Characters in a note, also in one from another computer.
 pub(crate) const NOTE_LIMIT: usize = 64 * 1024;
 
+/// Extra arguments of a run, and all their bytes together. Far below what systems allow, because
+/// they are part of the record that travels in a report.
+const ARGS_LIMIT: usize = 1000;
+const ARGS_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct Request {
-    /// The first action that runs on this target if not given.
+    /// The first action that runs on this target and isn't hidden if not given.
     pub action: Option<Id>,
+    /// The action's default if not given.
     pub variant: Option<Id>,
+    /// Added after those of the action and the variant.
+    pub args: Vec<String>,
     pub note: Option<String>,
     /// Keep the report here, also if the release is from a build server.
     pub keep_report: bool,
@@ -77,6 +85,9 @@ pub struct RunRecord {
     pub target: Target,
     pub action: Id,
     pub variant: Option<Id>,
+    /// Extra arguments that somebody gave for this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     pub note: Option<String>,
     pub started: Timestamp,
     /// Absent while running, and for a lost run.
@@ -152,8 +163,8 @@ pub fn start(
         let message = format!("this is {current}, the build is for {}", build.target());
         return Err(Error::unavailable(message));
     }
-    let action = pick_action(&build, request.action.as_ref())?;
-    let variant = pick_variant(&build, request.variant.as_ref())?;
+    let (action, variant) = pick(build.release().record(), build.target(), &request)?;
+    check_args(&request.args)?;
     if let Some(note) = &request.note {
         check_text("the note", note, NOTE_LIMIT)?;
     }
@@ -174,6 +185,7 @@ pub fn start(
         target: build.target().clone(),
         action: action.id.clone(),
         variant: variant.map(|v| v.id.clone()),
+        args: request.args,
         note: request.note,
         started,
         ended: None,
@@ -194,6 +206,7 @@ pub fn start(
     command
         .args(&launch.args)
         .args(variant.iter().flat_map(|v| &v.args))
+        .args(&record.args)
         .current_dir(&root);
     // Rampe's own settings, such as RAMPE_STORE, are none of the app's business.
     for (name, _) in std::env::vars_os() {
@@ -246,36 +259,91 @@ fn sends_reports(store: &Store, source: &Id) -> Result<bool> {
     }
 }
 
-fn pick_action<'a>(build: &'a Build, id: Option<&Id>) -> Result<&'a Action> {
-    let actions = &build.release().record().actions;
-    let runs_here = |a: &&Action| a.run.contains_key(build.target());
+/// What a request means for this release. Callers can ask before they download anything.
+pub fn pick<'a>(
+    record: &'a ReleaseRecord,
+    target: &Target,
+    request: &Request,
+) -> Result<(&'a Action, Option<&'a Variant>)> {
+    let action = pick_action(record, target, request.action.as_ref())?;
+    let variant = pick_variant(record, action, request.variant.as_ref())?;
+    Ok((action, variant))
+}
+
+fn pick_action<'a>(
+    record: &'a ReleaseRecord,
+    target: &Target,
+    id: Option<&Id>,
+) -> Result<&'a Action> {
+    let actions = &record.actions;
+    let runs_here = |a: &&Action| a.run.contains_key(target);
     let Some(id) = id else {
         return actions
             .iter()
+            .filter(|a| !a.hidden)
             .find(runs_here)
-            .ok_or_else(|| Error::unavailable(format!("no action runs on {}", build.target())));
+            .ok_or_else(|| Error::unavailable(format!("no action runs on {target}")));
     };
     let action = actions
         .iter()
         .find(|a| a.id == *id)
         .ok_or_else(|| unknown("action", id, actions.iter().map(|a| &a.id)))?;
     if !runs_here(&action) {
-        let target = build.target();
         let message = format!("the action `{id}` doesn't run on {target}");
         return Err(Error::unavailable(message));
     }
     Ok(action)
 }
 
-fn pick_variant<'a>(build: &'a Build, id: Option<&Id>) -> Result<Option<&'a Variant>> {
-    let variants = &build.release().record().variants;
-    let find = |id: &Id| {
-        variants
-            .iter()
-            .find(|v| v.id == *id)
-            .ok_or_else(|| unknown("variant", id, variants.iter().map(|v| &v.id)))
+fn pick_variant<'a>(
+    record: &'a ReleaseRecord,
+    action: &Action,
+    id: Option<&Id>,
+) -> Result<Option<&'a Variant>> {
+    let variants = &record.variants;
+    let fitting = || {
+        let fitting = variants.iter().filter(|v| v.applies_to(&action.id));
+        let fitting: Vec<_> = fitting.map(|v| v.id.as_str()).collect();
+        fitting.join(", ")
     };
-    id.map(find).transpose()
+    let Some(id) = id.or(action.default_variant.as_ref()) else {
+        return match action.requires_variant {
+            false => Ok(None),
+            true => Err(Error::invalid(format!(
+                "the action `{}` needs a variant, choose one with --variant: {}",
+                action.id,
+                fitting()
+            ))),
+        };
+    };
+    let variant = variants
+        .iter()
+        .find(|v| v.id == *id)
+        .ok_or_else(|| unknown("variant", id, variants.iter().map(|v| &v.id)))?;
+    if !variant.applies_to(&action.id) {
+        let fitting = match fitting() {
+            none if none.is_empty() => "It has no variants".to_owned(),
+            some => format!("It has {some}"),
+        };
+        return Err(Error::invalid(format!(
+            "the variant `{id}` is not for the action `{}`. {fitting}",
+            action.id
+        )));
+    }
+    Ok(Some(variant))
+}
+
+/// The limits for extra arguments, also in a report from another computer.
+pub(crate) fn check_args(args: &[String]) -> Result<()> {
+    if args.len() > ARGS_LIMIT || args.iter().map(String::len).sum::<usize>() > ARGS_BYTES {
+        return Err(Error::invalid(format!(
+            "there are more extra arguments than {ARGS_LIMIT}, or they are longer than {ARGS_BYTES} bytes together"
+        )));
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err(Error::invalid("an argument can't contain a NUL character"));
+    }
+    Ok(())
 }
 
 fn unknown<'a>(what: &str, id: &Id, known: impl Iterator<Item = &'a Id>) -> Error {

@@ -36,6 +36,19 @@ case "$1" in
 esac
 "#;
 
+/// Part of a manifest: an action with `more` lines.
+pub fn action(id: &str, label: &str, more: &str) -> String {
+    format!(
+        "[[action]]\nid = \"{id}\"\nlabel = \"{label}\"\n{more}\nrun.TARGET.command = [\"app\", \"{id}\"]\n"
+    )
+}
+
+pub fn variant(id: &str, label: &str, more: &str) -> String {
+    format!(
+        "[[variant]]\nid = \"{id}\"\nlabel = \"{label}\"\n{more}\nenv = {{ LOOK = \"{id}\" }}\n"
+    )
+}
+
 impl Machine {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -57,30 +70,41 @@ impl Machine {
     }
 
     pub fn publish_with(&self, title: &str, target: &str, data: &[u8]) -> Release {
+        let parts = [
+            action("play", "Play", ""),
+            action("fail", "Fail", ""),
+            action("wait", "Wait", ""),
+            variant("garden", "Painted garden", ""),
+            variant("flat", "Flat colours", ""),
+        ];
+        self.publish_parts(title, target, data, &parts.concat(), None)
+    }
+
+    /// With these actions and variants. `TARGET` in them is the platform.
+    pub fn publish_parts(
+        &self,
+        title: &str,
+        target: &str,
+        data: &[u8],
+        parts: &str,
+        revision: Option<&str>,
+    ) -> Release {
         let project = self.dir.path().join("project");
         let out = project.join("out");
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("app"), APP).unwrap();
         fs::set_permissions(out.join("app"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(out.join("data"), data).unwrap();
-        let action = |id: &str, label: &str| {
-            format!(
-                "[[action]]\nid = \"{id}\"\nlabel = \"{label}\"\nrun.{target}.command = [\"app\", \"{id}\"]\n"
-            )
-        };
         let manifest = format!(
-            "[app]\nid = \"court\"\nname = \"Sunward Court\"\n[build.{target}]\noutput = \"out\"\n{}{}{}\
-             [[variant]]\nid = \"garden\"\nlabel = \"Painted garden\"\nenv = {{ LOOK = \"garden\" }}\n\
-             [[variant]]\nid = \"flat\"\nlabel = \"Flat colours\"\nenv = {{ LOOK = \"flat\" }}\n",
-            action("play", "Play"),
-            action("fail", "Fail"),
-            action("wait", "Wait"),
+            "[app]\nid = \"court\"\nname = \"Sunward Court\"\n[build.{target}]\noutput = \"out\"\n{}",
+            parts.replace("TARGET", target)
         );
         fs::write(project.join("rampe.toml"), manifest).unwrap();
         let plan = publish::plan(publish::Request {
             manifest: project.join("rampe.toml"),
             title: Some(title.to_owned()),
             notes: "Look at the **fountain**.".to_owned(),
+            revision: revision.map(str::to_owned),
             ..publish::Request::default()
         });
         publish::publish(&self.store, &plan.unwrap(), &mut |_| {}).unwrap()

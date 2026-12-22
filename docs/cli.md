@@ -46,6 +46,10 @@ rampe runs show 20261222-1015                              # the start of an id 
 - Commit first, and git-ignore the output directory. Otherwise the release is marked as made from uncommitted changes.
 - What build commands print goes to standard error, and so does the app's output during `rampe run`. Standard output has only the result.
 - Say in `--notes` what to look at. Publish several looks of the same thing as variants of one release.
+- If the app can't start without a variant, give the action a `default_variant`, or `requires_variant = true` if people should choose.
+- An action for agents, such as a smoke test, gets `hidden = true` and is started with `--action`.
+- If the manifest is in another repository than the app, say what the app was: `--revision "$(git -C ../game describe --always)"`.
+- To try something once, pass arguments instead of publishing again: `rampe run clock -- --seed=7`. They are in the run and in its report.
 
 ## Use another machine's releases
 
@@ -81,7 +85,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | Command | Does |
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
-| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--target T]… [--dry-run]` | Builds and adds a release |
+| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--dry-run]` | Builds and adds a release. `REV` is the [app's own revision](architecture.md#manifest), one line |
 | `server invite [--url URL] [--name NAME]` | Prints the link that adds this machine as a source. The address is `public_url` in `server.toml`, or `--url` if there is none |
 | `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
@@ -92,12 +96,12 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away |
 | `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
-| `releases show RELEASE` | One release with its notes, actions and variants |
+| `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, and variants |
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
 | `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
-| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report]` | Starts it and waits for its end. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
+| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report] [-- ARGS…]` | Starts it and waits for its end. Without `--variant` it uses the action's default, and if there is none and one is required, it lists them and ends with 2. `ARGS` go to the app after its own. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
 | `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers. `list` warns about each run that it can't read and leaves it out |
 | `runs note RUN TEXT` | Changes your note about a run that has ended here, an empty one removes it. A report that is already sent keeps the old one |
 | `runs send [RUN]` | Sends the reports that are waiting, or this one in any case |
@@ -142,7 +146,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `source add\|remove` | `{source: source, done}` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
-| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, builds: [{target, command, output}]}` |
+| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}]}` |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
 | `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
@@ -153,7 +157,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `storage show --source` | The same with `source` instead of `store` |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, explanation, frees}], unreferenced, total_before, total_after, over_limit}`, and `source` if given |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
 A **run**:
 
@@ -161,7 +165,7 @@ A **run**:
 {
   "run": "20261222-101530-d4e5f6",
   "source": "local", "app": "clock", "release": "20261222-101500-a1b2c3", "key": "9f86d081…",
-  "target": "linux-x86_64", "action": "play", "variant": null, "note": "smoke test",
+  "target": "linux-x86_64", "action": "play", "variant": null, "args": [], "note": "smoke test",
   "started": "2026-12-22T10:15:30.120Z", "ended": "2026-12-22T10:15:31.480Z",
   "outcome": { "status": "exited", "code": 0 },
   "output_bytes": 24, "output_dropped": 0,
@@ -170,6 +174,8 @@ A **run**:
   "log": "/…/output.log", "files_dir": "/…/files"
 }
 ```
+
+`args` are the extra arguments, always as a list. In the text output of `runs show`, those with anything but plain characters are quoted and escaped.
 
 `outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.
 

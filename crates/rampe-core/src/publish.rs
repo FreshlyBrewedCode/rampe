@@ -12,7 +12,7 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::manifest::{Build, Manifest};
 use crate::model::{
-    Action, BuildCommand, Commit, FORMAT, Payload, PayloadKind, ReleaseRecord, Target,
+    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, Target, Variant,
 };
 use crate::release::{self, Release};
 use crate::source::TrustedSource;
@@ -26,6 +26,8 @@ pub struct Request {
     pub notes: String,
     /// The short commit id if not given.
     pub version: Option<String>,
+    /// What people call the state of the app, if the commit doesn't say it.
+    pub revision: Option<String>,
     /// All that the manifest can build if empty.
     pub targets: Vec<Target>,
 }
@@ -41,6 +43,7 @@ pub struct Plan {
     pub notes: String,
     pub version: String,
     pub commit: Option<Commit>,
+    pub revision: Option<String>,
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
@@ -92,6 +95,7 @@ pub fn plan(request: Request) -> Result<Plan> {
         notes: request.notes,
         version,
         commit,
+        revision: request.revision,
     };
     // Finds a bad title now and not after a long build.
     plan.check_texts()?;
@@ -102,7 +106,10 @@ impl Plan {
     fn check_texts(&self) -> Result<()> {
         crate::model::check_line("the version", &self.version, 100)?;
         crate::model::check_line("the title", &self.title, 200)?;
-        crate::model::check_text("the notes", &self.notes, 64 * 1024)
+        crate::model::check_text("the notes", &self.notes, 64 * 1024)?;
+        self.revision
+            .as_deref()
+            .map_or(Ok(()), crate::model::check_revision)
     }
 
     pub fn build(&self, target: &Target) -> &Build {
@@ -117,6 +124,19 @@ impl Plan {
         }
         actions.retain(|action| !action.run.is_empty());
         actions
+    }
+
+    /// The variants that are for one of these actions, without a word about the others.
+    fn variants(&self, actions: &[Action]) -> Vec<Variant> {
+        let mut variants = self.manifest.variants.clone();
+        variants.retain_mut(|variant| match &mut variant.actions {
+            None => true,
+            Some(of) => {
+                of.retain(|id| actions.iter().any(|a| a.id == *id));
+                !of.is_empty()
+            }
+        });
+        variants
     }
 }
 
@@ -150,8 +170,8 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         });
     }
     let created = files::now();
-    let record = ReleaseRecord {
-        format: FORMAT,
+    let mut record = ReleaseRecord {
+        format: 0,
         app: plan.manifest.app.clone(),
         release: files::timed_id(created)?,
         version: plan.version.clone(),
@@ -159,10 +179,12 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         notes: plan.notes.clone(),
         created,
         commit: plan.commit.clone(),
+        revision: plan.revision.clone(),
+        variants: plan.variants(&actions),
         actions,
-        variants: plan.manifest.variants.clone(),
         payloads,
     };
+    record.format = record.lowest_format();
     let signed = release::sign(&record, &key)?;
     let name = ReleaseRef {
         source: Store::LOCAL.parse()?,

@@ -7,8 +7,8 @@ use serde::Deserialize;
 
 use crate::error::{At, Error, Result};
 use crate::model::{
-    Action, App, BuildCommand, Id, RelativePath, Target, Variant, check_actions, check_line,
-    check_variants,
+    Action, App, BuildCommand, Id, RelativePath, Target, Variant, check_actions, check_choices,
+    check_line, check_variants,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -67,6 +67,7 @@ impl Manifest {
         check_line("the app name", &self.app.name, 100)?;
         check_actions(&self.actions)?;
         check_variants(&self.variants)?;
+        check_choices(&self.actions, &self.variants)?;
         if self.build.is_empty() {
             return Err(Error::invalid(
                 "there is nothing to publish, add a [build.<target>] section",
@@ -129,7 +130,15 @@ play = ["tools/islands", "solo"]
 "#;
 
     #[test]
-    fn reads_the_documented_example() {
+    fn the_example_in_the_docs_is_valid() {
+        let docs = include_str!("../../../docs/architecture.md");
+        let (_, rest) = docs.split_once("```toml\n").unwrap();
+        let (example, _) = rest.split_once("```").unwrap();
+        assert!(Manifest::parse(example).unwrap().actions[1].hidden);
+    }
+
+    #[test]
+    fn reads_commands_and_arguments() {
         let manifest = Manifest::parse(GOOD).unwrap();
         let target = "macos-arm64".parse().unwrap();
         let command = &manifest.actions[0].run[&target].command;
@@ -139,6 +148,64 @@ play = ["tools/islands", "solo"]
         );
         assert_eq!(command.args, ["--fullscreen"]);
         assert_eq!(manifest.variants[0].args, ["look=garden"]);
+    }
+
+    /// `GOOD` with a second action, and with these lines in its first action and its variant.
+    fn choices(play: &str, second: &str, garden: &str) -> Result<Manifest> {
+        let action = format!(
+            "[[action]]\nid = \"bench\"\nlabel = \"Benchmark\"\n{second}\n\
+             [action.run.macos-arm64]\ncommand = [\"bench\"]\n\n[[variant]]"
+        );
+        let text = GOOD
+            .replacen("label = \"Play\"", &format!("label = \"Play\"\n{play}"), 1)
+            .replacen("[[variant]]", &action, 1)
+            .replacen("args = [", &format!("{garden}\nargs = ["), 1);
+        Manifest::parse(&text)
+    }
+
+    #[test]
+    fn reads_what_is_known_about_choosing() {
+        let play = "default_variant = \"garden\"\nrequires_variant = true";
+        let manifest = choices(play, "hidden = true", "actions = [\"play\"]").unwrap();
+        let [play, bench] = &manifest.actions[..] else {
+            panic!()
+        };
+        assert_eq!(play.default_variant.as_ref().unwrap().as_str(), "garden");
+        assert!(play.requires_variant && !play.hidden && bench.hidden);
+        let garden = &manifest.variants[0];
+        assert!(garden.applies_to(&play.id) && !garden.applies_to(&bench.id));
+        // What is the same as saying nothing may be said here.
+        choices("hidden = false\nrequires_variant = false", "", "").unwrap();
+    }
+
+    #[test]
+    fn refuses_choices_that_do_not_fit() {
+        for (play, second, garden, expected) in [
+            ("default_variant = \"ivy\"", "", "", "doesn't exist"),
+            (
+                "default_variant = \"garden\"",
+                "",
+                "actions = [\"bench\"]",
+                "not for that action",
+            ),
+            ("", "", "actions = [\"tour\"]", "not an action"),
+            ("", "", "actions = []", "for no action"),
+            ("", "", "actions = [\"play\", \"play\"]", "twice"),
+            (
+                "requires_variant = true",
+                "",
+                "actions = [\"bench\"]",
+                "requires a variant",
+            ),
+            ("hidden = true", "hidden = true", "", "are hidden"),
+            ("hidden = \"yes\"", "", "", "boolean"),
+            ("secret = true", "", "", "unknown field"),
+            ("", "", "action = \"play\"", "unknown field"),
+        ] {
+            let error = choices(play, second, garden).unwrap_err();
+            assert_eq!(error.kind, crate::Kind::Invalid);
+            assert!(error.message.contains(expected), "{expected}: {error}");
+        }
     }
 
     #[test]

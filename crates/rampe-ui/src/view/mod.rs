@@ -99,8 +99,8 @@ pub struct Launcher {
     section: Section,
     release: Option<ReleaseRef>,
     run: Option<Id>,
-    /// The variant chosen for a release, if any was.
-    variants: BTreeMap<ReleaseRef, Id>,
+    /// The variant that was picked in a release for an action and those that share its choice.
+    variants: BTreeMap<(ReleaseRef, Id), Id>,
     /// Apps whose releases are folded away.
     folded: BTreeSet<(Id, Id)>,
     rows: Vec<Row>,

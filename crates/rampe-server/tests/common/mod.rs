@@ -36,6 +36,18 @@ impl Machine {
 
     /// Publishes an app that contains `data`.
     pub fn publish(&self, app: &str, title: &str, data: &[u8]) -> Release {
+        self.publish_as(app, title, data, "", None)
+    }
+
+    /// The same with more in the manifest, which follows its action, and with a revision.
+    pub fn publish_as(
+        &self,
+        app: &str,
+        title: &str,
+        data: &[u8],
+        more: &str,
+        revision: Option<&str>,
+    ) -> Release {
         let project = self.dir.path().join(format!("project-{app}"));
         let out = project.join("out");
         fs::create_dir_all(&out).unwrap();
@@ -50,12 +62,13 @@ impl Machine {
         let target = Target::current();
         let manifest = format!(
             "[app]\nid = \"{app}\"\nname = \"Demo\"\n[build.{target}]\noutput = \"out\"\n\
-             [[action]]\nid = \"play\"\nlabel = \"Play\"\nrun.{target}.command = [\"app\"]\n"
+             [[action]]\nid = \"play\"\nlabel = \"Play\"\nrun.{target}.command = [\"app\"]\n{more}"
         );
         fs::write(project.join("rampe.toml"), manifest).unwrap();
         let plan = publish::plan(publish::Request {
             manifest: project.join("rampe.toml"),
             title: Some(title.to_owned()),
+            revision: revision.map(str::to_owned),
             notes: "<script>alert('notes')</script>".to_owned(),
             ..publish::Request::default()
         });
