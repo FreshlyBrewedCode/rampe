@@ -1,0 +1,541 @@
+//! The way from a manifest to a running app, and everything that must stop on it.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rampe_core::cleanup::{Policy, Reason};
+use rampe_core::model::{BlobId, Id, Target};
+use rampe_core::release::{Release, Unverified};
+use rampe_core::run::{self, Outcome};
+use rampe_core::source::{Directory, Source, TrustedSource};
+use rampe_core::store::{FileState, ReleaseRef, State, Store};
+use rampe_core::{Kind, Result, publish};
+
+const APP: &str = r#"#!/bin/sh
+echo "args: $*"
+echo "variant: ${RAMPE_VARIANT-none} look: ${LOOK-none} store: ${RAMPE_STORE-none}" >&2
+echo saved > "$RAMPE_RUN_DIR/state.txt"
+test -z "$1" || sleep "$1"
+"#;
+
+/// A machine that publishes the demo app.
+struct Machine {
+    _dir: tempfile::TempDir,
+    store: Store,
+    project: PathBuf,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store")).unwrap();
+        store.create_key().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let target = Target::current();
+        let manifest = format!(
+            r#"
+            [app]
+            id = "demo"
+            name = "Demo"
+            [build.{target}]
+            command = ["sh", "build.sh"]
+            output = "out"
+            [[action]]
+            id = "play"
+            label = "Play"
+            run.{target}.command = ["app"]
+            [[action]]
+            id = "wait"
+            label = "Wait"
+            run.{target}.command = ["app", "30"]
+            [[variant]]
+            id = "garden"
+            label = "Garden"
+            args = ["", "look=garden"]
+            env = {{ LOOK = "garden" }}
+            "#
+        );
+        fs::write(project.join("rampe.toml"), manifest).unwrap();
+        fs::write(
+            project.join("build.sh"),
+            "mkdir -p out && cp app data out/ && chmod +x out/app",
+        )
+        .unwrap();
+        fs::write(project.join("app"), APP).unwrap();
+        let machine = Machine {
+            _dir: dir,
+            store,
+            project,
+        };
+        machine.set_data("1");
+        machine
+    }
+
+    /// Makes the next release differ from the last.
+    fn set_data(&self, data: &str) {
+        fs::write(self.project.join("data"), data).unwrap();
+    }
+
+    fn publish(&self) -> Release {
+        let request = publish::Request {
+            manifest: self.project.join("rampe.toml"),
+            ..publish::Request::default()
+        };
+        let plan = publish::plan(request).unwrap();
+        publish::publish(&self.store, &plan, &mut |_| {}).unwrap()
+    }
+
+    fn local(&self) -> TrustedSource {
+        TrustedSource::local(&self.store).unwrap()
+    }
+
+    fn blob(&self, release: &Release) -> PathBuf {
+        let sha = &release.record().payloads[0].sha256;
+        self.store.root().join("blobs").join(sha.as_str())
+    }
+
+    fn record(&self, release: &Release) -> PathBuf {
+        let id = release.record().release.as_str();
+        let root = self.store.root();
+        root.join("releases/local/demo")
+            .join(id)
+            .join("release.json")
+    }
+}
+
+fn id(text: &str) -> Id {
+    text.parse().unwrap()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).unwrap();
+    entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// A launcher that knows `machine` as the source `lab`.
+fn launcher(dir: &Path, machine: &Machine) -> (Store, TrustedSource) {
+    let keys = vec![machine.store.public_key().unwrap()];
+    let source = Directory::new(machine.store.root());
+    let store = Store::open(&dir.join("launcher")).unwrap();
+    (store, TrustedSource::new(id("lab"), keys, source))
+}
+
+fn prepare_error(store: &Store, source: &TrustedSource, release: &Release) -> rampe_core::Error {
+    let result = store.prepare(source, release, &Target::current());
+    result.err().expect("the build must not be usable")
+}
+
+const STRICT: Policy = Policy {
+    keep_newest: 0,
+    keep_days: 0,
+    max_total_mb: 1000,
+};
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::now()
+}
+
+#[test]
+fn a_release_travels_from_a_source_and_runs() {
+    let machine = Machine::new();
+    let published = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+
+    let listing = source.releases().unwrap();
+    assert!(listing.refused.is_empty());
+    let release = &listing.releases[0];
+    assert_eq!(release.record(), published.record());
+
+    let build = store.prepare(&source, release, &Target::current()).unwrap();
+    let request = run::Request {
+        variant: Some(id("garden")),
+        note: Some("looks fine".into()),
+        ..run::Request::default()
+    };
+    let running = run::start(&store, build, request, None).unwrap();
+    let record = running.wait(&AtomicBool::new(false)).unwrap();
+    assert_eq!(record.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(record.release.source, id("lab"));
+    assert_eq!(record.files[0].path, "state.txt");
+    let log = fs::read_to_string(store.run_dir(&record.run).join("output.log")).unwrap();
+    assert_eq!(
+        log,
+        "args:  look=garden\nvariant: garden look: garden store: none\n"
+    );
+    let read = store.run(record.run.as_str()).unwrap();
+    assert_eq!(read.note.as_deref(), Some("looks fine"));
+
+    // The source may go away, what is prepared still runs.
+    fs::remove_file(machine.blob(release)).unwrap();
+    store.prepare(&source, release, &Target::current()).unwrap();
+}
+
+#[test]
+fn a_key_counts_only_for_its_source() {
+    let [ours, theirs] = [Machine::new(), Machine::new()];
+    let release = ours.publish();
+    theirs.publish();
+    let key = |machine: &Machine| machine.store.public_key().unwrap();
+    let offer = |machine: &Machine| Directory::new(machine.store.root());
+
+    // Both keys are trusted, each for its own source. Swapped, everything is refused.
+    let good = TrustedSource::new(id("ours"), vec![key(&ours)], offer(&ours));
+    assert_eq!(good.releases().unwrap().releases.len(), 1);
+    for swapped in [
+        TrustedSource::new(id("theirs"), vec![key(&theirs)], offer(&ours)),
+        TrustedSource::new(id("ours"), vec![key(&ours)], offer(&theirs)),
+        TrustedSource::new(id("nobody"), vec![], offer(&ours)),
+    ] {
+        let listing = swapped.releases().unwrap();
+        assert!(listing.releases.is_empty());
+        assert!(listing.refused[0].reason.contains("trusted"));
+    }
+    let theirs = TrustedSource::new(id("theirs"), vec![key(&theirs)], offer(&ours));
+    let error = theirs
+        .release(&id("demo"), &release.record().release)
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    // A release verified for one source can't be fetched through another either.
+    assert_eq!(
+        prepare_error(&ours.store, &theirs, &release).kind,
+        Kind::Invalid
+    );
+}
+
+#[test]
+fn a_changed_record_is_listed_as_refused() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let path = machine.record(&release);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("\"app\"\n", "\"data\"\n")).unwrap();
+    assert_ne!(fs::read_to_string(&path).unwrap(), text);
+    let listing = machine.local().releases().unwrap();
+    assert!(listing.releases.is_empty());
+    assert!(listing.refused[0].reason.contains("changed after signing"));
+}
+
+#[test]
+fn a_genuine_release_under_another_id_is_refused() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = machine.record(&release);
+    let dir = dir.parent().unwrap();
+    fs::rename(dir, dir.with_file_name("99991231-235959-ffffff")).unwrap();
+    let listing = machine.local().releases().unwrap();
+    assert!(listing.refused[0].reason.contains("signed as"));
+}
+
+#[test]
+fn changed_payloads_never_unpack() {
+    type Change = fn(&mut Vec<u8>);
+    let cases: [(Change, &str); 3] = [
+        (|bytes| bytes[20] ^= 1, "SHA-256 differs"),
+        (|bytes| bytes.truncate(bytes.len() - 1), "ends after"),
+        (|bytes| bytes.push(0), "larger than"),
+    ];
+    for (change, expected) in cases {
+        let machine = Machine::new();
+        let release = machine.publish();
+        let path = machine.blob(&release);
+        let mut bytes = fs::read(&path).unwrap();
+        change(&mut bytes);
+        fs::write(&path, bytes).unwrap();
+
+        // Fetched by a launcher: nothing of it stays.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, source) = launcher(dir.path(), &machine);
+        let offered = source.releases().unwrap().releases.remove(0);
+        let error = prepare_error(&store, &source, &offered);
+        assert_eq!(error.kind, Kind::Refused);
+        assert!(error.message.contains(expected), "{error}");
+        for part in ["blobs", "builds", "tmp"] {
+            assert!(names(&store.root().join(part)).is_empty(), "{part}");
+        }
+
+        // Damaged in the store itself, after it was accepted.
+        let error = prepare_error(&machine.store, &machine.local(), &release);
+        assert!(error.message.contains(expected), "{error}");
+        assert!(names(&machine.store.root().join("builds")).is_empty());
+        let state = machine.store.check_file(&release.record().payloads[0]);
+        assert!(matches!(state.unwrap(), FileState::Damaged { .. }));
+    }
+}
+
+/// A source whose connection breaks after some bytes.
+struct Interrupted(Directory);
+
+impl Source for Interrupted {
+    fn releases(&self) -> Result<Vec<(Id, Id)>> {
+        self.0.releases()
+    }
+    fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
+        self.0.signed_record(app, release)
+    }
+    fn blob(&self, blob: &BlobId) -> Result<Box<dyn Read>> {
+        Ok(Box::new(self.0.blob(blob)?.take(100)))
+    }
+}
+
+#[test]
+fn a_truncated_download_is_refused_and_can_be_repeated() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, good) = launcher(dir.path(), &machine);
+    let keys = vec![machine.store.public_key().unwrap()];
+    let broken = Interrupted(Directory::new(machine.store.root()));
+    let broken = TrustedSource::new(id("lab"), keys, broken);
+    let release = broken
+        .release(&id("demo"), &release.record().release)
+        .unwrap();
+    let error = prepare_error(&store, &broken, &release);
+    assert!(error.message.contains("ends after 100 of"), "{error}");
+    store.prepare(&good, &release, &Target::current()).unwrap();
+}
+
+#[test]
+fn a_source_cannot_replace_a_known_release() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, source) = launcher(dir.path(), &machine);
+    let offered = source.releases().unwrap().releases.remove(0);
+    store
+        .prepare(&source, &offered, &Target::current())
+        .unwrap();
+    // The launcher's own copy differs from what the source says now.
+    let release = release.record().release.as_str();
+    let copy = store.root().join("releases/lab/demo").join(release);
+    fs::write(copy.join("release.json"), "{}").unwrap();
+    let error = prepare_error(&store, &source, &offered);
+    assert!(error.message.contains("never changes"), "{error}");
+}
+
+#[test]
+fn cleanup_keeps_the_record_and_says_expired() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let store = &machine.store;
+    let here = Target::current();
+    drop(store.prepare(&machine.local(), &release, &here).unwrap());
+
+    let planned = store.clean(&STRICT, now(), true).unwrap();
+    assert_eq!(planned.releases[0].reason, Reason::Old);
+    assert_eq!(store.state(&release, &here), State::Ready);
+
+    let cleaned = store.clean(&STRICT, now(), false).unwrap();
+    assert_eq!(cleaned.releases, planned.releases);
+    assert!(cleaned.total_after < cleaned.total_before);
+    assert_eq!(store.state(&release, &here), State::Expired);
+    assert_eq!(machine.local().releases().unwrap().releases.len(), 1);
+    let error = prepare_error(store, &machine.local(), &release);
+    assert_eq!(error.kind, Kind::Unavailable);
+    assert!(error.message.contains("expired"), "{error}");
+}
+
+#[test]
+fn shared_files_survive_until_the_last_release_goes() {
+    let machine = Machine::new();
+    let store = &machine.store;
+    let [one, two] = [machine.publish(), machine.publish()];
+    assert_eq!(machine.blob(&one), machine.blob(&two));
+    store.set_pinned(&ReleaseRef::from(&two), true).unwrap();
+    store.clean(&STRICT, now(), false).unwrap();
+    assert!(machine.blob(&two).exists());
+    store.remove(&ReleaseRef::from(&one)).unwrap();
+    assert!(machine.blob(&two).exists());
+
+    let two = ReleaseRef::from(&two);
+    assert_eq!(store.remove(&two).unwrap_err().kind, Kind::Busy);
+    store.set_pinned(&two, false).unwrap();
+    store.remove(&two).unwrap();
+    assert!(names(&store.root().join("blobs")).is_empty());
+    assert!(store.release_refs().unwrap().is_empty());
+}
+
+#[test]
+fn nothing_goes_while_it_is_prepared_or_runs() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let name = ReleaseRef::from(&release);
+    let store = &machine.store;
+    let is_kept = || {
+        let cleaned = store.clean(&STRICT, now(), false).unwrap();
+        assert_eq!(cleaned.releases[0].reason, Reason::InUse);
+        assert_eq!(store.remove(&name).unwrap_err().kind, Kind::Busy);
+    };
+    let build = store
+        .prepare(&machine.local(), &release, &Target::current())
+        .unwrap();
+    is_kept();
+
+    let request = run::Request {
+        action: Some(id("wait")),
+        ..run::Request::default()
+    };
+    let running = run::start(store, build, request, None).unwrap();
+    is_kept();
+    assert_eq!(store.runs().unwrap()[0].outcome, Outcome::Running);
+
+    // Stopping it ends the script and its `sleep`, long before the 30 seconds.
+    let record = running.wait(&AtomicBool::new(true)).unwrap();
+    assert!(matches!(record.outcome, Outcome::Killed { .. }));
+    // The other tests start processes too, and one of them can hold a copy of the lock for an
+    // instant. So it may take more than one look.
+    let gone = || {
+        let cleaned = store.clean(&STRICT, now(), false).unwrap();
+        cleaned.releases[0].reason == Reason::Old
+    };
+    assert!((0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        gone()
+    }));
+    assert_eq!(store.runs().unwrap().len(), 1);
+}
+
+#[test]
+fn unknown_actions_and_variants_name_the_known_ones() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let start = |request| {
+        let build = machine
+            .store
+            .prepare(&machine.local(), &release, &Target::current());
+        run::start(&machine.store, build.unwrap(), request, None)
+            .err()
+            .unwrap()
+    };
+    let error = start(run::Request {
+        action: Some(id("fly")),
+        ..run::Request::default()
+    });
+    assert!(error.message.contains("play, wait"), "{error}");
+    let error = start(run::Request {
+        variant: Some(id("desert")),
+        ..run::Request::default()
+    });
+    assert!(error.message.contains("garden"), "{error}");
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
+fn publishing_and_cleaning_at_once_loses_nothing() {
+    let machines = [Machine::new(), Machine::new(), Machine::new()];
+    // Three projects publish into one store.
+    let shared = &machines[0].store;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let publishers: Vec<_> = machines
+            .iter()
+            .enumerate()
+            .map(|(number, machine)| {
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        machine.set_data(&format!("{number} {round}"));
+                        let request = publish::Request {
+                            manifest: machine.project.join("rampe.toml"),
+                            ..publish::Request::default()
+                        };
+                        let plan = publish::plan(request).unwrap();
+                        publish::publish(shared, &plan, &mut |_| {}).unwrap();
+                    }
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                shared.clean(&Policy::default(), now(), false).unwrap();
+            }
+        });
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    let listing = TrustedSource::local(shared).unwrap().releases().unwrap();
+    assert_eq!(listing.releases.len(), 24);
+    for release in &listing.releases {
+        let state = shared.check_file(&release.record().payloads[0]).unwrap();
+        assert_eq!(state, FileState::Ok);
+    }
+
+    let one = Policy {
+        keep_newest: 1,
+        ..STRICT
+    };
+    shared.clean(&one, now(), false).unwrap();
+    assert_eq!(names(&shared.root().join("blobs")).len(), 1);
+}
+
+#[test]
+fn what_a_crash_leaves_is_cleaned_up() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let root = machine.store.root();
+    // A process died while packing, and another between adding a file and its record.
+    fs::create_dir(root.join("tmp/dead")).unwrap();
+    fs::write(root.join("tmp/dead/.lock"), "").unwrap();
+    fs::write(root.join("tmp/dead/half"), "half").unwrap();
+    fs::write(root.join("blobs").join("ab".repeat(32)), "orphan").unwrap();
+    let cleaned = machine
+        .store
+        .clean(&Policy::default(), now(), false)
+        .unwrap();
+    assert_eq!(cleaned.unreferenced, 6);
+    assert!(names(&root.join("tmp")).is_empty());
+    assert_eq!(names(&root.join("blobs")).len(), 1);
+    assert!(machine.blob(&release).exists());
+}
+
+#[test]
+fn an_unreadable_record_stops_guessing() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    fs::write(machine.record(&release), "garbage").unwrap();
+    let cleaned = machine.store.clean(&STRICT, now(), false).unwrap();
+    assert_eq!(cleaned.releases[0].reason, Reason::Unreadable);
+    assert!(machine.blob(&release).exists());
+}
+
+#[test]
+fn a_directory_that_is_no_store_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("thesis.txt"), "").unwrap();
+    assert_eq!(Store::open(dir.path()).err().unwrap().kind, Kind::Invalid);
+    assert_eq!(names(dir.path()), ["thesis.txt"]);
+
+    let newer = tempfile::tempdir().unwrap();
+    fs::write(newer.path().join("format"), "2\n").unwrap();
+    let error = Store::open(newer.path()).err().unwrap();
+    assert!(error.message.contains("Update Rampe"), "{error}");
+}
+
+#[test]
+fn background_children_do_not_block_the_end() {
+    let machine = Machine::new();
+    let script = "#!/bin/sh\nsleep 20 &\necho started\n";
+    fs::write(machine.project.join("app"), script).unwrap();
+    let release = machine.publish();
+    let build = machine
+        .store
+        .prepare(&machine.local(), &release, &Target::current());
+    let start = std::time::Instant::now();
+    let running = run::start(
+        &machine.store,
+        build.unwrap(),
+        run::Request::default(),
+        None,
+    );
+    let record = running.unwrap().wait(&AtomicBool::new(false)).unwrap();
+    assert_eq!(record.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(record.output_bytes, 8);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
