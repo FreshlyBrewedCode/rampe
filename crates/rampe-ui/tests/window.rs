@@ -4,6 +4,7 @@ mod common;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use common::{Desk, Machine, action, id, state, there, variant};
 use gpui_kit::{
@@ -537,6 +538,7 @@ fn a_report_that_was_not_sent_can_be_sent_again(cx: &mut TestAppContext) {
         &mut screen,
         Sending::Failed {
             reason: "lab doesn't answer".into(),
+            again: true,
         },
     );
     screen.view(|view, window, cx| view.show_run(run.clone(), window, cx));
@@ -544,16 +546,77 @@ fn a_report_that_was_not_sent_can_be_sent_again(cx: &mut TestAppContext) {
     screen.click("send");
     assert_eq!(screen.asked(), [Intent::Send(run.clone())]);
 
-    // While it waits for the note, it can also go without one.
-    show(&mut screen, Sending::Waiting);
-    assert!(!screen.has("send"));
-    screen.click("save-note");
-    assert_eq!(screen.asked(), [Intent::Send(run.clone())]);
+    // The report is there, the note isn't.
+    let data = {
+        let first = &mut data.runs.as_mut().unwrap()[0];
+        first.note = "Too dark.".into();
+        first.sending = Some(Sending::Sent);
+        first.note_sending = Some(Sending::Failed {
+            reason: "the Rampe there is older".into(),
+            again: false,
+        });
+        data
+    };
+    screen.show(&data);
+    assert_eq!(screen.label("trouble"), "The Rampe there is older.");
+    assert!(screen.label("note-state").contains("doesn't have it"));
+    screen.click("send");
+    assert_eq!(screen.asked(), [Intent::Send(run)]);
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_comes_to_the_front_and_asks_for_a_note(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let first = machine.publish("Softer shadows");
+    let second = machine.publish("Painted garden");
+    let (mut desk, data) = open_data(&machine, 2);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    let mut play = |release: &ReleaseRef| {
+        let before = machine.store.runs().unwrap().len();
+        desk.play(release, "play", None);
+        desk.until("ended", |d| {
+            d.all_runs().len() > before && !d.all_runs()[0].is_running()
+        })
+    };
+    // Somebody looked at something else meanwhile.
+    screen.view(|view, window, cx| view.go(Section::Storage, window, cx));
+    screen.asked();
+    let data = play(&first);
+    let run = data.all_runs()[0].id.clone();
+    screen.show(&data);
+    assert_eq!(screen.section(), Section::Releases);
+    assert_eq!(screen.selected().as_ref(), Some(&first));
+    // No click is needed to write.
+    screen.type_text("Slower");
+    assert_eq!(screen.asked(), []);
+    // The same data again takes nothing away from somebody who has moved on.
+    screen.view(|view, window, cx| view.go(Section::Storage, window, cx));
+    screen.show(&data);
+    assert_eq!(screen.section(), Section::Storage);
+
+    // Whoever is writing goes on writing.
+    screen.view(|view, window, cx| view.show_release(first.clone(), window, cx));
     screen.click("note-area");
-    screen.type_text("ok");
-    assert!(screen.asked().contains(&Intent::Writing(run.clone())));
-    screen.click("save-note");
-    assert_eq!(screen.asked(), [Intent::SaveNote(run, "ok".into())]);
+    screen.type_text(", please");
+    let data = play(&second);
+    screen.show(&data);
+    assert_eq!(screen.selected().as_ref(), Some(&first));
+    screen.type_text(".");
+
+    // A note that nobody goes on with is saved by itself.
+    assert_eq!(screen.asked(), []);
+    screen.cx.executor().advance_clock(Duration::from_secs(30));
+    screen.cx.run_until_parked();
+    assert_eq!(screen.asked(), []);
+    screen.cx.executor().advance_clock(Duration::from_secs(31));
+    screen.cx.run_until_parked();
+    let asked = screen.asked();
+    let [Intent::SaveNote(of, text)] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+    // Coming back by a click puts the cursor where it was clicked.
+    assert_eq!((of, text.len()), (&run, "Slower, please.".len()));
 }
 
 #[gpui_kit::test]

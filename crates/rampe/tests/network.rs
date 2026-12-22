@@ -47,17 +47,24 @@ impl Drop for Background {
 
 /// Serves a machine and returns the link that adds it as `lab`.
 fn serve(machine: &Machine) -> (Background, String) {
+    let (server, _, link) = serve_at(machine, "127.0.0.1:0");
+    (server, link)
+}
+
+/// The same at a known address. Also says which it is.
+fn serve_at(machine: &Machine, address: &str) -> (Background, String, String) {
     let args = [
         "serve",
         "--listen",
-        "127.0.0.1:0",
+        address,
         "--unauthenticated-for-development",
     ];
     let mut server = Background::start(machine, &args);
     let url = server.line()["listening"].as_str().unwrap().to_owned();
     let args = ["server", "invite", "--url", &url, "--name", "lab"];
     let link = machine.json(0, &args)["link"].as_str().unwrap().to_owned();
-    (server, link)
+    let address = url.trim_start_matches("http://").to_owned();
+    (server, address, link)
 }
 
 fn kind(error: &Value) -> &str {
@@ -340,10 +347,11 @@ fn a_report_comes_back_to_whoever_waits_for_it() {
     assert_eq!(fs::read_to_string(file).unwrap(), "play\n");
     assert_eq!(there.json(0, &["runs", "list"])["runs"][0], report);
 
-    // A later note stays here, and nobody rewrites what somebody else wrote.
+    // A later note follows, and nobody rewrites what somebody else wrote.
     let run_id = run["run"].as_str().unwrap();
     let noted = here.json(0, &["runs", "note", run_id, "- fine\n- after all"]);
     assert_eq!(noted["note"], "- fine\n- after all");
+    assert_eq!(noted["note_report"]["state"], "sent");
     assert_eq!(here.json(0, &["runs", "show", run_id]), noted);
     here.json(2, &["runs", "note", run_id, &"n".repeat(65_537)]);
     assert_eq!(
@@ -352,7 +360,14 @@ fn a_report_comes_back_to_whoever_waits_for_it() {
     );
     here.json(3, &["runs", "note", "nothing", "x"]);
     there.json(2, &["runs", "note", run_id, "mine"]);
-    assert_eq!(there.json(0, &["runs", "show", run_id]), report);
+    let noted = there.json(0, &["runs", "show", run_id]);
+    assert_eq!(noted["note"], Value::Null);
+    assert_ne!(noted["received"]["note"], report["received"]["note"]);
+    let text = there.text(0, &["runs", "show", run_id]);
+    assert!(
+        text.contains("\nnote state  removed from elsewhere"),
+        "{text}"
+    );
 
     // An app that ends badly is what its author most wants to hear of.
     let failed = here.json(7, &["run", "hello", "--action", "fail"]);
@@ -479,6 +494,89 @@ fn choices_and_extra_arguments_travel_both_ways() {
         (&json!([]), &bad.clone().into())
     );
     here.json(3, &["run", "hello", &bad]);
+}
+
+#[test]
+fn a_note_reaches_whoever_waits_for_it_however_late() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    let (server, address, link) = serve_at(&there, "127.0.0.1:0");
+    here.text(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let run = here.json(0, &["run", "hello", "--fetch"]);
+    assert_eq!(run["note_report"]["state"], "off");
+    let id = run["run"].as_str().unwrap();
+
+    // The report is here at once, and the note is waited for next.
+    let args = ["runs", "wait", "--release", &release, "--timeout", "0"];
+    let report = there.json(0, &args);
+    assert_eq!(
+        (&report["run"], &report["note"]),
+        (&run["run"], &Value::Null)
+    );
+    assert_eq!(report["received"]["note"], Value::Null);
+    let args = ["runs", "wait", "--note", id, "--timeout", "0"];
+    assert_eq!(kind(&there.json(10, &args)), "timeout");
+    let args = ["runs", "wait", "--note", id, "--timeout", "60", "--json"];
+    let waiting = there.command(&args).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let noted = here.json(0, &["runs", "note", id, "The path reads well."]);
+    assert_eq!(noted["note_report"]["state"], "sent");
+    let output = waiting.wait_with_output().unwrap();
+    check(0, &args, &output);
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["note"], "The path reads well.");
+    let at = first["received"]["note"]["at"].as_str().unwrap();
+    assert_eq!(there.json(0, &["runs", "list"])["runs"][0], first);
+
+    // The server is away while the note is changed, and back before the next sync.
+    drop(server);
+    let changed = here.json(0, &["runs", "note", id, "On second thought, too dark."]);
+    assert_eq!(changed["note"], "On second thought, too dark.");
+    assert_eq!(
+        (
+            &changed["note_report"]["state"],
+            &changed["note_report"]["retry"]
+        ),
+        (&"failed".into(), &true.into())
+    );
+    assert_eq!(changed["report"]["state"], "sent");
+    let text = here.text(0, &["runs", "show", id]);
+    assert!(text.contains("\nnote state  could not be sent"), "{text}");
+    here.json(9, &["runs", "send"]);
+    let args = [
+        "runs",
+        "wait",
+        "--note",
+        id,
+        "--since",
+        at,
+        "--timeout",
+        "60",
+        "--json",
+    ];
+    let waiting = there.command(&args).stdout(Stdio::piped()).spawn().unwrap();
+    let (_server, ..) = serve_at(&there, &address);
+    here.json(0, &["sync"]);
+    let output = waiting.wait_with_output().unwrap();
+    check(0, &args, &output);
+    let second: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(second["note"], "On second thought, too dark.");
+    let run = here.json(0, &["runs", "show", id]);
+    assert_eq!(run["note_report"]["state"], "sent");
+    assert_eq!(here.json(0, &["runs", "send"])["runs"], json!([]));
+    let text = there.text(0, &["runs", "show", id]);
+    assert!(
+        text.contains("\nnote state  arrived from elsewhere"),
+        "{text}"
+    );
+
+    here.json(2, &["runs", "wait", "--note", id, "--timeout", "0"]);
+    there.json(3, &["runs", "wait", "--note", "nothing", "--timeout", "0"]);
+    for bad in [&["--since", at][..], &["--note", id, "--app", "hello"]] {
+        there.text(2, &[&["runs", "wait"], bad].concat());
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ use clap::{Args, Parser, Subcommand};
 use rampe_core::cleanup::Policy;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
-use rampe_core::report::{Sending, Wanted};
+use rampe_core::report::Wanted;
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
 use rampe_core::store::{FileState, State, Store};
@@ -174,16 +174,25 @@ enum Runs {
     List { app: Option<Id> },
     /// Show one run with the end of its output. RUN is an id or the start of one.
     Show { run: String },
-    /// Change your note about a run that has ended. An empty TEXT removes it.
+    /// Change your note about a run that has ended, and send it to the build server that gets the
+    /// report. An empty TEXT removes it.
     Note {
         run: String,
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
-    /// Send reports to the build servers of their releases. Default: all that are waiting.
+    /// Send reports and notes to the build servers of their releases. Default: all that are waiting.
     Send { run: Option<String> },
-    /// On a build server: wait until a report arrives from another computer, and show it.
+    /// On a build server: wait until a report arrives from another computer, or the note about one,
+    /// and show it.
     Wait {
+        /// Wait for the note about this run, whose report is here. Also counts one that is here
+        /// already.
+        #[arg(long, value_name = "RUN", conflicts_with_all = ["app", "release", "after"])]
+        note: Option<String>,
+        /// With --note: only a note that changed after this time, `received.note.at` in the JSON.
+        #[arg(long, value_name = "TIME", requires = "note")]
+        since: Option<jiff::Timestamp>,
         #[arg(long)]
         app: Option<Id>,
         /// Also counts a report that is here already.
@@ -289,17 +298,30 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Runs(Runs::Show { run }) => output::run_details(&store, &store.run(&run)?),
         Command::Runs(Runs::Note { run, text }) => {
             let run = store.set_note(&store.run(&run)?.run, &text)?;
-            if let Sending::Sent { .. } = run.report {
-                eprintln!("the build server keeps the note that it got with the report");
-            }
+            // The note is saved, whatever comes of this. The next run or sync tries again.
+            let run = match run.is_waiting() {
+                true => network::send_run(&store, &run.run)?,
+                false => run,
+            };
             output::run_details(&store, &run)
         }
         Command::Runs(Runs::Send { run }) => return network::send(&store, run),
+        Command::Runs(Runs::Wait {
+            note: Some(run),
+            since,
+            timeout,
+            ..
+        }) => {
+            let run = store.run(&run)?.run;
+            let timeout = timeout.map(Duration::from_secs);
+            output::run_details(&store, &store.wait_for_note(&run, since, timeout)?)
+        }
         Command::Runs(Runs::Wait {
             app,
             release,
             after,
             timeout,
+            ..
         }) => {
             let wanted = Wanted {
                 app,

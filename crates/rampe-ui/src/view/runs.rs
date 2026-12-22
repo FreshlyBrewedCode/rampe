@@ -61,10 +61,13 @@ impl Launcher {
     fn run_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let run = &self.data.all_runs()[at];
         let mut second = model::ago(run.started, self.now());
-        let sending = match &run.sending {
-            Some(Sending::Unsent) => Some("not sent"),
-            Some(Sending::Now) => Some("sending"),
-            Some(Sending::Failed { .. }) => Some("sending failed"),
+        let sending = match (&run.sending, &run.note_sending) {
+            (Some(Sending::Unsent), _) => Some("not sent"),
+            (Some(Sending::Now), _) | (_, Some(Sending::Now)) => Some("sending"),
+            (Some(Sending::Failed { .. }), _) => Some("sending failed"),
+            (Some(Sending::Sent), Some(Sending::Unsent | Sending::Failed { .. })) => {
+                Some("note not sent")
+            }
             _ => None,
         };
         // There is room for one more thing, so the more urgent one.
@@ -96,7 +99,13 @@ impl Launcher {
             .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)))
             .children(match (&run.from, run.is_running()) {
                 (Some(_), _) if run.note.is_empty() => None,
-                (Some(_), _) => Some(part("Note", run.note.clone()).into_any_element()),
+                (Some(_), _) => {
+                    let arrived = run.note_arrived.map(|at| model::ago(at, self.now()));
+                    let arrived =
+                        arrived.map(|ago| muted(format!("Arrived {ago}"), cx).text_size(px(13.)));
+                    let note = v_flex().gap_2().child(run.note.clone()).children(arrived);
+                    Some(part("Note", note).into_any_element())
+                }
                 (None, true) => {
                     let text = "The note can be written when it has ended.";
                     Some(muted(text, cx).into_any_element())
@@ -151,8 +160,8 @@ impl Launcher {
             )
     }
 
-    /// Whether the report has reached the one who published the release, if that isn't said with
-    /// the note already.
+    /// What is wrong with sending the report or the note, if something is. The line below the note
+    /// says the rest.
     pub(super) fn sending(
         &self,
         run: &Run,
@@ -170,32 +179,25 @@ impl Launcher {
                 .on_click(cx.listener(move |this, _, _, _| this.ask(Intent::Send(id.clone()))))
         };
         let server = &run.release.source;
-        match sending {
-            Sending::Waiting | Sending::Now | Sending::Sent => None,
-            Sending::Unsent => Some(
-                h_flex()
-                    .gap_3()
-                    .child(button("Send now"))
-                    .child(muted(
-                        format!("The report goes to {server} as soon as that answers."),
-                        cx,
-                    ))
-                    .into_any_element(),
-            ),
-            Sending::Failed { reason } => Some(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_start()
-                    .child(parts::trouble(
-                        "The report wasn't sent",
-                        model::sentence(reason),
-                        cx,
-                    ))
-                    .child(button("Send again"))
-                    .into_any_element(),
-            ),
-        }
+        let (heading, reason) = match (sending, &run.note_sending) {
+            (Sending::Unsent, _) => {
+                let text = format!("The report goes to {server} as soon as that answers.");
+                let row = h_flex().gap_3().child(button("Send now"));
+                return Some(row.child(muted(text, cx)).into_any_element());
+            }
+            (Sending::Failed { reason, .. }, _) => ("The report wasn't sent", reason),
+            (Sending::Sent, Some(Sending::Failed { reason, .. })) => {
+                ("The note wasn't sent", reason)
+            }
+            _ => return None,
+        };
+        let failed = v_flex()
+            .w_full()
+            .gap_3()
+            .items_start()
+            .child(parts::trouble(heading, model::sentence(reason), cx))
+            .child(button("Send again"));
+        Some(failed.into_any_element())
     }
 
     fn log(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {

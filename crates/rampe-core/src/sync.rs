@@ -85,7 +85,12 @@ impl Follow {
                 std::thread::sleep(PAUSE.saturating_sub(asked.elapsed()));
             }
             self.asked = Some(Instant::now());
-            let Some(offer) = self.server.offer(self.token.as_deref())? else {
+            let offer = self.server.offer(self.token.as_deref());
+            if offer.is_err() {
+                // That the server is back is news too, also if it has nothing new.
+                self.token = None;
+            }
+            let Some(offer) = offer? else {
                 continue;
             };
             let synced = self.keep(store, &offer)?;

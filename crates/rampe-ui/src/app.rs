@@ -170,7 +170,7 @@ async fn follow_outside(
 }
 
 /// Closing the window ends Rampe, and an app that Rampe started would lose its log then. So that
-/// is asked first. Notes that were typed are saved, and reports that waited for one are sent.
+/// is asked first. Notes that were typed are saved and sent, and so are the last reports.
 fn ask_before_closing(
     window: &mut Window,
     engine: &Engine,
@@ -203,8 +203,8 @@ fn ask_before_closing(
                 view::confirm_quit(&running, window, cx, finish);
                 return false;
             }
-            if engine.has_reports() {
-                let text = "Sending the last report, then Rampe closes.".into();
+            if engine.is_sending() {
+                let text = "Sending the last report or note, then Rampe closes.".into();
                 launcher.update(cx, |view, cx| {
                     view.tell(model::Notice { text, bad: false }, window, cx);
                 });

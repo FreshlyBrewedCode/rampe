@@ -130,6 +130,18 @@ fn size(record: &ReleaseRecord, target: &Target) -> u64 {
     }
 }
 
+fn sending(state: &Sending) -> Option<model::Sending> {
+    match state {
+        Sending::Off => None,
+        Sending::Unsent => Some(model::Sending::Unsent),
+        Sending::Sent { .. } => Some(model::Sending::Sent),
+        Sending::Failed { reason, retry, .. } => Some(model::Sending::Failed {
+            reason: model::plain(reason),
+            again: *retry,
+        }),
+    }
+}
+
 /// All runs, newest first, with the names from the releases that are still there.
 pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
     let known: BTreeMap<_, _> = releases.iter().map(|r| (&r.id, r)).collect();
@@ -158,14 +170,12 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
             folder: store.run_dir(&record.run),
             here: false,
             stopping: false,
-            sending: match record.report {
-                Sending::Off => None,
-                Sending::Unsent => Some(model::Sending::Unsent),
-                Sending::Sent { .. } => Some(model::Sending::Sent),
-                Sending::Failed { reason, .. } => Some(model::Sending::Failed {
-                    reason: model::plain(&reason),
-                }),
-            },
+            sending: sending(&record.report),
+            note_sending: sending(&record.note_report),
+            note_arrived: record
+                .received
+                .as_ref()
+                .and_then(|r| Some(r.note.as_ref()?.at)),
             from: record
                 .received
                 .map(|r| r.login.unwrap_or_else(|| "another computer".into())),

@@ -265,9 +265,16 @@ pub fn clean(store: &Store, source: &Id, dry_run: bool, yes: bool, json: bool) -
 pub fn send_waiting(store: &Store, source: &Id) -> Result<Vec<RunRecord>> {
     let tried = store.send_waiting(source)?;
     for run in &tried {
-        eprint!("{}", output::printable(&output::sending_line(run)));
+        eprint!("{}", output::printable(&output::sending_lines(run)));
     }
     Ok(tried)
+}
+
+/// The same for one run.
+pub fn send_run(store: &Store, run: &Id) -> Result<RunRecord> {
+    let run = store.send_waiting_run(run)?;
+    eprint!("{}", output::printable(&output::sending_lines(&run)));
+    Ok(run)
 }
 
 pub fn send(store: &Store, run: Option<String>) -> Result<(Output, u8)> {
@@ -281,8 +288,9 @@ pub fn send(store: &Store, run: Option<String>) -> Result<(Output, u8)> {
             all
         }
     };
-    let failed = runs.iter().find_map(|r| match r.report {
-        Sending::Failed { retry, .. } => Some(retry),
+    let mut states = runs.iter().flat_map(|r| [&r.report, &r.note_report]);
+    let failed = states.find_map(|state| match state {
+        Sending::Failed { retry, .. } => Some(*retry),
         _ => None,
     });
     let code = match failed {

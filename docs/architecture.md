@@ -150,7 +150,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Everything that a request can make expensive is bounded, see [server.md](server.md#routes). Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
 
-**Changes over the network** are reports, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
+**Changes over the network** are reports and the notes about them, pinning and removing for what was published there, and cleaning up the store by its own policy. The login alone doesn't allow them: any web page in a browser on the user's device can send requests that `tailscale serve` labels with the user's login. So a change needs a header of its own and a content type that a page can't send without asking first, the server never answers such a question, and a request that says which page it comes from is refused. Every change goes into `changes.log` with time and login before it happens, and its result after. If the first can't be written, nothing is changed.
 
 ## Launcher
 
@@ -180,11 +180,19 @@ An app runs in its own process group. Stopping sends SIGTERM to the group and SI
 
 ### Reports
 
-The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. The window holds a report back for a while so that the note can go with it, see [ui.md](ui.md#behaviour-worth-knowing). A note can be changed once the run has ended, but the server keeps what it got first. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
+The report of a run is its record, log and files. It goes back to the build server of the release when the run ends, and to nobody else: the source must still have the key that signed the release. `run --no-report` or `reports = false` in the source's file keeps it here. Each run says what became of its report: `off`, `unsent`, `sent` or `failed` with the reason. What failed because the server was away goes with the next run or sync. What the server doesn't want is not tried again by itself.
 
-On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, also one that is written later, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
+**The note follows the report**, whenever it is written or changed and as often as that happens. The report waits for nobody: people write late, and in the first playtest four of five reports arrived without a note, because each went only once and nothing could follow it. So the note has a state of its own, `note_report`, with the same four words.
 
-The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Agents read reports with `rampe runs list|show|wait --json`.
+- While the report hasn't arrived, the note goes with it. After that, only the note is sent. An attempt that seemed to fail can have brought the report with an earlier note, so the server says whether a report was new, and if not, the note is sent once more.
+- The sender numbers the versions of a note by the time they were written, always later than the one before. The server refuses a version that is older than what it has, so two that overtake each other end with the right one.
+- A note from before this existed is sent once, because nobody knows whether its report took it along. The server ignores one that it has.
+- The server takes a note only for a report from another computer, under the release that this belongs to. The release itself may be gone. It changes the note, the time it was written and `received.note`, which says when it arrived and from which login, and replaces the record in one step.
+- If the server has cleaned up the report, the note fails and says so. `rampe runs send RUN` sends both again.
+
+On the wire it is one line of JSON with the record and the length of the log, then the log and the files one after another. There is no archive to unpack, and all names and sizes are checked before anything is written. The limits are those of a run, 8 MiB of log, 256 MiB and 1000 files. A note has at most 65,536 characters, an error 4096 and a file's path 512. Links are not followed, also not those that appear after the run ended.
+
+The server keeps a report as a run of its own release, marked with `received`: when, and from which login. It appears at once or not at all. The first one with a run's id stays, a second one changes nothing. Only its note can change later. Agents read reports with `rampe runs list|show|wait --json`.
 
 A server that is older than the launcher leaves out what it doesn't know in the record and keeps the rest. So a report with extra arguments arrives there without them. A run that had none doesn't have the field `args` at all.
 

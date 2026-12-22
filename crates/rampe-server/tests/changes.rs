@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 const REPORT: &str = "application/x-rampe-report";
 const JSON: &str = "application/json";
+const NOTE: &str = "application/x-rampe-note+json";
 
 /// A request in the shape that launchers use.
 fn change(address: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> Answer {
@@ -105,6 +106,11 @@ fn other_sites_cannot_change_anything() {
             b"{\"dry_run\":false}".to_vec(),
         ),
         (
+            format!("{}/note", path_of(&release)),
+            NOTE,
+            b"{\"note\":\"too bright\"}".to_vec(),
+        ),
+        (
             path_of(&release),
             REPORT,
             report(&run_json(&release), b"file"),
@@ -175,7 +181,7 @@ fn other_sites_cannot_change_anything() {
         .iter()
         .map(|entry| entry["change"].as_str().unwrap())
         .collect();
-    assert_eq!(changes, ["report", "clean", "pin"]);
+    assert_eq!(changes, ["report", "note", "clean", "pin"]);
     assert!(
         log.iter()
             .all(|entry| entry["login"] == LOGIN && entry["time"].is_string())
@@ -199,10 +205,12 @@ fn a_report_is_kept_once_as_what_it_says() {
     let mut run = run_json(&release);
     // Claims about itself that are the server's to make.
     run["received"] = json!({"at": "2000-01-01T00:00:00Z", "login": "stranger@example.com"});
+    run["received"]["note"] = run["received"].clone();
     run["report"] = json!({"state": "unsent"});
     run["args"] = json!(["--seed=7", "", "a\u{1b}b"]);
     // From a launcher that knows more than this server: the rest is kept.
     run["surprise"] = json!(1);
+    run["note_report"] = json!({"state": "unsent"});
     assert_eq!(send(&report(&run, b"file")).status, 200);
 
     let kept = machine.store.run(RUN).unwrap();
@@ -213,6 +221,9 @@ fn a_report_is_kept_once_as_what_it_says() {
     let received = kept.received.clone().unwrap();
     assert_eq!(received.login.as_deref(), Some(LOGIN));
     assert!(received.at > "2026-01-01T00:00:00Z".parse().unwrap());
+    let note = received.note.unwrap();
+    assert_eq!((note.at, note.login.as_deref()), (received.at, Some(LOGIN)));
+    assert_eq!(kept.note_report, Sending::Off);
     let dir = machine.store.run_dir(&kept.run);
     assert_eq!(fs::read(dir.join("output.log")).unwrap(), b"log");
     let file = dir.join("files/saves/one.txt");
@@ -896,6 +907,18 @@ fn a_full_disk_hides_no_change() {
         assert_eq!(change(address, &path, JSON, body.as_bytes()).status, 500);
     }
     assert_eq!(send_report(address, &release, "r1", 1).status, 500);
+    let name = ReleaseRef::from(&release);
+    let body = report(&run_json(&release), b"file");
+    let length = body.len() as u64;
+    let kept = machine
+        .store
+        .receive_report(&name, &id(RUN), None, length, &body[..]);
+    assert!(kept.unwrap().new);
+    let answer = change_note(address, &release, &json!({"note": "brighter"}));
+    assert_eq!(answer.status, 500);
+    let run = machine.store.run(RUN).unwrap();
+    assert_eq!(run.note.as_deref(), Some("too dark"));
+    fs::remove_dir_all(machine.store.run_dir(&run.run)).unwrap();
     assert!(machine.record_dir(&release).exists() && machine.blob(&release).exists());
     assert!(!machine.store.is_pinned(&(&release).into()));
     assert!(machine.store.runs().unwrap().is_empty());
@@ -944,4 +967,571 @@ fn what_a_launcher_cannot_send_as_it_is_still_arrives() {
         .map(|f| f.path.as_str())
         .collect();
     assert_eq!(dropped, ["a\u{fffd}b", ".git/config"]);
+}
+
+fn change_note(address: SocketAddr, release: &Release, note: &Value) -> Answer {
+    let path = format!("{}/note", path_of(release));
+    change(address, &path, NOTE, note.to_string().as_bytes())
+}
+
+/// The stored record as it is on disk.
+fn stored(store: &Store, run: &str) -> Value {
+    let path = store.run_dir(&id(run)).join("run.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_note_follows_its_report_and_changes_nothing_else() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve(Access::logins(vec![LOGIN.into()]).unwrap());
+    let send = |path: &str, content_type: &str, body: &[u8]| {
+        let headers = [
+            "Rampe-Request: 1",
+            &format!("Tailscale-User-Login: {LOGIN}"),
+            &format!("Content-Type: {content_type}"),
+        ];
+        post(address, path, &headers, body)
+    };
+    let mut run = run_json(&release);
+    run["note"] = Value::Null;
+    let answer = send(&path_of(&release), REPORT, &report(&run, b"file"));
+    let answer: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(answer, json!({"done": true, "new": true}));
+    let before = stored(&machine.store, RUN);
+    assert_eq!(before["received"]["note"], Value::Null);
+    let dir = machine.store.run_dir(&id(RUN));
+    // What a crash in the middle of an earlier note would leave.
+    fs::write(dir.join("run.json.0a1b2c3d"), "{\"run\": \"2026").unwrap();
+
+    let path = format!("{}/note", path_of(&release));
+    let note = |text: &str, second: u32| {
+        let written = format!("2026-12-22T11:00:{second:02}Z");
+        let body = json!({"note": text, "written": written}).to_string();
+        send(&path, NOTE, body.as_bytes())
+    };
+    let answer = note("the path reads well\n", 10);
+    assert_eq!(
+        (answer.status, &*answer.text()),
+        (200, "{\"done\":true}"),
+        "{}",
+        answer.head
+    );
+    let first = machine.store.run(RUN).unwrap();
+    assert_eq!(first.note.as_deref(), Some("the path reads well"));
+    let arrived = first.received.unwrap().note.unwrap();
+    assert_eq!(arrived.login.as_deref(), Some(LOGIN));
+    // Only what is about the note differs.
+    let mut after = stored(&machine.store, RUN);
+    for field in ["note", "note_written"] {
+        after[field] = before[field].clone();
+    }
+    after["received"]["note"] = Value::Null;
+    assert_eq!(after, before);
+    assert_eq!(fs::read(dir.join("output.log")).unwrap(), b"log");
+    assert_eq!(fs::read(dir.join("files/saves/one.txt")).unwrap(), b"file");
+    assert_eq!(count(&dir), 4);
+
+    // The same again is no change, and an earlier one that comes late doesn't win.
+    let lines = log(&machine).len();
+    assert_eq!(note("the path reads well", 10).status, 200);
+    let late = note("the path", 9);
+    assert_eq!((late.status, late.text().contains("later")), (400, true));
+    let body = json!({"note": "from before notes had times"}).to_string();
+    assert_eq!(send(&path, NOTE, body.as_bytes()).status, 400);
+    assert_eq!(log(&machine).len(), lines);
+    let same = machine.store.run(RUN).unwrap();
+    assert_eq!(same.note.as_deref(), Some("the path reads well"));
+    assert_eq!(same.received.unwrap().note.unwrap(), arrived);
+
+    // The longest there can be, then none.
+    let longest = "\u{1f33f}".repeat(65_536);
+    assert_eq!(note(&longest, 11).status, 200);
+    assert_eq!(
+        machine.store.run(RUN).unwrap().note.as_ref(),
+        Some(&longest)
+    );
+    assert_eq!(note("", 12).status, 200);
+    let removed = machine.store.run(RUN).unwrap();
+    assert_eq!(removed.note, None);
+    assert!(removed.received.unwrap().note.unwrap().at > arrived.at);
+
+    // The report is what counts, also when its release is gone.
+    machine.store.remove(&(&release).into()).unwrap();
+    assert_eq!(note("still here", 13).status, 200);
+    let entries = done(&machine);
+    let notes: Vec<_> = entries.iter().filter(|e| e["change"] == "note").collect();
+    assert_eq!(notes.len(), 4);
+    assert_eq!(
+        (&notes[0]["run"], &notes[0]["login"]),
+        (&json!(RUN), &json!(LOGIN))
+    );
+    // The log says that there was one, not what it says.
+    let log = fs::read_to_string(machine.store.root().join("changes.log")).unwrap();
+    assert!(!log.contains("the path"));
+}
+
+#[test]
+fn bad_notes_change_nothing() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let other = machine.publish("demo", "Second", b"more");
+    machine.publish("clock", "Third", b"else");
+    let address = machine.serve_openly();
+    let body = report(&run_json(&release), b"file");
+    let good = path_of(&release);
+    assert_eq!(change(address, &good, REPORT, &body).status, 200);
+
+    // A run of this machine.
+    let local = machine.store.trusted(&id("local")).unwrap();
+    let build = machine.store.prepare(&local, &release, &Target::current());
+    let request = run::Request {
+        note: Some("mine".into()),
+        ..run::Request::default()
+    };
+    let running = run::start(&machine.store, build.unwrap(), request, None).unwrap();
+    let own = running.wait(&AtomicBool::new(false)).unwrap().run;
+    let before = [RUN, own.as_str()].map(|run| stored(&machine.store, run));
+    let lines = log(&machine).len();
+    let check = |what: &str, answer: Answer, status: u16, reason: &str| {
+        assert_eq!(answer.status, status, "{what}: {}", answer.text());
+        assert!(answer.text().contains(reason), "{what}: {}", answer.text());
+        let after = [RUN, own.as_str()].map(|run| stored(&machine.store, run));
+        assert_eq!(after, before, "{what}");
+        assert_eq!(log(&machine).len(), lines, "{what}");
+        assert_eq!(count(&machine.store.root().join("runs")), 2, "{what}");
+    };
+
+    let fine = br#"{"note":"brighter","written":"2030-01-01T00:00:00Z"}"#;
+    let id_of = |r: &Release| r.record().release.to_string();
+    let (this, second) = (id_of(&release), id_of(&other));
+    for (path, status, reason) in [
+        (
+            good.replace(RUN, "20261222-101530-ffffff"),
+            404,
+            "no report",
+        ),
+        (good.replace(RUN, own.as_str()), 400, "another run"),
+        (good.replace(&this, &second), 400, "another run"),
+        (good.replace("demo", "clock"), 400, "another run"),
+        (good.replace(&this, "r1"), 400, "another run"),
+        // Nothing in a path is decoded or tidied up.
+        (good.replace("demo", "%64emo"), 404, ""),
+        (good.replace(RUN, "%2e%2e"), 404, ""),
+        (good.replace(RUN, ".."), 404, ""),
+        (good.replace(RUN, &format!("{RUN}%00")), 404, ""),
+        (good.replace(RUN, &format!("x/../{RUN}")), 415, ""),
+        (good.replace("/runs/", "//runs/"), 404, ""),
+        (good.replace("/v1/", "/v1/../v1/"), 404, ""),
+        (
+            good.replace("/v1/releases/", "/v1/releases/local/"),
+            404,
+            "",
+        ),
+        (good.replace(RUN, &RUN.replace('d', "D")), 404, ""),
+    ] {
+        let path = format!("{path}/note");
+        check(&path, change(address, &path, NOTE, fine), status, reason);
+    }
+    for path in [
+        format!("{good}/note/"),
+        format!("{good}/note/more"),
+        format!("{good}/%6eote"),
+        format!("{good}/notes"),
+        format!("{good}/NOTE"),
+    ] {
+        check(&path, change(address, &path, NOTE, fine), 415, "");
+        check(&path, change(address, &path, JSON, fine), 404, "");
+    }
+
+    let path = format!("{good}/note");
+    let text = |text: &str| json!({"note": text}).to_string().into_bytes();
+    let bodies: [(Vec<u8>, &str); 17] = [
+        (text(&"n".repeat(65_537)), "longer than"),
+        (text(&"\u{1f33f}".repeat(65_537)), "longer than"),
+        (vec![b' '; 300_000], "bytes are more"),
+        (text("\u{1b}[2J"), "control characters"),
+        (text("\u{9b}2J"), "control characters"),
+        (text("a\r\nb"), "control characters"),
+        (b"".to_vec(), "can't read"),
+        (b"brighter".to_vec(), "can't read"),
+        (b"\"brighter\"".to_vec(), "can't read"),
+        (b"{}".to_vec(), "can't read"),
+        (br#"{"note":null}"#.to_vec(), "can't read"),
+        (br#"{"note":["brighter"]}"#.to_vec(), "can't read"),
+        (br#"{"note":"a","note":"b"}"#.to_vec(), "can't read"),
+        (br#"{"note":"a"} {"note":"b"}"#.to_vec(), "can't read"),
+        (br#"{"note":"a","written":"soon"}"#.to_vec(), "can't read"),
+        (
+            br#"{"note":"a","outcome":{"status":"lost"}}"#.to_vec(),
+            "can't read",
+        ),
+        (b"{\"note\":\"\xff\"}".to_vec(), "can't read"),
+    ];
+    for (body, reason) in &bodies {
+        let what: String = String::from_utf8_lossy(body).chars().take(60).collect();
+        check(&what, change(address, &path, NOTE, body), 400, reason);
+    }
+
+    // The headers are in `other_sites_cannot_change_anything` too, but there is no report there.
+    let ours = "Rampe-Request: 1";
+    let typed = format!("Content-Type: {NOTE}");
+    let shapes: [(&[&str], u16); 8] = [
+        (&[&typed], 403),
+        (&["Rampe-Request: 2", &typed], 403),
+        (&[ours, ours, &typed], 403),
+        (&[ours], 415),
+        (&[ours, "Content-Type: application/json"], 415),
+        (
+            &[
+                ours,
+                "Content-Type: application/x-rampe-note+json; charset=utf-8",
+            ],
+            415,
+        ),
+        (&[ours, &typed, "Origin: null"], 403),
+        (&[ours, &typed, "Sec-Fetch-Site: none"], 403),
+    ];
+    for (shape, status) in shapes {
+        let answer = post(address, &path, shape, fine);
+        check(&format!("{shape:?}"), answer, status, "");
+    }
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{ours}\r\n{typed}\r\n"
+    );
+    let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    check("no length", raw(address, chunked.as_bytes()), 411, "");
+    let huge = format!("{head}Content-Length: 99999999999\r\n\r\n");
+    check(
+        "a huge length",
+        raw(address, huge.as_bytes()),
+        400,
+        "bytes are more",
+    );
+    let answer = send(address, "GET", &path, &[]);
+    check("reading", answer, 404, "");
+
+    assert_eq!(change(address, &path, NOTE, fine).status, 200);
+}
+
+#[test]
+fn a_run_may_be_called_like_a_part_of_the_path() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    for run in ["runs", "note"] {
+        assert_eq!(send_report(address, &release, run, 1).status, 200, "{run}");
+        let path = format!("{}/note", path_of(&release).replace(RUN, run));
+        let answer = change(address, &path, NOTE, br#"{"note":"hello"}"#);
+        assert_eq!(answer.status, 200, "{run}: {}", answer.text());
+        let kept = machine.store.run(run).unwrap();
+        assert_eq!(kept.note.as_deref(), Some("hello"));
+    }
+}
+
+/// Changes a stored record by hand.
+fn patch(store: &Store, run: &Id, change: impl FnOnce(&mut Value)) {
+    let mut record = stored(store, run.as_str());
+    change(&mut record);
+    let path = store.run_dir(run).join("run.json");
+    fs::write(path, record.to_string()).unwrap();
+}
+
+fn is_sent(sending: &Sending) -> bool {
+    matches!(sending, Sending::Sent { .. })
+}
+
+#[test]
+fn a_note_arrives_however_late_it_is_written() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut launcher = Launcher::new(&machine, address);
+    let run = launcher.run(false).run;
+    let note_there = || machine.store.run(run.as_str()).unwrap().note;
+
+    // Written before the report went: they go together.
+    let noted = launcher.store.set_note(&run, "with it").unwrap();
+    assert!(noted.is_waiting());
+    let sent = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(is_sent(&sent.report) && is_sent(&sent.note_report));
+    assert_eq!(note_there().as_deref(), Some("with it"));
+    assert_eq!(done(&machine).len(), 1);
+    assert!(!sent.is_waiting());
+
+    // Later, more than once, and with the server away in between.
+    launcher.store.set_note(&run, "second").unwrap();
+    let sent = launcher.store.send_waiting_run(&run).unwrap();
+    assert!(is_sent(&sent.note_report), "{:?}", sent.note_report);
+    assert_eq!(note_there().as_deref(), Some("second"));
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    launcher.move_source(nobody);
+    launcher.store.set_note(&run, "third").unwrap();
+    let tried = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(is_sent(&tried.report));
+    assert!(
+        matches!(tried.note_report, Sending::Failed { retry: true, .. }),
+        "{:?}",
+        tried.note_report
+    );
+    launcher.store.set_note(&run, "").unwrap();
+    launcher.move_source(address);
+    let sent = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(is_sent(&sent.note_report));
+    assert_eq!(note_there(), None);
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+    let saved = launcher.store.set_note(&run, " ").unwrap();
+    assert!(is_sent(&saved.note_report), "nothing has changed");
+
+    // An attempt that looked like a failure had brought the report, with the note of that time.
+    patch(&launcher.store, &run, |record| {
+        let at = "2026-12-22T10:00:00Z";
+        record["report"] = json!({"state": "failed", "at": at, "reason": "?", "retry": true});
+    });
+    launcher.store.set_note(&run, "fourth").unwrap();
+    let sent = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(is_sent(&sent.report) && is_sent(&sent.note_report));
+    assert_eq!(note_there().as_deref(), Some("fourth"));
+
+    // Written with an older launcher, which left it here.
+    patch(&launcher.store, &run, |record| {
+        record["note"] = json!("fifth");
+        let fields = record.as_object_mut().unwrap();
+        fields.remove("note_report");
+        fields.remove("note_written");
+    });
+    patch(&machine.store, &run, |record| {
+        record["note"] = Value::Null;
+        record.as_object_mut().unwrap().remove("note_written");
+        record["received"].as_object_mut().unwrap().remove("note");
+    });
+    let sent = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(is_sent(&sent.note_report), "{:?}", sent.note_report);
+    assert_eq!(note_there().as_deref(), Some("fifth"));
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+
+    // The clock was set back.
+    patch(&launcher.store, &run, |record| {
+        record["note_written"] = json!("2090-01-01T00:00:00Z");
+    });
+    for text in ["sixth", "seventh"] {
+        launcher.store.set_note(&run, text).unwrap();
+        launcher.store.send_waiting_run(&run).unwrap();
+        assert_eq!(note_there().as_deref(), Some(text));
+    }
+
+    // Cleaned up there: said so, and both go again when somebody asks for it.
+    fs::remove_dir_all(machine.store.run_dir(&run)).unwrap();
+    launcher.store.set_note(&run, "eighth").unwrap();
+    let tried = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    let Sending::Failed {
+        retry: false,
+        reason,
+        ..
+    } = &tried.note_report
+    else {
+        panic!("{:?}", tried.note_report);
+    };
+    assert!(reason.contains("not there any more"), "{reason}");
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+    let sent = launcher.store.send_report(&run).unwrap();
+    assert!(is_sent(&sent.note_report));
+    assert_eq!(note_there().as_deref(), Some("eighth"));
+}
+
+#[test]
+fn a_note_stays_where_the_report_stays() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut launcher = Launcher::new(&machine, address);
+    let kept = launcher.run(true).run;
+    let noted = launcher.store.set_note(&kept, "mine").unwrap();
+    assert_eq!(noted.note_report, Sending::Off);
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+
+    // Reports were switched off after this one had gone.
+    let run = launcher.run(false).run;
+    launcher.store.send_waiting(&lab()).unwrap();
+    let path = launcher.store.root().join("sources/lab.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let mut noted = launcher.store.set_note(&run, "before").unwrap();
+    assert_eq!(noted.note_report, Sending::Unsent);
+    fs::write(&path, config.replace("reports = true", "reports = false")).unwrap();
+    assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+    launcher.store.send_waiting_run(&run).unwrap();
+    noted = launcher.store.set_note(&run, "after").unwrap();
+    assert_eq!(noted.note_report, Sending::Off);
+    launcher.store.send_waiting_run(&run).unwrap();
+    let there = machine.store.run(run.as_str()).unwrap();
+    assert_eq!(there.note.as_deref(), Some("fine"));
+    // Until somebody says so.
+    launcher.store.send_report(&run).unwrap();
+    let there = machine.store.run(run.as_str()).unwrap();
+    assert_eq!(there.note.as_deref(), Some("after"));
+
+    // Another server under the same name gets nothing.
+    fs::write(&path, config).unwrap();
+    launcher.store.set_note(&run, "secret").unwrap();
+    let other = Machine::new();
+    launcher.linked = other.linked("lab", other.serve_openly());
+    launcher.move_source(
+        launcher.linked.url.as_str()[7..]
+            .trim_end_matches('/')
+            .parse()
+            .unwrap(),
+    );
+    let tried = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+    assert!(matches!(
+        tried.note_report,
+        Sending::Failed { retry: false, .. }
+    ));
+    launcher.store.remove_source(&lab()).unwrap();
+    let tried = launcher.store.send_report(&run).unwrap();
+    let Sending::Failed { reason, .. } = &tried.note_report else {
+        panic!("{:?}", tried.note_report);
+    };
+    assert_eq!(reason, "the source is gone");
+}
+
+/// Answers every request like this, after reading it.
+fn always(answer: &'static str) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 64 * 1024]);
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    address
+}
+
+#[test]
+fn a_server_that_does_not_know_notes_is_said_so_once() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut launcher = Launcher::new(&machine, address);
+    let run = launcher.run(false).run;
+    launcher.store.send_waiting(&lab()).unwrap();
+    // What a server from before this route says to its content type, and to a path it doesn't know.
+    for answer in [
+        "HTTP/1.1 415 Unsupported Media Type\r\ncontent-type: text/plain\r\ncontent-length: 43\r\nconnection: close\r\n\r\nExpected the content type application/json.",
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 23\r\nconnection: close\r\n\r\nThere is nothing here.\n",
+    ] {
+        launcher.move_source(always(answer));
+        launcher.store.set_note(&run, &answer[9..12]).unwrap();
+        let tried = launcher.store.send_waiting(&lab()).unwrap().remove(0);
+        let Sending::Failed {
+            retry: false,
+            reason,
+            ..
+        } = &tried.note_report
+        else {
+            panic!("{:?}", tried.note_report);
+        };
+        assert!(reason.contains("older"), "{reason}");
+        assert!(is_sent(&tried.report));
+        assert!(launcher.store.send_waiting(&lab()).unwrap().is_empty());
+    }
+    // One that says too little about a report has it all the same.
+    launcher.move_source(always(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 13\r\nconnection: close\r\n\r\n{\"done\":true}",
+    ));
+    let second = launcher.run(false).run;
+    let sent = launcher.store.send_waiting_run(&second).unwrap();
+    assert!(is_sent(&sent.report) && is_sent(&sent.note_report));
+
+    // Updated there, and sent again by hand.
+    launcher.move_source(address);
+    let sent = launcher.store.send_report(&run).unwrap();
+    assert!(is_sent(&sent.note_report));
+    let there = machine.store.run(run.as_str()).unwrap();
+    assert_eq!(there.note.as_deref(), Some("404"));
+}
+
+#[test]
+fn waiting_ends_with_the_note() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let name = ReleaseRef::from(&release);
+    let mut record = run_json(&release);
+    record["note"] = Value::Null;
+    let body = report(&record, b"file");
+    let store = &machine.store;
+    store
+        .receive_report(&name, &id(RUN), None, body.len() as u64, &body[..])
+        .unwrap();
+    let note = |text: &str| {
+        let note = rampe_core::server::NoteRequest {
+            note: text.into(),
+            written: Some(jiff::Timestamp::now()),
+        };
+        store.receive_note(&name, &id(RUN), None, &note).unwrap();
+    };
+    let wait = |since, ms| store.wait_for_note(&id(RUN), since, Some(Duration::from_millis(ms)));
+    assert_eq!(wait(None, 0).unwrap_err().kind, Kind::Timeout);
+    let first = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| wait(None, 20_000));
+        std::thread::sleep(Duration::from_millis(500));
+        note("one");
+        waiting.join().unwrap().unwrap()
+    });
+    assert_eq!(first.note.as_deref(), Some("one"));
+    let at = |run: RunRecord| run.received.unwrap().note.unwrap().at;
+    // One that is here counts, unless somebody knows it already.
+    assert_eq!(wait(None, 0).unwrap().note, first.note);
+    let seen = at(first);
+    assert_eq!(wait(Some(seen), 0).unwrap_err().kind, Kind::Timeout);
+    note("two");
+    let second = wait(Some(seen), 0).unwrap();
+    assert_eq!(second.note.as_deref(), Some("two"));
+    let seen = at(second);
+    note("");
+    assert_eq!(wait(Some(seen), 0).unwrap().note, None);
+    assert_eq!(wait(None, 0).unwrap_err().kind, Kind::Timeout);
+}
+
+#[test]
+fn a_note_written_while_the_report_is_on_its_way_follows() {
+    let machine = Machine::new();
+    machine.publish("demo", "First", b"data");
+    let mut launcher = Launcher::new(&machine, machine.serve_openly());
+    let run = launcher.run(false).run;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    launcher.move_source(listener.local_addr().unwrap());
+    let store = Store::open(launcher.store.root()).unwrap();
+    let writer = run.clone();
+    let server = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for text in ["one", "two"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 64 * 1024];
+            let mut read = stream.read(&mut request).unwrap();
+            // The body comes after this.
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            read += stream.read(&mut request[read..]).unwrap();
+            asked.push(String::from_utf8_lossy(&request[..read]).into_owned());
+            if text == "one" {
+                store.set_note(&writer, text).unwrap();
+            }
+            let body = "{\"done\":true,\"new\":true}";
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+        asked
+    });
+    let sent = launcher.store.send_waiting_run(&run).unwrap();
+    assert!(is_sent(&sent.report) && is_sent(&sent.note_report));
+    let asked = server.join().unwrap();
+    assert!(asked[0].contains(REPORT) && asked[0].contains("\"note\":\"fine\""));
+    assert!(asked[1].contains(NOTE) && asked[1].contains("{\"note\":\"one\""));
 }

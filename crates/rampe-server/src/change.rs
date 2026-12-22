@@ -1,6 +1,6 @@
-//! The few things that may be changed over the network: reports come in, and the owner of a login
-//! can pin, remove and clean up. Every change is written to `changes.log` in the store, before and
-//! after it happens.
+//! The few things that may be changed over the network: reports and their notes come in, and the
+//! owner of a login can pin, remove and clean up. Every change is written to `changes.log` in the
+//! store, before and after it happens.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -14,7 +14,8 @@ use jiff::Timestamp;
 use rampe_core::cleanup::Policy;
 use rampe_core::model::Id;
 use rampe_core::server::{
-    CHANGE_HEADER, CHANGE_VALUE, CleanRequest, Done, PinRequest, REPORT_TYPE, RemoveRequest,
+    CHANGE_HEADER, CHANGE_VALUE, CleanRequest, Done, NOTE_TYPE, NoteRequest, PinRequest,
+    REPORT_TYPE, RemoveRequest, ReportAnswer,
 };
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::{Error, Kind};
@@ -65,11 +66,15 @@ pub async fn change(
         .skip(1)
         .map(str::to_owned)
         .collect();
-    let is_report = path.iter().rev().nth(1).is_some_and(|part| part == "runs");
-    let (content_type, limit) = match is_report {
-        true => (REPORT_TYPE, Store::REPORT_LIMIT),
-        false => ("application/json", JSON_LIMIT),
-    };
+    let report = (true, REPORT_TYPE, Store::REPORT_LIMIT);
+    let (is_report, content_type, limit) =
+        match path.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            // An app, a release or a run can have the id `runs` or `note`.
+            ["v1", "releases", _, _, "runs", _] => report,
+            [.., "runs", _, "note"] => (false, NOTE_TYPE, NoteRequest::LIMIT),
+            [.., "runs", _] => report,
+            _ => (false, "application/json", JSON_LIMIT),
+        };
     check_origin(&parts.headers, content_type)?;
     let length = parts.headers.get(header::CONTENT_LENGTH);
     let length = length.and_then(|l| l.to_str().ok()?.parse::<u64>().ok());
@@ -121,11 +126,17 @@ fn apply(
         })
     };
     let done = json(&Done { done: true });
+    let reported = |new| {
+        json(&ReportAnswer {
+            done: true,
+            new: Some(new),
+        })
+    };
     match *path {
         ["v1", "releases", app, id, "runs", run] => {
             let (release, run) = (release(app, id)?, parse::<Id>(run)?);
             if store.has_report(&release, &run).map_err(failed)? {
-                return done;
+                return reported(false);
             }
             let change = Change {
                 run: Some(run.clone()),
@@ -135,14 +146,28 @@ fn apply(
             let receive = |change: &mut Change| {
                 let kept = store.receive_report(&release, &run, login.clone(), length, body)?;
                 change.pushed_out = kept.pushed_out;
-                Ok(())
+                Ok(kept.new)
             };
+            reported(logged(store, login.as_deref(), change, receive)?)
+        }
+        ["v1", "releases", app, id, "runs", run, "note"] => {
+            let (release, run) = (release(app, id)?, parse::<Id>(run)?);
+            let note: NoteRequest = read_json(body, NoteRequest::LIMIT)?;
+            if store.has_note(&release, &run, &note).map_err(failed)? {
+                return done;
+            }
+            let change = Change {
+                run: Some(run.clone()),
+                bytes: Some(length),
+                ..Change::new("note", &release)
+            };
+            let receive = |_: &mut Change| store.receive_note(&release, &run, login.clone(), &note);
             logged(store, login.as_deref(), change, receive)?;
             done
         }
         ["v1", "releases", app, id, "pinned"] => {
             let release = release(app, id)?;
-            let PinRequest { pinned } = read_json(body)?;
+            let PinRequest { pinned } = read_json(body, JSON_LIMIT)?;
             let change = Change::new(if pinned { "pin" } else { "unpin" }, &release);
             let pin = |_: &mut Change| store.set_pinned(&release, pinned);
             logged(store, login.as_deref(), change, pin)?;
@@ -150,14 +175,14 @@ fn apply(
         }
         ["v1", "releases", app, id, "remove"] => {
             let release = release(app, id)?;
-            let RemoveRequest {} = read_json(body)?;
+            let RemoveRequest {} = read_json(body, JSON_LIMIT)?;
             let change = Change::new("remove", &release);
             let remove = |_: &mut Change| store.remove(&release);
             logged(store, login.as_deref(), change, remove)?;
             done
         }
         ["v1", "storage", "clean"] => {
-            let CleanRequest { dry_run } = read_json(body)?;
+            let CleanRequest { dry_run } = read_json(body, JSON_LIMIT)?;
             let clean = || {
                 let policy = Policy::read(store)?;
                 store.clean(&policy, Timestamp::now(), dry_run)
@@ -181,9 +206,9 @@ fn apply(
     }
 }
 
-fn read_json<T: DeserializeOwned>(body: BodyReader) -> Result<T, Refusal> {
+fn read_json<T: DeserializeOwned>(body: BodyReader, limit: u64) -> Result<T, Refusal> {
     let mut bytes = Vec::new();
-    let read = body.take(JSON_LIMIT).read_to_end(&mut bytes);
+    let read = body.take(limit).read_to_end(&mut bytes);
     let bad = |e: String| Refusal::change(&Error::invalid(format!("can't read the request: {e}")));
     read.map_err(|e| bad(e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))

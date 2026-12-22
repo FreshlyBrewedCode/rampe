@@ -89,6 +89,10 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     pub note: Option<String>,
+    /// When the note was last changed, by the clock of the computer that it was written on. Orders
+    /// the versions of a note, also when they arrive out of order. Also set for a removed one.
+    #[serde(default)]
+    pub note_written: Option<Timestamp>,
     pub started: Timestamp,
     /// Absent while running, and for a lost run.
     pub ended: Option<Timestamp>,
@@ -103,6 +107,10 @@ pub struct RunRecord {
     /// Whether this went back to the build server.
     #[serde(default)]
     pub report: Sending,
+    /// Whether the build server has the note as it is now. While the report hasn't arrived, the
+    /// note goes with it and stays `unsent`. `off` if there never was one, or if it stays here.
+    #[serde(default)]
+    pub note_report: Sending,
     /// Set on a build server for a run on another computer.
     #[serde(default)]
     pub received: Option<Received>,
@@ -174,6 +182,11 @@ pub fn start(
     }
 
     let started = files::now();
+    let sends = sends_reports(store, build.release().source())? && !request.keep_report;
+    let sending = |sends| match sends {
+        true => Sending::Unsent,
+        false => Sending::Off,
+    };
     let record = RunRecord {
         run: files::timed_id(started)?,
         release: ReleaseRef::from(build.release()),
@@ -182,6 +195,8 @@ pub fn start(
         action: action.id.clone(),
         variant: variant.map(|v| v.id.clone()),
         args: request.args,
+        note_written: request.note.as_ref().map(|_| started),
+        note_report: sending(sends && request.note.is_some()),
         note: request.note,
         started,
         ended: None,
@@ -190,10 +205,7 @@ pub fn start(
         output_dropped: 0,
         files: Vec::new(),
         files_dropped: Vec::new(),
-        report: match sends_reports(store, build.release().source())? && !request.keep_report {
-            true => Sending::Unsent,
-            false => Sending::Off,
-        },
+        report: sending(sends),
         received: None,
     };
     let (dir, lock) = create_run(store, &record)?;
@@ -697,7 +709,8 @@ impl Store {
     }
 
     /// Changes what a person says about a run, once it has ended. Until then the launcher that
-    /// started it would overwrite the change.
+    /// started it would overwrite the change. The record says whether the note has to go to a
+    /// build server, [`send_waiting_run`](Store::send_waiting_run) sends it.
     pub fn set_note(&self, run: &Id, note: &str) -> Result<RunRecord> {
         let note = note.trim_end();
         check_text("the note", note, NOTE_LIMIT)?;
@@ -717,7 +730,20 @@ impl Store {
                 "it happened on another computer, and the note is what somebody there wrote",
             ));
         }
-        record.note = (!note.is_empty()).then(|| note.to_owned());
+        let note = (!note.is_empty()).then(|| note.to_owned());
+        let changed = note != record.note;
+        if changed {
+            record.note = note;
+            record.note_written = Some(files::now_after(record.note_written));
+        }
+        // Saving the same text again is a wish to try again.
+        if changed || matches!(record.note_report, Sending::Failed { .. }) {
+            let stays = record.report == Sending::Off || !self.wants_reports(&record);
+            record.note_report = match stays {
+                true => Sending::Off,
+                false => Sending::Unsent,
+            };
+        }
         write_record(&dir, &record)?;
         Ok(record)
     }
@@ -756,6 +782,7 @@ impl Store {
                 record.outcome = Outcome::Lost;
             }
         }
+        record.complete_note();
         if record.received.is_some() {
             record.check_texts().map_err(|e| {
                 Error::refused(format!(

@@ -11,8 +11,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, KeyBinding, Role, ScrollHandle, ScrollStrategy,
-    SharedString, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window, actions,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, ScrollHandle,
+    ScrollStrategy, SharedString, Subscription, Task, TestSupportExt, UniformListScrollHandle,
+    Window, actions,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, IconName, Sizable, TitleBar, VirtualListScrollHandle, WindowExt,
@@ -33,7 +34,7 @@ use rampe_core::linked::Linked;
 use rampe_core::model::Id;
 use rampe_core::store::ReleaseRef;
 
-use crate::model::{self, Intent, Library, Notice, Release, Run, Sending, Snapshot, Where};
+use crate::model::{self, Intent, Library, Notice, Release, Run, Snapshot, Where};
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -89,6 +90,10 @@ const SECTIONS: [(Section, &str); 3] = [
 
 const SIDEBAR: gpui_kit::Pixels = px(292.);
 
+/// A note that nobody goes on typing for this long is saved by itself, because somebody may be
+/// waiting for it.
+const NOTE_REST: Duration = Duration::from_secs(60);
+
 /// Where intents go. The app passes the engine, tests pass a list.
 pub type Send = Rc<dyn Fn(Intent)>;
 
@@ -112,6 +117,8 @@ pub struct Launcher {
     note_of: Option<(Id, String)>,
     /// What was typed and isn't in the store.
     drafts: BTreeMap<Id, String>,
+    /// Saves the drafts when nobody types any more.
+    save_later: Task<()>,
     rows_focus: FocusHandle,
     releases_scroll: VirtualListScrollHandle,
     runs_scroll: UniformListScrollHandle,
@@ -133,7 +140,7 @@ impl Launcher {
             }),
             cx.subscribe(&note, |this, note, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.keep_draft(note.read(cx).value().to_string());
+                    this.keep_draft(note.read(cx).value().to_string(), cx);
                     cx.notify();
                 }
             }),
@@ -153,6 +160,7 @@ impl Launcher {
             note,
             note_of: None,
             drafts: BTreeMap::new(),
+            save_later: Task::ready(()),
             rows_focus: cx.focus_handle(),
             releases_scroll: VirtualListScrollHandle::new(),
             runs_scroll: UniformListScrollHandle::new(),
@@ -182,9 +190,16 @@ impl Launcher {
 
     // What comes from outside
 
-    /// Shows new data. What is selected and typed stays.
+    /// Shows new data. What is selected and typed stays, unless a run from this window has just
+    /// ended: that comes to the front with its note.
     pub fn show(&mut self, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let log_changed = self.data.log != data.log;
+        // A short run can be over before it was seen running.
+        let was_over = |run: &Run| self.data.run(&run.id).is_some_and(|r| !r.is_running());
+        let mut runs = data.all_runs().iter();
+        let ended = runs
+            .find(|r| r.here && !r.is_running() && !was_over(r))
+            .map(|r| r.id.clone());
         self.data = data;
         self.arrange(cx);
         if let Some(link) = self.link.take() {
@@ -199,6 +214,9 @@ impl Launcher {
             self.log_scroll.scroll_to_bottom();
         }
         self.sync_note(window, cx);
+        if let Some(run) = ended {
+            self.ask_for_note(run, window, cx);
+        }
         cx.notify();
     }
 
@@ -431,28 +449,55 @@ impl Launcher {
         }
     }
 
-    fn keep_draft(&mut self, text: String) {
+    /// Shows a run that has just ended and puts the cursor into its note. Leaves somebody alone who
+    /// is writing about another run or has a question to answer.
+    fn ask_for_note(&mut self, run: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.note.focus_handle(cx);
+        let writing = self.note_of.as_ref().is_some_and(|(of, _)| {
+            *of != run && self.drafts.contains_key(of) && focus.is_focused(window)
+        });
+        if writing || window.has_active_dialog(cx) {
+            return;
+        }
+        let in_front = |this: &Self| this.run_to_note().is_some_and(|r| r.id == run);
+        if !in_front(self)
+            && let Some(release) = self.data.run(&run).map(|r| r.release.clone())
+            && self.data.release(&release).is_some()
+        {
+            self.show_release(release, window, cx);
+        }
+        if !in_front(self) {
+            self.show_run(run.clone(), window, cx);
+        }
+        if in_front(self) {
+            focus.focus(window, cx);
+        }
+    }
+
+    fn keep_draft(&mut self, text: String, cx: &mut Context<Self>) {
         let Some((run, saved)) = &self.note_of else {
             return;
         };
-        match text.trim_end() == saved {
-            true => self.drafts.remove(run),
-            false => {
-                self.ask(Intent::Writing(run.clone()));
-                self.drafts.insert(run.clone(), text)
-            }
-        };
+        if text.trim_end() == saved {
+            self.drafts.remove(run);
+            return;
+        }
+        self.drafts.insert(run.clone(), text);
+        self.save_later = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_REST).await;
+            let _ = this.update(cx, |this, _| {
+                let unsaved = this.unsaved();
+                unsaved.into_iter().for_each(|note| this.ask(note));
+            });
+        });
     }
 
     fn save_note(&mut self) {
         let Some((run, _)) = &self.note_of else {
             return;
         };
-        let waiting = |run: &Run| run.sending == Some(Sending::Waiting);
         if let Some(text) = self.drafts.get(run) {
             self.ask(Intent::SaveNote(run.clone(), text.clone()));
-        } else if self.data.run(run).is_some_and(waiting) {
-            self.ask(Intent::Send(run.clone()));
         }
     }
 
@@ -460,11 +505,7 @@ impl Launcher {
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let unsent = self
-            .data
-            .all_runs()
-            .iter()
-            .filter(|r| matches!(r.sending, Some(Sending::Unsent | Sending::Failed { .. })));
+        let unsent = self.data.all_runs().iter().filter(|r| r.is_unsent());
         let unsent = unsent.count();
         let selected = SECTIONS.iter().position(|(s, _)| *s == self.section);
         let tabs = SECTIONS.map(|(section, label)| {
@@ -674,42 +715,11 @@ impl Launcher {
             .note_of
             .as_ref()
             .is_some_and(|(run, _)| self.drafts.contains_key(run));
-        let empty = self
-            .note_of
-            .as_ref()
-            .is_none_or(|(_, note)| note.is_empty());
         let run = self
             .note_of
             .as_ref()
             .and_then(|(run, _)| self.data.run(run));
-        let sending = run.and_then(|r| r.sending.as_ref());
-        let server = run.map(|r| r.release.source.to_string());
-        let server = server.unwrap_or_default();
-        let status = match (sending, unsaved, empty) {
-            (Some(Sending::Waiting), true, _) => {
-                format!("Goes to {server} with the log and the files.")
-            }
-            (Some(Sending::Waiting), false, _) => {
-                format!(
-                    "Goes to {server} with the log. Without a note it goes by itself in 2 minutes."
-                )
-            }
-            (Some(Sending::Now), ..) => format!("Sending it to {server}."),
-            (Some(Sending::Sent), true, _) => {
-                format!("{server} has the report already. This change stays here.")
-            }
-            (Some(Sending::Sent), false, _) => format!("Sent to {server}."),
-            (_, true, _) => "Not saved yet.".into(),
-            (Some(_), false, _) => format!("Not sent to {server} yet."),
-            (None, false, true) => "Kept with the run.".into(),
-            (None, false, false) => "Saved with the run.".into(),
-        };
-        let (label, ready) = match sending {
-            Some(Sending::Waiting) if unsaved => ("Save and send", true),
-            Some(Sending::Waiting) => ("Send without a note", true),
-            Some(Sending::Now) => ("Sending", false),
-            _ => ("Save note", unsaved),
-        };
+        let status = run.map(|r| r.note_state(unsaved)).unwrap_or_default();
         v_flex()
             .w_full()
             .gap_2()
@@ -726,12 +736,16 @@ impl Launcher {
                     .child(
                         Button::new("save-note")
                             .outline()
-                            .label(label)
-                            .disabled(!ready)
+                            .label("Save note")
+                            .disabled(!unsaved)
                             .on_click(cx.listener(|this, _, _, _| this.save_note())),
                     )
                     .child(
-                        parts::muted(status, cx)
+                        parts::muted(status.clone(), cx)
+                            .id("note-state")
+                            .role(Role::Status)
+                            .aria_label(status)
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .text_size(px(13.)),
