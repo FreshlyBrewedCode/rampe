@@ -7,6 +7,7 @@
 mod answer;
 mod change;
 mod config;
+mod downloads;
 mod page;
 mod routes;
 
@@ -45,6 +46,7 @@ const CONNECTIONS: usize = 200;
 struct Shared {
     store: Store,
     access: Access,
+    sums: downloads::Sums,
 }
 
 /// A server that has its port. [`run`](Server::run) answers.
@@ -70,7 +72,11 @@ impl Server {
         let listener = std::net::TcpListener::bind(address).map_err(io(&what))?;
         listener.set_nonblocking(true).map_err(io(&what))?;
         let access = config.access;
-        let shared = Arc::new(Shared { store, access });
+        let shared = Arc::new(Shared {
+            store,
+            access,
+            sums: Default::default(),
+        });
         Ok(Server { listener, shared })
     }
 

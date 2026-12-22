@@ -1,6 +1,7 @@
 //! The `rampe` command. Parses arguments, calls `rampe-core` and prints. `docs/cli.md` documents
 //! the commands, the JSON and the exit codes.
 
+mod downloads;
 mod network;
 mod output;
 #[cfg(feature = "ui")]

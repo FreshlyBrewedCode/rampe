@@ -38,6 +38,26 @@ It can be stopped at any time. Publishing needs no restart and works without it.
 
 **Put nothing but `tailscale serve` in front of it.** That removes a `Tailscale-User-Login` header that the client made up, other proxies pass it on. Users with an account on the build machine itself can reach the port and claim any login.
 
+## Hand out the launcher
+
+A computer without Rampe has to get it from somewhere. The server hands out files besides the releases, each under a plain name:
+
+```sh
+rampe server offer dist/Rampe-macos-arm64.tar.gz           # copies it into the store. Again replaces it
+rampe server offers                                        # names, sizes, dates and SHA-256
+rampe server withdraw Rampe-macos-arm64.tar.gz
+```
+
+The first page lists them. For a name that ends in `-macos-arm64.tar.gz` it shows the line that installs the app on a Mac, with the address that the page was opened with:
+
+```sh
+curl -fsSL https://build.example.com:8449/downloads/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+```
+
+**Rampe's signatures don't cover these files.** Nothing on the other computer checks them, because nothing of Rampe is there yet. What protects this first download is the tailnet with its TLS and the allowed login, and whoever controls the build machine controls the file. To check one by hand, download it to a file first, and compare `shasum -a 256 FILE` with what `rampe server offers` says on the build machine. The page shows the same hash, but it comes from the same server as the file, so it only finds accidents.
+
+They lie in `downloads/` in the store. Only plain files there count, no links and no directories. Cleanup never removes them, but they count towards the size limit of the store.
+
 ## Routes
 
 All of them need exactly one `Tailscale-User-Login` header with an allowed login, otherwise the answer is 403.
@@ -46,7 +66,7 @@ Reading, with GET:
 
 | Path | Answer |
 | --- | --- |
-| `/` | A page with all releases |
+| `/` | A page with all releases and downloads |
 | `/releases/APP/RELEASE` | A page with title, notes, variants, targets and a `rampe://release?…` link |
 | `/health` | `{"ok": true}` |
 | `/v1/releases` | `{token, releases: [{app, release}], payloads: [sha256]}`. Only names |
@@ -54,6 +74,7 @@ Reading, with GET:
 | `/v1/releases/APP/RELEASE/release.json` | The signed bytes |
 | `/v1/releases/APP/RELEASE/release.sig` | The signature |
 | `/v1/blobs/SHA256` | A payload file. Understands one `Range` |
+| `/downloads/NAME` | An offered file, to be saved and not shown. Understands one `Range` |
 | `/v1/storage` | Usage and policy, like `rampe storage show --json` |
 
 Changing, with POST:
@@ -65,7 +86,7 @@ Changing, with POST:
 | `/v1/releases/APP/RELEASE/remove` | `{}` |
 | `/v1/storage/clean` | `{"dry_run": true}` or `false`. Answers like `rampe storage clean --json` |
 
-A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. Errors are `{"error": {"kind", "message"}}`. No route publishes, changes the policy or reads runs.
+A change also needs the header `Rampe-Request: 1`, exactly the content type of its body (`application/json` if not said otherwise), a `Content-Length`, and no `Origin` or `Sec-Fetch-Site`. Errors are `{"error": {"kind", "message"}}`. No route publishes or offers a file, changes the policy or reads runs.
 
 What is served are the releases published into this store, not those synced from other servers. Whoever knows the hash of a payload gets it, whatever its source.
 

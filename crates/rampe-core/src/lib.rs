@@ -17,6 +17,7 @@
 pub mod archive;
 pub mod changes;
 pub mod cleanup;
+pub mod downloads;
 pub mod error;
 mod files;
 pub mod keys;

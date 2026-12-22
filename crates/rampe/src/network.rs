@@ -22,6 +22,7 @@ use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
 use rampe_server::{Access, Config, ConfigFile};
 
+use crate::downloads;
 use crate::exit_code;
 use crate::output::{self, Output};
 
@@ -85,6 +86,8 @@ pub enum Server {
         #[arg(long)]
         name: Option<Id>,
     },
+    #[command(flatten)]
+    Downloads(downloads::Downloads),
 }
 
 pub fn serve(store: Store, args: Serve, json: bool) -> Result<(Output, u8)> {
@@ -110,7 +113,10 @@ pub fn serve(store: Store, args: Serve, json: bool) -> Result<(Output, u8)> {
 }
 
 pub fn server(store: &Store, command: Server) -> Result<Output> {
-    let Server::Invite { url, name } = command;
+    let (url, name) = match command {
+        Server::Invite { url, name } => (url, name),
+        Server::Downloads(command) => return downloads::run(store, command),
+    };
     let key = store.public_key()?;
     let name = name_for(&url, name)?;
     let link = Link::Source {

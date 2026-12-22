@@ -11,7 +11,7 @@ use rampe_core::source::Listing;
 use rampe_core::store::Store;
 
 /// Text for HTML, also inside a quoted attribute.
-struct Escaped<T>(T);
+pub struct Escaped<T>(pub T);
 
 impl<T: fmt::Display> fmt::Display for Escaped<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,6 +44,8 @@ li small { display: block; }
 .notes { white-space: pre-wrap; margin: 1.25rem 0; }
 .open { display: inline-block; margin: .75rem 0; padding: .6rem 1.1rem; border-radius: .5rem;
   background: var(--accent); color: light-dark(#fff, #10151c); text-decoration: none; font-weight: 600; }
+pre { margin: .35rem 0 0; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: .5rem;
+  font-size: .875rem; white-space: pre-wrap; user-select: all; -webkit-user-select: all; }
 .warning { padding: .75rem 1rem; border: 1px solid light-dark(#c0392b, #ff8a7a); border-radius: .5rem; }
 ";
 
@@ -70,14 +72,15 @@ fn time(release: &Release) -> String {
     created.strftime("%Y-%m-%d %H:%M UTC").to_string()
 }
 
-fn list(title: &str, items: Vec<String>) -> String {
+pub fn list(title: &str, items: Vec<String>) -> String {
     match items.is_empty() {
         true => String::new(),
         false => format!("<h2>{title}</h2>\n<ul>\n{}\n</ul>\n", items.join("\n")),
     }
 }
 
-pub fn index(listing: &Listing) -> String {
+/// `downloads` is HTML.
+pub fn index(listing: &Listing, downloads: &str) -> String {
     let mut body = "<h1>Releases</h1>\n".to_owned();
     let items: Vec<_> = listing
         .releases
@@ -108,6 +111,7 @@ pub fn index(listing: &Listing) -> String {
         )
     });
     body.push_str(&list("Refused", refused.collect()));
+    body.push_str(downloads);
     page("Releases", &body)
 }
 

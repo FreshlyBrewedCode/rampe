@@ -56,10 +56,18 @@ nix develop -c scripts/shot --window dist/shots    # the real program in a virtu
 
 `scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures.
 
-The app is signed ad hoc and not notarised. Installed like this, macOS doesn't ask about it, because only browsers mark what they download:
+The app is signed ad hoc and not notarised. To get it onto a Mac, offer the archive on the build machine:
 
 ```sh
-curl -fsSL https://…/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+rampe server offer Rampe-macos-arm64.tar.gz
 ```
+
+Then open the build server's page on the Mac and paste the line it shows into a terminal. macOS doesn't ask about an app installed like this, because only browsers mark what they download:
+
+```sh
+curl -fsSL https://build.example.com:8449/downloads/Rampe-macos-arm64.tar.gz | tar -xz -C /Applications
+```
+
+This first download is not covered by Rampe's signatures, only by the tailnet and the login. [server.md](server.md#hand-out-the-launcher) says how to compare its SHA-256.
 
 After a download with a browser: `xattr -dr com.apple.quarantine /Applications/Rampe.app`. The command line is in the app too, at `/Applications/Rampe.app/Contents/MacOS/rampe`.

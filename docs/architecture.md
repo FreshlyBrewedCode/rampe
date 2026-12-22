@@ -119,6 +119,8 @@ State is the store below, a directory and not a database. `rampe publish` writes
 
 It refuses to listen on anything but loopback. `tailscale serve` in front of it speaks TLS and adds `Tailscale-User-Login`. Every route, also an unknown one, needs exactly one such header with an allowed login. Without an allowed login the server refuses to start, except with `--unauthenticated-for-development`. The header is only as good as the machine: whoever has an account on it can reach the port and claim any login.
 
+**Downloads** are files besides the releases, such as the launcher's own app for a computer without Rampe. They are put there with a local command, have no signature, and are protected only by the tailnet and the login. [server.md](server.md#hand-out-the-launcher) says what that means.
+
 **Changes** are noticed by asking. The list of names has a token, and asking for the list *after* that token is answered when the list changes, or after 25 seconds. The server looks twice a second while somebody waits, so there is nothing to notify when something is published, removed or cleaned up.
 
 **In code** it is hyper with a small tokio runtime, only inside `rampe-server`. Paths are compared literally: nothing in them is ever decoded, because no id or hash needs it. The client in `rampe-core` is ureq, which blocks like the rest of the core.
@@ -176,6 +178,7 @@ blobs/<sha256>                      payloads as published or downloaded
 partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
 runs/<run>/                         run.json, output.log, files/, lock. Also received reports
+downloads/<name>                    offered besides releases, unsigned, never cleaned up
 changes.log                         what was changed over the network
 tmp/                                work in progress, each with its own lock
 ```
