@@ -17,6 +17,8 @@ pub struct Front {
     asked: Arc<Mutex<Vec<String>>>,
     /// The most requests with a body that were being answered at the same time.
     most: Arc<AtomicUsize>,
+    /// How many bytes of a payload get through at once.
+    limit: Arc<AtomicUsize>,
 }
 
 impl Front {
@@ -32,12 +34,15 @@ impl Front {
             address: listener.local_addr().unwrap(),
             asked: Arc::default(),
             most: Arc::default(),
+            limit: Arc::new(AtomicUsize::new(usize::MAX)),
         };
         let (asked, most) = (front.asked.clone(), front.most.clone());
+        let limit = front.limit.clone();
         let (answer, open) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let (asked, most) = (asked.clone(), most.clone());
+                let limit = limit.clone();
                 let (answer, open) = (answer.clone(), open.clone());
                 std::thread::spawn(move || {
                     let mut client = stream.unwrap();
@@ -53,7 +58,7 @@ impl Front {
                     }
                     match answer(&line) {
                         Some(status) => refuse(&mut client, status),
-                        None => pass_on(&client, server, &head),
+                        None => pass_on(&client, server, &head, &limit),
                     }
                     if sends {
                         open.fetch_sub(1, Ordering::SeqCst);
@@ -68,6 +73,12 @@ impl Front {
     pub fn asked(&self, what: &str) -> usize {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|line| line.contains(what)).count()
+    }
+
+    /// Payloads come slowly from here on, a little at a time, or as fast as they can.
+    pub fn slow_down(&self, slow: bool) {
+        let limit = if slow { 16 * 1024 } else { usize::MAX };
+        self.limit.store(limit, Ordering::SeqCst);
     }
 
     pub fn most_at_once(&self) -> usize {
@@ -98,7 +109,7 @@ fn refuse(client: &mut TcpStream, status: &str) {
 }
 
 /// One request for each connection, so that none goes by unseen.
-fn pass_on(client: &TcpStream, server: SocketAddr, head: &str) {
+fn pass_on(client: &TcpStream, server: SocketAddr, head: &str, limit: &AtomicUsize) {
     let Ok(mut there) = TcpStream::connect(server) else {
         return;
     };
@@ -112,5 +123,19 @@ fn pass_on(client: &TcpStream, server: SocketAddr, head: &str) {
         let _ = std::io::copy(&mut from, &mut to);
     });
     let mut client = client;
-    let _ = std::io::copy(&mut there, &mut client);
+    if !head.contains("/v1/blobs/") {
+        let _ = std::io::copy(&mut there, &mut client);
+        return;
+    }
+    let mut piece = vec![0; 1024 * 1024];
+    loop {
+        let most = limit.load(Ordering::SeqCst).min(piece.len());
+        match there.read(&mut piece[..most]) {
+            Ok(read) if read > 0 && client.write_all(&piece[..read]).is_ok() => {}
+            _ => return,
+        }
+        if most < piece.len() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

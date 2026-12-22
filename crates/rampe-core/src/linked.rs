@@ -83,6 +83,11 @@ pub struct Preparing {
 }
 
 impl Preparing {
+    pub fn is_nothing(&self) -> bool {
+        let mut all = self.apps.values().chain([&self.new_apps]);
+        all.all(|what| *what == Preparation::Nothing)
+    }
+
     pub fn of(&self, app: &Id) -> Preparation {
         self.apps.get(app).copied().unwrap_or(self.new_apps)
     }
@@ -259,6 +264,7 @@ impl Store {
         self.check_free(&linked.name)?;
         let dir = self.root().join("sources");
         fs::create_dir_all(&dir).at(&dir)?;
+        self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.write_preparing(&lock, linked)?;
         self.write_source(&lock, linked)
     }
@@ -398,7 +404,7 @@ impl Store {
                 "there are still releases of an earlier source `{to}`. Choose another name, or remove them with `rampe releases remove`"
             )));
         }
-        self.clear_name(to)?;
+        self.clear_name(&lock, to)?;
         let mut live = self.live_releases()?;
         live.retain(|r| r.source == *from);
         for release in refs.into_iter().filter(|r| r.source == *from) {
@@ -428,8 +434,10 @@ impl Store {
 
     /// Removes what is nobody's from where a source with this name will have its things, and fails
     /// if something else is there. No source may have the name.
-    fn clear_name(&self, name: &Id) -> Result<()> {
+    fn clear_name(&self, lock: &StoreLock, name: &Id) -> Result<()> {
         let releases = self.releases_of(name);
+        // What a crash left while a source was removed.
+        self.forget_removed(lock, name, &|_, _| false)?;
         // Removing releases leaves the directories that they were in.
         files::remove_empty(&releases);
         if let Some(path) = files::first_in(&releases) {
@@ -589,7 +597,8 @@ impl Store {
         for release in &releases {
             self.remove_release(&lock, release)?;
         }
-        Ok(())
+        // Whoever adds one with this name again starts anew.
+        self.forget_removed(&lock, name, &|_, _| false)
     }
 
     /// What this store has from a source, without any network. A source that isn't known any more

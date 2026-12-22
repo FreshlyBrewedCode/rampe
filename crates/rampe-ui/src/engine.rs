@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use jiff::Timestamp;
+use rampe_core::ahead::Care;
 use rampe_core::changes::Changes;
 use rampe_core::cleanup::{Cleaned, Usage};
-use rampe_core::linked::{Linked, SourceChange};
+use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Effort;
@@ -43,8 +44,43 @@ const LOG_LINES: usize = 200;
 /// goes the next time.
 const LAST_REPORTS: Duration = Duration::from_secs(10);
 
+/// How often to show how far a preparation is. Nobody waits for one.
+const QUIET_PROGRESS: Duration = Duration::from_millis(500);
+
+/// How long a preparation may take to let go of its release. If its server is silent just then,
+/// the store says that the release is in use.
+const LET_GO: Duration = Duration::from_secs(5);
+
+/// When to look again whether there is room.
+const NO_ROOM: Duration = Duration::from_secs(10 * 60);
+
 /// How often to try again to send something while the server answers.
 const AGAIN: Duration = Duration::from_secs(60);
+
+/// When the window does something by itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// Between something new, or something that somebody did, and preparing a release.
+    pub calm: Duration,
+    /// After a preparation that failed. Doubles with each one in a row.
+    pub rest: Duration,
+    pub longest_rest: Duration,
+    /// How often to see whether a cleanup is due.
+    pub look: Duration,
+    pub care: Care,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace {
+            calm: Duration::from_secs(4),
+            rest: Duration::from_secs(60),
+            longest_rest: Duration::from_secs(60 * 60),
+            look: Duration::from_secs(5),
+            care: Care::default(),
+        }
+    }
+}
 
 pub enum Event {
     Changed(Box<Snapshot>),
@@ -72,6 +108,7 @@ pub struct Work {
     live: Arc<Mutex<Live>>,
     wake: mpsc::Sender<Wake>,
     events: async_channel::Sender<Event>,
+    pace: Pace,
 }
 
 type Flag = Arc<AtomicBool>;
@@ -98,6 +135,95 @@ struct Live {
     /// Somebody wants to know what every build server keeps, also one that is added later.
     measuring: bool,
     log: Option<Id>,
+    ahead: Ahead,
+    cleanup: ByItself,
+}
+
+/// Downloading releases before anybody asks for them. One at a time, and only while nobody plays
+/// or waits for a download.
+#[derive(Default)]
+struct Ahead {
+    /// A thread looks for something to prepare, or prepares it.
+    busy: bool,
+    now: Option<(ReleaseRef, Download)>,
+    /// When to look for something. `None` until something changes.
+    due: Option<Instant>,
+    /// What to leave alone for a while after it failed: one release, or all of a source that
+    /// can't be reached.
+    rests: BTreeMap<(Id, Option<ReleaseRef>), Rest>,
+    /// Why the last attempt for a release failed.
+    failed: BTreeMap<ReleaseRef, String>,
+    no_room: BTreeSet<ReleaseRef>,
+    disk_full: BTreeSet<ReleaseRef>,
+    /// Downloads that somebody stopped. They aren't started again until somebody asks for them, or
+    /// opens the window again.
+    stopped: BTreeSet<ReleaseRef>,
+    /// Nothing starts while there is one.
+    holds: usize,
+}
+
+struct Rest {
+    until: Instant,
+    length: Duration,
+}
+
+/// Cleaning up without being asked.
+#[derive(Default)]
+struct ByItself {
+    busy: bool,
+    due: Option<Instant>,
+    /// Why it didn't work the last time.
+    problem: Option<String>,
+}
+
+impl Ahead {
+    /// Stops what is on its way. It goes on from there another time.
+    fn give_way(&self) {
+        if let Some((_, download)) = &self.now {
+            download.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn rests(&self, release: &ReleaseRef) -> bool {
+        let source = release.source.clone();
+        let [all, one] = [None, Some(release.clone())].map(|which| (source.clone(), which));
+        let now = Instant::now();
+        [all, one]
+            .iter()
+            .any(|key| self.rests.get(key).is_some_and(|rest| rest.until > now))
+    }
+
+    fn succeeded(&mut self, release: &ReleaseRef) {
+        self.failed.remove(release);
+        self.rests.retain(|(source, which), _| {
+            *source != release.source || which.as_ref().is_some_and(|r| r != release)
+        });
+    }
+
+    fn didnt_work(&mut self, release: ReleaseRef, e: &Error, pace: &Pace) {
+        // A full disk, or a server that can't be reached, is no better for the next release.
+        let all = matches!(e.kind, Kind::Unreachable | Kind::Io);
+        let key = (release.source.clone(), (!all).then(|| release.clone()));
+        let length = match self.rests.get(&key) {
+            Some(rest) => (rest.length * 2).min(pace.longest_rest),
+            None => pace.rest,
+        };
+        let until = Instant::now() + length;
+        self.rests.insert(key, Rest { until, length });
+        // Busy is no failure: something else has it, or the clock looks wrong.
+        if e.kind != Kind::Busy {
+            self.failed.insert(release, words(e));
+        }
+    }
+}
+
+/// While it exists, nothing is prepared. For what needs a source or a release for itself.
+struct Hold<'a>(&'a Work);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.live).ahead.holds -= 1;
+    }
 }
 
 /// Changes of the cleanup policy of one place. They are made one after the other, because each
@@ -188,6 +314,15 @@ enum Wake {
     Show,
 }
 
+impl Live {
+    /// Whether somebody is playing or waiting for something. A download takes disk, processor and
+    /// network from a game, and each of them can make it stutter.
+    fn is_wanted(&self) -> bool {
+        self.ahead.holds > 0
+            || !(self.downloads.is_empty() && self.preparing.is_empty() && self.running.is_empty())
+    }
+}
+
 fn locked(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
     live.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -199,6 +334,10 @@ fn words(e: &Error) -> String {
 impl Engine {
     /// Starts watching the store in `root`, which doesn't have to exist.
     pub fn start(root: PathBuf) -> (Self, Receiver<Event>) {
+        Self::start_at(root, Pace::default())
+    }
+
+    pub fn start_at(root: PathBuf, pace: Pace) -> (Self, Receiver<Event>) {
         let (events, incoming) = async_channel::unbounded();
         let (wake, woken) = mpsc::channel();
         let work = Work {
@@ -206,6 +345,7 @@ impl Engine {
             live: Arc::default(),
             wake,
             events,
+            pace,
         };
         let alive = Arc::new(());
         let watch = Watch {
@@ -254,9 +394,12 @@ impl Work {
                 self.wake(Wake::Show);
             }
             Intent::StopDownload(release) => {
-                if let Some(download) = locked(&self.live).downloads.get(&release) {
+                let mut live = locked(&self.live);
+                if let Some(download) = live.downloads.get(&release) {
                     download.stop.store(true, Ordering::Relaxed);
+                    live.ahead.stopped.insert(release);
                 }
+                drop(live);
                 self.wake(Wake::Show);
             }
             Intent::Measure => {
@@ -338,6 +481,7 @@ impl Work {
                 self.measure(&name);
             }
             Intent::Remove(Where::Here, release) => {
+                let _hold = self.hold();
                 store.remove(&release)?;
                 if let Some(name) = model::server_of(&release) {
                     // Its server still offers it. Offline it comes back with the next answer.
@@ -382,11 +526,23 @@ impl Work {
                 return Ok(Some(format!("Added {}.", linked.name)));
             }
             Intent::ForgetServer(name) => {
+                let _hold = self.hold();
                 store.remove_source(&name)?;
                 return Ok(Some(format!("{name} is not trusted any more.")));
             }
             Intent::RenameServer(name, new) => {
+                let _hold = self.hold();
                 store.rename_source(&name, &new)?;
+                let stopped = &mut locked(&self.live).ahead.stopped;
+                *stopped = std::mem::take(stopped)
+                    .into_iter()
+                    .map(|mut release| {
+                        if release.source == name {
+                            release.source = new.clone();
+                        }
+                        release
+                    })
+                    .collect();
                 return Ok(Some(format!("{name} is called {new} now.")));
             }
             Intent::SetReports(name, reports) => {
@@ -442,6 +598,8 @@ impl Work {
                 return;
             }
             live.problems.remove(&release);
+            live.ahead.stopped.remove(&release);
+            live.ahead.give_way();
             live.preparing.insert(release.clone(), stop.clone());
         }
         self.wake(Wake::Show);
@@ -502,6 +660,11 @@ impl Work {
     /// Stops everything this window started and waits until that is recorded.
     pub fn stop_all(&self) {
         let deadline = Instant::now() + Duration::from_secs(8);
+        {
+            let ahead = &mut locked(&self.live).ahead;
+            ahead.holds += 1;
+            ahead.give_way();
+        }
         for download in locked(&self.live).downloads.values() {
             download.stop.store(true, Ordering::Relaxed);
         }
@@ -529,6 +692,9 @@ impl Work {
                 return;
             }
             live.problems.remove(&release);
+            live.ahead.stopped.remove(&release);
+            // Also if it is the same one. This download takes over what is there.
+            live.ahead.give_way();
             let download = Download {
                 have: 0,
                 size: 0,
@@ -560,6 +726,15 @@ impl Work {
         let release: Release = store.trusted(&id.source)?.release(&id.app, &id.release)?;
         let target = Target::current();
         let size = release.record().build(&target).map_or(0, |p| p.size);
+        let space = store.space_for(&release, &target, &self.pace.care.margin)?;
+        if !space.is_enough() {
+            let free = model::bytes(space.free);
+            let title = &release.record().title;
+            self.tell(
+                format!("Only {free} are free on this computer. With “{title}” its disk gets full, or nearly."),
+                true,
+            );
+        }
         let source = store.source(&id.source)?.online();
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
@@ -575,6 +750,133 @@ impl Work {
                 false => ControlFlow::Continue(()),
             }
         })
+    }
+
+    // What nobody asks for
+
+    /// Stops a preparation, waits until it has let go of its release, and keeps the next one from
+    /// starting.
+    fn hold(&self) -> Hold<'_> {
+        {
+            let mut live = locked(&self.live);
+            live.ahead.holds += 1;
+            live.ahead.give_way();
+        }
+        let hold = Hold(self);
+        let deadline = Instant::now() + LET_GO;
+        while locked(&self.live).ahead.busy && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        hold
+    }
+
+    /// Finds one release to prepare, downloads and unpacks it. Starts nothing.
+    fn look_ahead(&self) {
+        let found = Store::open(&self.root).and_then(|store| {
+            let target = Target::current();
+            let now = Timestamp::now();
+            let ahead = store.look_ahead(&target, &self.pace.care, now, &|release| {
+                let live = locked(&self.live);
+                if live.ahead.stopped.contains(release) {
+                    return true;
+                }
+                let server = live.servers.get(&release.source);
+                // Without its server it can only fail.
+                server.is_none_or(|s| s.answer != Some(Ok(()))) || live.ahead.rests(release)
+            })?;
+            Ok((store, target, now, ahead))
+        });
+        let (store, target, now, ahead) = match found {
+            Ok(found) => found,
+            // The list says what is wrong with the store.
+            Err(_) => return self.looked_ahead(|_| {}),
+        };
+        let [no_room, disk_full] = [&ahead.no_room, &ahead.disk_full]
+            .map(|releases| releases.iter().map(ReleaseRef::from).collect());
+        let Some(release) = ahead.next else {
+            return self.looked_ahead(|ahead| {
+                let is_full = no_room != BTreeSet::new() || disk_full != BTreeSet::new();
+                (ahead.no_room, ahead.disk_full) = (no_room, disk_full);
+                // There may be room again without anything having changed here.
+                let later = is_full.then_some(Instant::now() + NO_ROOM);
+                let now = Instant::now();
+                let rests = ahead.rests.values().map(|rest| rest.until);
+                let next = rests.filter(|until| *until > now).chain(later).min();
+                ahead.due = ahead.due.into_iter().chain(next).min();
+            });
+        };
+        let id = ReleaseRef::from(&release);
+        let size = release.record().build(&target).map_or(0, |p| p.size);
+        let stop = Flag::default();
+        {
+            let mut live = locked(&self.live);
+            (live.ahead.no_room, live.ahead.disk_full) = (no_room, disk_full);
+            // Somebody may have wanted something while this looked.
+            if live.is_wanted() {
+                drop(live);
+                return self.looked_ahead(|ahead| ahead.due = Some(Instant::now()));
+            }
+            let download = Download {
+                have: 0,
+                size,
+                stop: stop.clone(),
+            };
+            live.ahead.now = Some((id.clone(), download));
+        }
+        self.wake(Wake::Show);
+        let mut told = Instant::now();
+        let result = store.prepare_ahead(&release, &target, &self.pace.care, now, &mut |have| {
+            if told.elapsed() >= QUIET_PROGRESS {
+                told = Instant::now();
+                if let Some((_, download)) = &mut locked(&self.live).ahead.now {
+                    download.have = have;
+                }
+                self.wake(Wake::Show);
+            }
+            match stop.load(Ordering::Relaxed) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        });
+        let pace = self.pace;
+        self.looked_ahead(|ahead| {
+            match &result {
+                Ok(()) => ahead.succeeded(&id),
+                Err(_) if stop.load(Ordering::Relaxed) => {}
+                Err(e) => ahead.didnt_work(id, e, &pace),
+            }
+            ahead.due = Some(Instant::now() + pace.calm);
+        });
+    }
+
+    fn looked_ahead(&self, end: impl FnOnce(&mut Ahead)) {
+        {
+            let ahead = &mut locked(&self.live).ahead;
+            ahead.busy = false;
+            ahead.now = None;
+            end(ahead);
+        }
+        self.wake(Wake::Show);
+    }
+
+    /// `store` has to be the same each time: it knows how long to wait after an error.
+    fn clean_if_due(&self, store: &Store) {
+        let cleaned =
+            store.clean_if_due(&self.pace.care.cleanup, Timestamp::now(), &mut |_| Ok(()));
+        {
+            let by_itself = &mut locked(&self.live).cleanup;
+            by_itself.busy = false;
+            by_itself.due = Some(Instant::now() + self.pace.look);
+            match &cleaned {
+                // Not its time, or it waits after an error.
+                Ok(None) => return,
+                Ok(Some(_)) => by_itself.problem = None,
+                // The clock looks wrong. It is looked at again, and nothing is broken.
+                Err(e) if e.kind == Kind::Busy => return,
+                Err(e) => by_itself.problem = Some(words(e)),
+            }
+        }
+        self.wake(Wake::Read);
     }
 
     // Cleanup policies
@@ -879,6 +1181,7 @@ impl Watch {
                 sent = Instant::now();
                 self.send_again();
             }
+            self.by_itself();
             read = false;
             let mut next = woken.recv_timeout(LOOK).ok();
             let mut show = false;
@@ -930,6 +1233,34 @@ impl Watch {
             .is_some_and(|log| Some(&log) != self.shown.log.as_ref())
         {
             self.show();
+        }
+    }
+
+    /// Starts what is due without anybody asking. Quietly: neither says anything.
+    fn by_itself(&self) {
+        let Some(store) = &self.store else { return };
+        let is_due = |due: Option<Instant>| due.is_none_or(|due| due <= Instant::now());
+        let playing = self.shown.all_runs().iter().any(|run| run.is_running());
+        let mut live = locked(&self.work.live);
+        if !live.cleanup.busy && is_due(live.cleanup.due) {
+            live.cleanup.busy = true;
+            let store = store.clone();
+            self.work.aside(move |work| work.clean_if_due(&store));
+        }
+        if playing || live.is_wanted() {
+            // Also for something that another program started.
+            live.ahead.give_way();
+        } else if !live.ahead.busy && live.ahead.due.is_some() && is_due(live.ahead.due) {
+            live.ahead.busy = true;
+            live.ahead.due = None;
+            self.work.aside(|work| work.look_ahead());
+        }
+        // Somebody may have changed their mind.
+        if let Some((release, _)) = &live.ahead.now
+            && let Some(server) = live.servers.get(&release.source)
+            && server.linked.preparing.of(&release.app) == Preparation::Nothing
+        {
+            live.ahead.give_way();
         }
     }
 
@@ -1023,6 +1354,9 @@ impl Watch {
             Err(e) => return self.closed(Err(words(&e))),
         };
         self.follow(linked);
+        // Whatever changed, there may be something to prepare now. Not at once: more may come, and
+        // whoever just ended a game or a download may want something else.
+        locked(&self.work.live).ahead.due = Some(Instant::now() + self.work.pace.calm);
         // Before the releases: when a server is said to have answered, what it has is there too.
         let (servers, refused) = {
             let live = locked(&self.work.live);
@@ -1053,6 +1387,7 @@ impl Watch {
                 kept: None,
                 outdated: None,
                 saving: None,
+                problem: None,
             });
         }
         // Measuring a large store takes a while, so the rest is shown first.
@@ -1112,6 +1447,7 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
     let saving = |at: &Where| live.policies.get(at).and_then(Changing::state);
     if let Some(here) = snapshot.storage.first_mut() {
         here.saving = saving(&here.at);
+        here.problem = live.cleanup.problem.clone();
     }
     let releases = match &snapshot.library {
         Library::Open(releases) => &releases[..],
@@ -1137,6 +1473,7 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
             location: server.url.clone(),
             kept,
             outdated,
+            problem: None,
         });
     }
     if let Library::Open(releases) = &mut snapshot.library {
@@ -1149,6 +1486,7 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
                 None
             };
             release.problem = live.problems.get(&release.id).cloned();
+            add_ahead(release, live);
             if let Some(download) = live.downloads.get(&release.id) {
                 release.state = State::Downloading {
                     have: download.have,
@@ -1158,4 +1496,28 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
             }
         }
     }
+}
+
+fn add_ahead(release: &mut model::Release, live: &Live) {
+    let server = live.servers.get(&release.id.source);
+    let what = server.map(|s| s.linked.preparing.of(&release.id.app));
+    if matches!(what, None | Some(Preparation::Nothing)) {
+        return;
+    }
+    let ahead = &live.ahead;
+    release.ahead = match &ahead.now {
+        // Also while it is unpacked. Then it could be started already.
+        Some((id, download)) if *id == release.id => Some(model::Ahead::Now {
+            have: download.have,
+            size: download.size,
+        }),
+        _ if release.state != State::Available => return,
+        _ if ahead.stopped.contains(&release.id) => Some(model::Ahead::Stopped),
+        _ if ahead.no_room.contains(&release.id) => Some(model::Ahead::NoRoom),
+        _ if ahead.disk_full.contains(&release.id) => Some(model::Ahead::DiskFull),
+        _ => {
+            let failed = ahead.failed.get(&release.id).cloned();
+            failed.map(model::Ahead::Failed)
+        }
+    };
 }

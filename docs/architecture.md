@@ -182,7 +182,15 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 *Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.
 
-Preparing in the background is a per-app setting: nothing, the newest release, or all. It downloads builds. It builds source only where building is allowed.
+**Preparing in the background** is a setting per app: nothing, the newest release, or all that the server still has. *Built for builds.* Source will only be built where building is allowed. A window that is open does it, or `rampe sync --prepare` once. `rampe-core` decides what comes next (`Store::look_ahead`), the same for both. A prepared release is downloaded, checked and unpacked in the same way as for somebody who presses Play, so that this press then starts it at once. Nothing is ever started.
+
+- **Only what stays.** What the next cleanup would remove isn't downloaded, and neither is what a person removed from this computer by hand. The latter is a marker in the store, and goes when somebody downloads the release.
+- **Not what somebody stopped.** A download that a person stopped is left alone until somebody asks for that release again, or the window is opened again.
+- **Never over `max_total_mb`**, counting the release packed and unpacked. What is pinned or was used lately counts here too, because it fills the disk all the same. If the store [cleans up by itself](#storage), that happens first and makes room, but only at the cost of older releases. Otherwise the release stays on the server, and the window says why.
+- **Never into the last free space of the disk.** After the release, packed and unpacked, 2 GB or a tenth of the disk have to stay free, whichever is less. A tenth of a large disk is more than anybody needs, and 2 GB are half of a small one. Otherwise it waits, and the window looks again ten minutes later. Whoever asks for a release themselves is only warned.
+- **It is nobody's until somebody wants it.** Preparing doesn't count as [fetched or run](#storage), so what was only prepared is the first to make room for something newer. A press on Download or Play makes it count.
+- **One at a time, and last.** The window waits until nothing has changed for four seconds. It stops at once when somebody presses Play or Download, or while anything runs on this computer, and goes on from there later. A download takes network, disk and processor for its hash. Whether a game stutters from that depends on the game, and Rampe knows nothing about the game, so it never downloads while one runs. A download that a person asked for goes on, as before.
+- **A failure** rests for a minute, then twice as long each time, up to an hour. It is one release that rests, or all of a server that can't be reached. Nothing is asked of a server while it doesn't answer at all. `sync --prepare` doesn't wait: it leaves the rest of a server that can't be reached, and everything after an error of the disk, and names what it left.
 
 ## Runs and reports
 
@@ -248,8 +256,11 @@ prepare/<source>.toml               only while something is prepared of its apps
 rename.json                         only while a source gets another name
 keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
-                                    `lease` (its time says when it was last fetched or run)
-                                    and `expired` (the server lost the files)
+                                    `lease` (its time says when somebody last fetched or ran it),
+                                    `expired` (the server lost the files) and `prepared`
+                                    (got unasked, and not fetched or run since)
+releases/<source>/<app>/<release>.removed
+                                    somebody removed it here, so it isn't downloaded unasked
 blobs/<sha256>                      payloads as published or downloaded
 partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
@@ -266,7 +277,7 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Policy.** A release keeps its files if it is among the newest `keep_newest` of its app or younger than `keep_days`. If the store without its runs is larger than `max_total_mb` after that, the oldest of these go too, except the newest of each app. Pinned releases and those that are running, being fetched or unpacked on this computer always stay. The defaults are 5, 14 and 20000. Cleanup runs when asked, with `rampe storage clean`. It also removes downloads that nobody has worked on for a day.
 
-- **What was fetched or run in the last 24 hours stays too**, also over the size limit. Somebody wanted it, and an automatic cleanup would take it away again within seconds. This holds for every cleanup, so that a dry run tells the same as what happens. Whoever needs the room now can remove a release directly.
+- **What was fetched or run in the last 24 hours stays too**, also over the size limit. Somebody wanted it, and an automatic cleanup would take it away again within seconds. What was only [prepared](#states) doesn't count: nobody has wanted it yet. This holds for every cleanup, so that a dry run tells the same as what happens. Whoever needs the room now can remove a release directly.
 - **Fetched and run means here**, by the `rampe` that this store belongs to. A launcher that downloads from a build server doesn't keep the release there. If it expires there in the middle of a download, that download ends well, because the server has the file open. If it breaks off, it can't be resumed: the files are gone, and the launcher says that they have expired.
 - **What only stays because it is pinned, in use or was used lately makes no other release go.** It doesn't count when the size decides whether more must go. Otherwise trying old releases would remove newer ones that nobody has tried yet. So the store can be over its limit, by what was used for up to a day, by what is pinned for as long as it is. The newest release of each app and the files offered for download do count.
 - **Being over the limit is never silent.** `storage show`, `/v1/storage` and every cleanup say by how much and what keeps it there, and the server prints it once when an automatic cleanup ends that way.
@@ -276,7 +287,7 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 
 **Automatic cleanup.** With `automatic = true` in `policy.toml` nobody has to ask. It is off by default, so nothing changes for a store that never asked for it. Agents publish many releases a day, and a build machine shouldn't fill up because nobody thought of it.
 
-- **When** is decided in one place, `Store::clean_if_due` in `rampe-core`, for `rampe serve` and for a window alike: when a release or a file of one came in since the last cleanup, or an hour after that. The server looks every ten seconds. `cleanup.json` holds what was there at the end of the last cleanup, so this survives a restart.
+- **When** is decided in one place, `Store::clean_if_due` in `rampe-core`, for `rampe serve` and for a window alike: when a release or a file of one came in since the last cleanup, or an hour after that. The server looks every ten seconds, a window every five. `cleanup.json` holds what was there at the end of the last cleanup, so this survives a restart.
 - **Not in the first ten minutes after `policy.toml` changed.** A wrong number deletes work, so there is time to put it right. A file that was moved or copied here can bring an old time along, so the time counts too at which it came here, and both for a link and for what it leads to.
 - **A clock that looks wrong is asked twice.** If neither the last cleanup nor a change of the policy is within a day of now, the computer was off or its clock jumped. Then it says so, and nothing goes before another look ten minutes later, also after a restart. If the clock is right again by then, the first look is forgotten. A clock that is still wrong is believed, see [server.md](server.md#keep-it-from-filling-up).
 - **After an error it waits ten minutes**, because each attempt reads the whole store.

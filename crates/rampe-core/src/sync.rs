@@ -232,5 +232,7 @@ fn update_states(store: &Store, linked: &Linked, offer: &Offer, known: &[Release
             other => other?,
         }
     }
-    Ok(())
+    store.forget_removed(&store.lock_for(linked)?, &linked.name, &|app, release| {
+        offered.contains(&(app.clone(), release.clone()))
+    })
 }

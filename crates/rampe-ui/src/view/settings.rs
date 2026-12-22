@@ -686,7 +686,7 @@ impl Launcher {
 
     fn apps(&self, cx: &mut Context<Self>) -> Div {
         let several = self.data.servers.len() > 1;
-        let about = "Rampe can download releases before you ask for them, so that you can play without waiting for a download. It never starts one by itself.";
+        let about = "Rampe can download releases before you ask for them, so that you can play without waiting. It does that only while this window is open and nothing is running, and never starts one by itself.\n“rampe sync --prepare” does it once without the window.";
         let mut page = v_flex().w_full().child(muted(about, cx));
         for server in &self.data.servers {
             let at = Where::Server(server.name.clone());

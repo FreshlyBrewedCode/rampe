@@ -256,7 +256,13 @@ impl Launcher {
             (_, Some(Activity::Preparing)) => "Starting".to_owned(),
             (_, Some(Activity::Running)) => "Running".to_owned(),
             _ if matches!(release.state, State::Downloading { .. }) => release.explain(),
-            (Some(details), _) => model::ago(details.created, self.now()),
+            (Some(details), _) => {
+                let ago = model::ago(details.created, self.now());
+                match release.quietly() {
+                    Some(quietly) => format!("{ago} · {quietly}"),
+                    None => ago,
+                }
+            }
             (None, _) => release.id.release.to_string(),
         };
         let icon = match release.activity {

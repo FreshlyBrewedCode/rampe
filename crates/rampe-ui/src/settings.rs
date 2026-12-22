@@ -9,7 +9,7 @@ use rampe_core::linked::Preparation;
 use rampe_core::model::Id;
 use rampe_core::server::PolicyRequest;
 
-use crate::model::{self, Release, Server, State, Where, bytes, count};
+use crate::model::{self, Ahead, Release, Server, State, Where, bytes, count};
 
 /// One thing that somebody changed about a cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,10 @@ pub struct App {
     pub prepare: Preparation,
     /// The downloads for this computer that the server still has or that are here, newest first.
     pub sizes: Vec<u64>,
+    /// The size limit of this computer keeps the next one from being downloaded.
+    pub no_room: bool,
+    /// The disk of this computer does.
+    pub disk_full: bool,
 }
 
 /// The apps of a build server by name, with what is prepared of them.
@@ -186,10 +190,14 @@ pub fn apps(server: &Server, releases: &[Release]) -> Vec<App> {
                     name: release.app.clone(),
                     prepare: server.preparing.of(&release.id.app),
                     sizes: Vec::new(),
+                    no_room: false,
+                    disk_full: false,
                 });
                 apps.len() - 1
             }
         };
+        apps[at].no_room |= release.ahead == Some(Ahead::NoRoom);
+        apps[at].disk_full |= release.ahead == Some(Ahead::DiskFull);
         let there = matches!(
             release.state,
             State::Ready | State::Available | State::Downloading { .. }
@@ -210,7 +218,7 @@ impl App {
         };
         let newest = bytes(*newest);
         let all = bytes(self.sizes.iter().sum());
-        match (self.prepare, self.sizes.len()) {
+        let text = match (self.prepare, self.sizes.len()) {
             (Preparation::Nothing, 1) => {
                 format!("A release is downloaded when you ask for it. The newest is {newest}.")
             }
@@ -226,6 +234,15 @@ impl App {
             (Preparation::All, n) => {
                 format!("Every release is downloaded. There are {n} now, with {all} together.")
             }
+        };
+        match (self.disk_full, self.no_room) {
+            (true, _) => {
+                format!("{text} The next one waits until this computer has more free space.")
+            }
+            (_, true) => {
+                format!("{text} The next one doesn't fit below the size limit of this computer.")
+            }
+            _ => text,
         }
     }
 }
@@ -285,6 +302,25 @@ pub fn new_name(text: &str, old: &Id, servers: &[Server]) -> Result<Id, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_says_what_its_next_release_waits_for() {
+        let mut app = App {
+            id: "court".parse().unwrap(),
+            name: "Sunward Court".into(),
+            prepare: Preparation::Newest,
+            sizes: vec![14_800_000],
+            no_room: false,
+            disk_full: false,
+        };
+        assert!(app.explain().ends_with("stay until a cleanup."));
+        app.no_room = true;
+        assert!(app.explain().contains("below the size limit"));
+        // More room below the limit wouldn't help then.
+        app.disk_full = true;
+        let text = app.explain();
+        assert!(text.contains("more free space") && !text.contains("size limit"));
+    }
 
     #[test]
     fn numbers_have_limits() {

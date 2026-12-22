@@ -165,7 +165,7 @@ impl Launcher {
                             }),
                     ),
             )
-            .child(muted(policy(kept, self.now()), cx).text_size(px(13.)))
+            .child(muted(policy(place, kept, self.now()), cx).text_size(px(13.)))
     }
 
     fn items(&self, place: &Place, kept: &Kept, cx: &mut Context<Self>) -> Div {
@@ -278,7 +278,7 @@ impl Launcher {
 }
 
 /// The policy, when it is applied, and when it last was.
-fn policy(kept: &Kept, now: Timestamp) -> String {
+fn policy(place: &Place, kept: &Kept, now: Timestamp) -> String {
     let when = match kept.settings.automatic {
         true => "Cleanup runs by itself.",
         false => "Cleanup runs only when you ask for it.",
@@ -286,10 +286,19 @@ fn policy(kept: &Kept, now: Timestamp) -> String {
     let mut text = format!("{} {when}", settings::policy(&kept.settings));
     if let Some(last) = &kept.last_cleanup {
         let ago = model::ago(last.at, now);
-        text += &format!(
-            " The last one was {ago} and freed {}.",
-            model::bytes(last.freed)
-        );
+        let itself = if last.automatic { " by itself" } else { "" };
+        text += &match last.freed {
+            0 => format!(" It last ran{itself} {ago} and had nothing to remove."),
+            freed => format!(
+                " It last ran{itself} {ago} and freed {}.",
+                model::bytes(freed)
+            ),
+        };
+    }
+    if let Some(problem) = &place.problem
+        && kept.settings.automatic
+    {
+        text += &format!(" The last attempt didn't work and is made again later. {problem}");
     }
     text
 }

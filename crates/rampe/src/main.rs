@@ -60,6 +60,10 @@ enum Command {
     Sync {
         /// Default: all sources.
         source: Option<Id>,
+        /// Then download what `rampe source set --prepare` says, as the window does by itself.
+        /// Starts nothing.
+        #[arg(long)]
+        prepare: bool,
     },
     /// Print releases as they appear on build servers, until interrupted.
     Watch {
@@ -357,7 +361,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Publish(args) => publish(&store, args)?,
         Command::Releases(command) => return releases(&store, command),
         Command::Source(command) => network::source(&store, command, cli.json)?,
-        Command::Sync { source } => return network::sync(&store, source),
+        Command::Sync { source, prepare } => return network::sync(&store, source, prepare),
         Command::Watch { source } => return network::watch(store, source, cli.json),
         Command::Fetch { release } => network::fetch(&store, &release)?,
         Command::Serve(args) => return network::serve(store, args, cli.json),

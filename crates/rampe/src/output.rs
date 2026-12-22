@@ -25,6 +25,8 @@ use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::network::Prepared;
+
 #[derive(Debug)]
 pub struct Output {
     json: Value,
@@ -441,6 +443,70 @@ pub fn invite(link: &Link, key: &PublicKey) -> Output {
         json!({"link": link, "key": key.to_string(), "id": key.id()}),
         text,
     )
+}
+
+/// Adds to the output of `sync` what was downloaded ahead of time, and what wasn't.
+pub fn prepared_ahead(store: &Store, prepared: &Prepared, output: &mut Output) {
+    let Prepared {
+        done,
+        failed,
+        left,
+        no_room,
+        disk_full,
+    } = prepared;
+    let mut not = Vec::new();
+    for (name, e) in failed {
+        output.text += &format!("{name} couldn't be prepared: {}\n", continued(&e.message));
+        let error = json!({"kind": e.kind.name(), "message": e.message});
+        not.push(not_prepared(name, error));
+    }
+    let mut whys: Vec<(&str, usize)> = Vec::new();
+    for (name, e) in left {
+        let why = format!("not tried after that: {}", e.message);
+        not.push(not_prepared(
+            name,
+            json!({"kind": e.kind.name(), "message": why}),
+        ));
+        match whys
+            .iter_mut()
+            .find(|(source, _)| *source == name.source.as_str())
+        {
+            Some((_, count)) => *count += 1,
+            None => whys.push((name.source.as_str(), 1)),
+        }
+    }
+    for (source, count) in whys {
+        let releases = match count {
+            1 => "1 more release",
+            _ => &format!("{count} more releases"),
+        };
+        output.text += &format!("{releases} from {source} left for another time\n");
+    }
+    let full = "the size limit of the store leaves no room for it, see `rampe storage policy`";
+    let disk = "there is too little free space on the disk";
+    let no_room = no_room.iter().map(|release| (release, full));
+    let disk_full = disk_full.iter().map(|release| (release, disk));
+    for (release, why) in no_room.chain(disk_full) {
+        let name = ReleaseRef::from(release);
+        output.text += &format!("{name} wasn't prepared: {why}\n");
+        not.push(not_prepared(
+            &name,
+            json!({"kind": "unavailable", "message": why}),
+        ));
+    }
+    for release in done {
+        output.text += &format!("prepared {}", release_line(store, release));
+    }
+    if (done.len(), not.len()) == (0, 0) {
+        output.text += "nothing to prepare\n";
+    }
+    let done: Vec<_> = done.iter().map(|r| release_json(store, r)).collect();
+    output.json["prepared"] = done.into();
+    output.json["not_prepared"] = not.into();
+}
+
+fn not_prepared(name: &ReleaseRef, error: Value) -> Value {
+    json!({"source": name.source, "app": name.app, "release": name.release, "error": error})
 }
 
 pub fn fetched(store: &Store, release: &Release, new: bool) -> Output {

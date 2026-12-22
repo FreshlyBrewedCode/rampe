@@ -15,14 +15,16 @@ use gpui_kit::{
     platform, px, size,
     test::TestWindowExt,
 };
-use jiff::Timestamp;
-use rampe_core::cleanup::OverLimit;
+use jiff::{SignedDuration, Timestamp};
+use rampe_core::cleanup::{LastCleanup, OverLimit};
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::Id;
 use rampe_core::store::Store;
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event};
-use rampe_ui::model::{Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where};
+use rampe_ui::model::{
+    Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where,
+};
 use rampe_ui::settings::{Changing, Saving};
 use rampe_ui::view::{Launcher, Section};
 use rampe_ui::{app, assets::Assets};
@@ -254,6 +256,53 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         &download,
         on_release(&download, "Rain on"),
     ));
+    // What happens to it while nobody asks.
+    let ahead = |ahead: Ahead, state: State| {
+        let mut data = data.clone();
+        if let Library::Open(releases) = &mut data.library {
+            let found = releases.iter_mut().find(|r| r.id == rain.id);
+            let found = found.expect("the release");
+            (found.ahead, found.state) = (Some(ahead), state);
+        }
+        data
+    };
+    for (name, what, state) in [
+        (
+            "47-preparing",
+            Ahead::Now {
+                have: 9_200_000,
+                size: 14_800_000,
+            },
+            State::Available,
+        ),
+        ("48-prepared", Ahead::Done, State::Ready),
+        ("49-no-room", Ahead::NoRoom, State::Available),
+        (
+            "50-not-prepared",
+            Ahead::Failed("The build server didn't answer in time.".into()),
+            State::Available,
+        ),
+        ("56-disk-full", Ahead::DiskFull, State::Available),
+        ("57-stopped", Ahead::Stopped, State::Available),
+    ] {
+        let data = ahead(what, state);
+        scenes.push(scene(name, &data, on_release(&data, "Rain on")));
+    }
+    let mut cleaned = data.clone();
+    if let Some(Ok(kept)) = &mut cleaned.storage[0].kept {
+        kept.settings.automatic = true;
+        kept.last_cleanup = Some(LastCleanup {
+            at: Timestamp::now() - SignedDuration::from_mins(12),
+            automatic: true,
+            expired: 3,
+            freed: 214_000_000,
+        });
+    }
+    scenes.push(scene(
+        "51-storage-by-itself",
+        &cleaned,
+        on_section(Section::Storage),
+    ));
     let trust = format!("rampe://source?url={URL}&key={key}&name=workshop");
     let trust: rampe_core::link::Link = trust.parse().expect("a link");
     let mut unknown = data.clone();
@@ -477,6 +526,15 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     unsaved.storage[1].outdated = Some(reason.into());
     let outdated = unsaved.clone();
     unsaved.storage[1].saving = Some(Saving::Failed(reason.into()));
+    // The next one waits for a disk with more on it than it should have.
+    let mut waiting = usual.clone();
+    if let Library::Open(releases) = &mut waiting.library {
+        let lab = &usual.servers[0].name;
+        let next = releases
+            .iter_mut()
+            .find(|r| r.id.source == *lab && r.state == State::Available);
+        next.expect("a release").ahead = Some(Ahead::DiskFull);
+    }
     let mut trusting = data.clone();
     trusting.servers.clear();
     trusting.storage.truncate(1);
@@ -484,6 +542,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     vec![
         scene("33-settings", &usual, |_, _| {}, WIDE),
         scene("34-settings-top", &usual, |_, _| {}, SIZE),
+        scene("58-settings-disk-full", &waiting, |_, _| {}, WIDE),
         scene("35-settings-narrow", &usual, |_, _| {}, (860., 1640.)),
         scene("36-settings-small", &usual, |_, _| {}, (860., 520.)),
         scene("37-settings-empty", &empty, |_, _| {}, SIZE),

@@ -190,6 +190,7 @@ pub struct Release {
     /// Absent for a refused release: nothing it says about itself can be believed.
     pub details: Option<Details>,
     pub activity: Option<Activity>,
+    pub ahead: Option<Ahead>,
     /// Why the last start or download from this window didn't work.
     pub problem: Option<Problem>,
     /// Whether it is in the store. A build server can offer a release that is refused, and
@@ -256,6 +257,23 @@ impl State {
     }
 }
 
+/// What came of getting a release before anybody asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    /// It is being downloaded, and unpacked once all of it is there.
+    Now { have: u64, size: u64 },
+    /// The size limit of this computer leaves no room for it.
+    NoRoom,
+    /// The disk of this computer has too little free space.
+    DiskFull,
+    /// Somebody stopped its download, so it waits until somebody asks for it.
+    Stopped,
+    /// It is tried again by itself.
+    Failed(String),
+    /// It is here and unpacked, and nobody has started it since.
+    Done,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
     /// Being checked and unpacked.
@@ -273,14 +291,42 @@ impl Release {
         match (&self.state, self.activity) {
             (_, Some(Activity::Preparing)) => "Checking and unpacking the files.".into(),
             (_, Some(Activity::Running)) => "It is running.".into(),
-            (State::Ready, _) => "Ready. Starts in a few seconds.".into(),
+            (State::Ready, _) => match self.ahead {
+                Some(Ahead::Done) => {
+                    "Ready. It was prepared in the background, so it starts at once.".into()
+                }
+                Some(Ahead::Now { .. }) => {
+                    "Ready. It is being unpacked in the background, then it starts at once.".into()
+                }
+                _ => "Ready. Starts in a few seconds.".into(),
+            },
             (State::Available, _) => {
                 let size = self.details.as_ref().map_or(0, |d| d.size);
                 let source = &self.id.source;
-                format!(
+                let there = format!(
                     "On {source}, not on this computer yet. The download is {}.",
                     bytes(size)
-                )
+                );
+                match &self.ahead {
+                    Some(Ahead::Now { have, size }) => format!(
+                        "It is being prepared in the background, {} of {}.",
+                        bytes(*have),
+                        bytes(*size)
+                    ),
+                    Some(Ahead::NoRoom) => format!(
+                        "{there} It isn't prepared, because the size limit of this computer leaves no room for it."
+                    ),
+                    Some(Ahead::DiskFull) => format!(
+                        "{there} It isn't prepared, because this computer has too little free space. That happens by itself once there is more."
+                    ),
+                    Some(Ahead::Stopped) => format!(
+                        "{there} You stopped its download, so it stays there until you ask for it."
+                    ),
+                    Some(Ahead::Failed(reason)) => format!(
+                        "{there} Preparing it didn't work and is tried again later. {reason}"
+                    ),
+                    _ => there,
+                }
             }
             (State::Downloading { stopping: true, .. }, _) => {
                 "Stopping. What is here already stays for the next time.".into()
@@ -303,6 +349,18 @@ impl Release {
                 format!("Made for {} only.", names.join(" and "))
             }
             (State::Refused { reason }, _) => sentence(reason),
+        }
+    }
+
+    /// The state in a few words for the list, if it got here or gets here by itself.
+    pub fn quietly(&self) -> Option<String> {
+        match &self.ahead {
+            Some(Ahead::Now { have, size }) if have >= size => Some("unpacking".into()),
+            Some(Ahead::Now { have, size }) => {
+                Some(format!("preparing, {}%", 100 * have / (*size).max(1)))
+            }
+            Some(Ahead::Done) if self.state == State::Ready => Some("prepared".into()),
+            _ => None,
         }
     }
 
@@ -563,6 +621,8 @@ pub struct Place {
     pub outdated: Option<String>,
     /// What became of the last change of its cleanup policy from this window.
     pub saving: Option<Saving>,
+    /// Why cleaning up without being asked didn't work the last time.
+    pub problem: Option<String>,
 }
 
 /// What a store holds.

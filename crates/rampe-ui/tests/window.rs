@@ -21,7 +21,7 @@ use rampe_core::linked::Preparing;
 use rampe_core::model::{Id, Target};
 use rampe_core::store::ReleaseRef;
 use rampe_ui::app;
-use rampe_ui::model::{Intent, Library, Sending, Server, Snapshot, State, Where};
+use rampe_ui::model::{Ahead, Intent, Library, Sending, Server, Snapshot, State, Where};
 use rampe_ui::view::{Launcher, Section};
 
 /// A window, what it asked for, and the engine behind it. Intents reach the engine only when a
@@ -586,6 +586,61 @@ fn a_release_on_a_server_is_downloaded_first(cx: &mut TestAppContext) {
     let data = desk.until("ready", |d| state(d, &release) == Some(State::Ready));
     screen.show(&data);
     assert_eq!(screen.label("primary"), "Play");
+}
+
+#[gpui_kit::test]
+fn what_is_prepared_is_said_and_takes_nothing(cx: &mut TestAppContext) {
+    let (here, lab) = (Machine::new(), Machine::new());
+    let release = there("lab", &lab.publish("Painted garden"));
+    here.store.add_source(&lab.serve("lab")).unwrap();
+    let mut desk = Desk::at(here.root());
+    let data = desk.until("synced", |d| state(d, &release).is_some());
+    let with = |ahead: Ahead, state: State| {
+        let mut data = data.clone();
+        let Library::Open(releases) = &mut data.library else {
+            unreachable!()
+        };
+        (releases[0].ahead, releases[0].state) = (Some(ahead), state);
+        data
+    };
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    screen.click("search");
+    screen.type_text("pain");
+    let now = Ahead::Now {
+        have: 40,
+        size: 100,
+    };
+    screen.show(&with(now, State::Available));
+    assert!(screen.label("state").contains("being prepared"));
+    assert!(!screen.has("progress"));
+    screen.type_text("ted");
+    // It can be had at once all the same.
+    screen.click("primary");
+    assert_eq!(screen.asked(), [Intent::Download(release.clone())]);
+
+    screen.show(&with(Ahead::NoRoom, State::Available));
+    assert!(screen.label("state").contains("no room"));
+    screen.show(&with(Ahead::DiskFull, State::Available));
+    assert!(screen.label("state").contains("too little free space"));
+    screen.show(&with(Ahead::Stopped, State::Available));
+    assert!(screen.label("state").contains("You stopped"));
+    assert_eq!(screen.label("primary"), "Download");
+    let unpacking = Ahead::Now {
+        have: 100,
+        size: 100,
+    };
+    screen.show(&with(unpacking, State::Ready));
+    assert!(screen.label("state").contains("being unpacked"));
+    assert_eq!(screen.label("primary"), "Play");
+    let failed = Ahead::Failed("The server is asleep.".into());
+    screen.show(&with(failed, State::Available));
+    assert!(screen.label("state").contains("The server is asleep."));
+    assert_eq!(screen.label("primary"), "Download");
+    screen.show(&with(Ahead::Done, State::Ready));
+    assert!(screen.label("state").contains("prepared in the background"));
+    assert_eq!(screen.label("primary"), "Play");
+    assert_eq!(screen.asked(), []);
 }
 
 #[gpui_kit::test]

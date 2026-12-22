@@ -14,6 +14,7 @@
 //! }
 //! ```
 
+pub mod ahead;
 pub mod archive;
 pub mod changes;
 pub mod cleanup;
