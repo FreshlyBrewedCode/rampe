@@ -23,7 +23,7 @@ use rampe_core::report::Sending;
 use rampe_core::repositories::{Added, KnownRepository};
 use rampe_core::run::{Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
-use rampe_core::store::{FileState, ReleaseRef, State, Store, about_source};
+use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -224,7 +224,7 @@ pub fn plan(plan: &Plan) -> Output {
         text.push_str(&table(source_build(says)));
     }
     let source = plan.source.as_ref().map(|source| {
-        json!({"files": source.count(), "bytes": source.bytes(), "left_out": plan.unpublished})
+        json!({"files": source.count(), "bytes": source.bytes(), "unpublished": plan.unpublished})
     });
     let json = json!({
         "source_payload": source, "source_build": plan.source_build,
@@ -271,7 +271,8 @@ fn source_build(says: &SourceBuild) -> Vec<Vec<String>> {
         add("built on", targets);
     }
     if let Some(needs) = &says.needs {
-        add("needs", needs.clone());
+        // In quotes, because these are the publisher's words.
+        add("needs", Value::from(needs.as_str()).to_string());
     }
     if let Some(command) = &says.build {
         add("build", arguments(command.words()));
@@ -704,6 +705,7 @@ pub fn release(store: &Store, release: &Release) -> Output {
     rows.extend(record.source().map(|source| {
         let place = match store.has_file(&source.sha256) {
             true => format!("is here, `rampe releases unpack {name} DIR`"),
+            false if store.source_is_gone(release, &Target::current()) => "is gone".to_owned(),
             false => format!("not here, `rampe fetch {name} --source`"),
         };
         let (packed, unpacked) = (size(source.size), size(source.unpacked_size));
@@ -715,11 +717,12 @@ pub fn release(store: &Store, release: &Release) -> Output {
     ]);
     text.push_str(&table(rows));
     let target = Target::current();
-    let state = store.state(release, &target);
-    if matches!(state, State::NotForThisPlatform | State::BuildingNotAllowed)
-        && let Some(line) = about_source(release, &target)
+    if record.build(&target).is_none()
+        && let Some(line) = store.about_source(release, &target)
     {
         text.push_str(&format!("\n{line}\n"));
+        let needs = store.about_needs(release, &target);
+        text.push_str(&needs.map_or_else(String::new, |line| format!("{line}\n")));
     }
     if !record.notes.is_empty() {
         text.push_str(&format!("\n{}", quoted(record.notes.trim_end())));

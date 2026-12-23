@@ -228,6 +228,15 @@ play = ["tools/islands", "solo"]
                 "in `art` already",
             ),
             ("exclude = [\"a\\u202eb\"]", "how text is shown"),
+            (
+                &format!("exclude = [\"tools\"]\n{run}"),
+                "leaves out `tools/solo`",
+            ),
+            (
+                &format!("exclude = [\"tools\"]\nbuild = [\"tools/b\"]\n{run}"),
+                "leaves out `tools/b`",
+            ),
+            ("run.play = [\" \"]", "without anything to see"),
             ("needs = \"\"", "is empty"),
             ("needs = \"a\\nb\"", "single line"),
             ("needs = \"a\\u202eb\"", "how text is shown"),

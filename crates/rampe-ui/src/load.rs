@@ -125,6 +125,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             variants: variants(None),
             targets: record.targets().map(Target::to_string).collect(),
             source: record.source().map(|p| p.size),
+            source_is_gone: store.source_is_gone(release, target),
             built_on: says.filter(|s| !s.run.is_empty()).map(built_on),
             needs: says.and_then(|s| s.needs.clone()),
         }),

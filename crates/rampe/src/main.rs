@@ -24,7 +24,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
-use rampe_core::store::{FileState, State, Store, about_source};
+use rampe_core::store::{FileState, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -747,10 +747,12 @@ fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Resu
             Some(older) => format!("The newest that has one is {}", older.release),
             None => "No other release has one either".to_owned(),
         };
-        let source = about_source(newest, target);
+        let source = store.about_source(newest, target);
         let source = source.map_or_else(String::new, |line| format!(". {line}"));
+        let needs = store.about_needs(newest, target);
+        let needs = needs.map_or_else(String::new, |line| format!("\n{line}"));
         return Err(Error::unavailable(format!(
-            "the newest release {app}/{id} has no build for {target}{source}. {hint}"
+            "the newest release {app}/{id} has no build for {target}{source}. {hint}{needs}"
         )));
     }
     Ok(newest.clone())

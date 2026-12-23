@@ -151,6 +151,7 @@ impl Plan {
         let (mut says, unpublished) = section.says_for(&actions)?;
         says.dir = tree.dir().cloned();
         says.check(&actions)?;
+        tree.check_programs(&says)?;
         self.source_build = (!says.is_empty()).then_some(says);
         self.unpublished = unpublished;
         Ok(())

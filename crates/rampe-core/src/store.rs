@@ -671,28 +671,107 @@ impl Store {
 
     pub fn state(&self, release: &Release, target: &Target) -> State {
         let record = release.record();
-        let is_lost = || match release.source().as_str() {
-            Self::LOCAL => true,
-            _ => self.is_expired_there(&release.into()),
-        };
         match record.build(target) {
             None => match record.source() {
-                Some(source) if record.buildable(target).is_some() => {
-                    match self.has_file(&source.sha256) || !is_lost() {
-                        true => State::BuildingNotAllowed,
-                        false => State::Expired,
+                Some(_) if record.buildable(target).is_some() => {
+                    match self.source_is_gone(release, target) {
+                        true => State::Expired,
+                        false => State::BuildingNotAllowed,
                     }
                 }
                 _ => State::NotForThisPlatform,
             },
             Some(p) if self.has_payload(&p.sha256) => State::Ready,
-            Some(_) if is_lost() => State::Expired,
+            Some(_) if self.is_lost(release) => State::Expired,
             Some(_) => State::Available,
         }
     }
 
     pub(crate) fn has_payload(&self, blob: &BlobId) -> bool {
         self.build_path(blob).is_dir() || self.blob_path(blob).is_file()
+    }
+
+    /// Whether what this computer needs of a release is gone where it was published.
+    fn is_lost(&self, release: &Release) -> bool {
+        match release.source().as_str() {
+            Self::LOCAL => true,
+            _ => self.is_expired_there(&release.into()),
+        }
+    }
+
+    /// Whether a release carries source that nobody can have any more. Of one that has a build for
+    /// this platform, a launcher asks only for that, so then it isn't known.
+    pub fn source_is_gone(&self, release: &Release, target: &Target) -> bool {
+        let record = release.record();
+        let is_known = record.build(target).is_none() || release.source().as_str() == Self::LOCAL;
+        let is_here = |source: &Payload| self.has_file(&source.sha256);
+        is_known && record.source().is_some_and(|s| !is_here(s)) && self.is_lost(release)
+    }
+
+    fn build_for<'a>(&self, release: &'a Release, target: &Target) -> Result<&'a Payload> {
+        let record = release.record();
+        record.build(target).ok_or_else(|| {
+            let name = ReleaseRef::from(release);
+            let targets: Vec<_> = record.targets().map(Target::as_str).collect();
+            let source = self.about_source(release, target);
+            let source = source.map_or_else(String::new, |line| format!(". {line}"));
+            let needs = self.about_needs(release, target);
+            let needs = needs.map_or_else(String::new, |line| format!("\n{line}"));
+            Error::unavailable(format!(
+                "{name} has no build for {target}, only for {}{source}{needs}",
+                targets.join(", ")
+            ))
+        })
+    }
+
+    /// For somebody who has no build of a release for this platform but could have its source:
+    /// whether that can be built here, and how to get it. In a line.
+    pub fn about_source(&self, release: &Release, target: &Target) -> Option<String> {
+        let record = release.record();
+        record.source()?;
+        if self.source_is_gone(release, target) {
+            return Some("It carried its source, and that is gone too".to_owned());
+        }
+        let says = record.source_build.as_ref().filter(|s| !s.run.is_empty());
+        let targets = says.and_then(|s| s.targets.as_ref());
+        let what = match (says, record.buildable(target)) {
+            (_, Some(_)) => {
+                "It carries its source and would have to be built on this computer, which this Rampe can't do yet. To look at the source".to_owned()
+            }
+            (Some(_), None) => {
+                let targets = targets.into_iter().flatten().map(Target::as_str);
+                let targets: Vec<_> = targets.collect();
+                format!(
+                    "It carries its source, which can be built only on {}. To look at it",
+                    targets.join(", ")
+                )
+            }
+            (None, None) => {
+                "It carries its source and doesn't say how to build it. To look at it".to_owned()
+            }
+        };
+        let name = ReleaseRef::from(release);
+        Some(format!(
+            "{what}: `rampe fetch {name} --source` gets it, and `rampe releases unpack {name} DIR` puts it into a new directory"
+        ))
+    }
+
+    /// What building it here needs, in quotes and with who says that. It is for a line of its own,
+    /// so that nobody takes it for something that Rampe says.
+    pub fn about_needs(&self, release: &Release, target: &Target) -> Option<String> {
+        let says = release.record().buildable(target)?;
+        let needs = says
+            .needs
+            .as_ref()
+            .filter(|_| !self.source_is_gone(release, target))?;
+        let who = match release.source().as_str() {
+            Self::LOCAL => "this computer".to_owned(),
+            name => format!("`{name}`"),
+        };
+        Some(format!(
+            "What building needs, in the words of its publisher on {who}: {}",
+            serde_json::Value::from(needs.as_str())
+        ))
     }
 
     /// Whether the payload file itself is here, as a launcher would download it.
@@ -723,7 +802,7 @@ impl Store {
         target: &Target,
         progress: Progress<'_>,
     ) -> Result<()> {
-        let payload = build_for(release, target)?;
+        let payload = self.build_for(release, target)?;
         let _lease = self.lease(source, release, true)?;
         if self.has_payload(&payload.sha256) {
             return Ok(());
@@ -809,7 +888,7 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<()> {
         let name = ReleaseRef::from(release);
-        let payload = build_for(release, target)?;
+        let payload = self.build_for(release, target)?;
         let _lease = self.lease(source, release, false)?;
         if !self.build_path(&payload.sha256).is_dir() {
             self.fetch(source, &name, payload, progress)?;
@@ -826,7 +905,7 @@ impl Store {
         target: &Target,
     ) -> Result<Build> {
         let name = ReleaseRef::from(release);
-        let payload = build_for(release, target)?;
+        let payload = self.build_for(release, target)?;
         let lease = self.lease(source, release, true)?;
         let dir = self.build_path(&payload.sha256);
         if !dir.is_dir() {
@@ -1161,55 +1240,6 @@ impl Read for Stoppable<'_> {
             false => self.file.read(buffer),
         }
     }
-}
-
-fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
-    let record = release.record();
-    record.build(target).ok_or_else(|| {
-        let name = ReleaseRef::from(release);
-        let targets: Vec<_> = record.targets().map(Target::as_str).collect();
-        let source = about_source(release, target);
-        let source = source.map_or_else(String::new, |line| format!(". {line}"));
-        Error::unavailable(format!(
-            "{name} has no build for {target}, only for {}{source}",
-            targets.join(", ")
-        ))
-    })
-}
-
-/// For somebody who has no build of a release for this platform but could have its source: whether
-/// that can be built here, what that needs, and how to get it. In a line.
-pub fn about_source(release: &Release, target: &Target) -> Option<String> {
-    let record = release.record();
-    record.source()?;
-    let says = record.source_build.as_ref().filter(|s| !s.run.is_empty());
-    let targets = says.and_then(|s| s.targets.as_ref());
-    let what = match (says, record.buildable(target)) {
-        (_, Some(says)) => {
-            let needs = says.needs.as_ref();
-            let needs = needs.map_or_else(String::new, |n| {
-                format!(" Building it needs: {}.", n.trim_end_matches('.'))
-            });
-            format!(
-                "It carries its source and would have to be built on this computer, which this Rampe can't do yet.{needs} To look at the source"
-            )
-        }
-        (Some(_), None) => {
-            let targets = targets.into_iter().flatten().map(Target::as_str);
-            let targets: Vec<_> = targets.collect();
-            format!(
-                "It carries its source, which can be built only on {}. To look at it",
-                targets.join(", ")
-            )
-        }
-        (None, None) => {
-            "It carries its source and doesn't say how to build it. To look at it".to_owned()
-        }
-    };
-    let name = ReleaseRef::from(release);
-    Some(format!(
-        "{what}: `rampe fetch {name} --source` gets it, and `rampe releases unpack {name} DIR` puts it into a new directory"
-    ))
 }
 
 fn source_of(release: &Release) -> Result<&Payload> {

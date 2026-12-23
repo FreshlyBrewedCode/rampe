@@ -72,6 +72,8 @@ The running server notices this by itself. From then on it [cleans up by the pol
 
 With `remote_policy = true` in `server.toml`, and after a restart, launchers can change these four values too, within [limits](architecture.md#storage). A value that you set beyond them on this machine stays as long as nobody changes it. So a launcher can also switch `automatic` on while `max_total_mb` or another value is lower than a launcher could set it, and then the server cleans up by your value.
 
+**Update Rampe here, and restart the server, before the first release that says [how its source is built](architecture.md#source-payloads).** That is record format 3. An older server can't read such a release and shows it as refused. And while one record can't be read, no cleanup removes anything in the whole store, because Rampe can't tell which files that release needs.
+
 **A clock that is wrong by a year makes everything look old.** Then all goes that isn't pinned, running or among the `keep_newest` of its app, also what was fetched yesterday. If the clock seems to have jumped, the server waits ten minutes, which is enough for a computer that sets its clock from the network. It can't tell a clock that stays wrong from a computer that was off for a year, and cleans up then. Only its output says that it waits, `storage show` doesn't. Where the clock can't be trusted, leave `automatic` off, or set `keep_newest` to what you can't do without.
 
 **After an update of Rampe, restart the server before you switch this on.** An older `rampe` refuses what it doesn't know in these files:

@@ -1774,6 +1774,7 @@ fn what_is_excluded_stays_out_and_the_release_says_so() {
 fn an_exclude_that_keeps_nothing_out_is_refused() {
     let project = Project::new();
     project.write("art/raw/one.png", "1");
+    project.write("art/caf\u{e9}/one.png", "1");
     project.write("ignored", "");
     project.commit();
     for (exclude, named) in [
@@ -1785,6 +1786,12 @@ fn an_exclude_that_keeps_nothing_out_is_refused() {
         (r#""ignored""#, ": ignored. "),
         (r#""b", "a", "art""#, ": a, b. "),
         (r#""app/below""#, ": app/below. "),
+        // The same to look at.
+        (
+            r#""art/cafe\u0301""#,
+            "another Unicode form than git has it, although both look the same: \"art/cafe\\u0301\" and not \"art/caf\\u00e9\"",
+        ),
+        (r#""\u00fc""#, ": \u{fc}. "),
     ] {
         project.source(&format!("exclude = [{exclude}]"));
         let error = project.plan().unwrap_err();
@@ -1877,6 +1884,14 @@ fn what_is_excluded_stops_nothing() {
         project.commit();
         project.source(r#"exclude = ["raw", "t"]"#);
         project.refused(&["most Macs", ": Raw/two. "]);
+        // Whoever leaves `raw/one` alone would reach through this link.
+        project.git(&["rm", "--quiet", "-r", "--force", "Raw"]);
+        project.link("Raw", "t");
+        project.commit();
+        project.source(r#"exclude = ["raw/one", "t/x", "t/X", "t/bare", "t/other"]"#);
+        project.write("t/more", "");
+        project.commit();
+        project.refused(&["they are no directories", ": Raw. "]);
     }
 }
 
@@ -2003,13 +2018,18 @@ fn source_that_has_what_was_left_out_is_not_unpacked() {
         ("art", true),
         ("Art/RAW", true),
         ("art/ra", false),
-        ("art/raw/one/two", false),
+        // A file or a link can't have anything in it.
+        ("art/raw/one/two", true),
+        ("art/link/one", true),
+        ("Art/LINK/one/two", true),
+        ("art/lin", false),
         ("raw", false),
     ] {
         let mut tar = tar::Builder::new(Vec::new());
         add(&mut tar, tar::EntryType::Directory, "art", "");
         add(&mut tar, tar::EntryType::Directory, "art/raw", "");
         add(&mut tar, tar::EntryType::Regular, "art/raw/one", "");
+        add(&mut tar, tar::EntryType::Symlink, "art/link", "raw");
         let archive = zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
         let unpacked = zstd::decode_all(&archive[..]).unwrap().len();
         let forged = forge_with(&project, &release, &archive, unpacked, |record| {
@@ -2035,7 +2055,7 @@ fn source_that_has_what_was_left_out_is_not_unpacked() {
 #[test]
 fn needing_a_build_is_a_state_that_starts_nothing() {
     let here = Target::current();
-    let run = "build = [\"make\"]\nneeds = \"a compiler.\"\nrun.play = [\"p\"]";
+    let run = "build = [\"make\"]\nneeds = 'a \"C\" compiler'\nrun.play = [\"p\"]";
     let publish = |lines: &str| {
         let project = Project::for_others();
         let text = manifest(other_target(), &format!("[source]\n{lines}\n"));
@@ -2055,7 +2075,7 @@ fn needing_a_build_is_a_state_that_starts_nothing() {
         (
             run,
             State::BuildingNotAllowed,
-            "Building it needs: a compiler.",
+            "\nWhat building needs, in the words of its publisher on `lab`: \"a \\\"C\\\" compiler\"",
         ),
         (
             &format!("targets = [\"{here}\"]\n{run}"),
@@ -2101,6 +2121,69 @@ fn needing_a_build_is_a_state_that_starts_nothing() {
     assert!(release.record().buildable(&here).is_some());
     fs::remove_file(project.blob(PayloadKind::Source, &release)).unwrap();
     assert_eq!(project.store.state(&release, &here), State::Expired);
+    assert!(project.store.source_is_gone(&release, &here));
+    let error = project.store.prepare(&project.local(), &release, &here);
+    let error = error.map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable);
+    assert!(error.message.ends_with("that is gone too"), "{error}");
+}
+
+/// A release can't be corrected later, so nobody signs one that can never be built.
+#[test]
+fn a_release_starts_building_with_what_is_in_its_source() {
+    let project = Project::new();
+    let program = |name: &str, mode| {
+        project.write(name, "#!/bin/sh\n");
+        fs::set_permissions(project.path(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    program("tools/islands", 0o755);
+    program("tools/plain", 0o644);
+    program("ignored/made", 0o755);
+    program("clock.sh", 0o755);
+    project.link("bin", "tools");
+    project.link("tools/other", "../bin/islands");
+    project.link("tools/flat", "plain");
+    project.link("top", "clock.sh");
+    project.commit();
+    for good in [
+        r#"run.play = ["tools/islands"]"#,
+        r#"run.play = ["bin/other"]"#,
+        "build = [\"tools/islands\"]\nrun.play = [\"ignored/made\"]",
+        "build = [\"make\"]\nrun.play = [\"out/later\"]",
+        r#"run.play = ["sh", "clock.sh"]"#,
+        r#"run.play = ["env", "./clock.sh"]"#,
+        r#"run.play = ["tools"]"#,
+    ] {
+        project.source(good);
+        project.plan().unwrap();
+    }
+    let missing = ["is no file in the source", "`git add` it"];
+    let plain = ["isn't executable", "`chmod +x` it"];
+    let top = ["at the top of the source", r#"["sh", "clock.sh"]"#];
+    for (bad, parts) in [
+        (r#"run.play = ["tools/nope"]"#, missing),
+        (r#"run.play = ["ignored/made"]"#, missing),
+        (r#"run.play = ["tools/islands/x"]"#, missing),
+        ("build = [\"tools/nope\"]\nrun.play = [\"p\"]", missing),
+        ("build = [\"ignored/made\"]\nrun.play = [\"p\"]", missing),
+        (r#"run.play = ["tools/plain"]"#, plain),
+        (r#"run.play = ["bin/flat"]"#, plain),
+        (r#"run.play = ["clock.sh"]"#, top),
+        (r#"run.play = ["top"]"#, top),
+        ("build = [\"clock.sh\"]\nrun.play = [\"p\"]", top),
+        ("build = [\"make\"]\nrun.play = [\"clock.sh\"]", top),
+    ] {
+        project.source(bad);
+        println!("{bad}");
+        project.refused(&parts);
+        let plan = project.plan_with(|request| request.no_source = true);
+        plan.unwrap();
+    }
+    // A directory is no program either.
+    project.write("tools/dir/x", "");
+    project.commit();
+    project.source(r#"run.play = ["tools/dir"]"#);
+    project.refused(&missing);
 }
 
 /// A project with everything that format 2 can say and with `[source]` alone. `tests/format-2` has

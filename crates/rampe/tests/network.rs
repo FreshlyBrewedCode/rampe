@@ -310,7 +310,10 @@ fn a_release_that_needs_building_says_so_everywhere() {
     assert_eq!(state(&needs), "building-not-allowed");
     assert_eq!(state(&elsewhere), "not-for-this-platform");
     for (id, line) in [
-        (&needs, "Building it needs: a shell."),
+        (
+            &needs,
+            "\nWhat building needs, in the words of its publisher on `lab`: \"a shell\"",
+        ),
         (&elsewhere, "can be built only on"),
     ] {
         assert!(here.text(0, &["releases", "show", id]).contains(line));
@@ -332,12 +335,37 @@ fn a_release_that_needs_building_says_so_everywhere() {
     // Without its source, nobody can ever build it.
     let third = Machine::new();
     third.json(0, &["source", "add", &link, "--yes"]);
-    let record: Value = serde_json::from_slice(&fs::read(there.record(&needs)).unwrap()).unwrap();
-    let blob = record["payloads"][1]["sha256"].as_str().unwrap();
-    fs::remove_file(there.path("store/blobs").join(blob)).unwrap();
+    for id in [&needs, &elsewhere] {
+        let record: Value = serde_json::from_slice(&fs::read(there.record(id)).unwrap()).unwrap();
+        let blob = record["payloads"][1]["sha256"].as_str().unwrap();
+        fs::remove_file(there.path("store/blobs").join(blob)).unwrap();
+    }
     third.json(0, &["sync"]);
     let shown = third.json(0, &["releases", "show", &needs]);
     assert_eq!(shown["state"], "expired");
+    // Nothing recommends what can't be had, whichever way somebody asks.
+    let shown = third.text(0, &["releases", "show", &needs]);
+    assert!(shown.contains("is gone too") && shown.contains("unpacked"));
+    assert!(!shown.contains("--source") && !shown.contains("building needs"));
+    for args in [
+        &["fetch", needs.as_str()] as &[&str],
+        &["run", "hello", &needs],
+        &["run", "hello", &needs, "--fetch"],
+    ] {
+        let error = third.json(5, args);
+        let message = error["error"]["message"].as_str().unwrap();
+        let says_so = ["is gone too", "have expired"].iter();
+        assert!(
+            says_so.clone().any(|m| message.contains(m)),
+            "{args:?}: {message}"
+        );
+        assert!(!message.contains("--source"), "{args:?}: {message}");
+    }
+    let shown = third.json(0, &["releases", "show", &elsewhere]);
+    assert_eq!(shown["state"], "not-for-this-platform");
+    let error = third.json(5, &["run", "hello", &elsewhere]);
+    let error = error["error"]["message"].as_str().unwrap();
+    assert!(error.contains("is gone too"), "{error}");
     // Here it still is.
     here.json(0, &["sync"]);
     assert_eq!(state(&needs), "building-not-allowed");

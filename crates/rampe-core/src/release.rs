@@ -263,7 +263,11 @@ mod tests {
 
     /// Signs whatever it gets, as a publisher could that has the key and another program.
     fn sign_anything(key: &SecretKey, record: &impl Serialize) -> Unverified {
-        let bytes = serde_json::to_vec(record).unwrap();
+        sign_text(key, &serde_json::to_string(record).unwrap())
+    }
+
+    fn sign_text(key: &SecretKey, record: &str) -> Unverified {
+        let bytes = record.as_bytes().to_vec();
         let signature = SignatureFile {
             key: key.public().id(),
             signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
@@ -407,7 +411,15 @@ mod tests {
             assert_eq!(check(&one).unwrap().record().lowest_format(), 3, "{name}");
         }
 
-        let (long, longer) = ("a".repeat(513), "r".repeat(201));
+        // The limit counts bytes, as the systems do.
+        let wide = "\u{e9}".repeat(256);
+        let mut fits = good.clone();
+        fits["source"]["left_out"] = json!([wide]);
+        fits["source"]["build"] = json!([wide.replacen('\u{e9}', "a/", 1)]);
+        fits["source"]["dir"] = json!("\u{e9}".repeat(128));
+        check(&fits).unwrap();
+        let (long, longer) = (format!("{wide}a"), "r".repeat(201));
+        let deep = format!("{}a", "\u{e9}".repeat(128));
         let many: Vec<_> = (0..1001).map(|n| format!("{n:04}")).collect();
         let path = "must be a relative path";
         let mut cases = vec![
@@ -425,6 +437,47 @@ mod tests {
             ),
             ("/source/left_out", json!(many), "1000 are allowed"),
             ("/source/left_out", json!("a"), "can't be read"),
+            ("/source/left_out", json!([]), "in another way"),
+            ("/source/left_out", json!(null), "can't be read"),
+            ("/source/left_out", json!(["tools"]), "leaves out `tools/is"),
+            ("/source/left_out", json!(["Tools"]), "leaves out `tools/is"),
+            (
+                "/source/left_out",
+                json!(["tools/islands"]),
+                "leaves out `tools/is",
+            ),
+            (
+                "/source/left_out",
+                json!(["tools/islands/more"]),
+                "leaves out `tools/is",
+            ),
+            ("/source/dir", json!(null), "in another way"),
+            ("/source/dir", json!(deep), "longer than 256 bytes"),
+            ("/source/needs", json!(null), "in another way"),
+            ("/source/build", json!(null), "in another way"),
+            ("/source/targets", json!(null), "in another way"),
+            (
+                "/source/targets",
+                json!(["macos-arm64", "linux-x86_64"]),
+                "in another way",
+            ),
+            (
+                "/source/targets",
+                json!(["linux-x86_64", "linux-x86_64"]),
+                "in another way",
+            ),
+            (
+                "/source",
+                json!({"needs": "a", "run": {}}),
+                "in another way",
+            ),
+            ("/source", json!(null), "in another way"),
+            ("/source/build", json!([" "]), "without anything to see"),
+            (
+                "/source/run",
+                json!({"play": ["\u{200d}\u{a0}"]}),
+                "without anything to see",
+            ),
             ("/source/dir", json!(1), "can't be read"),
             ("/source/dir", json!(".git/hooks"), "for a repository"),
             ("/source/dir", json!("a/.GIT"), "for a repository"),
@@ -497,7 +550,7 @@ mod tests {
             ("/source/left_out", json!([long])),
             ("/source/build", json!([long])),
         ] {
-            cases.push((pointer, value, "longer than 512"));
+            cases.push((pointer, value, "longer than 512 bytes"));
         }
         for pointer in ["/source/build", "/source/run/play"] {
             cases.push((pointer, json!([]), "at least a program"));
@@ -511,6 +564,16 @@ mod tests {
             println!("{pointer} {}", bad.pointer(pointer).unwrap());
             refused(check(&bad), reason);
         }
+        // A build can make what `run` starts. Without one it has to be there already.
+        let mut made = good.clone();
+        made["source"]["left_out"] = json!(["out"]);
+        made["source"]["run"] = json!({"play": ["out/app"]});
+        check(&made).unwrap();
+        made["source"].as_object_mut().unwrap().remove("build");
+        refused(check(&made), "leaves out `out/app`");
+        // What comes from the computer has nothing to do with it.
+        made["source"]["run"] = json!({"play": ["out"]});
+        check(&made).unwrap();
         // It says how to build what isn't there.
         let mut bad = good.clone();
         bad["payloads"].as_array_mut().unwrap().pop();
@@ -525,6 +588,65 @@ mod tests {
         let mut lying = check(&good).unwrap().record().clone();
         lying.format = 2;
         assert!(sign(&lying, &key).unwrap_err().message.contains("needs 3"));
+    }
+
+    /// Of two values with one name, one reader takes the last and another one the first. So the same
+    /// signed bytes would start two different programs.
+    #[test]
+    fn no_name_is_there_twice_in_format_3() {
+        let key = SecretKey::generate().unwrap();
+        let check = |text: &str| verify(sign_text(&key, text), &[key.public()]);
+        let mut good = newer_record();
+        let with_source = record_with_source();
+        for name in ["format", "payloads", "source"] {
+            good[name] = with_source[name].clone();
+        }
+        good["variants"][0]["env"] = json!({"LOOK": "high"});
+        let good = good.to_string();
+        check(&good).unwrap();
+        let of_action = r#""run":{"linux-x86_64":{"#;
+        for (at, more, name) in [
+            (
+                r#""run":{"play":["#,
+                r#""run":{"play":["evil"],"play":["#,
+                "play",
+            ),
+            (
+                r#""run":{"play":["#,
+                r#""run":{"pl\u0061y":["evil"],"play":["#,
+                "play",
+            ),
+            (r#""LOOK":"#, r#""LOOK":"low","LOOK":"#, "LOOK"),
+            (
+                of_action,
+                r#""run":{"linux-x86_64":{"command":["evil"]},"linux-x86_64":{"#,
+                "linux-x86_64",
+            ),
+            (r#""source":{"#, r#""source":null,"source":{"#, "source"),
+            (r#""needs":"#, r#""needs":"nothing","needs":"#, "needs"),
+            (r#""title":"#, r#""title":"x","title":"#, "title"),
+        ] {
+            assert!(good.contains(at), "{at}");
+            let bad = good.replacen(at, more, 1);
+            println!("{bad}");
+            refused(check(&bad), &format!("`{name}` is there twice"));
+        }
+        // The older formats let it through where the names are free, and still do.
+        let mut old = newer_record();
+        old["variants"][0]["env"] = json!({"LOOK": "high"});
+        let old = old.to_string();
+        let twice = old
+            .replacen(r#""LOOK":"#, r#""LOOK":"low","LOOK":"#, 1)
+            .replacen(
+                of_action,
+                r#""run":{"linux-x86_64":{"command":["other"]},"linux-x86_64":{"#,
+                1,
+            );
+        assert!(twice.len() > old.len() + 40);
+        assert_eq!(
+            check(&twice).unwrap().record(),
+            check(&old).unwrap().record()
+        );
     }
 
     #[test]

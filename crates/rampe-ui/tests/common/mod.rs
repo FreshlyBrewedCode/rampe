@@ -129,6 +129,10 @@ impl Machine {
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".gitignore"), "out/\n").unwrap();
         fs::write(project.join("rampe.toml"), "").unwrap();
+        fs::create_dir_all(project.join("tools")).unwrap();
+        fs::write(project.join("tools/play"), "#!/bin/sh\n").unwrap();
+        let executable = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(project.join("tools/play"), executable).unwrap();
         for args in [&["init", "--quiet"] as &[&str], &["add", "."]] {
             let git = std::process::Command::new("git")
                 .args(args)

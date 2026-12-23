@@ -482,7 +482,10 @@ fn what_a_release_says_about_its_source_travels_and_is_checked() {
         )
     );
     let error = here.json(5, &["run", "hello", &good, "--fetch"]);
-    assert!(message(&error).contains("needs: a shell."), "{error}");
+    assert!(
+        message(&error).ends_with("on `apps`: \"a shell\""),
+        "{error}"
+    );
     here.json(0, &["fetch", &good, "--source"]);
     here.json(0, &["releases", "unpack", &good, "../copy"]);
     assert!(here.path("copy/build.sh").exists() && !here.path("copy/art").exists());
@@ -501,6 +504,8 @@ fn what_a_release_says_about_its_source_travels_and_is_checked() {
     third.json(0, &["sync"]);
     let state = |machine: &Machine| machine.json(0, &["releases", "show", &good])["state"].clone();
     assert_eq!(state(&third), "expired");
+    let error = third.json(5, &["run", "hello", &good, "--fetch"]);
+    assert!(message(&error).ends_with("that is gone too"), "{error}");
     here.json(0, &["sync"]);
     assert_eq!(state(&here), "building-not-allowed", "it is here");
     assert_eq!(fs::read(&there_still).unwrap(), bytes);

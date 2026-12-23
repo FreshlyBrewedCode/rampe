@@ -139,13 +139,15 @@ fn a_release_that_needs_building_says_so_and_does_not_start() {
     let release = data.release(&needs).unwrap();
     assert!(!release.can_start());
     let text = release.explain();
-    for part in [
-        "only source for this computer",
-        "can't do that yet",
-        "needs: Godot 4.5.",
-    ] {
+    for part in ["only source for this computer", "can't do that yet"] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    // What the publisher wrote is never in a sentence of Rampe's own.
+    assert!(!text.contains("Godot"), "{text}");
+    let (heading, words) = release.needs().unwrap();
+    assert!(heading.ends_with("in the words of its publisher on this computer:"));
+    assert_eq!(words, "“Godot 4.5”");
+    assert!(data.release(&elsewhere).unwrap().needs().is_none());
 
     desk.play(&needs, "play", None);
     let data = desk.until("the reason", |d| {

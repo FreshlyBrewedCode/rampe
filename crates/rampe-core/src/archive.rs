@@ -294,6 +294,12 @@ pub(crate) fn unpack_source(
                 shown(path)
             )));
         }
+        if !is_dir && left_out.is_below(path) {
+            return Err(Error::refused(format!(
+                "it has {}, which is no directory, and its record says that something in there was left out",
+                shown(path)
+            )));
+        }
         match repositories.found(path, is_dir) {
             Some(at) => Err(Error::refused(format!(
                 "git would take {} in it for a repository, and run what its configuration says",

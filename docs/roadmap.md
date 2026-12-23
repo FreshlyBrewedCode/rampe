@@ -39,7 +39,7 @@ Items 1 to 5 are built and reviewed, and the build server runs them. They wait f
 6. **Other sources**: [GitHub releases that carry Rampe signatures](architecture.md#github-releases), first of public repositories, then with a token for private ones, then in the window. *The first is built*: `releases export`, `scripts/publish-github` and `source add --repository`. The other two are designed. Needs nothing of item 7.
 7. **[Source payloads](architecture.md#source-payloads) and opt-in [local builds](architecture.md#local-builds)**, including the fallback when a release has no build for this platform. A release can carry its source, and `releases unpack` puts it into a directory: *built*. With record format 3 it says how to build it: *built*. Building: *designed*.
 
-Item 7 goes first, because wave 3 starts from its source payloads too. First a release carries its source without a new record format, then format 3 says how to build it, then the commands that build, then the window. **A launcher that knows format 3 has to be on the Mac before the first release uses it.**
+Item 7 goes first, because wave 3 starts from its source payloads too. First a release carries its source without a new record format, then format 3 says how to build it, then the commands that build, then the window. **A Rampe that knows format 3 has to be on the build server and on the Mac before the first release uses it.** An older one on the build server shows such a release as refused, and cleans up nothing in its store while it is there.
 
 **Proposed to leave out of wave 2, the user decides:**
 

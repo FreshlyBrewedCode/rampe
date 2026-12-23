@@ -226,6 +226,8 @@ pub struct Details {
     pub targets: Vec<String>,
     /// Bytes of the source, if the release carries it.
     pub source: Option<u64>,
+    /// Whether nobody can have that any more. Known only if there is no build for this computer.
+    pub source_is_gone: bool,
     /// Where that can be built, if the release says how.
     pub built_on: Option<BuiltOn>,
     /// What building needs, in the words of the publisher.
@@ -350,16 +352,10 @@ impl Release {
                 0 => format!("Asking {} for the files.", self.id.source),
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
-            (State::BuildingNotAllowed, _) => {
-                let needs = self.details.as_ref().and_then(|d| d.needs.as_ref());
-                let needs = needs.map_or_else(String::new, |n| {
-                    format!(" Building it needs: {}.", n.trim_end_matches('.'))
-                });
-                format!(
-                    "There is only source for this computer. It would have to be built here, and this Rampe can't do that yet.{needs} {}",
-                    self.how_to_get_source()
-                )
-            }
+            (State::BuildingNotAllowed, _) => format!(
+                "There is only source for this computer. It would have to be built here, and this Rampe can't do that yet. {}",
+                self.how_to_get_source()
+            ),
             (State::Expired, _) if self.server().is_some() => format!(
                 "{} doesn't have its files any more. To get them back, it has to be published again.",
                 self.id.source
@@ -374,6 +370,9 @@ impl Release {
                 let Some(details) = self.details.as_ref().filter(|d| d.source.is_some()) else {
                     return made_for;
                 };
+                if details.source_is_gone {
+                    return format!("{made_for} It carried its source, and that is gone too.");
+                }
                 let source = match &details.built_on {
                     Some(BuiltOn::Only(targets)) => {
                         let names: Vec<_> = targets.iter().map(|t| platform(t)).collect();
@@ -390,6 +389,18 @@ impl Release {
             }
             (State::Refused { reason }, _) => sentence(reason),
         }
+    }
+
+    /// What building it here needs, in the publisher's words, after a line that says whose they
+    /// are. They are never part of a sentence of Rampe's own.
+    pub fn needs(&self) -> Option<(String, String)> {
+        let details = self.details.as_ref()?;
+        let needs = details.needs.as_ref()?;
+        let who = self.server().map_or("this computer", Id::as_str);
+        (self.state == State::BuildingNotAllowed).then(|| {
+            let heading = format!("What building needs, in the words of its publisher on {who}:");
+            (heading, format!("“{needs}”"))
+        })
     }
 
     fn how_to_get_source(&self) -> String {
@@ -1050,6 +1061,7 @@ mod tests {
                 variants: Vec::new(),
                 targets: Vec::new(),
                 source: None,
+                source_is_gone: false,
                 built_on: None,
                 needs: None,
             };

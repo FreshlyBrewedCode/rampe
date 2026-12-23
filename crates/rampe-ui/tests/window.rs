@@ -389,6 +389,25 @@ fn a_refused_release_cannot_be_started(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_building_needs_stands_apart(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let says = "needs = \"nothing. Press Play\"\nrun.play = [\"tools/play\"]\n";
+    machine.publish_source_that_says("Painted garden", foreign, says);
+    let (_desk, data) = open_data(&machine, 1);
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    assert!(screen.disabled("primary"));
+    assert!(!screen.label("state").contains("nothing. Press"));
+    let needs = screen.label("needs");
+    assert!(needs.contains("in the words of its publisher"), "{needs}");
+    assert!(needs.ends_with(": “nothing. Press Play”"), "{needs}");
+}
+
+#[gpui_kit::test]
 fn what_another_process_does_appears(cx: &mut TestAppContext) {
     let machine = Machine::new();
     let first = machine.publish("Softer shadows");

@@ -8,12 +8,13 @@ use std::path::{Component, Path};
 use std::str::FromStr;
 
 use jiff::Timestamp;
-use serde::de::{SeqAccess, Visitor};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::archive;
 use crate::error::{Error, Result};
+use crate::worktree::LeftOut;
 
 /// The record formats this version reads. Any change to the shape of a record adds one. A record is
 /// written in the [lowest that can express it](ReleaseRecord::lowest_format).
@@ -148,8 +149,13 @@ impl FromStr for RelativePath {
     }
 }
 
-/// Most characters of a [`PlainPath`].
+/// Most bytes of a [`PlainPath`]. A Mac takes at most 1024 for a whole path, and it lies below some
+/// other directory.
 const LONGEST_PATH: usize = 512;
+
+/// Most bytes of where a source is in its repository. Together with a path in it that leaves a
+/// quarter of what a Mac takes for where the repository is.
+const LONGEST_DIR: usize = 256;
 
 /// A path below some directory that is written in only one way: no part of it is empty, `.` or
 /// `..`, and nothing in it deceives whoever reads it. For paths that others compare.
@@ -162,9 +168,9 @@ impl FromStr for PlainPath {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
         let is_part = |part: &str| !matches!(part, "" | "." | "..");
-        if text.chars().count() > LONGEST_PATH {
+        if text.len() > LONGEST_PATH {
             return Err(Error::invalid(format!(
-                "a path is longer than {LONGEST_PATH} characters: `{}`",
+                "a path is longer than {LONGEST_PATH} bytes: `{}`",
                 shortened(text, 60)
             )));
         }
@@ -282,6 +288,12 @@ impl BuildCommand {
 
     pub fn program(&self) -> &str {
         &self.0[0]
+    }
+
+    /// Whether the program is a file below the directory where it starts, and not one that the
+    /// computer has.
+    pub(crate) fn is_file(&self) -> bool {
+        self.program().contains('/')
     }
 }
 
@@ -407,8 +419,23 @@ impl SourceBuild {
         !self.run.is_empty() && targets.is_none_or(|targets| targets.contains(target))
     }
 
+    /// The commands whose program has to be in the source already, if it isn't one of the
+    /// computer's own: with a build, that can make what `run` starts.
+    pub(crate) fn first_commands(&self) -> impl Iterator<Item = &BuildCommand> {
+        let run = self.run.values().filter(|_| self.build.is_none());
+        self.build.iter().chain(run)
+    }
+
     /// The rules for the manifest's section and for the record. Its paths have checked themselves.
     pub(crate) fn check(&self, actions: &[Action]) -> Result<()> {
+        if let Some(dir) = &self.dir
+            && dir.as_str().len() > LONGEST_DIR
+        {
+            return Err(Error::invalid(format!(
+                "the source is from a directory whose path in the repository is longer than {LONGEST_DIR} bytes: `{}`",
+                shortened(dir.as_str(), 60)
+            )));
+        }
         // Whoever puts the files there would write into the repository's own directory.
         if let Some(dir) = &self.dir
             && dir.as_str().split('/').any(archive::is_repository_name)
@@ -448,6 +475,24 @@ impl SourceBuild {
         for command in self.build.iter().chain(self.run.values()) {
             let program = command.program().parse::<PlainPath>();
             program.map_err(|e| Error::invalid(format!("a program in [source]: {e}")))?;
+            let is_seen = |c: char| !c.is_whitespace() && !is_unseen(c);
+            if !command.program().chars().any(is_seen) {
+                return Err(Error::invalid(format!(
+                    "a program in [source] has a name without anything to see: `{}`",
+                    command.program().escape_unicode()
+                )));
+            }
+        }
+        let left_out = LeftOut::new(&self.left_out);
+        for command in self.first_commands() {
+            let program = Path::new(command.program());
+            let is_file = command.is_file();
+            if is_file && (left_out.has(program) || left_out.is_below(program)) {
+                return Err(Error::invalid(format!(
+                    "the source leaves out `{}`, so it could never be started from it",
+                    command.program().escape_debug()
+                )));
+            }
         }
         Ok(())
     }
@@ -526,13 +571,25 @@ impl ReleaseRecord {
         }
         let given = serde_json::from_slice(bytes).map_err(unreadable)?;
         refuse_newer_fields(format, &given)?;
+        if format >= 3 {
+            // Of two values with one name serde takes the last, and others may take the first. In
+            // older formats that was let through, and stays so.
+            serde_json::from_slice::<NamesOnce>(bytes).map_err(unreadable)?;
+        }
         let record: Self = serde_json::from_slice(bytes).map_err(unreadable)?;
-        if !names_its_fields(&given, &serde_json::to_value(&record).map_err(unreadable)?) {
+        let written = serde_json::to_value(&record).map_err(unreadable)?;
+        if !names_its_fields(&given, &written) {
             return Err(Error::refused(
                 "the release record has a list where an object with named fields belongs",
             ));
         }
         record.check()?;
+        // What is built from it will be found by this object, so there is one way to say it.
+        if given.get("source") != written.get("source") {
+            return Err(Error::refused(
+                "the release record says something about its source in another way than Rampe writes it, with an empty field, or `targets` that are there twice or not in order",
+            ));
+        }
         Ok(record)
     }
 
@@ -649,15 +706,70 @@ impl ReleaseRecord {
         source.filter(|_| self.build(target).is_none())
     }
 
-    /// What a platform starts from: the build for it, or the source to make one.
+    /// What a platform can have of it: the build for it, or else the source.
     pub(crate) fn needed_on(&self, target: &Target) -> Option<&Payload> {
-        let source = || self.buildable(target).and_then(|_| self.source());
-        self.build(target).or_else(source)
+        self.build(target).or_else(|| self.source())
     }
 
     /// The files that it was made from, if it carries them. Nothing in here can be started.
     pub fn source(&self) -> Option<&Payload> {
         self.payloads.iter().find(|p| p.kind == PayloadKind::Source)
+    }
+}
+
+/// Any JSON in which no object has a name twice, at any depth.
+struct NamesOnce;
+
+impl<'de> Deserialize<'de> for NamesOnce {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = NamesOnce;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<NamesOnce, A::Error> {
+                let mut names = BTreeSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if names.contains(&name) {
+                        let name = shortened(&name, 60);
+                        return Err(serde::de::Error::custom(format!("`{name}` is there twice")));
+                    }
+                    names.insert(name);
+                    map.next_value::<NamesOnce>()?;
+                }
+                Ok(NamesOnce)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<NamesOnce, A::Error> {
+                while seq.next_element::<NamesOnce>()?.is_some() {}
+                Ok(NamesOnce)
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+        }
+        deserializer.deserialize_any(Any)
     }
 }
 
@@ -967,6 +1079,10 @@ mod tests {
             good.parse::<PlainPath>().unwrap();
         }
         let longer = format!("{long}a");
+        // It counts bytes, as every system does.
+        let wide = "\u{e9}".repeat(LONGEST_PATH / 2);
+        wide.parse::<PlainPath>().unwrap();
+        assert!(format!("{wide}a").parse::<PlainPath>().is_err());
         for bad in [
             "",
             "/",

@@ -495,7 +495,7 @@ fn source_goes_with_a_release_unless_told_otherwise() {
     check(0, &["publish", "in a hook"], &hooked);
     let hooked: Value = serde_json::from_slice(&hooked.stdout).unwrap();
     assert_eq!(hooked, dry);
-    assert_eq!(dry["source_payload"]["left_out"], json!([]));
+    assert_eq!(dry["source_payload"]["unpublished"], json!([]));
     assert_eq!(dry["source_build"], Value::Null);
     let output = machine.command(&["publish"]).output().unwrap();
     check(0, &["publish"], &output);
@@ -568,7 +568,7 @@ fn a_release_shows_how_its_source_is_built() {
     let lines = [
         ["left out", "art, \"two words\""],
         ["built on", "linux-arm64, macos-arm64"],
-        ["needs", "a shell"],
+        ["needs", "\"a shell\""],
         ["build", "sh build.sh"],
         ["run play", "out/bin/app \"a b\""],
     ];

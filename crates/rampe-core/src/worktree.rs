@@ -21,7 +21,7 @@ use rustix::io::Errno;
 use crate::archive::{self, Packed, Packer, Repositories, shown};
 use crate::error::{At, Error, Result};
 use crate::git;
-use crate::model::{PlainPath, size_text};
+use crate::model::{PlainPath, SourceBuild, size_text};
 
 /// How much source a release can carry. Every release costs this on the server, and agents publish
 /// many.
@@ -99,6 +99,7 @@ impl Exclude {
     /// Takes what is left out of these lists. A path that is in none of them is refused: it would
     /// be a slip of the pen, and what it was meant to keep out would be published.
     fn apply(&self, lists: [&mut Vec<PathBuf>; 4]) -> Result<()> {
+        self.check_forms(&lists)?;
         let mut unused: BTreeSet<&PathBuf> = self.0.iter().collect();
         for list in lists {
             list.retain(|path| match self.covering(path) {
@@ -114,6 +115,50 @@ impl Exclude {
             "`exclude` in [source] names what git doesn't know here, so it would keep nothing out",
             "Correct it, also in upper and lower case, or remove it. What git ignores stays out anyway",
         )
+    }
+
+    /// Unicode has two ways to write a letter such as `é`, which nobody can tell apart by looking.
+    fn check_forms(&self, lists: &[&mut Vec<PathBuf>; 4]) -> Result<()> {
+        let form = |path: &Path| {
+            let path = path.to_str()?;
+            Some(
+                DecomposingNormalizerBorrowed::new_nfd()
+                    .normalize(path)
+                    .into_owned(),
+            )
+        };
+        let known: BTreeSet<&Path> = lists
+            .iter()
+            .flat_map(|list| list.iter())
+            .flat_map(|p| p.ancestors())
+            .collect();
+        let is_plain = |path: &Path| path.as_os_str().as_bytes().is_ascii();
+        let unused = self
+            .0
+            .iter()
+            .filter(|path| !is_plain(path) && !known.contains(path.as_path()));
+        for path in unused {
+            let same = known.iter().find(|k| !is_plain(k) && form(k) == form(path));
+            if let Some(same) = same {
+                // As both can be written in the manifest.
+                let spelled = |path: &Path| -> String {
+                    let path = path.to_string_lossy();
+                    let chars = path.chars().map(|c| match (c.is_ascii(), u32::from(c)) {
+                        (true, _) => c.to_string(),
+                        (_, code @ ..=0xffff) => format!("\\u{code:04x}"),
+                        (_, code) => format!("\\U{code:08x}"),
+                    });
+                    chars.collect()
+                };
+                return Err(Error::invalid(format!(
+                    "`exclude` in [source] has {} in another Unicode form than git has it, although both look the same: \"{}\" and not \"{}\". Write it like git, these escapes work in the manifest too",
+                    shown(path),
+                    spelled(path),
+                    spelled(same)
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +183,27 @@ impl LeftOut {
         let names = Self::names(path);
         (1..=names.len()).any(|count| self.0.contains(&names[..count]))
     }
+
+    /// Whether something was left out below this path. Then it is a directory in the repository.
+    pub fn is_below(&self, path: &Path) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let names = Self::names(path);
+        // Paths are in order, so what is below one comes right after it.
+        let mut next = self
+            .0
+            .range(names.clone()..)
+            .filter(|other| **other != names);
+        next.next().is_some_and(|other| other.starts_with(&names))
+    }
+}
+
+/// Why a path leads to nothing in the source.
+enum Astray {
+    Missing(PathBuf),
+    Outside,
+    InACircle,
 }
 
 impl SourceTree {
@@ -226,6 +292,12 @@ impl SourceTree {
         none_of(
             both,
             "most Macs see no difference between these names and one that `exclude` leaves out, such as upper and lower case, so there it could not be said what was left out",
+            "Rename them or leave them out too",
+        )?;
+        let above = tree.entries.keys().filter(|path| left_out.is_below(path));
+        none_of(
+            above,
+            "`exclude` leaves out something below these names, but they are no directories, or most Macs see no difference between them and the directory",
             "Rename them or leave them out too",
         )?;
         let bad: Vec<_> = tree
@@ -364,15 +436,29 @@ impl SourceTree {
             Some(_) => leads("which `exclude` leaves out"),
             None => leads("which is not among the files that git tracks"),
         };
+        let from = link.parent().unwrap_or(Path::new(""));
+        let at = self.follow(from, target).map_err(|astray| match astray {
+            Astray::Missing(at) => missing(&at),
+            Astray::Outside => leads("outside of the manifest's directory"),
+            Astray::InACircle => leads("which leads around in a circle"),
+        })?;
         // Only a directory can have this at its end, and `components` leaves it out.
         let bytes = target.as_os_str().as_bytes();
         let wants_dir = bytes.ends_with(b"/") || bytes.ends_with(b"/.");
-        let mut at = link.parent().unwrap_or(Path::new("")).to_owned();
+        match wants_dir && !self.dirs.contains(&at) {
+            true => Err(missing(&at)),
+            false => Ok(()),
+        }
+    }
+
+    /// Where a path leads, through all links, by what is in the source.
+    fn follow(&self, from: &Path, target: &Path) -> std::result::Result<PathBuf, Astray> {
+        let mut at = from.to_owned();
         let mut parts: Vec<Component<'_>> = target.components().rev().collect();
         let mut links = 0;
         while let Some(part) = parts.pop() {
             if !self.dirs.contains(&at) {
-                return Err(missing(&at));
+                return Err(Astray::Missing(at));
             }
             match part {
                 Component::CurDir => {}
@@ -383,24 +469,55 @@ impl SourceTree {
                             links += 1;
                             // As many as every system follows.
                             if links > 32 {
-                                return Err(leads("which leads around in a circle"));
+                                return Err(Astray::InACircle);
                             }
                             at.pop();
                             parts.extend(Path::new(next).components().rev());
                         }
                         Some(Entry::File(_)) => {}
                         None if self.dirs.contains(&at) => {}
-                        None => return Err(missing(&at)),
+                        None => return Err(Astray::Missing(at)),
                     }
                 }
                 Component::ParentDir if at.pop() => {}
-                _ => return Err(leads("outside of the manifest's directory")),
+                _ => return Err(Astray::Outside),
             }
         }
-        match wants_dir && !self.dirs.contains(&at) {
-            true => Err(missing(&at)),
-            false => Ok(()),
+        Ok(at)
+    }
+
+    /// Whether what a release says about building can start from this. A release can't be corrected
+    /// later.
+    pub(crate) fn check_programs(&self, says: &SourceBuild) -> Result<()> {
+        for command in says.build.iter().chain(says.run.values()) {
+            let program = command.program();
+            if !command.is_file() && self.entries.contains_key(Path::new(program)) {
+                return Err(Error::invalid(format!(
+                    "`{}` in [source] is a file at the top of the source, but a program without a `/` is looked for in PATH. Start it through another one, such as [\"sh\", \"clock.sh\"] or [\"env\", \"./clock\"]",
+                    program.escape_debug()
+                )));
+            }
         }
+        for command in says.first_commands().filter(|command| command.is_file()) {
+            let found = self.follow(Path::new(""), Path::new(command.program()));
+            let found = found.ok().and_then(|at| self.entries.get(&at));
+            let (what, way_out) = match found {
+                Some(Entry::File(look)) if look.executable => continue,
+                Some(_) => (
+                    "isn't executable",
+                    "`chmod +x` it, or start it through another program such as `sh`",
+                ),
+                None => (
+                    "is no file in the source",
+                    "`git add` it, or correct its path",
+                ),
+            };
+            return Err(Error::invalid(format!(
+                "[source] starts with the program `{}`, which {what}, so nobody could build this release. {way_out}",
+                command.program().escape_debug()
+            )));
+        }
+        Ok(())
     }
 
     /// Packs what was listed into the new file `to`. Fails if any of it has changed since.
