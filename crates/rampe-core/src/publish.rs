@@ -74,11 +74,22 @@ pub fn plan(request: Request) -> Result<Plan> {
             )));
         }
     }
+    let head = git::head(&dir);
     let source = match &manifest.source {
         Some(source) if !request.no_source => Some(source_tree(source, &dir)?),
         _ => None,
     };
     let commit = git::commit(&dir);
+    // Somebody else can commit in the same directory at any moment. The record would name that
+    // commit, call it clean, and carry source without the files that it added.
+    let moved = commit
+        .as_ref()
+        .is_some_and(|c| Some(&c.id) != head.as_ref());
+    if source.is_some() && (moved || git::head(&dir) != head) {
+        return Err(Error::invalid(
+            "somebody committed or switched branches while the source was listed, so it may not be that of the commit. Publish again",
+        ));
+    }
     let version = request.version.unwrap_or_else(|| match &commit {
         Some(Commit { id, dirty }) => {
             format!("{}{}", &id[..10], if *dirty { "+changes" } else { "" })
@@ -86,7 +97,8 @@ pub fn plan(request: Request) -> Result<Plan> {
         None => files::now().strftime("%Y-%m-%d %H:%M").to_string(),
     });
     let title = request.title.unwrap_or_else(|| {
-        let subject = git::subject(&dir).unwrap_or_default();
+        let subject = commit.as_ref().and_then(|c| git::subject(&dir, c));
+        let subject = subject.unwrap_or_default();
         let subject: String = subject
             .chars()
             .filter(|c| !c.is_control())

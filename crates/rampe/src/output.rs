@@ -21,7 +21,7 @@ use rampe_core::release::Release;
 use rampe_core::report::Sending;
 use rampe_core::run::{Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
-use rampe_core::store::{FileState, ReleaseRef, State, Store, only_source};
+use rampe_core::store::{FileState, ReleaseRef, State, Store, has_source};
 use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -273,7 +273,6 @@ fn state(store: &Store, release: &Release) -> String {
         State::Ready => "ready",
         State::Available => "available",
         State::Expired => "expired",
-        State::BuildingNotAllowed => "only source",
         State::NotForThisPlatform => "other platform",
     };
     let pinned = store.is_pinned(&release.into());
@@ -577,11 +576,10 @@ pub fn fetched_source(store: &Store, release: &Release, new: bool) -> Output {
 
 pub fn unpacked(release: &Release, dir: &Path) -> Output {
     let name = ReleaseRef::from(release);
+    // JSON has only Unicode text, and the name of a directory can be anything.
+    let dir = dir.display().to_string();
     let json = with(&name, json!({"done": "unpacked", "dir": dir}));
-    Output::new(
-        json,
-        format!("the source of {name} is in {}\n", dir.display()),
-    )
+    Output::new(json, format!("the source of {name} is in {dir}\n"))
 }
 
 pub fn release(store: &Store, release: &Release) -> Output {
@@ -618,9 +616,9 @@ pub fn release(store: &Store, release: &Release) -> Output {
         row(["signed by", &key]),
     ]);
     text.push_str(&table(rows));
-    if store.state(release, &Target::current()) == State::BuildingNotAllowed {
-        let what = only_source(&name, &Target::current());
-        text.push_str(&format!("\n{what}\n"));
+    let state = store.state(release, &Target::current());
+    if state == State::NotForThisPlatform && record.source().is_some() {
+        text.push_str(&format!("\n{}\n", has_source(&name)));
     }
     if !record.notes.is_empty() {
         text.push_str(&format!("\n{}", quoted(record.notes.trim_end())));

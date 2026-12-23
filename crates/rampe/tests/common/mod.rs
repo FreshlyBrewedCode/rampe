@@ -103,6 +103,9 @@ label = "Loud"
             .env("RAMPE_STORE", self.path("store"))
             // Nothing may ever reach the real store, not even by mistake.
             .env("HOME", self.path("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME");
         command
     }

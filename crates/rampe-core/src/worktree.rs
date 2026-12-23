@@ -6,7 +6,7 @@
 //! ever followed, also none that appeared meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -14,13 +14,14 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, readlinkat, statat};
 use rustix::io::Errno;
 
-use crate::archive::{self, Packed, Packer};
+use crate::archive::{self, Packed, Packer, Repositories, shown};
 use crate::error::{At, Error, Result};
 use crate::git;
-use crate::model::{is_deceptive, size_text};
+use crate::model::size_text;
 
 /// How much source a release can carry. Every release costs this on the server, and agents publish
 /// many.
@@ -47,7 +48,8 @@ const MOST_NAMED: usize = 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Entry {
     File(Look),
-    Link(PathBuf),
+    /// Not a path, because two that lead to the same place can be written in different ways.
+    Link(OsString),
 }
 
 /// By this a file is told from another one that has taken its place, or from itself with other
@@ -109,7 +111,7 @@ impl SourceTree {
             "these files are neither tracked nor ignored by git. Without them the source may not build, or they may be nobody's business",
             "`git add` those that belong to it and list the others in `.gitignore`",
         )?;
-        let unusable = tracked.iter().filter(|p| archive::in_source(p).is_err());
+        let unusable = tracked.iter().filter(|p| archive::inside(p).is_err());
         none_of(
             unusable,
             "these names can't go into a release, which takes only Unicode text without control characters",
@@ -136,7 +138,19 @@ impl SourceTree {
                 dir.display()
             )));
         }
+        none_of(
+            &tree.repositories(),
+            "git would take these for repositories of their own, and whoever uses git in the unpacked source would run what their configuration says",
+            "Take them out of git, or publish without source with --no-source",
+        )?;
         tree.check_size(limits)?;
+        let same = tree.same_on_a_mac();
+        if !same.is_empty() {
+            return Err(Error::invalid(format!(
+                "these names differ only in a way that most Macs don't see, such as upper and lower case, so the source could not be unpacked there: {}. Rename one of each",
+                some_of(&same)
+            )));
+        }
         let bad: Vec<_> = tree
             .entries
             .iter()
@@ -162,6 +176,32 @@ impl SourceTree {
     /// The bytes of all files, unpacked.
     pub fn bytes(&self) -> u64 {
         self.entries.values().map(Entry::bytes).sum()
+    }
+
+    /// Everything that will be in the archive, and whether it is a directory.
+    fn paths(&self) -> impl Iterator<Item = (&Path, bool)> {
+        let dirs = self.dirs.iter().map(|dir| (dir.as_path(), true));
+        let dirs = dirs.filter(|(dir, _)| *dir != Path::new(""));
+        dirs.chain(self.entries.keys().map(|path| (path.as_path(), false)))
+    }
+
+    fn repositories(&self) -> BTreeSet<PathBuf> {
+        let mut repositories = Repositories::default();
+        self.paths()
+            .filter_map(|(path, is_dir)| repositories.found(path, is_dir))
+            .collect()
+    }
+
+    /// Names in the same directory that are one name on a Mac.
+    fn same_on_a_mac(&self) -> Vec<String> {
+        let mut names: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (path, _) in self.paths() {
+            let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            let place = (path.parent(), as_a_mac_reads(name));
+            names.entry(place).or_default().push(shown(path));
+        }
+        let same = names.into_values().filter(|paths| paths.len() > 1);
+        same.map(|paths| paths.join(" and ")).collect()
     }
 
     fn check_size(&self, limits: &Limits) -> Result<()> {
@@ -233,7 +273,8 @@ impl SourceTree {
 
     /// Whether a link leads to something that is in the source too, by the names alone. It could
     /// lead to a file that is only here, because git ignores it.
-    fn check_link(&self, link: &Path, target: &Path) -> std::result::Result<(), String> {
+    fn check_link(&self, link: &Path, target: &OsStr) -> std::result::Result<(), String> {
+        let target = Path::new(target);
         let leads = |what: &str| format!("{} leads to {}, {what}", shown(link), shown(target));
         archive::check_link(link, target)
             .map_err(|_| leads("outside of the manifest's directory"))?;
@@ -260,7 +301,7 @@ impl SourceTree {
                                 return Err(leads("which leads around in a circle"));
                             }
                             at.pop();
-                            parts.extend(next.components().rev());
+                            parts.extend(Path::new(next).components().rev());
                         }
                         Some(Entry::File(_)) => {}
                         None if self.dirs.contains(&at) => {}
@@ -300,7 +341,7 @@ impl SourceTree {
                 return Err(changed());
             }
             match (entry, file) {
-                (Entry::Link(target), _) => packer.link(path, target).at(&full)?,
+                (Entry::Link(target), _) => packer.link_exactly(path, target).at(&full)?,
                 (Entry::File(look), Some(file)) => {
                     let complete = packer.file(path, look.size, look.executable, &file);
                     if !complete.at(&full)? || Look::at(&file).at(&full)?.as_ref() != Some(look) {
@@ -379,7 +420,7 @@ impl Below {
         match kind {
             FileType::Symlink => {
                 let target = readlinkat(dir, name, Vec::new()).map_err(failed)?;
-                let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
+                let target = OsString::from_vec(target.into_bytes());
                 Ok(Some((Entry::Link(target), None)))
             }
             FileType::RegularFile => {
@@ -401,6 +442,26 @@ impl Below {
             _ => Err(archive::no_plain_file(&full)),
         }
     }
+}
+
+/// A name as the usual disk of a Mac compares it. APFS decomposes it (NFD) and folds its case, both
+/// for all of Unicode. Mac OS Extended leaves out some code points too. The standard library has no
+/// case folding. Going down, up and down again gives the same for whatever folding takes for equal,
+/// `ß` and `ss` too, and also for a few more, such as `ı` and `i`.
+fn as_a_mac_reads(name: &str) -> String {
+    let nfd = DecomposingNormalizerBorrowed::new_nfd();
+    let name: String = name
+        .chars()
+        .filter(|c| !archive::is_ignored_by_hfs(*c))
+        .collect();
+    let folded: String = nfd
+        .normalize(&name)
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
+    nfd.normalize(&folded).into_owned()
 }
 
 fn none_of<'a>(
@@ -425,14 +486,4 @@ fn some_of(names: &[String]) -> String {
     };
     let first = &names[..names.len().min(MOST_NAMED)];
     format!("{}{more}", first.join(", "))
-}
-
-/// A name in an error, in quotes if it could pass for something else than one name.
-fn shown(path: &Path) -> String {
-    match path.to_str() {
-        Some(name) if !name.contains([',', '"', ' ']) && !name.chars().any(is_deceptive) => {
-            name.to_owned()
-        }
-        _ => format!("{path:?}"),
-    }
 }

@@ -214,8 +214,7 @@ pub struct Details {
     pub revision: Option<String>,
     /// The fingerprint of the key that signed it.
     pub key: String,
-    /// Bytes to download for this computer. Without a build for it those of the source, and without
-    /// that those of all builds for others.
+    /// Bytes to download for this computer, or for all others if there is nothing for this one.
     pub size: u64,
     /// The actions for people that run on this computer. The first is the main one.
     pub actions: Vec<Action>,
@@ -237,7 +236,7 @@ pub enum State {
         size: u64,
         stopping: bool,
     },
-    /// There is only source for this platform. Nothing here builds it yet.
+    /// There is only source for this platform. Comes with local builds.
     NeedsBuilding,
     Expired,
     OtherPlatform,
@@ -338,10 +337,7 @@ impl Release {
                 0 => format!("Asking {} for the files.", self.id.source),
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
-            (State::NeedsBuilding, _) => {
-                "There is only source for this computer, and this version of Rampe can't build it."
-                    .into()
-            }
+            (State::NeedsBuilding, _) => "There is only source for this computer.".into(),
             (State::Expired, _) if self.server().is_some() => format!(
                 "{} doesn't have its files any more. To get them back, it has to be published again.",
                 self.id.source
@@ -352,7 +348,14 @@ impl Release {
             (State::OtherPlatform, _) => {
                 let targets = self.details.iter().flat_map(|d| &d.targets);
                 let names: Vec<_> = targets.map(|t| platform(t)).collect();
-                format!("Made for {} only.", names.join(" and "))
+                let made_for = format!("Made for {} only.", names.join(" and "));
+                match self.details.as_ref().and_then(|d| d.source) {
+                    Some(_) => format!(
+                        "{made_for} It carries its source, and “rampe releases show {}” says how to get that.",
+                        self.id.release
+                    ),
+                    None => made_for,
+                }
             }
             (State::Refused { reason }, _) => sentence(reason),
         }

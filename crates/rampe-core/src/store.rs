@@ -61,12 +61,9 @@ pub enum State {
     Ready,
     /// The build server has a build for this platform. It isn't on this computer yet.
     Available,
-    /// There was a build for this platform, or source if there is no build, but cleanup removed it
-    /// where it was published.
+    /// There was a build for this platform, but cleanup removed it where it was published.
     Expired,
-    /// There is no build for this platform, only source, and nothing here may build it. So nothing
-    /// of it can be started.
-    BuildingNotAllowed,
+    /// There is no build for it. The release may carry its source, but doesn't say how to build it.
     NotForThisPlatform,
 }
 
@@ -638,17 +635,12 @@ impl Store {
     // Getting ready to run
 
     pub fn state(&self, release: &Release, target: &Target) -> State {
-        let gone =
-            release.source().as_str() == Self::LOCAL || self.is_expired_there(&release.into());
-        let record = release.record();
-        // Source is never `Ready`, wherever it is: there is nothing in it to start.
-        match (record.build(target), record.source()) {
-            (Some(build), _) if self.has_payload(&build.sha256) => State::Ready,
-            (Some(_), _) if gone => State::Expired,
-            (Some(_), _) => State::Available,
-            (None, Some(source)) if gone && !self.has_file(&source.sha256) => State::Expired,
-            (None, Some(_)) => State::BuildingNotAllowed,
-            (None, None) => State::NotForThisPlatform,
+        match release.record().build(target) {
+            None => State::NotForThisPlatform,
+            Some(p) if self.has_payload(&p.sha256) => State::Ready,
+            Some(_) if release.source().as_str() == Self::LOCAL => State::Expired,
+            Some(_) if self.is_expired_there(&release.into()) => State::Expired,
+            Some(_) => State::Available,
         }
     }
 
@@ -706,22 +698,24 @@ impl Store {
     }
 
     /// Checks the source of a release and unpacks it into `to`, a new directory outside of the
-    /// store. Runs nothing. `to` appears when all of it is there.
+    /// store. Runs nothing. `to` appears when all of it is there. Goes on for as long as `go_on`
+    /// says so, and leaves nothing if that ends.
     pub fn unpack_source(
         &self,
         source: &TrustedSource,
         release: &Release,
         to: &Path,
+        go_on: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
         let payload = source_of(release)?;
         let place = NewDir::at(self, to)?;
         let name = ReleaseRef::from(release);
-        // Cleanup must not take the file away, and somebody who wants this can want it again.
-        let _lease = self.lease(source, release, true)?;
         let path = self.blob_path(&payload.sha256);
         let mut file = match File::open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let gone = name.source.as_str() == Self::LOCAL || self.is_expired_there(&name);
+                // That a server has lost the files is only known about the build. Another release
+                // can have the same source and keep it there, and fetching finds out.
+                let gone = name.source.as_str() == Self::LOCAL;
                 return Err(Error::unavailable(match gone {
                     true => format!(
                         "the source of {name} has expired. Publish it again, and pin what should stay"
@@ -738,10 +732,20 @@ impl Store {
             Kind::Refused => Error::refused(format!("the source of {name} is refused: {e}")),
             _ => e,
         };
+        // Only now somebody has got what they wanted. A failed attempt must not count as a use, or
+        // what was removed here would be prepared again. Cleanup can take the file away before
+        // this and nothing is lost, because it is open.
+        let _lease = self.lease(source, release, true)?;
         archive::check_blob(&mut file, &payload.sha256, payload.size).map_err(refused)?;
         let work = place.work()?;
-        let new = work.0.join("source");
-        archive::unpack_source(file, payload.unpacked_size, &new).map_err(refused)?;
+        let new = work.dir.join("source");
+        let mut file = Watched { file, go_on };
+        let unpacked = archive::unpack_source(&mut file, payload.unpacked_size, &new, go_on);
+        if !go_on() {
+            let message = format!("unpacking {name} was stopped, and nothing of it is left");
+            return Err(Error::unreachable(message));
+        }
+        unpacked.map_err(refused)?;
         place.appear(&new)
     }
 
@@ -936,12 +940,62 @@ struct NewDir {
     path: PathBuf,
 }
 
-/// A directory of ours beside it, for as long as it isn't finished.
-struct Work(PathBuf);
+/// A directory of ours beside it, for as long as it isn't finished. Its lock says that somebody is
+/// at it. What a killed process leaves has none, and the next one that unpacks there removes it.
+struct Work {
+    dir: PathBuf,
+    _lock: File,
+}
+
+const WORK: &str = ".rampe-unpacking-";
 
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Work {
+    /// Nothing if another process took the new directory for one that was left behind.
+    fn create(parent: &Path) -> Result<Option<Self>> {
+        let dir = parent.join(format!("{WORK}{}", files::random_hex::<8>()?));
+        DirBuilder::new().mode(0o700).create(&dir).at(&dir)?;
+        let Ok(lock) = Self::open(&dir) else {
+            return Ok(None);
+        };
+        // Some disks have no locks. Then nobody removes what is left behind there.
+        if let Err(TryLockError::WouldBlock) = lock.try_lock() {
+            return Ok(None);
+        }
+        let is = |meta: fs::Metadata| (meta.dev(), meta.ino());
+        let still_there = fs::symlink_metadata(&dir).is_ok_and(|now| {
+            let locked = lock.metadata().map(is);
+            locked.is_ok_and(|locked| locked == is(now))
+        });
+        Ok(still_there.then_some(Work { dir, _lock: lock }))
+    }
+
+    fn open(dir: &Path) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(open(dir, flags, Mode::empty())?.into())
+    }
+
+    /// Removes what killed processes of this person left in a directory.
+    fn sweep(parent: &Path) {
+        for name in files::names(parent).unwrap_or_default() {
+            let id = name.strip_prefix(WORK).unwrap_or_default();
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let dir = parent.join(name);
+            let Ok(lock) = Self::open(&dir) else { continue };
+            let me = rustix::process::geteuid().as_raw();
+            let is_mine = lock.metadata().is_ok_and(|meta| meta.uid() == me);
+            if is_mine && lock.try_lock().is_ok() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
 }
 
@@ -990,10 +1044,14 @@ impl NewDir {
 
     /// On the same disk, so that what is finished can be renamed. Only the person can look into it.
     fn work(&self) -> Result<Work> {
-        let name = format!(".rampe-unpacking-{}", files::random_hex::<8>()?);
-        let dir = self.parent.join(name);
-        DirBuilder::new().mode(0o700).create(&dir).at(&dir)?;
-        Ok(Work(dir))
+        Work::sweep(&self.parent);
+        for _ in 0..10 {
+            if let Some(work) = Work::create(&self.parent)? {
+                return Ok(work);
+            }
+        }
+        let message = format!("can't keep a directory in {}", self.parent.display());
+        Err(Error::new(Kind::Io, message))
     }
 
     /// Puts it into place, unless something else is there by now.
@@ -1017,6 +1075,21 @@ impl NewDir {
         }
         files::sync_dir(&self.parent)?;
         Ok(self.path)
+    }
+}
+
+/// A file that is read for as long as `go_on` says so.
+struct Watched<'a> {
+    file: File,
+    go_on: &'a dyn Fn() -> bool,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match (self.go_on)() {
+            true => self.file.read(buffer),
+            false => Err(io::Error::other("stopped")),
+        }
     }
 }
 
@@ -1045,7 +1118,7 @@ fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
         let name = ReleaseRef::from(release);
         let targets: Vec<_> = record.targets().map(Target::as_str).collect();
         let source = match record.source() {
-            Some(_) => format!(". {}", only_source(&name, target)),
+            Some(_) => format!(". {}", has_source(&name)),
             None => String::new(),
         };
         Error::unavailable(format!(
@@ -1055,10 +1128,10 @@ fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
     })
 }
 
-/// What it means that there is source and no build, in a line.
-pub fn only_source(release: &ReleaseRef, target: &Target) -> String {
+/// What somebody can have who has no build of a release that carries its source, in a line.
+pub fn has_source(release: &ReleaseRef) -> String {
     format!(
-        "For {target} there is only source, and this Rampe can't build it. To look at it: `rampe fetch {release} --source`, then `rampe releases unpack {release} DIR`"
+        "It carries its source: `rampe fetch {release} --source` gets that, and `rampe releases unpack {release} DIR` puts it into a new directory"
     )
 }
 

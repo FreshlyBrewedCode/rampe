@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[path = "../../../rampe-core/tests/common/alone.rs"]
+mod alone;
 #[path = "../../../rampe-server/tests/common/front.rs"]
 pub mod front;
 
@@ -54,6 +56,7 @@ pub fn variant(id: &str, label: &str, more: &str) -> String {
 
 impl Machine {
     pub fn new() -> Self {
+        alone::without_own_git_settings();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();
         store.create_key().unwrap();
@@ -123,7 +126,6 @@ impl Machine {
             let git = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&project)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .status();
             assert!(git.unwrap().success());
         }

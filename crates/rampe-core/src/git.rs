@@ -14,10 +14,15 @@ use std::process::{Command, Output, Stdio};
 use crate::error::{Error, Result};
 use crate::model::Commit;
 
-/// They say which repository is meant, and are set where a hook of another one publishes.
-const OF_ANOTHER_REPOSITORY: [&str; 12] = [
+/// They say which repository is meant or what is in it, and are set where a hook of another one
+/// publishes. With `GIT_CONFIG`, `git config` reads that file and `git status` doesn't, so the
+/// filters of the repository would not be found. What says how git looks for the repository, or
+/// adds to the person's own configuration, stays.
+const OF_ANOTHER_REPOSITORY: [&str; 15] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
     "GIT_DIR",
     "GIT_GRAFT_FILE",
     "GIT_IMPLICIT_WORK_TREE",
@@ -25,6 +30,7 @@ const OF_ANOTHER_REPOSITORY: [&str; 12] = [
     "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
+    "GIT_REFERENCE_BACKEND",
     "GIT_REPLACE_REF_BASE",
     "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
@@ -44,7 +50,7 @@ fn command(dir: &Path) -> Command {
         .arg("--no-pager")
         // Asked for changed files, and by `ls-files` too.
         .args(["-c", "core.fsmonitor=false"])
-        // `post-index-change`, and whatever a later git calls.
+        // No command in here runs a hook, as long as none writes the index. In case one does.
         .args(["-c", "core.hooksPath=/dev/null"])
         // `git log` would start `gpg.program`.
         .args(["-c", "log.showSignature=false"])
@@ -55,6 +61,9 @@ fn command(dir: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "none")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // `git replace` puts another commit in the place of one, on this computer only. The record
+        // names the real one.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env(NOTHING, "")
         .env(FALSE, "false")
         .stdin(Stdio::null());
@@ -72,9 +81,14 @@ fn text(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output).trim().to_owned())
 }
 
+/// The commit that the working tree is based on now.
+pub(crate) fn head(dir: &Path) -> Option<String> {
+    text(dir, &["rev-parse", "HEAD"])
+}
+
 /// Where the repository is. `None` if there is none, or no commit in it yet.
 pub(crate) fn commit(dir: &Path) -> Option<Commit> {
-    let id = text(dir, &["rev-parse", "HEAD"])?;
+    let id = head(dir)?;
     let mut status = command(dir);
     status.args(without_filters(dir)?);
     let args = ["status", "--porcelain", "-z", "--no-renames"];
@@ -85,9 +99,9 @@ pub(crate) fn commit(dir: &Path) -> Option<Commit> {
     })
 }
 
-/// The first line of the current commit's message.
-pub(crate) fn subject(dir: &Path) -> Option<String> {
-    text(dir, &["log", "-1", "--format=%s"])
+/// The first line of a commit's message.
+pub(crate) fn subject(dir: &Path, commit: &Commit) -> Option<String> {
+    text(dir, &["log", "-1", "--format=%s", &commit.id])
 }
 
 /// To tell whether a file changed, `git status` sends it through the filter that its attributes

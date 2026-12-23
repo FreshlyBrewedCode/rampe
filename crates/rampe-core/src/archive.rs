@@ -4,9 +4,11 @@
 //! links, and drops owners, times and other modes. Unpacking accepts only what packing makes:
 //! directories, files and links that end up inside.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -15,7 +17,7 @@ use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{BlobId, RelativePath};
+use crate::model::{BlobId, RelativePath, is_deceptive};
 
 /// Builds are packed once and downloaded many times, so a bit slower than zstd's default.
 const LEVEL: i32 = 9;
@@ -113,6 +115,29 @@ impl Packer {
     pub fn link(&mut self, relative: &Path, target: &Path) -> io::Result<()> {
         let mut header = Self::header(EntryType::Symlink, 0, true);
         self.tar.append_link(&mut header, relative, target)
+    }
+
+    /// The same with the target byte for byte. [`link`](Packer::link) writes `d/f` for `d//f`. That
+    /// leads to the same file, but to git it is another link. Builds keep what they always had, so
+    /// that the same files go on giving the same archive.
+    pub fn link_exactly(&mut self, relative: &Path, target: &OsStr) -> io::Result<()> {
+        let target = target.as_bytes();
+        let mut header = Self::header(EntryType::Symlink, 0, true);
+        if header.set_link_name_literal(target).is_err() {
+            // Too long for its field. Then it comes first, as an entry of its own.
+            let mut long = Header::new_gnu();
+            long.set_entry_type(EntryType::GNULongLink);
+            long.set_mode(0o644);
+            long.set_uid(0);
+            long.set_gid(0);
+            long.set_mtime(0);
+            long.set_size(target.len() as u64 + 1);
+            let name = b"././@LongLink";
+            long.as_mut_bytes()[..name.len()].copy_from_slice(name);
+            long.set_cksum();
+            self.tar.append(&long, target.chain(&b"\0"[..]))?;
+        }
+        self.tar.append_data(&mut header, relative, io::empty())
     }
 
     pub fn finish(self) -> Result<Packed> {
@@ -244,19 +269,38 @@ impl<R: Read> Read for Bounded<R> {
 /// Unpacks into the new directory `into`. On an error the directory is left half full, so unpack
 /// to a temporary place and rename.
 pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {
-    unpack_with(archive, unpacked_size, into, inside)
+    unpack_with(archive, unpacked_size, into, &mut |_, _| Ok(()))
 }
 
-/// The same for source, which has one rule more, see [`in_source`].
-pub(crate) fn unpack_source(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {
-    unpack_with(archive, unpacked_size, into, in_source)
+/// The same for source, in which git must not find a repository. Goes on for as long as `go_on`
+/// says so.
+pub(crate) fn unpack_source(
+    archive: impl Read,
+    unpacked_size: u64,
+    into: &Path,
+    go_on: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut repositories = Repositories::default();
+    unpack_with(archive, unpacked_size, into, &mut |path, is_dir| {
+        if !go_on() {
+            return Err(Error::unreachable("unpacking was stopped"));
+        }
+        match repositories.found(path, is_dir) {
+            Some(at) => Err(Error::refused(format!(
+                "git would take {} in it for a repository, and run what its configuration says",
+                shown(&at)
+            ))),
+            None => Ok(()),
+        }
+    })
 }
 
+/// `check` sees each path, and whether it is a directory, before anything is made there.
 fn unpack_with(
     archive: impl Read,
     unpacked_size: u64,
     into: &Path,
-    allowed: fn(&Path) -> Result<PathBuf>,
+    check: &mut dyn FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
     let bad = |e: io::Error| Error::refused(format!("the archive is not usable: {e}"));
     fs::create_dir(into).at(into)?;
@@ -270,7 +314,8 @@ fn unpack_with(
     let mut dirs = BTreeSet::from([PathBuf::new()]);
     for entry in tar.entries().map_err(bad)? {
         let mut entry = entry.map_err(bad)?;
-        let relative = allowed(&entry.path().map_err(bad)?)?;
+        let relative = inside(&entry.path().map_err(bad)?)?;
+        check(&relative, entry.header().entry_type().is_dir())?;
         let path = root.join(&relative);
         if !dirs.contains(relative.parent().unwrap_or(Path::new(""))) {
             return Err(Error::refused(format!(
@@ -343,7 +388,7 @@ fn occupied(error: io::Error, path: &Path) -> Error {
 }
 
 /// The path of an entry, without a trailing slash.
-fn inside(path: &Path) -> Result<PathBuf> {
+pub(crate) fn inside(path: &Path) -> Result<PathBuf> {
     let shown = path.display();
     let text = path.to_str().ok_or_else(|| {
         Error::refused(format!("{shown} has a name that isn't valid Unicode text"))
@@ -353,21 +398,77 @@ fn inside(path: &Path) -> Result<PathBuf> {
     Ok(path.components().collect())
 }
 
-/// The path of an entry in an archive of source. Git never tracks anything below a `.git`, so
-/// packing never makes one. It would be a repository whose configuration and hooks run programs as
-/// soon as somebody uses git in the unpacked directory.
-pub(crate) fn in_source(path: &Path) -> Result<PathBuf> {
-    let relative = inside(path)?;
-    if relative
-        .iter()
-        .any(|part| part.eq_ignore_ascii_case(".git"))
-    {
-        let shown = relative.display();
-        return Err(Error::refused(format!(
-            "{shown} belongs to a git repository, which is no source"
-        )));
+/// Finds the places in some source where git would see a repository. A repository says which
+/// programs git starts, so somebody who only looks at unpacked source with git, or has a shell that
+/// does, would run them.
+///
+/// Git looks in a directory for `.git`, and then whether the directory itself is a repository
+/// without a working tree: `HEAD`, `objects` and `refs`, or `HEAD` and `commondir`, which says
+/// where the others are. It does that in the current directory and in all above it. So every
+/// directory counts here, not only the top.
+#[derive(Default)]
+pub(crate) struct Repositories {
+    /// Of each directory whether it has a `HEAD`, and whether it has one of the others.
+    seen: BTreeMap<PathBuf, (bool, bool)>,
+}
+
+impl Repositories {
+    /// Takes the next path, in any order, and says where a repository is with it.
+    pub fn found(&mut self, path: &Path, is_dir: bool) -> Option<PathBuf> {
+        let name = as_git_reads(path.file_name()?.to_str()?);
+        if is_dot_git(&name) {
+            return Some(path.to_owned());
+        }
+        let dir = path.parent()?;
+        let (head, rest) = self.seen.entry(dir.to_owned()).or_default();
+        match name.trim_end_matches(['.', ' ']) {
+            // One that is a directory is none to git, and `head` is a likely name for pictures.
+            "head" if !is_dir => *head = true,
+            "commondir" | "objects" | "refs" => *rest = true,
+            _ => {}
+        }
+        (*head && *rest).then(|| dir.to_owned())
     }
-    Ok(relative)
+}
+
+/// The code points that a disk with Mac OS Extended leaves out when it compares names, as git's
+/// `next_hfs_char` in `utf8.c` has them for `core.protectHFS`.
+pub(crate) fn is_ignored_by_hfs(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+fn as_git_reads(name: &str) -> String {
+    let seen = name.chars().filter(|c| !is_ignored_by_hfs(*c));
+    seen.map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// What git takes for `.git` with `core.protectNTFS` (`is_ntfs_dotgit` in `path.c`): Windows drops
+/// dots and spaces at the end of a name, has a short name for it, reads what follows a `:` as a
+/// part of the same file, and `\` as a `/`.
+fn is_dot_git(name: &str) -> bool {
+    name.split('\\').any(|part| {
+        let stem = part.split(':').next().unwrap_or(part);
+        matches!(stem.trim_end_matches(['.', ' ']), ".git" | "git~1")
+    })
+}
+
+/// A name in an error, in quotes if it could pass for something else than one name.
+pub(crate) fn shown(path: &Path) -> String {
+    match path.to_str() {
+        Some("") => ".".to_owned(),
+        Some(name)
+            if !name.contains([',', '"', ' '])
+                && !name
+                    .chars()
+                    .any(|c| is_deceptive(c) || is_ignored_by_hfs(c)) =>
+        {
+            name.to_owned()
+        }
+        _ => format!("{path:?}"),
+    }
 }
 
 /// The part of the link rule that needs no file system: relative, and never above the root.
@@ -448,7 +549,7 @@ mod tests {
         fn unpack_source(self) -> Result<Vec<String>> {
             let tar = self.0.into_inner().unwrap();
             let (packed, size) = (zstd::encode_all(&tar[..], 1).unwrap(), tar.len() as u64);
-            unpack_beside(|into| super::unpack_source(&packed[..], size, into))
+            unpack_beside(|into| super::unpack_source(&packed[..], size, into, &|| true))
         }
     }
 
@@ -619,16 +720,24 @@ mod tests {
     fn source_is_unpacked_by_the_same_rules_and_has_no_repository() {
         let made = Forge::new().dir("d").file("d/a").link("l", "d/a");
         assert_eq!(made.unpack_source().unwrap(), ["d", "l"]);
-        let looks_similar = Forge::new().file(".gitignore").dir("a.git").file("git");
-        looks_similar.unpack_source().unwrap();
-        for bad in [
-            Forge::new().dir(".git"),
-            Forge::new().dir("d").file("d/.git"),
-            Forge::new().dir(".GIT"),
-            Forge::new().file("f").link(".Git", "f"),
+        let similar = Forge::new().file(".gitignore").dir("a.git").file("git");
+        similar.unpack_source().unwrap();
+        for name in [
+            ".git",
+            ".GIT",
+            ".g\u{200c}it",
+            "\u{feff}.gi\u{206f}t",
+            ".git. .",
+            ".git::$INDEX_ALLOCATION",
+            "GIT~1",
+            "a\\.git",
         ] {
-            refused(bad.unpack_source(), "belongs to a git repository");
+            refused(Forge::new().dir(name).unpack_source(), "for a repository");
+            let below = Forge::new().dir("d").file(&format!("d/{name}"));
+            refused(below.unpack_source(), "for a repository");
         }
+        let link = Forge::new().file("f").link(".Git", "f");
+        refused(link.unpack_source(), "for a repository");
         // A build may have one, whatever for.
         Forge::new().dir(".git").unpack().unwrap();
         refused(Forge::new().file("../outside").unpack_source(), "allowed");
@@ -638,6 +747,65 @@ mod tests {
         refused(through.unpack_source(), "before its directory");
         let hard = Forge::new().file("f").add(EntryType::Link, "x", "f", b"");
         refused(hard.unpack_source(), "only files, directories");
+    }
+
+    #[test]
+    fn a_repository_without_a_working_tree_is_found_at_any_depth() {
+        let bare = |head: &str, other: &str| {
+            let forge = Forge::new().dir("a").dir("a/b");
+            forge
+                .dir(&format!("a/b/{other}"))
+                .file(&format!("a/b/{head}"))
+        };
+        for (head, other) in [
+            ("HEAD", "objects"),
+            ("HEAD", "refs"),
+            ("HEAD", "commondir"),
+            ("head", "Refs"),
+            ("HE\u{200d}AD", "refs."),
+        ] {
+            refused(bare(head, other).unpack_source(), "take a/b in it");
+        }
+        let top = Forge::new().file("d").link("HEAD", "d").file("commondir");
+        refused(top.unpack_source(), "take . in it");
+        for harmless in [
+            Forge::new().file("HEAD"),
+            Forge::new().dir("objects").dir("refs"),
+            // To git, a `HEAD` is a file or a link.
+            Forge::new().dir("Head").dir("Objects"),
+            Forge::new().file("HEAD").dir("d").dir("d/refs"),
+        ] {
+            harmless.unpack_source().unwrap();
+        }
+        bare("HEAD", "refs").unpack().unwrap();
+    }
+
+    /// Every version so far has packed these files like this. With another hash, each release would
+    /// bring its unchanged files again.
+    #[test]
+    fn a_build_gives_the_archive_that_it_always_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let long = format!("d/deep/{}", "n".repeat(120));
+        fs::create_dir_all(out.join("d/deep")).unwrap();
+        for (name, text) in [("app", "#!/bin/sh\n"), ("d/f", "text"), (&long, "long")] {
+            fs::write(out.join(name), text).unwrap();
+        }
+        fs::set_permissions(out.join("app"), fs::Permissions::from_mode(0o755)).unwrap();
+        for (link, target) in [
+            ("l1", "d//f"),
+            ("l2", "./d/./f"),
+            ("l3", "d/."),
+            ("l4", &long),
+            ("l5", "d/"),
+            ("d/l6", "../d//deep/../f"),
+        ] {
+            symlink(target, out.join(link)).unwrap();
+        }
+        let packed = pack(&out, &dir.path().join("packed")).unwrap();
+        let known = "491e2452c02150752a221a44ea648dbd8ed7278ce24cb9dc0978d1502ad4ae53";
+        assert_eq!(packed.sha256.as_str(), known);
+        assert_eq!((packed.size, packed.unpacked_size), (300, 10240));
     }
 
     #[test]

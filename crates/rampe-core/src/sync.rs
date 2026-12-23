@@ -216,10 +216,8 @@ fn update_states(store: &Store, linked: &Linked, offer: &Offer, known: &[Release
         let id = ReleaseRef::from(release);
         let payloads = &release.record().payloads;
         let is_offered = offered.contains(&name(release));
-        // Without a build for this computer, its source is what somebody could still want.
-        let record = release.record();
-        let needed = record.build(&Target::current()).or_else(|| record.source());
-        let is_there = is_offered && needed.is_none_or(|p| files.contains(&p.sha256));
+        let build = release.record().build(&Target::current());
+        let is_there = is_offered && build.is_none_or(|p| files.contains(&p.sha256));
         let has_files = || payloads.iter().any(|p| store.has_payload(&p.sha256));
         let done = if !is_offered && !has_files() {
             store.remove_release(&store.lock_for(linked)?, &id)

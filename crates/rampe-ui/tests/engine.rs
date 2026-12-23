@@ -97,22 +97,22 @@ fn source_alone_does_not_start_even_when_asked() {
     let mut desk = Desk::at(machine.root());
     let data = desk.until("two", |d| d.releases().len() == 2);
     assert_eq!(state(&data, &here), Some(State::Ready));
-    assert_eq!(state(&data, &other), Some(State::NeedsBuilding));
+    assert_eq!(state(&data, &other), Some(State::OtherPlatform));
     for release in [&here, &other] {
         let details = data.release(release).unwrap().details.as_ref().unwrap();
         assert!(details.source.is_some());
     }
     let only_source = data.release(&other).unwrap();
     assert!(!only_source.can_start());
-    assert!(only_source.explain().contains("can't build it"));
+    assert!(only_source.explain().contains("carries its source"));
 
     desk.play(&other, "play", None);
     let data = desk.until("the reason", |d| {
         d.release(&other).is_some_and(|r| r.problem.is_some())
     });
     let problem = data.release(&other).unwrap().problem.clone().unwrap();
-    assert!(problem.text.contains("only source"), "{problem:?}");
-    assert_eq!(state(&data, &other), Some(State::NeedsBuilding));
+    assert!(problem.text.contains("carries its source"), "{problem:?}");
+    assert_eq!(state(&data, &other), Some(State::OtherPlatform));
     assert!(machine.store.runs().unwrap().is_empty());
 }
 

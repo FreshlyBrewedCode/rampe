@@ -99,7 +99,6 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::Ready => State::Ready,
             store::State::Available => State::Available,
             store::State::Expired => State::Expired,
-            store::State::BuildingNotAllowed => State::NeedsBuilding,
             store::State::NotForThisPlatform => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
@@ -131,9 +130,9 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
 }
 
 fn size(record: &ReleaseRecord, target: &Target) -> u64 {
-    match record.build(target).or_else(|| record.source()) {
+    match record.build(target) {
         Some(payload) => payload.size,
-        None => record.payloads.iter().map(|p| p.size).sum(),
+        None => record.builds().map(|p| p.size).sum(),
     }
 }
 

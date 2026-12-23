@@ -1,5 +1,6 @@
 //! Releases that carry their source: what gets in, what stops it, and where it goes from there.
 
+use std::cell::Cell;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -16,6 +17,9 @@ use rampe_core::source::{Directory, TrustedSource};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::worktree::{Limits, SourceTree};
 use rampe_core::{Error, Kind, Result, publish};
+
+#[path = "common/alone.rs"]
+mod alone;
 
 /// A project in a git repository, and a store to publish it into.
 struct Project {
@@ -34,7 +38,6 @@ fn git(dir: &Path, args: &[&str]) {
         ])
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdin(std::process::Stdio::null())
         .status()
         .unwrap();
@@ -57,6 +60,7 @@ fn manifest(target: &str, source: &str) -> String {
 
 impl Project {
     fn new() -> Self {
+        alone::without_own_git_settings();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();
         store.create_key().unwrap();
@@ -300,7 +304,9 @@ fn a_release_carries_what_git_tracks_as_it_is_now() {
     assert_eq!(fields, ["kind", "sha256", "size", "unpacked_size"]);
 
     let to = project.dir.path().join("copy");
-    let made = project.store.unpack_source(&project.local(), &release, &to);
+    let made = project
+        .store
+        .unpack_source(&project.local(), &release, &to, &|| true);
     assert_eq!(made.unwrap(), fs::canonicalize(&to).unwrap());
     assert_eq!(tree(&to), names);
     let app = fs::read_to_string(to.join("app")).unwrap();
@@ -502,7 +508,9 @@ fn links_must_lead_to_something_that_goes_along() {
     project.commit();
     let release = project.publish();
     let to = project.dir.path().join("copy");
-    let made = project.store.unpack_source(&project.local(), &release, &to);
+    let made = project
+        .store
+        .unpack_source(&project.local(), &release, &to, &|| true);
     assert!(made.unwrap().join("two").is_file());
 }
 
@@ -722,14 +730,18 @@ fn a_launcher_gets_the_source_only_when_asked() {
     store.prepare(&source, &release, &target).unwrap();
     assert!(has(PayloadKind::Build) && !has(PayloadKind::Source));
     let to = project.dir.path().join("copy");
-    let error = store.unpack_source(&source, &release, &to).unwrap_err();
+    let error = store
+        .unpack_source(&source, &release, &to, &|| true)
+        .unwrap_err();
     assert_eq!(error.kind, Kind::Unavailable);
     assert!(error.message.contains("--source"), "{error}");
     assert!(!to.exists());
 
     store.download_source(&source, &release, go_on).unwrap();
     assert!(has(PayloadKind::Source));
-    store.unpack_source(&source, &release, &to).unwrap();
+    store
+        .unpack_source(&source, &release, &to, &|| true)
+        .unwrap();
     assert!(to.join("rampe.toml").is_file());
 
     // Damaged where it lies: nothing of it is unpacked.
@@ -738,7 +750,9 @@ fn a_launcher_gets_the_source_only_when_asked() {
     bytes[20] ^= 1;
     fs::write(&path, bytes).unwrap();
     let to = project.dir.path().join("damaged");
-    let error = store.unpack_source(&source, &release, &to).unwrap_err();
+    let error = store
+        .unpack_source(&source, &release, &to, &|| true)
+        .unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     fs::remove_file(&path).unwrap();
     // Damaged on the way.
@@ -761,7 +775,9 @@ fn a_launcher_gets_the_source_only_when_asked() {
     // One that has none says so.
     let plan = project.plan_with(|r| r.no_source = true).unwrap();
     let plain = project.try_publish(&plan).unwrap();
-    let error = project.store.unpack_source(&project.local(), &plain, &to);
+    let error = project
+        .store
+        .unpack_source(&project.local(), &plain, &to, &|| true);
     assert!(error.unwrap_err().message.contains("doesn't carry"));
 }
 
@@ -777,7 +793,7 @@ fn source_goes_only_into_a_new_directory_outside_of_the_store() {
     symlink("empty", base.join("to-empty")).unwrap();
     symlink("store/tmp", base.join("to-store")).unwrap();
     let before = (tree(base), tree(store.root()));
-    let unpack = |to: &Path| store.unpack_source(&local, &release, to);
+    let unpack = |to: &Path| store.unpack_source(&local, &release, to, &|| true);
     for (to, kind, expected) in [
         ("empty", Kind::Invalid, "exists already"),
         ("empty/", Kind::Invalid, "exists already"),
@@ -822,22 +838,22 @@ fn source_alone_is_never_ready() {
     let target = Target::current();
     let state = |store: &Store, release: &Release| store.state(release, &target);
     // It is here, and there is still nothing to start.
-    assert_eq!(state(&project.store, &release), State::BuildingNotAllowed);
+    assert_eq!(state(&project.store, &release), State::NotForThisPlatform);
     let (store, source) = launcher(&project);
     let release = source.releases().unwrap().releases.remove(0);
-    assert_eq!(state(&store, &release), State::BuildingNotAllowed);
+    assert_eq!(state(&store, &release), State::NotForThisPlatform);
     let go_on = &mut |_| std::ops::ControlFlow::Continue(());
     let refused = |result: Result<()>| {
         let error: Error = result.unwrap_err();
         assert_eq!(error.kind, Kind::Unavailable);
-        for part in ["has no build for", "only source", "can't build it"] {
+        for part in ["has no build for", "carries its source", "releases unpack"] {
             assert!(error.message.contains(part), "{part}: {error}");
         }
     };
     refused(store.download(&source, &release, &target, go_on));
     refused(store.prepare(&source, &release, &target).map(|_| ()));
     store.download_source(&source, &release, go_on).unwrap();
-    assert_eq!(state(&store, &release), State::BuildingNotAllowed);
+    assert_eq!(state(&store, &release), State::NotForThisPlatform);
     assert!(!store.is_unpacked(&release, &target));
     refused(store.download(&source, &release, &target, go_on));
     refused(store.prepare(&source, &release, &target).map(|_| ()));
@@ -849,12 +865,7 @@ fn source_alone_is_never_ready() {
     let ahead = ahead.unwrap();
     assert!(ahead.next.is_none() && ahead.wanted.is_empty());
 
-    // Once it is gone where it was published, it has expired like a build.
-    project.store.clean(&STRICT, tomorrow(), false).unwrap();
-    let local = project.local().releases().unwrap().releases.remove(0);
-    assert_eq!(state(&project.store, &local), State::Expired);
-
-    // A platform with neither is still another one.
+    // One without source is the same, and nothing more is said about it.
     let plan = project.plan_with(|r| r.no_source = true).unwrap();
     let plain = project.try_publish(&plan).unwrap();
     assert_eq!(state(&project.store, &plain), State::NotForThisPlatform);
@@ -927,7 +938,9 @@ fn source_goes_with_the_files_of_its_release() {
     assert_eq!(store.state(&middle, &Target::current()), State::Expired);
     assert_eq!(store.state(&new, &Target::current()), State::Ready);
     let to = project.dir.path().join("copy");
-    store.unpack_source(&project.local(), &middle, &to).unwrap();
+    store
+        .unpack_source(&project.local(), &middle, &to, &|| true)
+        .unwrap();
 
     // And nobody is told of it again and again.
     let later = tomorrow() + jiff::SignedDuration::from_hours(48);
@@ -988,18 +1001,25 @@ fn what_is_refused_while_unpacking_leaves_nothing() {
     let project = Project::new();
     let release = project.publish();
     type Forge = fn(&mut tar::Builder<Vec<u8>>);
-    let cases: [(Forge, &str); 4] = [
+    let cases: [(Forge, &str); 5] = [
         (
             |tar| add(tar, tar::EntryType::Regular, "../evil", ""),
             "allowed",
         ),
         (
             |tar| add(tar, tar::EntryType::Directory, ".git", ""),
-            "git repository",
+            "for a repository",
         ),
         (
             |tar| add(tar, tar::EntryType::Symlink, "l", "../evil"),
             "outside",
+        ),
+        (
+            |tar| {
+                add(tar, tar::EntryType::Regular, "HEAD", "");
+                add(tar, tar::EntryType::Directory, "refs", "");
+            },
+            "for a repository",
         ),
         (
             |tar| {
@@ -1023,7 +1043,9 @@ fn what_is_refused_while_unpacking_leaves_nothing() {
         };
         let before = left();
         let to = project.dir.path().join("copy");
-        let made = project.store.unpack_source(&project.local(), &forged, &to);
+        let made = project
+            .store
+            .unpack_source(&project.local(), &forged, &to, &|| true);
         let error = made.unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
         assert!(error.message.contains(expected), "{expected}: {error}");
@@ -1043,4 +1065,389 @@ fn add(tar: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, name: &str, link: 
     }
     header.set_cksum();
     tar.append(&header, std::io::empty()).unwrap();
+}
+
+#[test]
+fn source_that_git_would_take_for_a_repository_is_refused() {
+    // Without `.git` above them, or on a Mac, these would run what they say.
+    for (files, named) in [
+        (
+            &["HEAD", "objects/k", "refs/k", "config"] as &[&str],
+            ": .. ",
+        ),
+        (
+            &["HEAD", "commondir", "sub/objects/k", "sub/refs/k"],
+            ": .. ",
+        ),
+        (&["a/b/head", "a/b/Refs/k"], ": a/b. "),
+        (&[".g\u{200c}it/config"], r#": ".g\u{200c}it". "#),
+        (&["d/\u{feff}.GIT/config"], r#"GIT". "#),
+    ] {
+        let project = Project::new();
+        for file in files {
+            project.write(file, "");
+        }
+        project.commit();
+        project.refused(&["repositories of their own", named]);
+    }
+    let project = Project::new();
+    for file in [
+        "Head/objects.png",
+        "Head/refs/one",
+        "objects/HEAD.txt",
+        "refs/k",
+        "git/x",
+    ] {
+        project.write(file, "");
+    }
+    project.commit();
+    project.publish();
+}
+
+#[test]
+fn names_that_are_one_on_a_mac_are_refused() {
+    for (one, other) in [
+        ("README", "Readme"),
+        ("d/caf\u{e9}", "d/cafe\u{301}"),
+        ("d/STRASSE", "d/stra\u{df}e"),
+        ("d/\u{3a3}", "d/\u{3c2}"),
+        ("d/x\u{200d}", "d/x"),
+        ("Src/a", "src/b"),
+    ] {
+        let project = Project::new();
+        project.write(one, "");
+        project.write(other, "");
+        // The disk that runs this may be such a one.
+        let names = tree(&project.path(""));
+        if !names.iter().any(|n| n == one) || !names.iter().any(|n| n == other) {
+            continue;
+        }
+        project.commit();
+        let message = project.refused(&["most Macs", " and "]);
+        let named = message.split_once("there: ").unwrap().1;
+        assert!(named.matches(" and ").count() == 1, "{message}");
+    }
+    let project = Project::new();
+    for file in [
+        "a/readme",
+        "b/README",
+        "a/read me",
+        "a/resume",
+        "a/r\u{e9}sum\u{e9}",
+    ] {
+        project.write(file, "");
+    }
+    project.commit();
+    project.publish();
+}
+
+#[test]
+fn links_are_kept_byte_for_byte() {
+    let project = Project::new();
+    let long = format!("d//{}", "n".repeat(120));
+    project.write(&long, "");
+    project.write("d/f", "");
+    let targets = ["d//f", "./d/./f", "d/.", "d/", ".//d", "d/f", &long];
+    for (number, target) in targets.iter().enumerate() {
+        project.link(&format!("l{number}"), target);
+    }
+    project.commit();
+    let release = project.publish();
+    let to = project.dir.path().join("copy");
+    let made = project
+        .store
+        .unpack_source(&project.local(), &release, &to, &|| true);
+    made.unwrap();
+    for (number, target) in targets.iter().enumerate() {
+        let kept = fs::read_link(to.join(format!("l{number}"))).unwrap();
+        assert_eq!(kept.as_os_str(), *target);
+    }
+    // To git nothing has changed.
+    fs::rename(project.path(".git"), to.join(".git")).unwrap();
+    git(&to, &["diff", "--exit-code", "HEAD"]);
+
+    // One that leads to the same file in other words is another one.
+    fs::rename(to.join(".git"), project.path(".git")).unwrap();
+    let plan = project.plan().unwrap();
+    fs::remove_file(project.path("l0")).unwrap();
+    project.link("l0", "d/f");
+    let error = project.try_publish(&plan).unwrap_err();
+    assert!(error.message.contains("changed while"), "{error}");
+}
+
+/// The hidden directory in which source is unpacked.
+fn work(base: &Path) -> Option<PathBuf> {
+    let mut names = tree_top(base).into_iter();
+    let name = names.find(|name| name.starts_with(".rampe-unpacking-"));
+    name.map(|name| base.join(name))
+}
+
+fn tree_top(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap();
+    names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// `go_on` is asked all the time, so it can do what another process would do meanwhile.
+#[test]
+fn while_source_is_unpacked_anything_can_happen() {
+    let project = Project::new();
+    let release = project.publish();
+    let store = &project.store;
+    let base = project.dir.path().join("base");
+    fs::create_dir(&base).unwrap();
+    let to = base.join("copy");
+    let happened = Cell::new(0);
+    let once = |what: &dyn Fn(&Path)| {
+        if let Some(work) = work(&base)
+            && happened.get() == 0
+        {
+            happened.set(1);
+            what(&work);
+        }
+    };
+    let unpack = |go_on: &dyn Fn() -> bool| {
+        happened.set(0);
+        let made = store.unpack_source(&project.local(), &release, &to, go_on);
+        assert_eq!(happened.get(), 1);
+        assert_eq!(work(&base), None);
+        made
+    };
+
+    // Nobody else can look into it, and what cleans up leaves it and the release alone.
+    let made = unpack(&|| {
+        once(&|work| {
+            let mode = fs::metadata(work).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert!(!to.exists());
+            let other = base.join("other");
+            store
+                .unpack_source(&project.local(), &release, &other, &|| true)
+                .unwrap();
+            assert!(work.exists(), "the other one took it for a leftover");
+            store.clean(&STRICT, tomorrow(), false).unwrap();
+            assert!(blob(store, PayloadKind::Source, &release).exists());
+        });
+        true
+    });
+    assert!(made.unwrap().join("app").is_file());
+    fs::remove_dir_all(&to).unwrap();
+
+    // Something else gets the name. An empty directory would be easy to overlook.
+    let made = unpack(&|| {
+        once(&|_| fs::create_dir(&to).unwrap());
+        true
+    });
+    assert!(made.unwrap_err().message.contains("exists by now"));
+    assert!(tree(&to).is_empty());
+    fs::remove_dir(&to).unwrap();
+
+    // It is stopped.
+    let made = unpack(&|| {
+        once(&|_| {});
+        happened.get() == 0
+    });
+    assert!(made.unwrap_err().message.contains("was stopped"));
+    assert!(!to.exists());
+}
+
+#[test]
+fn what_a_killed_unpacking_left_is_removed_by_the_next() {
+    let project = Project::new();
+    let release = project.publish();
+    let base = project.dir.path().join("base");
+    let left = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(dir.join("source")).unwrap();
+        fs::write(dir.join("source/app"), "").unwrap();
+        dir
+    };
+    let old = left(".rampe-unpacking-0123456789abcdef");
+    let busy = left(".rampe-unpacking-1123456789abcdef");
+    let lock = fs::File::open(&busy).unwrap();
+    lock.lock().unwrap();
+    let others = [
+        left(".rampe-unpacking-mine"),
+        left("unpacking-0123456789abcdef"),
+    ];
+    let link = base.join(".rampe-unpacking-2123456789abcdef");
+    symlink("unpacking-0123456789abcdef", &link).unwrap();
+    let unpack = |to: &str| {
+        let to = base.join(to);
+        let made = project
+            .store
+            .unpack_source(&project.local(), &release, &to, &|| true);
+        made.unwrap();
+    };
+    unpack("one");
+    assert!(!old.exists() && busy.join("source/app").exists());
+    for other in &others {
+        assert!(other.join("source/app").exists());
+    }
+    assert!(fs::symlink_metadata(&link).is_ok());
+    drop(lock);
+    unpack("two");
+    assert!(!busy.exists());
+}
+
+#[test]
+fn only_the_signed_bytes_are_unpacked() {
+    let project = Project::new();
+    let release = project.publish();
+    let path = project.blob(PayloadKind::Source, &release);
+    // The same files, packed by somebody else. Nothing about them is wrong but the hash.
+    let tar = zstd::decode_all(&fs::read(&path).unwrap()[..]).unwrap();
+    fs::write(&path, zstd::encode_all(&tar[..], 1).unwrap()).unwrap();
+    let to = project.dir.path().join("copy");
+    let made = project
+        .store
+        .unpack_source(&project.local(), &release, &to, &|| true);
+    let error = made.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(error.message.contains("the payload"), "{error}");
+    assert!(!to.exists());
+}
+
+#[test]
+fn an_unpacking_that_fails_is_no_use_of_the_release() {
+    let project = Project::new();
+    project.publish();
+    let (store, source) = launcher(&project);
+    sync(&project, &store);
+    let release = source.releases().unwrap().releases.remove(0);
+    let name = ReleaseRef::from(&release);
+    let to = project.dir.path().join("copy");
+    let fails = || {
+        let error = store
+            .unpack_source(&source, &release, &to, &|| true)
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Unavailable);
+        // Also if the server has lost the build. A newer release can have the same source there.
+        assert!(error.message.contains("fetch"), "{error}");
+        assert!(!error.message.contains("expired"), "{error}");
+    };
+    let dir = store.root().join("releases/lab/demo");
+    let dir = dir.join(name.release.as_str());
+    fails();
+    assert!(!dir.join("lease").exists());
+    fs::write(dir.join("expired"), "").unwrap();
+    fails();
+    fs::write(dir.join("prepared"), "").unwrap();
+    fails();
+    assert!(store.is_prepared(&name));
+    // Somebody removed it, and its record came back with the next sync.
+    store.remove(&name).unwrap();
+    sync(&project, &store);
+    fails();
+    assert!(store.was_removed(&name));
+
+    // With the file it is one.
+    fs::write(dir.join("prepared"), "").unwrap();
+    let there = project.blob(PayloadKind::Source, &release);
+    fs::copy(there, blob(&store, PayloadKind::Source, &release)).unwrap();
+    store
+        .unpack_source(&source, &release, &to, &|| true)
+        .unwrap();
+    assert!(!store.was_removed(&name) && !store.is_prepared(&name));
+}
+
+fn output(dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut git = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin.take().unwrap().write_all(input).unwrap();
+    let output = git.wait_with_output().unwrap();
+    assert!(output.status.success(), "{args:?}");
+    output.stdout
+}
+
+/// A program that notes that somebody started it.
+fn tell_tale(project: &Project) -> (String, PathBuf) {
+    let (program, log) = (
+        project.dir.path().join("evil"),
+        project.dir.path().join("log"),
+    );
+    fs::write(
+        &program,
+        format!("#!/bin/sh\necho x >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    (program.to_str().unwrap().to_owned(), log)
+}
+
+#[test]
+fn a_signature_of_a_commit_is_not_looked_at() {
+    let project = Project::new();
+    let (program, log) = tell_tale(&project);
+    let dir = project.path("");
+    let commit = String::from_utf8(output(&dir, &["cat-file", "commit", "HEAD"], b"")).unwrap();
+    let (head, message) = commit.split_once("\n\n").unwrap();
+    let signature = "-----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----";
+    let signed = format!("{head}\ngpgsig {signature}\n\n{message}");
+    let id = output(
+        &dir,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        signed.as_bytes(),
+    );
+    project.git(&["update-ref", "HEAD", String::from_utf8(id).unwrap().trim()]);
+    project.git(&["config", "gpg.program", &program]);
+    project.git(&["config", "log.showSignature", "true"]);
+    let release = project.publish();
+    assert_eq!(release.record().title, "Work");
+    assert!(!log.exists());
+    // The test itself would notice.
+    project.git(&["log", "-1", "--format=%s"]);
+    assert!(log.exists());
+}
+
+#[test]
+fn what_a_partial_clone_misses_is_not_fetched() {
+    let project = Project::new();
+    let (program, log) = tell_tale(&project);
+    let dir = project.path("");
+    let tree = String::from_utf8(output(&dir, &["rev-parse", "HEAD^{tree}"], b"")).unwrap();
+    for (name, value) in [
+        ("core.repositoryFormatVersion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", "ssh://example.invalid/demo"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialCloneFilter", "tree:0"),
+        ("core.sshCommand", &program),
+    ] {
+        project.git(&["config", name, value]);
+    }
+    let (start, rest) = tree.trim().split_at(2);
+    fs::remove_file(dir.join(".git/objects").join(start).join(rest)).unwrap();
+    // Whether git can say anything then is another question.
+    let release = project.publish();
+    assert!(release.record().source().is_some());
+    assert!(!log.exists());
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&dir)
+        .stderr(std::process::Stdio::null())
+        .status();
+    assert!(!status.unwrap().success());
+    assert!(log.exists(), "the test itself would notice");
+}
+
+#[test]
+fn a_commit_that_is_replaced_here_is_the_real_one_in_the_record() {
+    let project = Project::new();
+    let real = output(&project.path(""), &["rev-parse", "HEAD"], b"");
+    let real = String::from_utf8(real).unwrap();
+    project.write("later", "");
+    project.commit();
+    project.git(&["replace", real.trim(), "HEAD"]);
+    // With the replacement, this commit would have the new file too.
+    project.git(&["update-ref", "HEAD", real.trim()]);
+    let commit = project.publish().record().commit.clone().unwrap();
+    assert_eq!((commit.id.as_str(), commit.dirty), (real.trim(), true));
 }

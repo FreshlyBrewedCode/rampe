@@ -229,7 +229,7 @@ fn source_travels_only_when_asked_for() {
         let shown = here.json(0, &["releases", "show", &only_source]);
         assert_eq!(shown["state"], expected);
     };
-    state("building-not-allowed");
+    state("not-for-this-platform");
     for args in [
         &["fetch", &only_source] as &[&str],
         &["run", "hello", &only_source],
@@ -237,19 +237,22 @@ fn source_travels_only_when_asked_for() {
     ] {
         let error = here.json(5, args);
         let message = error["error"]["message"].as_str().unwrap();
-        assert!(message.contains("only source"), "{args:?}: {message}");
+        assert!(
+            message.contains("carries its source"),
+            "{args:?}: {message}"
+        );
     }
     assert!(!is_here(&blob(&only_source, "source")));
     here.json(0, &["fetch", &only_source, "--source"]);
-    state("building-not-allowed");
+    state("not-for-this-platform");
     here.json(5, &["run", "hello", &only_source]);
     let text = here.text(0, &["releases", "show", &only_source]);
-    assert!(text.contains("can't build it"), "{text}");
+    assert!(text.contains("It carries its source"), "{text}");
     // Whoever names no release hears which one would start.
     let error = here.json(5, &["run", "hello"]);
     assert!(error["error"]["message"].as_str().unwrap().contains(&id));
 
-    // The server loses both sources. That matters only where there is nothing else.
+    // The server loses both sources. That changes no state, and whoever asks for one hears it.
     let third = Machine::new();
     third.json(0, &["source", "add", &link, "--yes"]);
     for id in [&id, &only_source] {
@@ -259,7 +262,7 @@ fn source_travels_only_when_asked_for() {
     let state = |id: &str| third.json(0, &["releases", "show", id])["state"].clone();
     assert_eq!(
         (state(&id), state(&only_source)),
-        ("available".into(), "expired".into())
+        ("available".into(), "not-for-this-platform".into())
     );
     let error = third.json(5, &["fetch", &only_source, "--source"]);
     let message = error["error"]["message"].as_str().unwrap();

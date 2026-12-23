@@ -2,6 +2,8 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[path = "../../../rampe-core/tests/common/alone.rs"]
+mod alone;
 pub mod front;
 
 use std::fs;
@@ -30,6 +32,7 @@ pub fn id(text: &str) -> Id {
 
 impl Machine {
     pub fn new() -> Self {
+        alone::without_own_git_settings();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();
         store.create_key().unwrap();

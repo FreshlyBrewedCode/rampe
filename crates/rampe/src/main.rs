@@ -9,10 +9,10 @@ mod version;
 mod window;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -22,7 +22,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
-use rampe_core::store::{FileState, State, Store, only_source};
+use rampe_core::store::{FileState, State, Store, has_source};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -521,7 +521,7 @@ fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
             let found = store.find(&release)?;
             let source = store.trusted(&found.source)?;
             let release = source.release(&found.app, &found.release)?;
-            output::unpacked(&release, &store.unpack_source(&source, &release, &dir)?)
+            output::unpacked(&release, &unpack(store, &source, &release, &dir)?)
         }
         Releases::Pin(named) => {
             let found = store.find(&named.release)?;
@@ -650,6 +650,29 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
     Ok((output::run(store, &record), code))
 }
 
+/// Unpacks source, and cleans up if a signal ends that.
+fn unpack(store: &Store, source: &TrustedSource, release: &Release, to: &Path) -> Result<PathBuf> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let which = Arc::new(AtomicUsize::new(0));
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        // A second one ends it at once.
+        signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, stop.clone())
+            .and_then(|_| {
+                let number = signal.unsigned_abs() as usize;
+                signal_hook::flag::register_usize(signal, which.clone(), number)
+            })
+            .and_then(|_| signal_hook::flag::register(signal, stop.clone()))
+            .map_err(|e| Error::new(Kind::Io, format!("can't handle signals: {e}")))?;
+    }
+    let unpacked = store.unpack_source(source, release, to, &|| !stop.load(Ordering::Relaxed));
+    if unpacked.is_err() && stop.load(Ordering::Relaxed) {
+        // Whoever started this sees that a signal ended it, as if nobody had caught it.
+        let signal = which.load(Ordering::Relaxed) as i32;
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
+    unpacked
+}
+
 /// Downloading something large is the user's decision, so running doesn't do it silently.
 fn check_downloaded(store: &Store, release: &Release, target: &Target) -> Result<()> {
     let name = rampe_core::store::ReleaseRef::from(release);
@@ -709,7 +732,7 @@ fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Resu
             None => "No other release has one either".to_owned(),
         };
         let source = match newest.record().source() {
-            Some(_) => format!(". {}", only_source(&newest.into(), target)),
+            Some(_) => format!(". {}", has_source(&newest.into())),
             None => String::new(),
         };
         return Err(Error::unavailable(format!(

@@ -5854,6 +5854,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
+ "icu_normalizer",
  "jiff 1.1.1",
  "percent-encoding",
  "rustix",
