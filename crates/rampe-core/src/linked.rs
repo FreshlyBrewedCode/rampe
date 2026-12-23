@@ -5,7 +5,8 @@
 //! directory with the source's releases, so a key only ever counts for its own source.
 //!
 //! What is prepared of a source is in `prepare/<name>.toml`. Older versions of Rampe refuse a
-//! source file with a field that they don't know, and with it the whole store.
+//! source file with a field that they don't know, and with it the whole store. Whether its releases
+//! may be built here is in `building/<name>.toml`, see [`building`](crate::building).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::github::Repository;
 use crate::keys::PublicKey;
 use crate::link::ServerUrl;
 use crate::model::Id;
@@ -249,14 +251,20 @@ impl Store {
 
     /// Fails if this source isn't trusted under its name any more, or another one is now.
     pub(crate) fn check_trusted(&self, source: &TrustedSource) -> Result<()> {
-        let name = source.id();
+        self.check_same_source(source.id(), source.keys(), source.repository())
+    }
+
+    pub(crate) fn check_same_source(
+        &self,
+        name: &Id,
+        keys: &[PublicKey],
+        repository: Option<&Repository>,
+    ) -> Result<()> {
         if name.as_str() == Store::LOCAL {
             return Ok(());
         }
         match self.added(name) {
-            Ok(now) if now.keys() == source.keys() && now.repository() == source.repository() => {
-                Ok(())
-            }
+            Ok(now) if now.keys() == keys && now.repository() == repository => Ok(()),
             Err(e) if e.kind != Kind::NotFound => Err(e),
             _ => Err(gone(name)),
         }
@@ -270,6 +278,7 @@ impl Store {
         let dir = self.root().join("sources");
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
+        self.forget_building(&lock, &linked.name)?;
         self.write_preparing(&lock, linked)?;
         self.write_source(&lock, linked)
     }
@@ -478,7 +487,8 @@ impl Store {
         if let Some(path) = files::first_in(&releases) {
             return Err(in_the_way(&path));
         }
-        // What was prepared of a source that is gone.
+        // What was allowed and prepared of a source that is gone.
+        self.forget_building(lock, name)?;
         let path = self.prepare_path(name);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
@@ -528,12 +538,13 @@ impl Store {
         files::remove_empty(&self.releases_of(to));
         move_once(&self.releases_of(from), &self.releases_of(to))?;
         move_once(&self.prepare_path(from), &self.prepare_path(to))?;
+        move_once(&self.building_path(from), &self.building_path(to))?;
         move_once(&self.source_path(from), &self.source_path(to))
     }
 
     /// Takes back what was moved. What is still in its place wasn't.
     pub(crate) fn move_back(&self, from: &Id, to: &Id) -> Result<()> {
-        for path in [Self::releases_of, Self::prepare_path] {
+        for path in [Self::releases_of, Self::prepare_path, Self::building_path] {
             let (old, new) = (path(self, from), path(self, to));
             if !old.exists() {
                 move_once(&new, &old)?;
@@ -627,6 +638,8 @@ impl Store {
         for release in &releases {
             self.check_removable(lock, release)?;
         }
+        // First, so that nothing is allowed for whoever has the name after a crash.
+        self.forget_building(lock, name)?;
         for path in [file, &self.prepare_path(name)] {
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(path),

@@ -104,7 +104,10 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::Ready => State::Ready,
             store::State::Available => State::Available,
             store::State::Expired => State::Expired,
-            store::State::BuildingNotAllowed => State::BuildingNotAllowed,
+            // The window doesn't build, and it doesn't start what the command has built either.
+            store::State::BuildingNotAllowed
+            | store::State::NeedsBuilding
+            | store::State::BuiltHere => State::BuildingNotAllowed,
             store::State::NotForThisPlatform => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
@@ -280,7 +283,7 @@ pub fn kept(at: &Where, usage: &Usage, cleaned: &Cleaned, releases: &[Release]) 
     Kept {
         total: usage.total,
         parts: vec![
-            ("Unpacked", usage.builds),
+            ("Unpacked", usage.builds + usage.made_here),
             ("Compressed", usage.payloads),
             ("Runs", usage.runs),
             ("Unfinished work", usage.temporary),

@@ -2080,7 +2080,7 @@ fn needing_a_build_is_a_state_that_starts_nothing() {
         (
             &format!("targets = [\"{here}\"]\n{run}"),
             State::BuildingNotAllowed,
-            "can't do yet",
+            "`rampe source set lab --build on`",
         ),
     ] {
         let (project, release) = publish(lines);
@@ -2254,4 +2254,54 @@ fn a_release_from_before_format_3_is_still_trusted() {
     let listing = source.releases().unwrap();
     assert!(listing.refused.is_empty(), "{:?}", listing.refused);
     assert_eq!(listing.releases[0].record().format, 2);
+}
+
+/// What is unpacked to be built is as untrusted as what somebody unpacks to look at it.
+#[test]
+fn source_that_breaks_the_rules_is_not_built() {
+    let project = Project::for_others();
+    let lines = "[source]\nbuild = [\"true\"]\nrun.play = [\"first\"]\n";
+    project.write("rampe.toml", &manifest(other_target(), lines));
+    project.commit();
+    let release = project.publish();
+    let (store, here) = (&project.store, Target::current());
+    let question = store.building_question(&id(Store::LOCAL)).unwrap();
+    store.allow_building(&question).unwrap();
+    use tar::EntryType::{Directory, Fifo, Regular, Symlink};
+    for (kind, name, link, left_out, expected) in [
+        (Regular, "../evil", "", None, "allowed"),
+        (Directory, ".git", "", None, "for a repository"),
+        (Symlink, "l", "../evil", None, "outside"),
+        (Symlink, "l", "/bin", None, "l"),
+        (Fifo, "pipe", "", None, "pipe"),
+        (Regular, "art/one", "", Some("art/one"), "was left out"),
+        // This one is fine.
+        (Regular, "art/one", "", None, ""),
+    ] {
+        let mut tar = tar::Builder::new(Vec::new());
+        add(&mut tar, Regular, "first", "");
+        if name.starts_with("art/") {
+            add(&mut tar, Directory, "art", "");
+        }
+        add(&mut tar, kind, name, link);
+        let archive = tar.into_inner().unwrap();
+        let unpacked = archive.len();
+        let archive = zstd::encode_all(&archive[..], 1).unwrap();
+        let forged = forge_with(&project, &release, &archive, unpacked, |record| {
+            if let Some(path) = left_out {
+                record["source"]["left_out"] = serde_json::json!([path]);
+            }
+        });
+        let making = store.start_making(&project.local(), &forged, &here, false, &|| true);
+        if expected.is_empty() {
+            assert!(making.unwrap().is_some());
+            continue;
+        }
+        let error = making.err().expect(name);
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(expected), "{name}: {error}");
+        let made = fs::read_dir(store.root().join("made-here")).unwrap();
+        assert_eq!(made.count(), 0, "{name}");
+        assert!(!store.root().join("made-here/evil").exists());
+    }
 }

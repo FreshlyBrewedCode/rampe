@@ -49,8 +49,8 @@ pub enum Source {
     Show { name: Id },
     /// Give one another name on this computer. Its releases and runs go with it.
     Rename { name: Id, new_name: Id },
-    /// Change how a build server is used: what goes back to it, and what the window downloads by
-    /// itself.
+    /// Change how one is used: whether its releases may be built here, and for a build server what
+    /// goes back to it and what the window downloads by itself.
     Set(Box<Set>),
     /// Forget one with its key and releases. Runs stay.
     Remove { name: Id },
@@ -68,6 +68,13 @@ pub struct Set {
     /// The same for apps that appear there later. Those that are known go on as they are.
     #[arg(long, value_name = "WHAT")]
     prepare_new_apps: Option<Preparation>,
+    /// Whether its releases that have no build for this platform may be built from their source
+    /// here, and started after that. Says what that means and asks. NAME can also be `local`.
+    #[arg(long)]
+    build: Option<Switch>,
+    /// Don't ask.
+    #[arg(long)]
+    yes: bool,
 }
 
 fn app_preparation(text: &str) -> Result<(Id, Preparation)> {
@@ -223,26 +230,13 @@ pub fn source(store: &Store, command: Source, json: bool) -> Result<Output> {
             let unusable = github::unusable(store)?;
             output::sources(store, &store.all_added()?, &unusable)
         }
+        Source::Show { name } if name.as_str() == Store::LOCAL => output::local(store, None),
         Source::Show { name } => output::source(store, &store.added(&name)?),
         Source::Rename { name, new_name } => {
             let linked = store.rename_added(&name, &new_name)?;
             Ok(output::source_done(store, &linked, "renamed")?.and("before", &name))
         }
-        Source::Set(args) => {
-            let old = build_server(store, &args.name)?;
-            let change = SourceChange {
-                reports: args.reports.map(|reports| reports == Switch::On),
-                new_apps: args.prepare_new_apps,
-                apps: args.prepare.into_iter().collect(),
-            };
-            if change == SourceChange::default() {
-                let what = "say what to change: --reports, --prepare or --prepare-new-apps";
-                return Err(Error::invalid(what));
-            }
-            let new = store.change_source(&args.name, &change)?;
-            let done = if new == old { "unchanged" } else { "changed" };
-            output::source_done(store, &new.into(), done)
-        }
+        Source::Set(args) => set(store, *args, json),
         Source::Remove { name } => {
             let done = match store.added(&name) {
                 Ok(source) => output::source_done(store, &source, "removed")?,
@@ -260,6 +254,59 @@ pub fn source(store: &Store, command: Source, json: bool) -> Result<Output> {
             Ok(done)
         }
         Source::Add(args) => add(store, *args, json),
+    }
+}
+
+fn set(store: &Store, args: Set, json: bool) -> Result<Output> {
+    let name = &args.name;
+    let change = SourceChange {
+        reports: args.reports.map(|reports| reports == Switch::On),
+        new_apps: args.prepare_new_apps,
+        apps: args.prepare.into_iter().collect(),
+    };
+    let nothing = change == SourceChange::default();
+    if nothing && args.build.is_none() {
+        let what = "say what to change: --build, --reports, --prepare or --prepare-new-apps";
+        return Err(Error::invalid(what));
+    }
+    let is_local = name.as_str() == Store::LOCAL;
+    if is_local && !nothing {
+        return Err(Error::invalid(format!(
+            "`{name}` is what was published on this computer, and only --build is about that"
+        )));
+    }
+    // Before anything is changed: it can be refused, and so can the question.
+    let old = match nothing {
+        true => None,
+        false => Some(build_server(store, name)?),
+    };
+    let question = match args.build {
+        Some(Switch::On) => Some(store.building_question(name)?),
+        _ => None,
+    };
+    if let Some(question) = &question
+        && !args.yes
+        && !store.allows_building(name)
+    {
+        if !is_local {
+            eprint!("{}", output::source_details(&store.added(name)?));
+        }
+        eprintln!("{}", question.text());
+        ask("Allow it?", json)?;
+    }
+    let mut changed = false;
+    if let Some(old) = old {
+        changed = store.change_source(name, &change)? != old;
+    }
+    changed |= match (args.build, question) {
+        (Some(_), Some(question)) => store.allow_building(&question)?,
+        (Some(_), None) => store.forbid_building(name)?,
+        (None, _) => false,
+    };
+    let done = if changed { "changed" } else { "unchanged" };
+    match is_local {
+        true => output::local(store, Some(done)),
+        false => output::source_done(store, &store.added(name)?, done),
     }
 }
 
@@ -688,7 +735,7 @@ pub fn download(store: &Store, release: &Release) -> Result<bool> {
 }
 
 /// The same for the source that it carries. That stays packed in the store.
-fn download_source(store: &Store, release: &Release) -> Result<bool> {
+pub fn download_source(store: &Store, release: &Release) -> Result<bool> {
     let payload = release.record().source();
     if payload.is_some_and(|p| store.has_file(&p.sha256)) {
         return Ok(false);

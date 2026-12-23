@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
-use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
+use crate::made::{LocalBuild, Making, ceiling, made_id, program};
+use crate::model::{Action, BlobId, Id, ReleaseRecord, Target, Variant, check_text};
+use crate::release::Release;
 use crate::report::{Received, Sending, check_file_path, dropped_path};
 use crate::repositories::{Added, origin_of, write_origin};
 use crate::store::{Build, ReleaseRef, Store, StoreLock};
@@ -91,6 +93,11 @@ pub struct RunRecord {
     pub target: Target,
     pub action: Id,
     pub variant: Option<Id>,
+    /// If it was built from source on the computer where this ran: whether this is that build, or
+    /// a start of what it made. Everybody else ran what was published. A build server from before
+    /// this drops it, and the first line of the log says it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_here: Option<MadeHere>,
     /// Extra arguments that somebody gave for this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -120,6 +127,15 @@ pub struct RunRecord {
     /// Set on a build server for a run on another computer.
     #[serde(default)]
     pub received: Option<Received>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MadeHere {
+    /// This was the build.
+    Build,
+    /// This started what a build here had made.
+    Run,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +168,19 @@ impl Outcome {
     }
 }
 
-/// An app that was started. Call [`wait`](Running::wait) to record how it ends.
+/// What a process was started from. It is held until its end is recorded.
+enum Held {
+    Published(#[expect(dead_code, reason = "held for its lock")] Build),
+    MadeHere(#[expect(dead_code, reason = "held for its lock")] LocalBuild),
+    Making {
+        making: Making,
+        /// Whether the build server hears of it if it fails.
+        reports: bool,
+    },
+}
+
+/// An app that was started, or a build. Its record says which, in `made_here`. Call
+/// [`wait`](Running::wait) to record how it ends.
 pub struct Running {
     store: Store,
     record: RunRecord,
@@ -161,9 +189,61 @@ pub struct Running {
     child: Child,
     log: Arc<Mutex<Log>>,
     drained: mpsc::Receiver<()>,
+    /// Bytes at the start of the log that are Rampe's own.
+    own_bytes: u64,
+    held: Held,
     // Held until the end is recorded.
-    _build: Build,
     _lock: File,
+}
+
+/// What to start, and what to say about it.
+struct Launch<'a> {
+    release: &'a Release,
+    target: &'a Target,
+    action: Id,
+    variant: Option<&'a Variant>,
+    /// Not there if it can't be started. Then that is what the run says.
+    program: Result<PathBuf>,
+    /// What the release calls it.
+    shown: String,
+    args: &'a [String],
+    dir: &'a Path,
+    made_here: Option<MadeHere>,
+    /// Whether the report goes back from the start.
+    reports: bool,
+}
+
+/// A process with everything but what it was started from.
+struct Launched {
+    record: RunRecord,
+    dir: PathBuf,
+    child: Child,
+    log: Arc<Mutex<Log>>,
+    drained: mpsc::Receiver<()>,
+    own_bytes: u64,
+    lock: File,
+}
+
+impl Launched {
+    fn holding(self, store: &Store, limits: Limits, held: Held) -> Running {
+        Running {
+            store: store.clone(),
+            record: self.record,
+            dir: self.dir,
+            limits,
+            child: self.child,
+            log: self.log,
+            drained: self.drained,
+            own_bytes: self.own_bytes,
+            held,
+            _lock: self.lock,
+        }
+    }
+}
+
+/// The directory of a build, without links in its path.
+fn real(dir: &Path) -> Result<PathBuf> {
+    fs::canonicalize(dir).at(dir)
 }
 
 /// Starts an action. `echo` gets the app's output as it comes.
@@ -180,30 +260,166 @@ pub fn start(
     }
     let (action, variant) = pick(build.release().record(), build.target(), &request)?;
     let launch = &action.run[build.target()].command;
-    let root = fs::canonicalize(build.dir()).at(build.dir())?;
+    let root = real(build.dir())?;
     let program = root.join(launch.program.as_str());
     let inside = fs::canonicalize(&program).is_ok_and(|p| p.starts_with(&root) && p.is_file());
     if !inside {
         let message = format!("the build has no program {}", launch.program);
         return Err(Error::unavailable(message));
     }
+    let what = Launch {
+        release: build.release(),
+        target: build.target(),
+        action: action.id.clone(),
+        variant,
+        program: Ok(program),
+        shown: launch.program.to_string(),
+        args: &launch.args,
+        dir: &root,
+        made_here: None,
+        reports: !request.keep_report && sends_reports(store, build.release())?,
+    };
+    let limits = request.limits;
+    let launched = launch_with(store, store.lock()?, what, request, echo)?;
+    Ok(launched.holding(store, limits, Held::Published(build)))
+}
 
+/// Starts an action from what was built on this computer. That is allowed or not at this moment,
+/// whatever it was when it was built. The action gets the same arguments and environment as from a
+/// published build. Only its command is the one for this.
+pub fn start_local(
+    store: &Store,
+    build: LocalBuild,
+    request: Request,
+    echo: Option<Box<dyn Write + Send>>,
+) -> Result<Running> {
+    let record = build.release().record();
+    let (action, variant) = pick(record, build.target(), &request)?;
+    let says = record.buildable(build.target());
+    let command = says.and_then(|says| says.run.get(&action.id));
+    let command = command.ok_or_else(|| {
+        let message = format!("the action `{}` can't be started from source", action.id);
+        Error::unavailable(message)
+    })?;
+    let reports = !request.keep_report && sends_reports(store, build.release())?;
+    let limits = request.limits;
+    // From here to the start nobody can take the permission back or give the name to another
+    // source.
+    let lock = store.lock()?;
+    store.check_building(&lock, build.trust())?;
+    if !store.is_made(build.id()) {
+        return Err(store.no_build(build.release(), build.target()));
+    }
+    let root = real(build.dir())?;
+    let program = program(&root, command)?;
+    let what = Launch {
+        release: build.release(),
+        target: build.target(),
+        action: action.id.clone(),
+        variant,
+        program: Ok(program),
+        shown: command.program().to_owned(),
+        args: &command.words()[1..],
+        dir: &root,
+        made_here: Some(MadeHere::Run),
+        reports,
+    };
+    let launched = launch_with(store, lock, what, request, echo)?;
+    Ok(launched.holding(store, limits, Held::MadeHere(build)))
+}
+
+/// Starts the build of what [`start_making`](Store::start_making) has unpacked, if that is still
+/// allowed. It is a run with the action `build`. When it has succeeded,
+/// [`local_build`](Store::local_build) has it. A build that failed leaves only its log, and the
+/// build server gets that like the report of any run, unless `keep_report`. What succeeded or was
+/// stopped stays here, because nobody there could tell it from somebody who tried the app.
+///
+/// `None` if the release says that there is nothing to do before it starts. Then it is finished.
+pub fn build(
+    store: &Store,
+    making: Making,
+    keep_report: bool,
+    limits: Limits,
+    echo: Option<Box<dyn Write + Send>>,
+) -> Result<Option<Running>> {
+    let launched = launch_build(store, &making, keep_report, limits, echo);
+    match launched {
+        Ok(Some((launched, reports))) => {
+            let held = Held::Making { making, reports };
+            Ok(Some(launched.holding(store, limits, held)))
+        }
+        Ok(None) => {
+            making.finish(store, None)?;
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = making.discard(store);
+            Err(e)
+        }
+    }
+}
+
+fn launch_build(
+    store: &Store,
+    making: &Making,
+    keep_report: bool,
+    limits: Limits,
+    echo: Option<Box<dyn Write + Send>>,
+) -> Result<Option<(Launched, bool)>> {
+    let release = making.release();
+    let reports = !keep_report && sends_reports(store, release)?;
+    let lock = store.lock()?;
+    store.check_building(&lock, making.trust())?;
+    let says = release.record().buildable(making.target());
+    let says = says.ok_or_else(|| store.no_build(release, making.target()))?;
+    let Some(command) = &says.build else {
+        return Ok(None);
+    };
+    let root = real(&making.tree())?;
+    let what = Launch {
+        release,
+        target: making.target(),
+        action: "build".parse()?,
+        variant: None,
+        program: program(&root, command),
+        shown: command.program().to_owned(),
+        args: &command.words()[1..],
+        dir: &root,
+        made_here: Some(MadeHere::Build),
+        reports,
+    };
+    let request = Request {
+        limits,
+        ..Request::default()
+    };
+    let launched = launch_with(store, lock, what, request, echo)?;
+    Ok(Some((launched, reports)))
+}
+
+/// Records a run and starts its process, with the store locked until both are done.
+fn launch_with(
+    store: &Store,
+    guard: StoreLock,
+    what: Launch<'_>,
+    request: Request,
+    echo: Option<Box<dyn Write + Send>>,
+) -> Result<Launched> {
+    let is_build = what.made_here == Some(MadeHere::Build);
     let started = files::now();
-    let sends = !request.keep_report
-        && build.release().repository().is_none()
-        && sends_reports(store, build.release().source())?;
     let sending = |sends| match sends {
         true => Sending::Unsent,
         false => Sending::Off,
     };
-    let record = RunRecord {
+    let sends = what.reports && !is_build;
+    let mut record = RunRecord {
         run: files::timed_id(started)?,
-        release: ReleaseRef::from(build.release()),
-        key: Some(build.release().key().id()),
-        repository: build.release().repository().cloned(),
-        target: build.target().clone(),
-        action: action.id.clone(),
-        variant: variant.map(|v| v.id.clone()),
+        release: ReleaseRef::from(what.release),
+        key: Some(what.release.key().id()),
+        repository: what.release.repository().cloned(),
+        target: what.target.clone(),
+        action: what.action,
+        variant: what.variant.map(|v| v.id.clone()),
+        made_here: what.made_here,
         args: request.args,
         note_written: request.note.as_ref().map(|_| started),
         note_report: sending(sends && request.note.is_some()),
@@ -218,61 +434,104 @@ pub fn start(
         report: sending(sends),
         received: None,
     };
-    let (dir, lock) = create_run(store, &record)?;
-
-    let mut command = std::process::Command::new(&program);
-    command
-        .args(&launch.args)
-        .args(variant.iter().flat_map(|v| &v.args))
-        .args(&record.args)
-        .current_dir(&root);
-    // Rampe's own settings, such as RAMPE_STORE, are none of the app's business.
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("RAMPE_") {
-            command.env_remove(name);
-        }
-    }
-    command
-        .envs(variant.iter().flat_map(|v| &v.env))
-        .env("RAMPE_RUN_DIR", dir.join("files"))
-        .env("RAMPE_RUN_ID", record.run.as_str())
-        .env("RAMPE_APP", record.release.app.as_str())
-        .env("RAMPE_RELEASE", record.release.release.as_str())
-        .envs(variant.map(|v| ("RAMPE_VARIANT", v.id.as_str())))
-        // Its own group, so that stopping it also stops what it started.
-        .process_group(0);
+    let (dir, lock) = create_run(store, &guard, &record)?;
     let log_path = dir.join("output.log");
     let log = File::create(&log_path).at(&log_path)?;
-    let log = Arc::new(Mutex::new(Log::new(log, request.limits.output)));
-    match spawn(command, &lock, log.clone(), echo) {
-        Ok((child, drained)) => Ok(Running {
-            store: store.clone(),
+    let mut log = Log::new(log, request.limits.output);
+    let line = what.made_here.map(|made| first_line(made, &record.release));
+    let line = line.unwrap_or_default();
+    log.write(line.as_bytes());
+    let log = Arc::new(Mutex::new(log));
+
+    let started = what.program.map_err(|e| e.message).and_then(|program| {
+        let mut command = std::process::Command::new(&program);
+        command
+            .args(what.args)
+            .args(what.variant.iter().flat_map(|v| &v.args))
+            .args(&record.args)
+            .current_dir(what.dir);
+        // Rampe's own settings, such as RAMPE_STORE, are none of the app's business.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("RAMPE_") {
+                command.env_remove(name);
+            }
+        }
+        // There is no repository in what was unpacked, and one further up is about something else.
+        if what.made_here.is_some()
+            && let Some(dirs) = ceiling(what.dir)
+        {
+            command.env("GIT_CEILING_DIRECTORIES", dirs);
+        }
+        command.envs(what.variant.iter().flat_map(|v| &v.env));
+        match is_build {
+            true => {
+                let commit = what.release.record().commit.as_ref();
+                command.envs(commit.map(|c| ("RAMPE_COMMIT", &c.id)));
+            }
+            false => {
+                command
+                    .env("RAMPE_RUN_DIR", dir.join("files"))
+                    .env("RAMPE_RUN_ID", record.run.as_str());
+            }
+        }
+        command
+            .env("RAMPE_APP", record.release.app.as_str())
+            .env("RAMPE_RELEASE", record.release.release.as_str())
+            .envs(what.variant.map(|v| ("RAMPE_VARIANT", v.id.as_str())))
+            // Its own group, so that stopping it also stops what it started.
+            .process_group(0);
+        let spawned = spawn(command, &lock, log.clone(), echo);
+        spawned.map_err(|e| format!("{} could not be started: {e}", what.shown))
+    });
+    match started {
+        Ok((child, drained)) => Ok(Launched {
             record,
             dir,
-            limits: request.limits,
             child,
             log,
             drained,
-            _build: build,
-            _lock: lock,
+            own_bytes: line.len() as u64,
+            lock,
         }),
-        Err(e) => {
-            let error = format!("{} could not be started: {e}", launch.program);
+        Err(error) => {
             let outcome = Outcome::Failed {
                 error: error.clone(),
             };
             let run = record.run.clone();
+            if is_build {
+                record.report = sending(what.reports);
+            }
             let record = finish(record, &dir, outcome, Some(files::now()), &request.limits)?;
-            store.write_run(&store.lock()?, &record)?;
-            let message = format!("{error} (recorded as run {run})");
-            Err(Error::unavailable(message))
+            store.write_run(&guard, &record)?;
+            let kind = match is_build {
+                true => Kind::BuildFailed,
+                false => Kind::Unavailable,
+            };
+            Err(Error::new(kind, format!("{error} (recorded as run {run})")))
         }
     }
 }
 
+/// Tells whoever reads the log what this was, also on a build server that knows only runs of what
+/// it published.
+fn first_line(made_here: MadeHere, release: &ReleaseRef) -> String {
+    let ReleaseRef { app, release, .. } = release;
+    match made_here {
+        MadeHere::Build => format!(
+            "[rampe: this is a build of {app}/{release} from its source, on the computer that the report is from]\n"
+        ),
+        MadeHere::Run => format!(
+            "[rampe: this ran what was built from the source of {app}/{release}, on the computer that the report is from]\n"
+        ),
+    }
+}
+
 /// Nothing goes anywhere but to the build server that a release came from.
-fn sends_reports(store: &Store, source: &Id) -> Result<bool> {
-    match store.source(source) {
+fn sends_reports(store: &Store, release: &Release) -> Result<bool> {
+    if release.repository().is_some() {
+        return Ok(false);
+    }
+    match store.source(release.source()) {
         Ok(linked) => Ok(linked.reports),
         Err(e) if e.kind == Kind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -301,7 +560,12 @@ fn pick_action<'a>(
     id: Option<&Id>,
 ) -> Result<&'a Action> {
     let actions = &record.actions;
-    let runs_here = |a: &&Action| a.run.contains_key(target);
+    // Built here, if there is no build for this platform and the release says how to.
+    let from_source = record.buildable(target);
+    let runs_here = |a: &&Action| match from_source {
+        Some(says) => says.run.contains_key(&a.id),
+        None => a.run.contains_key(target),
+    };
     let Some(id) = id else {
         return actions
             .iter()
@@ -381,9 +645,8 @@ fn unknown<'a>(what: &str, id: &Id, known: impl Iterator<Item = &'a Id>) -> Erro
 }
 
 /// Makes the run's directory with its lock held before anybody else can see it.
-fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
-    let guard = store.lock()?;
-    let workspace = store.workspace(&guard)?;
+fn create_run(store: &Store, guard: &StoreLock, record: &RunRecord) -> Result<(PathBuf, File)> {
+    let workspace = store.workspace(guard)?;
     let new = workspace.path("run");
     fs::create_dir_all(new.join("files")).at(&new)?;
     let lock = files::lock_file(&new.join("lock"))?;
@@ -460,11 +723,22 @@ impl Running {
     /// Waits for the app to end and records the result. Setting `stop` asks it to end, and kills
     /// it if it doesn't within a few seconds.
     pub fn wait(mut self, stop: &AtomicBool) -> Result<RunRecord> {
-        let status = self.wait_for_exit(stop)?;
+        let (status, stopped) = self.wait_for_exit(stop)?;
         let _ = self.drained.recv_timeout(DRAIN_TIME);
+        let mut built = Ok(());
+        if let Held::Making { making, reports } = self.held {
+            // Before anything is written: a disk that is full may be full of this.
+            built = match status.success() {
+                true => making.finish(&self.store, Some(&self.record.run)),
+                false => making.discard(&self.store),
+            };
+            if reports && !status.success() && !stopped {
+                self.record.report = Sending::Unsent;
+            }
+        }
         let path = self.dir.join("output.log");
         let (bytes, dropped) = locked(&self.log).finish().at(&path)?;
-        self.record.output_bytes = bytes;
+        self.record.output_bytes = bytes.saturating_sub(self.own_bytes);
         self.record.output_dropped = dropped;
         let outcome = match (status.code(), status.signal()) {
             (Some(code), _) => Outcome::Exited { code },
@@ -475,10 +749,11 @@ impl Running {
         let ended = Some(files::now());
         let record = finish(self.record, &self.dir, outcome, ended, &self.limits)?;
         self.store.write_run(&self.store.lock()?, &record)?;
-        Ok(record)
+        built.map(|()| record)
     }
 
-    fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<ExitStatus> {
+    /// Also says whether it was asked to end.
+    fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<(ExitStatus, bool)> {
         let mut asked: Option<Instant> = None;
         let failed = |e| Error::new(Kind::Io, format!("lost track of the app: {e}"));
         let group = Pid::from_child(&self.child);
@@ -493,7 +768,7 @@ impl Running {
             // Signals are sent only between this check and the next, when the process id can't
             // have been given to another process yet.
             if let Some(status) = self.child.try_wait().map_err(failed)? {
-                return Ok(status);
+                return Ok((status, asked.is_some()));
             }
             match asked {
                 None if stop.load(Ordering::Relaxed) => {
@@ -843,6 +1118,22 @@ impl Store {
         for run in self.run_ids()? {
             if self.is_live(&run)? {
                 live.insert(self.read_run(&run)?.release);
+            }
+        }
+        Ok(live)
+    }
+
+    /// What was built here and has a process in it, a build or an app. `None` for one of which
+    /// nobody can tell. The launcher may be gone.
+    pub(crate) fn live_made(&self) -> Result<BTreeSet<Option<BlobId>>> {
+        let mut live = BTreeSet::new();
+        for run in self.run_ids()? {
+            if self.is_live(&run)? {
+                let run = self.read_run(&run)?;
+                if run.made_here.is_some() {
+                    let record = self.unchecked_record(&run.release).ok();
+                    live.insert(record.and_then(|record| made_id(&record, &run.target)));
+                }
             }
         }
         Ok(live)

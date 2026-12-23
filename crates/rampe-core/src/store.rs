@@ -5,6 +5,7 @@
 //! renaming it into `tmp` first. So a crash leaves garbage in `tmp` at worst, never half a
 //! release. Whoever adds or removes something holds the store lock while renaming.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -22,6 +23,7 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
 use crate::keys::{PublicKey, SecretKey};
+use crate::made::made_id;
 use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target, size_text};
 use crate::release::{Release, Unverified};
 use crate::repositories::{origin_of, write_origin};
@@ -65,8 +67,13 @@ pub enum State {
     Available,
     /// There was a build for this platform, but cleanup removed it where it was published.
     Expired,
-    /// There is no build for it, but source and how to build that here. Nobody can allow it yet.
+    /// There is no build for it, but source and how to build that here, and nobody has allowed it.
+    /// Also if it was built here before the permission was taken back.
     BuildingNotAllowed,
+    /// The same, and somebody has allowed it.
+    NeedsBuilding,
+    /// It was built on this computer, and may be started.
+    BuiltHere,
     /// There is no build for it. The release may carry its source, but doesn't say how to build it
     /// here.
     NotForThisPlatform,
@@ -98,7 +105,7 @@ impl Drop for StoreLock {
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> ControlFlow<()>;
 
 /// Keeps cleanup away from a release. The time of its file says when somebody last had one.
-struct Lease {
+pub(crate) struct Lease {
     file: File,
     /// Whether somebody wants the release. If not, it is only being prepared.
     wanted: bool,
@@ -131,6 +138,11 @@ impl Workspace {
         let to = self.path(&format!("discarded-{}", files::random_hex::<8>()?));
         match fs::rename(path, to) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            // Moving a directory changes it, and a build can have made one that nobody may change.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && files::unlock_dir(path) => {
+                let to = self.path(&format!("discarded-{}", files::random_hex::<8>()?));
+                fs::rename(path, to).at(path)
+            }
             other => other.at(path),
         }
     }
@@ -139,7 +151,7 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         // What can't be removed now is garbage for the next workspace to remove.
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = files::remove_tree(&self.dir);
     }
 }
 
@@ -287,7 +299,7 @@ impl Store {
         for name in files::names(&tmp)? {
             let dir = tmp.join(name);
             if !files::is_locked(&dir.join(".lock"))? {
-                let _ = fs::remove_dir_all(&dir);
+                let _ = files::remove_tree(&dir);
             }
         }
         Ok(())
@@ -620,13 +632,16 @@ impl Store {
         // An unreadable record has no known files. Cleanup finds them.
         let mut files: Vec<BlobId> = self
             .unchecked_record(release)
-            .map(|r| r.payloads.into_iter().map(|p| p.sha256).collect())
+            .map(|r| files_of(&r).into_iter().collect())
             .unwrap_or_default();
         let workspace = self.workspace(lock)?;
         workspace.discard(&dir)?;
         for other in self.release_refs()? {
             match self.unchecked_record(&other) {
-                Ok(record) => files.retain(|f| record.payloads.iter().all(|p| p.sha256 != *f)),
+                Ok(record) => {
+                    let needed = files_of(&record);
+                    files.retain(|file| !needed.contains(file));
+                }
                 // It may use any of them.
                 Err(_) => files.clear(),
             }
@@ -637,12 +652,17 @@ impl Store {
         Ok(())
     }
 
+    /// Removes what is here under one of the names that [`files_of`] has.
     pub(crate) fn discard_payload(
         &self,
-        _lock: &StoreLock,
+        lock: &StoreLock,
         workspace: &Workspace,
         blob: &BlobId,
     ) -> Result<()> {
+        let made = self.made_path(blob);
+        if made.exists() && !self.is_made_in_use(lock, blob)? {
+            workspace.discard(&made)?;
+        }
         workspace.discard(&self.build_path(blob))?;
         workspace.discard(&self.blob_path(blob))
     }
@@ -674,9 +694,13 @@ impl Store {
         match record.build(target) {
             None => match record.source() {
                 Some(_) if record.buildable(target).is_some() => {
-                    match self.source_is_gone(release, target) {
-                        true => State::Expired,
-                        false => State::BuildingNotAllowed,
+                    let allowed = self.allows_building(release.source());
+                    let made = made_id(record, target).is_some_and(|id| self.is_made(&id));
+                    match (made, allowed) {
+                        (true, true) => State::BuiltHere,
+                        (false, _) if self.source_is_gone(release, target) => State::Expired,
+                        (false, true) => State::NeedsBuilding,
+                        (_, false) => State::BuildingNotAllowed,
                     }
                 }
                 _ => State::NotForThisPlatform,
@@ -689,6 +713,11 @@ impl Store {
 
     pub(crate) fn has_payload(&self, blob: &BlobId) -> bool {
         self.build_path(blob).is_dir() || self.blob_path(blob).is_file()
+    }
+
+    /// Whether anything is here under one of the names that [`files_of`] has.
+    pub(crate) fn has_any(&self, blob: &BlobId) -> bool {
+        self.has_payload(blob) || self.made_path(blob).exists()
     }
 
     /// Whether what this computer needs of a release is gone where it was published.
@@ -709,19 +738,26 @@ impl Store {
     }
 
     fn build_for<'a>(&self, release: &'a Release, target: &Target) -> Result<&'a Payload> {
+        let build = release.record().build(target);
+        build.ok_or_else(|| self.no_build(release, target))
+    }
+
+    /// Why nothing that was published can be started here, and what can be done instead.
+    pub(crate) fn no_build(&self, release: &Release, target: &Target) -> Error {
         let record = release.record();
-        record.build(target).ok_or_else(|| {
-            let name = ReleaseRef::from(release);
-            let targets: Vec<_> = record.targets().map(Target::as_str).collect();
-            let source = self.about_source(release, target);
-            let source = source.map_or_else(String::new, |line| format!(". {line}"));
-            let needs = self.about_needs(release, target);
-            let needs = needs.map_or_else(String::new, |line| format!("\n{line}"));
-            Error::unavailable(format!(
-                "{name} has no build for {target}, only for {}{source}{needs}",
-                targets.join(", ")
-            ))
-        })
+        let name = ReleaseRef::from(release);
+        let targets: Vec<_> = record.targets().map(Target::as_str).collect();
+        let only = match targets.is_empty() {
+            true => String::new(),
+            false => format!(", only for {}", targets.join(", ")),
+        };
+        let source = self.about_source(release, target);
+        let source = source.map_or_else(String::new, |line| format!(". {line}"));
+        let needs = self.about_needs(release, target);
+        let needs = needs.map_or_else(String::new, |line| format!("\n{line}"));
+        Error::unavailable(format!(
+            "{name} has no build for {target}{only}{source}{needs}"
+        ))
     }
 
     /// For somebody who has no build of a release for this platform but could have its source:
@@ -729,15 +765,29 @@ impl Store {
     pub fn about_source(&self, release: &Release, target: &Target) -> Option<String> {
         let record = release.record();
         record.source()?;
+        let name = ReleaseRef::from(release);
+        let state = self.state(release, target);
+        if state == State::BuiltHere {
+            return Some(format!(
+                "It was built on this computer, `rampe run {} {}` starts that",
+                name.app, name.release
+            ));
+        }
         if self.source_is_gone(release, target) {
             return Some("It carried its source, and that is gone too".to_owned());
         }
         let says = record.source_build.as_ref().filter(|s| !s.run.is_empty());
         let targets = says.and_then(|s| s.targets.as_ref());
         let what = match (says, record.buildable(target)) {
-            (_, Some(_)) => {
-                "It carries its source and would have to be built on this computer, which this Rampe can't do yet. To look at the source".to_owned()
-            }
+            (_, Some(_)) => match state {
+                State::NeedsBuilding => format!(
+                    "It carries its source and can be built on this computer: `rampe build {name}` does that, and `rampe run --build` starts it after that. To look at the source"
+                ),
+                _ => format!(
+                    "It carries its source and would have to be built on this computer, which nobody has allowed for `{0}`. `rampe source set {0} --build on` says what that means and asks. To look at the source",
+                    name.source
+                ),
+            },
             (Some(_), None) => {
                 let targets = targets.into_iter().flatten().map(Target::as_str);
                 let targets: Vec<_> = targets.collect();
@@ -750,7 +800,6 @@ impl Store {
                 "It carries its source and doesn't say how to build it. To look at it".to_owned()
             }
         };
-        let name = ReleaseRef::from(release);
         Some(format!(
             "{what}: `rampe fetch {name} --source` gets it, and `rampe releases unpack {name} DIR` puts it into a new directory"
         ))
@@ -763,7 +812,8 @@ impl Store {
         let needs = says
             .needs
             .as_ref()
-            .filter(|_| !self.source_is_gone(release, target))?;
+            .filter(|_| !self.source_is_gone(release, target))
+            .filter(|_| self.state(release, target) != State::BuiltHere)?;
         let who = match release.source().as_str() {
             Self::LOCAL => "this computer".to_owned(),
             name => format!("`{name}`"),
@@ -836,13 +886,26 @@ impl Store {
         let payload = source_of(release)?;
         let place = NewDir::at(self, to)?;
         let name = ReleaseRef::from(release);
+        let file = self.open_source(&name, payload)?;
+        // Only now somebody has got what they wanted. A failed attempt must not count as a use, or
+        // what was removed here would be prepared again. Cleanup can take the file away before
+        // this and nothing is lost, because it is open.
+        let _lease = self.lease(source, release, true)?;
+        let work = place.work()?;
+        let new = work.dir.join("source");
+        self.unpack_checked(file, release, payload, &new, go_on)?;
+        place.appear(&new)
+    }
+
+    /// The file with the source of a release, as it was downloaded.
+    pub(crate) fn open_source(&self, name: &ReleaseRef, payload: &Payload) -> Result<File> {
         let path = self.blob_path(&payload.sha256);
-        let mut file = match File::open(&path) {
+        match File::open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // That a server has lost the files is only known about the build. Another release
                 // can have the same source and keep it there, and fetching finds out.
                 let gone = name.source.as_str() == Self::LOCAL;
-                return Err(Error::unavailable(match gone {
+                Err(Error::unavailable(match gone {
                     true => format!(
                         "the source of {name} has expired. Publish it again, and pin what should stay"
                     ),
@@ -850,32 +913,38 @@ impl Store {
                         "the source of {name} is not on this computer yet ({}), get it with `rampe fetch {name} --source`",
                         size_text(payload.size)
                     ),
-                }));
+                }))
             }
-            other => other.at(&path)?,
-        };
+            other => other.at(&path),
+        }
+    }
+
+    /// Compares source with the signed record and unpacks it into `new`, with everything that is
+    /// refused in source.
+    pub(crate) fn unpack_checked(
+        &self,
+        mut file: File,
+        release: &Release,
+        payload: &Payload,
+        new: &Path,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let name = ReleaseRef::from(release);
         let refused = |e: Error| match e.kind {
             Kind::Refused => Error::refused(format!("the source of {name} is refused: {e}")),
             _ => e,
         };
-        // Only now somebody has got what they wanted. A failed attempt must not count as a use, or
-        // what was removed here would be prepared again. Cleanup can take the file away before
-        // this and nothing is lost, because it is open.
-        let _lease = self.lease(source, release, true)?;
         archive::check_blob(&mut file, &payload.sha256, payload.size).map_err(refused)?;
-        let work = place.work()?;
-        let new = work.dir.join("source");
         let says = release.record().source_build.as_ref();
         let left_out = says.map_or(&[][..], |says| &says.left_out);
         let mut file = Watched { file, go_on };
         let unpacked =
-            archive::unpack_source(&mut file, payload.unpacked_size, &new, left_out, go_on);
+            archive::unpack_source(&mut file, payload.unpacked_size, new, left_out, go_on);
         if !go_on() {
             let message = format!("unpacking {name} was stopped, and nothing of it is left");
             return Err(Error::unreachable(message));
         }
-        unpacked.map_err(refused)?;
-        place.appear(&new)
+        unpacked.map_err(refused)
     }
 
     /// Fetches and unpacks a build that nobody has asked for, in the same way as for somebody who
@@ -924,19 +993,28 @@ impl Store {
     /// Makes sure that the release is known here, and keeps its files from being cleaned up for as
     /// long as the returned lock exists. Notes whether it is `wanted` by somebody or only prepared.
     fn lease(&self, source: &TrustedSource, release: &Release, wanted: bool) -> Result<Lease> {
+        self.lease_with(&self.lock()?, source, release, wanted)
+    }
+
+    pub(crate) fn lease_with(
+        &self,
+        lock: &StoreLock,
+        source: &TrustedSource,
+        release: &Release,
+        wanted: bool,
+    ) -> Result<Lease> {
         let name = ReleaseRef::from(release);
         if source.id() != release.source() || source.repository() != release.repository() {
             let message = format!("{name} is not from the source `{}`", source.id());
             return Err(Error::invalid(message));
         }
-        let lock = self.lock()?;
-        self.finish_rename(&lock)?;
+        self.finish_rename(lock)?;
         // It may have been removed or renamed since somebody read it. Its release would come back
         // under the old name, where no key counts for it or that of another server.
         self.check_trusted(source)?;
-        let workspace = self.workspace(&lock)?;
+        let workspace = self.workspace(lock)?;
         let origin = release.repository();
-        self.add_record(&lock, &workspace, &name, release.signed(), origin)?;
+        self.add_record(lock, &workspace, &name, release.signed(), origin)?;
         let path = self.release_dir(&name).join("lease");
         let prepared = self.release_dir(&name).join("prepared");
         if wanted {
@@ -1242,7 +1320,16 @@ impl Read for Stoppable<'_> {
     }
 }
 
-fn source_of(release: &Release) -> Result<&Payload> {
+/// The names of all that a release can have in the store: its payloads, and what was built here
+/// from its source. The latter goes and counts with the former.
+pub(crate) fn files_of(record: &ReleaseRecord) -> BTreeSet<BlobId> {
+    let payloads = record.payloads.iter().map(|p| p.sha256.clone());
+    payloads
+        .chain(made_id(record, &Target::current()))
+        .collect()
+}
+
+pub(crate) fn source_of(release: &Release) -> Result<&Payload> {
     release.record().source().ok_or_else(|| {
         Error::unavailable(format!(
             "{} doesn't carry its source",

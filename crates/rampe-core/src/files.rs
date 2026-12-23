@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -118,6 +119,36 @@ pub fn names(dir: &Path) -> Result<Vec<String>> {
 /// When a file was last written, or nothing if that is no time that can be said.
 pub fn modified(meta: &fs::Metadata) -> Option<Timestamp> {
     Timestamp::try_from(meta.modified().ok()?).ok()
+}
+
+/// Lets this person change a directory of theirs that nobody could. Whether that did something.
+pub fn unlock_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    let open = fs::Permissions::from_mode(mode | 0o700);
+    meta.is_dir() && mode & 0o700 != 0o700 && fs::set_permissions(path, open).is_ok()
+}
+
+/// Removes a directory with everything in it, also where a build has left directories that nobody
+/// may change. Follows no link.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    fn unlock_all(path: &Path) {
+        unlock_dir(path);
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                unlock_all(&entry.path());
+            }
+        }
+    }
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            unlock_all(path);
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    }
 }
 
 /// Removes a directory if there is nothing in it but such directories. Leaves everything else.

@@ -251,7 +251,8 @@ pub enum State {
         size: u64,
         stopping: bool,
     },
-    /// There is only source for this platform, and how to build it. Nobody can allow that yet.
+    /// There is only source for this platform, and how to build it. So far only the command does
+    /// that. This is also what is shown of a release that it has built.
     BuildingNotAllowed,
     Expired,
     OtherPlatform,
@@ -353,7 +354,7 @@ impl Release {
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
             (State::BuildingNotAllowed, _) => format!(
-                "There is only source for this computer. It would have to be built here, and this Rampe can't do that yet. {}",
+                "There is only source for this computer. It would have to be built here, and this window can't do that yet. {}",
                 self.how_to_get_source()
             ),
             (State::Expired, _) if self.server().is_some() => format!(

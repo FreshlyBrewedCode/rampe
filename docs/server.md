@@ -74,6 +74,8 @@ With `remote_policy = true` in `server.toml`, and after a restart, launchers can
 
 **Update Rampe here, and restart the server, before the first release that says [how its source is built](architecture.md#source-payloads).** That is record format 3. An older server can't read such a release and shows it as refused. And while one record can't be read, no cleanup removes anything in the whole store, because Rampe can't tell which files that release needs.
 
+**A launcher can build such a release itself**, if a person there allowed it. When that fails, its log arrives here as a report with the action `build` and `made_here: "build"`. A run of something that was built there has `made_here: "run"`. A server from before this leaves the field out, but the first line of the log says it too.
+
 **A clock that is wrong by a year makes everything look old.** Then all goes that isn't pinned, running or among the `keep_newest` of its app, also what was fetched yesterday. If the clock seems to have jumped, the server waits ten minutes, which is enough for a computer that sets its clock from the network. It can't tell a clock that stays wrong from a computer that was off for a year, and cleans up then. Only its output says that it waits, `storage show` doesn't. Where the clock can't be trusted, leave `automatic` off, or set `keep_newest` to what you can't do without.
 
 **After an update of Rampe, restart the server before you switch this on.** An older `rampe` refuses what it doesn't know in these files:

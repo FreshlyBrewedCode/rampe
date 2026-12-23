@@ -7,15 +7,40 @@
 //! [`source::TrustedSource`] (pinned keys) → [`release::Release`] (signature checked) →
 //! [`store::Build`] (every byte checked and unpacked) → [`run::Running`].
 //!
+//! What was built on this computer has a type of its own, [`made::LocalBuild`]. The release says
+//! who wrote its source, and nobody has signed what came of that, so it never becomes a `Build`.
+//!
 //! ```compile_fail
 //! // A release can't be made from a record that nobody checked.
 //! fn forge(record: rampe_core::model::ReleaseRecord) -> rampe_core::release::Release {
 //!     rampe_core::release::Release { record }
 //! }
 //! ```
+//!
+//! ```compile_fail,E0308
+//! // What was built here can't be started as something that was published.
+//! fn pass(store: &rampe_core::store::Store, made: rampe_core::made::LocalBuild) {
+//!     let _ = rampe_core::run::start(store, made, Default::default(), None);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! // It can't be turned into that either.
+//! fn turn(made: rampe_core::made::LocalBuild) -> rampe_core::store::Build {
+//!     made.into()
+//! }
+//! ```
+//!
+//! ```compile_fail,E0451
+//! // It comes from the store, which asks for the permission.
+//! fn forge(release: rampe_core::release::Release) -> rampe_core::made::LocalBuild {
+//!     rampe_core::made::LocalBuild { release, ..unimplemented!() }
+//! }
+//! ```
 
 pub mod ahead;
 pub mod archive;
+pub mod building;
 pub mod changes;
 pub mod cleanup;
 pub mod downloads;
@@ -27,6 +52,7 @@ pub mod github;
 pub mod keys;
 pub mod link;
 pub mod linked;
+pub mod made;
 pub mod manifest;
 pub mod model;
 pub mod publish;
