@@ -130,6 +130,8 @@ rampe source add 'rampe://source?repository=…&key=…&name=games'
 rampe sync games
 ```
 
+Or paste the link into Settings in [the window](ui.md#settings), which also takes the token.
+
 - **Everybody who can read the repository can read all of it.** `export` warns if the source of the app is among the files.
 - GitHub answers 60 questions an hour for all computers behind one address, and each new release takes two. `sync` says if it has to wait and until when, and goes on with the rest later. It ends with 0 then. With a token it answers 5,000.
 
@@ -161,7 +163,7 @@ rampe sync games                                           # shows whether it wo
 | `source add LINK`, `source add --repository OWNER/REPO --key KEY` | The same for the [signed releases in a GitHub repository](architecture.md#github-releases). A private one also needs `source token` |
 | `source list`, `source show NAME`, `source remove NAME` | `show local` works too. Removing takes its key, its token and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
-| `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later. Only for a build server |
+| `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later. A repository has only the last two, because its reports stay here |
 | `source set NAME --build on\|off [--yes]` | Whether releases of it may be [built on this computer](architecture.md#local-builds), and started after that. Off until somebody says otherwise. `on` says what it means and asks unless `--yes` is given. Without a terminal to ask on it ends with 2 and changes nothing. Also for GitHub and for `local` |
 | `source token NAME [--remove]` | Asks for the [token](architecture.md#github-releases) that reads a private repository, without showing it, or reads it from standard input. Replaces the one before, says what it should be able to do, and warns if it looks like more. It is never an argument, and one that is given as NAME is refused without repeating it. Asks nobody whether it works. `--remove` forgets it here, also one that is left of a source that is gone |
 | `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads and unpacks what `source set --prepare` says, once, as the window [does by itself](architecture.md#states) while it is open. If a server can't be reached or the disk can't be written, it doesn't try what that would stop too. Starts nothing |

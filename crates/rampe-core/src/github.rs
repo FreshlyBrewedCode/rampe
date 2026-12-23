@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderMap, Response, StatusCode, Uri, header};
 use ureq::{Agent, Body};
 
-use crate::error::{Error, Kind, Login, Result};
+use crate::error::{Error, Kind, Login, Result, TokenTrouble};
 use crate::files;
 use crate::link::{ServerUrl, check_no_login, is_loopback};
 use crate::linked::gone;
@@ -37,7 +37,7 @@ use crate::repositories::LinkedRepository;
 use crate::server::{Patience, payload_body, read_answer};
 use crate::source::{Source, TrustedSource};
 use crate::store::Store;
-use crate::sync::{Offered, Synced, keep_new, update_states};
+use crate::sync::{Handle, Offered, Synced, keep_new, update_states};
 use crate::token::Mark;
 
 /// The version of the API that this was written for. GitHub keeps one for at least two years after
@@ -331,11 +331,14 @@ impl GitHub {
     fn not_there(&self, has_token: bool) -> Error {
         let name = &self.linked.name;
         match has_token {
-            false => self.failed(format!(
+            false => Error {
+                token_trouble: Some(TokenTrouble::Missing),
+                ..self.failed(format!(
                 "not found, or private. Look whether the name is right. A private one needs a token, `rampe source token {name}` asks for it"
-            )),
+            ))},
             true => Error {
                 login: Some(Login::default()),
+                token_trouble: Some(TokenTrouble::NotAllowed),
                 ..self.failed(format!(
                     "not found, or the token isn't allowed to read it. Look whether the name is right, and whether the token is for this repository, with the permission Contents: read-only. `rampe source token {name}` sets another one"
                 ))
@@ -347,6 +350,7 @@ impl GitHub {
         let name = &self.linked.name;
         Error {
             login: Some(Login::default()),
+            token_trouble: Some(TokenTrouble::Refused),
             ..self.failed(format!(
                 "it doesn't accept the token. That is wrong, has expired or was taken back. `rampe source token {name}` sets a new one"
             ))
@@ -363,6 +367,7 @@ impl GitHub {
         // Before anything is sent. One that can't be used is no reason to ask without it.
         let token = self.store.token_for(&self.linked).map_err(|e| Error {
             login: e.login.clone(),
+            token_trouble: e.token_trouble,
             ..self.failed(format!("it wasn't asked: {e}"))
         })?;
         let has_token = token.is_some();
@@ -431,6 +436,7 @@ impl GitHub {
             let name = &self.linked.name;
             return Error {
                 login: Some(Login::default()),
+                token_trouble: Some(TokenTrouble::NotAllowed),
                 ..self.failed(format!(
                     "it answered {status}, so the token isn't allowed to read this repository. It needs the permission Contents: read-only for it, and an organization may have to approve the token. `rampe source token {name}` sets another one"
                 ))
@@ -943,7 +949,11 @@ pub(crate) struct Follow {
     refused: BTreeMap<(Id, Id), (Vec<Asset>, String)>,
     /// Only here, so that whoever starts anew asks for all of them at once.
     missing: Missing,
-    answered: Option<Timestamp>,
+    /// GitHub was asked too often and named the time in `due`.
+    must_rest: bool,
+    /// Somebody wants the next look now, and all of it.
+    demanded: bool,
+    handle: Handle,
 }
 
 struct Online {
@@ -966,16 +976,23 @@ impl Follow {
             refusals: 0,
             refused: BTreeMap::new(),
             missing: Missing::default(),
-            answered: None,
+            must_rest: false,
+            demanded: false,
+            handle: Handle::default(),
         }
     }
 
     pub(crate) fn answered(&self) -> Option<Timestamp> {
-        self.answered
+        self.handle.answered()
+    }
+
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle.clone()
     }
 
     /// Also returns when GitHub was asked too often: [`Synced::unfinished`] says until when it
-    /// rests, and the next call waits for that.
+    /// rests, and the next call waits for that. And after each look that somebody wanted at once,
+    /// so that they hear of its end.
     pub(crate) fn next(&mut self, store: &Store) -> Result<Synced> {
         self.wait_until_due(store)?;
         let online = self.online.take().unwrap_or_else(|| {
@@ -1006,43 +1023,54 @@ impl Follow {
                     }
                 };
                 self.due = Instant::now() + rest;
+                self.must_rest = false;
             }
         }
         result
     }
 
-    /// Waits for the time of the next question, or for another token than the last one had.
+    /// Waits for the time of the next question, for another token than the last one had, or for
+    /// somebody who wants to know now. Nobody can want that before the time that GitHub named.
     fn wait_until_due(&mut self, store: &Store) -> Result<()> {
         let added = self.linked.clone().into();
         loop {
-            if !store.still_has_added(&added) {
+            if self.handle.is_stopped() || !store.still_has_added(&added) {
                 return Err(gone(&self.linked.name));
             }
             let token = store.token_mark(&self.linked.name);
             let left = self.due.saturating_duration_since(Instant::now());
-            if token != self.asked_with || left.is_zero() {
+            let is_other = token != self.asked_with;
+            let may_ask = is_other || left.is_zero();
+            self.demanded = self.handle.take_wish() && (may_ask || !self.must_rest);
+            if may_ask || self.demanded {
                 self.asked_with = token;
                 return Ok(());
             }
             // Not all at once: whoever removes the source ends this.
-            std::thread::sleep(left.min(Duration::from_secs(1)));
+            self.handle.wait(left.min(Duration::from_secs(1)));
         }
     }
 
     fn look(&mut self, store: &Store, online: &Online) -> Result<Synced> {
         loop {
             let deadline = Instant::now() + self.pace.time;
-            let all = self.asked_with.is_some()
+            let demanded = std::mem::take(&mut self.demanded);
+            if demanded {
+                self.missing = Missing::default();
+            }
+            let all = demanded
+                || self.asked_with.is_some()
                 || self.all_read.is_none_or(|at| at.elapsed() >= self.pace.all);
             let look = self.listing.read(&online.github, deadline, all)?;
             if (all || look.changed) && look.end.is_settled() {
                 self.all_read = Some(Instant::now());
             }
             if why_rests(&look.end).is_none() {
-                self.answered = Some(files::now());
+                self.handle.has_answered(files::now());
             }
             self.due = Instant::now() + self.pace.every;
-            if !look.changed && !self.left {
+            self.must_rest = false;
+            if !look.changed && !self.left && !demanded {
                 self.refusals = 0;
                 self.wait_until_due(store)?;
                 continue;
@@ -1064,6 +1092,7 @@ impl Follow {
                     *until = (*until).max(rests_until(&HeaderMap::new(), now, least));
                     let rest = Duration::try_from(until.duration_since(now)).unwrap_or(least);
                     self.due = Instant::now() + rest;
+                    self.must_rest = true;
                     (self.refusals + 1).min(6)
                 }
                 _ => 0,
@@ -1097,9 +1126,15 @@ impl Follow {
         let first = self.pace.missing_rest;
         let refused = &mut self.refused;
         let source = &online.source;
+        let handle = &self.handle;
         let mut denied = None;
         let mut kept = keep_new(store, &added, names.into_iter(), |app, release| {
             if why_rests(&end).is_some() || denied.is_some() {
+                return Ok(None);
+            }
+            // Nobody wants the others any more, and each is two questions.
+            if handle.is_stopped() {
+                denied = Some(gone(added.name()));
                 return Ok(None);
             }
             if Instant::now() > deadline {

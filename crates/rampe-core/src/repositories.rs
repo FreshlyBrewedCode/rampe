@@ -17,7 +17,7 @@ use crate::files;
 use crate::github::{GitHub, Repository};
 use crate::keys::PublicKey;
 use crate::link::ServerUrl;
-use crate::linked::{LARGEST_FILE, Linked, Rename, move_once};
+use crate::linked::{LARGEST_FILE, Linked, Preparing, Rename, move_once};
 use crate::model::Id;
 use crate::server::Patience;
 use crate::source::TrustedSource;
@@ -67,6 +67,7 @@ pub struct LinkedRepository {
     pub api: ServerUrl,
     /// Pinned when it was added. Nothing that GitHub says changes them.
     pub keys: Vec<PublicKey>,
+    pub preparing: Preparing,
 }
 
 impl LinkedRepository {
@@ -76,7 +77,15 @@ impl LinkedRepository {
             repository,
             api: ServerUrl::github(),
             keys,
+            preparing: Preparing::default(),
         }
+    }
+
+    /// Whether it is the same repository at the same address with the same keys under the same
+    /// name, however it is used.
+    pub fn is_same_repository(&self, other: &LinkedRepository) -> bool {
+        (&self.name, &self.repository, &self.api, &self.keys)
+            == (&other.name, &other.repository, &other.api, &other.keys)
     }
 
     /// The repository itself, over the network, with the token that this store has for it.
@@ -138,6 +147,20 @@ impl Added {
         }
     }
 
+    pub fn preparing(&self) -> &Preparing {
+        match self {
+            Added::Server(linked) => &linked.preparing,
+            Added::GitHub(linked) => &linked.preparing,
+        }
+    }
+
+    pub(crate) fn preparing_mut(&mut self) -> &mut Preparing {
+        match self {
+            Added::Server(linked) => &mut linked.preparing,
+            Added::GitHub(linked) => &mut linked.preparing,
+        }
+    }
+
     pub fn repository(&self) -> Option<&Repository> {
         match self {
             Added::Server(_) => None,
@@ -157,7 +180,7 @@ impl Added {
     pub fn is_same(&self, other: &Added) -> bool {
         match (self, other) {
             (Added::Server(one), Added::Server(other)) => one.is_same_server(other),
-            (Added::GitHub(one), Added::GitHub(other)) => one == other,
+            (Added::GitHub(one), Added::GitHub(other)) => one.is_same_repository(other),
             _ => false,
         }
     }
@@ -258,12 +281,15 @@ impl Store {
         if keys.is_empty() {
             return Err(bad("it names no key".into()));
         }
-        Ok(LinkedRepository {
+        let mut linked = LinkedRepository {
             name: name.clone(),
             repository: file.repository,
             api: file.api,
             keys,
-        })
+            preparing: Preparing::default(),
+        };
+        linked.preparing = self.preparing_of(&linked.clone().into());
+        Ok(linked)
     }
 
     /// Trusts the signed releases in a repository from now on.
@@ -281,6 +307,7 @@ impl Store {
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.forget_building(&lock, &linked.name)?;
         self.forget_token(&lock, &linked.name)?;
+        self.write_preparing(&lock, &linked.clone().into())?;
         let file = RepositoryFile {
             repository: linked.repository.clone(),
             api: linked.api.clone(),
@@ -295,9 +322,14 @@ impl Store {
         if self.has_source(name)? || !self.has_repository(name)? {
             return self.remove_source(name);
         }
+        self.remove_repository(name)
+    }
+
+    /// The same for a repository only. Whoever asked about that means no build server that has
+    /// taken its name since.
+    pub fn remove_repository(&self, name: &Id) -> Result<()> {
         let lock = self.lock()?;
         self.finish_repository_rename(&lock)?;
-        // Since the look above.
         if self.has_source(name)? || !self.has_repository(name)? {
             return Err(crate::linked::gone(name));
         }
@@ -310,6 +342,11 @@ impl Store {
         if self.has_source(from)? || !self.has_repository(from)? {
             return Ok(self.rename_source(from, to)?.into());
         }
+        self.rename_repository(from, to)
+    }
+
+    /// The same for a repository only, see [`remove_repository`](Store::remove_repository).
+    pub fn rename_repository(&self, from: &Id, to: &Id) -> Result<Added> {
         let lock = self.lock()?;
         self.finish_renames(&lock)?;
         let Added::GitHub(_) = self.added(from)? else {

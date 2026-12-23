@@ -4,11 +4,10 @@
 use std::io::{BufRead, IsTerminal, Write};
 
 use clap::Args;
-use rampe_core::link::ServerUrl;
 use rampe_core::model::Id;
 use rampe_core::repositories::{Added, LinkedRepository};
 use rampe_core::store::Store;
-use rampe_core::token::{Token as Secret, TokenType};
+use rampe_core::token::{Advice, Token as Secret};
 use rampe_core::{Error, Kind, Result};
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use rustix::termios::{tcgetattr, tcsetattr};
@@ -74,7 +73,7 @@ pub fn token(store: &Store, args: Token) -> Result<Output> {
         true => ask()?,
         false => Secret::read(stdin.lock())?,
     };
-    if let Some(warning) = warning(token.is_of()) {
+    if let Some(warning) = token.is_of().warning() {
         eprintln!("warning: {warning}");
     }
     store.set_token(&linked, &token)?;
@@ -113,43 +112,19 @@ fn done(store: &Store, source: &Added, what: &str, text: String) -> Result<Outpu
 
 /// What somebody needs to know before they give it away.
 fn explained(store: &Store, linked: &LinkedRepository) -> String {
-    let LinkedRepository {
-        name, repository, ..
-    } = linked;
-    let place = github::place(linked);
+    let advice = Advice::new(store, linked);
     let mut text = format!(
-        "This token lets Rampe read {place}, and is sent nowhere else.\n\
-         Use a fine-grained personal access token for this one repository, with the permission Contents: read-only and no other, and let it expire. Rampe can't see what a token may do.\n"
+        "This token lets Rampe read {}, and is sent nowhere else.\n{}\n",
+        github::place(linked),
+        advice.which
     );
-    if linked.api == ServerUrl::github() {
-        let owner = repository.as_str().split('/').next().unwrap_or_default();
-        // Its parameters are in GitHub's documentation. The repository can't be one of them.
+    if let Some(page) = advice.page {
         text += &format!(
-            "GitHub makes one here, after you choose {repository} under \"Only select repositories\":\n  https://github.com/settings/personal-access-tokens/new?name=Rampe&target_name={owner}&contents=read\n"
+            "GitHub makes one here, after you choose {} under \"Only select repositories\":\n  {page}\n",
+            linked.repository
         );
     }
-    let file = store.root().join("tokens").join(name.as_str());
-    text += &format!(
-        "It is kept in {}. Other users can't read that. Every program that you start can, also an app that Rampe starts, so the less the token may do, the better.\n",
-        file.display()
-    );
-    text
-}
-
-/// What can be told from the token itself. Nobody is asked.
-fn warning(is_of: TokenType) -> Option<&'static str> {
-    match is_of {
-        TokenType::FineGrained => None,
-        TokenType::Classic => Some(
-            "this is a classic token. One that can read a private repository can also write to it, and to all others that you can write to. Use a fine-grained one if you can",
-        ),
-        TokenType::App => Some(
-            "this is the token of an app that you logged in with, such as `gh`. It can do all that you allowed that app, in general more than to read one repository. Use a fine-grained one",
-        ),
-        TokenType::Unknown => Some(
-            "this doesn't begin like a fine-grained personal access token, `github_pat_`, so it may be able to do much more than to read one repository",
-        ),
-    }
+    text + &advice.kept + "\n"
 }
 
 /// The terminal as it was, again at the end of this.

@@ -4,6 +4,7 @@
 //! Only verified records are kept. The files stay at the source until somebody wants them.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -63,6 +64,59 @@ pub fn sync<S: Clone + Into<Added>>(store: &Store, source: &S) -> Result<Synced>
     Follow::new(source.clone()).next(store)
 }
 
+/// For the threads beside the one that waits in [`Follow::next`].
+#[derive(Clone, Debug, Default)]
+pub struct Handle(Arc<(Mutex<Beside>, Condvar)>);
+
+#[derive(Debug, Default)]
+struct Beside {
+    wants_look: bool,
+    stopped: bool,
+    answered: Option<Timestamp>,
+}
+
+impl Handle {
+    fn beside(&self) -> MutexGuard<'_, Beside> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the source as soon as it may be asked, for everything, and lets `next` return after
+    /// that. Before the time that GitHub named after too many questions this does nothing.
+    pub fn look_now(&self) {
+        self.beside().wants_look = true;
+        self.0.1.notify_all();
+    }
+
+    /// Nobody follows the source any more: the `next` that waits fails instead of asking again.
+    pub fn stop(&self) {
+        self.beside().stopped = true;
+        self.0.1.notify_all();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.beside().stopped
+    }
+
+    /// When the source last answered, also if it had nothing new and `next` goes on waiting.
+    pub fn answered(&self) -> Option<Timestamp> {
+        self.beside().answered
+    }
+
+    pub(crate) fn has_answered(&self, at: Timestamp) {
+        self.beside().answered = Some(at);
+    }
+
+    pub(crate) fn take_wish(&self) -> bool {
+        std::mem::take(&mut self.beside().wants_look)
+    }
+
+    /// Sleeps, but no longer than until somebody wants a look or none any more.
+    pub(crate) fn wait(&self, time: Duration) {
+        let waits = |beside: &mut Beside| !beside.wants_look && !beside.stopped;
+        let _ = self.0.1.wait_timeout_while(self.beside(), time, waits);
+    }
+}
+
 /// Follows a source. The first [`next`](Follow::next) answers at once.
 pub struct Follow(Followed);
 
@@ -96,6 +150,14 @@ impl Follow {
         match &self.0 {
             Followed::Server(server) => server.answered,
             Followed::GitHub(github) => github.answered(),
+        }
+    }
+
+    /// Only for a repository. A build server is always being asked, and answers at once.
+    pub fn handle(&self) -> Option<Handle> {
+        match &self.0 {
+            Followed::Server(_) => None,
+            Followed::GitHub(github) => Some(github.handle()),
         }
     }
 

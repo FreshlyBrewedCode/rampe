@@ -77,6 +77,7 @@ pub fn unusable_json(unusable: &[KnownRepository]) -> Value {
     json.collect()
 }
 
+/// Without what is the same for a build server.
 pub fn source_json(store: &Store, source: &LinkedRepository) -> Value {
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
@@ -91,8 +92,6 @@ pub fn source_json(store: &Store, source: &LinkedRepository) -> Value {
         "token": token,
         "keys": keys,
         "reports": false,
-        "prepare": {},
-        "prepare_new_apps": "nothing",
     })
 }
 

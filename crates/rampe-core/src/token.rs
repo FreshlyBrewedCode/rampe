@@ -20,8 +20,9 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use ureq::http::HeaderValue;
 
-use crate::error::{At, Error, Kind, Login, Result};
+use crate::error::{At, Error, Kind, Login, Result, TokenTrouble};
 use crate::files;
+use crate::link::ServerUrl;
 use crate::model::Id;
 use crate::repositories::LinkedRepository;
 use crate::store::{Store, StoreLock};
@@ -53,6 +54,66 @@ pub enum TokenType {
     /// Of an app that somebody logged in with, such as `gh`.
     App,
     Unknown,
+}
+
+impl TokenType {
+    /// The first characters are enough to tell.
+    pub fn of(text: &str) -> Self {
+        match () {
+            () if text.starts_with("github_pat_") => TokenType::FineGrained,
+            () if text.starts_with("ghp_") => TokenType::Classic,
+            () if text.starts_with("gho_") => TokenType::App,
+            () => TokenType::Unknown,
+        }
+    }
+
+    /// Why somebody should think again about one like that. Nothing if it is as it should be.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            TokenType::FineGrained => None,
+            TokenType::Classic => Some(
+                "this is a classic token. One that can read a private repository can also write to it, and to all others that you can write to. Use a fine-grained one if you can",
+            ),
+            TokenType::App => Some(
+                "this is the token of an app that you logged in with, such as `gh`. It can do all that you allowed that app, in general more than to read one repository. Use a fine-grained one",
+            ),
+            TokenType::Unknown => Some(
+                "this doesn't begin like a fine-grained personal access token, `github_pat_`, so it may be able to do much more than to read one repository",
+            ),
+        }
+    }
+}
+
+/// What somebody needs to know before they give a token away, the same wherever they are asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Advice {
+    /// Which one it should be.
+    pub which: &'static str,
+    /// Where GitHub makes one like that. A test's own GitHub has no such page.
+    pub page: Option<String>,
+    /// Where it is kept, and who can read it there.
+    pub kept: String,
+}
+
+impl Advice {
+    pub fn new(store: &Store, linked: &LinkedRepository) -> Self {
+        // Its parameters are in GitHub's documentation. The repository can't be one of them.
+        let page = (linked.api == ServerUrl::github()).then(|| {
+            let owner = linked.repository.as_str().split('/').next();
+            format!(
+                "https://github.com/settings/personal-access-tokens/new?name=Rampe&target_name={}&contents=read",
+                owner.unwrap_or_default()
+            )
+        });
+        Advice {
+            which: "Use a fine-grained personal access token for this one repository, with the permission Contents: read-only and no other, and let it expire. Rampe can't see what a token may do.",
+            page,
+            kept: format!(
+                "It is kept in {}. Other users can't read that. Every program that you start can, also an app that Rampe starts, so the less the token may do, the better.",
+                store.token_path(&linked.name).display()
+            ),
+        }
+    }
 }
 
 impl Token {
@@ -88,13 +149,7 @@ impl Token {
     }
 
     pub fn is_of(&self) -> TokenType {
-        let starts = |prefix| self.0.starts_with(prefix);
-        match () {
-            () if starts("github_pat_") => TokenType::FineGrained,
-            () if starts("ghp_") => TokenType::Classic,
-            () if starts("gho_") => TokenType::App,
-            () => TokenType::Unknown,
-        }
+        TokenType::of(&self.0)
     }
 
     /// For a question to the API that the token is for. The client hides such a header where it shows
@@ -144,6 +199,7 @@ impl Store {
         let path = self.token_path(name);
         let wrong = |e: Error| Error {
             login: Some(Login::default()),
+            token_trouble: Some(TokenTrouble::Unusable),
             ..e
         };
         // Also a link to nowhere is something that somebody put there.

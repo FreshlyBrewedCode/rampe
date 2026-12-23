@@ -5,11 +5,11 @@ use std::ops::RangeInclusive;
 
 use jiff::Timestamp;
 use rampe_core::cleanup::Settings;
-use rampe_core::linked::Preparation;
+use rampe_core::linked::{Preparation, Preparing};
 use rampe_core::model::Id;
 use rampe_core::server::PolicyRequest;
 
-use crate::model::{self, Ahead, Release, Server, State, Where, bytes, count};
+use crate::model::{self, Ahead, Release, Server, Snapshot, State, Where, bytes, count};
 
 /// One thing that somebody changed about a cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,13 +161,13 @@ pub fn when_automatic(at: &Where) -> String {
     )
 }
 
-/// An app that a build server offers.
+/// An app that a source offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     pub id: Id,
     pub name: String,
     pub prepare: Preparation,
-    /// The downloads for this computer that the server still has or that are here, newest first.
+    /// The downloads for this computer that the source still has or that are here, newest first.
     pub sizes: Vec<u64>,
     /// The size limit of this computer keeps the next one from being downloaded.
     pub no_room: bool,
@@ -175,11 +175,11 @@ pub struct App {
     pub disk_full: bool,
 }
 
-/// The apps of a build server by name, with what is prepared of them.
-pub fn apps(server: &Server, releases: &[Release]) -> Vec<App> {
+/// The apps of a source by name, with what is prepared of them.
+pub fn apps(source: &Id, preparing: &Preparing, releases: &[Release]) -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
     // Newest first, so an app has the name that it has now.
-    for release in releases.iter().filter(|r| r.id.source == server.name) {
+    for release in releases.iter().filter(|r| r.id.source == *source) {
         let at = match apps.iter().position(|app| app.id == release.id.app) {
             Some(at) => at,
             // Of a refused one nothing is known, not even that there is such an app.
@@ -188,7 +188,7 @@ pub fn apps(server: &Server, releases: &[Release]) -> Vec<App> {
                 apps.push(App {
                     id: release.id.app.clone(),
                     name: release.app.clone(),
-                    prepare: server.preparing.of(&release.id.app),
+                    prepare: preparing.of(&release.id.app),
                     sizes: Vec::new(),
                     no_room: false,
                     disk_full: false,
@@ -278,24 +278,26 @@ pub fn unbroken(text: &str) -> String {
     whole
 }
 
-fn heard(at: Timestamp, now: Timestamp) -> String {
+pub(crate) fn heard(at: Timestamp, now: Timestamp) -> String {
     match model::ago(at, now) {
         ago if ago == "just now" => "less than a minute ago".into(),
         ago => ago,
     }
 }
 
-/// Why `text` can't be the new name of a build server, or that name.
-pub fn new_name(text: &str, old: &Id, servers: &[Server]) -> Result<Id, String> {
+/// Why `text` can't be the new name of a build server or a repository, or that name.
+pub fn new_name(text: &str, old: &Id, data: &Snapshot) -> Result<Id, String> {
     let name: Id = text.trim().parse().map_err(|_| {
         "Small letters, digits and “-”, at most 64 of them, and no “-” at the start.".to_owned()
     })?;
     if name.as_str() == rampe_core::store::Store::LOCAL {
         return Err("“local” is what was published on this computer.".into());
     }
-    match name != *old && servers.iter().any(|server| server.name == name) {
-        true => Err(format!("There is a build server {name} already.")),
-        false => Ok(name),
+    match (data.server(&name), data.repository(&name)) {
+        _ if name == *old => Ok(name),
+        (Some(_), _) => Err(format!("There is a build server {name} already.")),
+        (_, Some(_)) => Err(format!("There is a repository {name} already.")),
+        (None, None) => Ok(name),
     }
 }
 

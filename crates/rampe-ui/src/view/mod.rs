@@ -34,10 +34,13 @@ use jiff::Timestamp;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
 use rampe_core::model::Id;
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::MadeHere;
 use rampe_core::store::ReleaseRef;
 
 use crate::model::{self, Intent, Library, Mood, Notice, Release, Run, Snapshot, Where};
+use crate::repository::Standing;
+use parts::Offer;
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -110,6 +113,15 @@ const AT_IT: Duration = Duration::from_secs(5);
 pub struct Own {
     pub title: String,
     pub is_build: bool,
+}
+
+/// Whether a source has answered since this window was opened. The order is that of what counts
+/// if there are several: one that hasn't yet can still have what somebody looks for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Answers {
+    NotYet,
+    No,
+    Yes,
 }
 
 /// Where intents go. The app passes the engine, tests pass a list.
@@ -345,40 +357,85 @@ impl Launcher {
                 let linked = Linked::new(name, url, vec![key]);
                 return self.offer_server(linked, window, cx);
             }
-            Link::Repository { .. } => {
-                let text = model::NO_REPOSITORIES.into();
-                return self.tell(Notice { text, bad: true }, window, cx);
+            Link::Repository {
+                repository,
+                key,
+                name,
+            } => {
+                let linked = LinkedRepository::new(name, repository, vec![key]);
+                return self.offer_repository(linked, window, cx);
             }
             Link::Release { key, app, release } => (key, app, release),
         };
-        let mut servers = self.data.servers.iter();
-        let server = servers.find(|server| server.keys.contains(&key));
-        let found = self.data.releases().iter().find(|r| {
-            let same_key = match &r.details {
+        // Several sources can have the same key: a computer can serve its releases and put them on
+        // GitHub too.
+        let sources = self.sources_with(&key);
+        let releases = self.data.releases().iter();
+        let releases = releases.filter(|r| r.id.app == app && r.id.release == release);
+        let found: Vec<_> = releases
+            .filter(|r| match &r.details {
                 Some(details) => details.key == key,
                 // Of a refused release only the source is known.
-                None => r.server() == server.map(|s| &s.name),
-            };
-            r.id.app == app && r.id.release == release && same_key
-        });
-        if let Some(id) = found.map(|r| r.id.clone()) {
+                None => sources.iter().any(|(name, _)| Some(*name) == r.server()),
+            })
+            .collect();
+        // What was published here, and then the first source that has it.
+        let place = |r: &&&Release| {
+            sources
+                .iter()
+                .position(|(name, _)| Some(*name) == r.server())
+        };
+        if let Some(id) = found.iter().min_by_key(place).map(|r| r.id.clone()) {
             return self.show_release(id, window, cx);
         }
-        let text = match server.map(|s| (&s.name, &s.answer)) {
+        let names: Vec<_> = sources.iter().map(|(name, _)| name.as_str()).collect();
+        let names = names.join(" and ");
+        let text = match sources.iter().map(|(_, answers)| *answers).min() {
             // It may be newer than what is here.
-            Some((_, None)) => {
+            Some(Answers::NotYet) => {
                 self.link = Some(Link::Release { key, app, release });
                 return;
             }
-            Some((name, Some(Ok(())))) => format!("{name} doesn't have the release {release}."),
-            Some((name, Some(Err(_)))) => {
-                format!("The release {release} isn't here, and {name} can't be reached.")
+            Some(Answers::No) => {
+                format!("The release {release} isn't here, and {names} can't be reached.")
             }
+            Some(Answers::Yes) if sources.len() > 1 => {
+                format!("{names} don't have the release {release}.")
+            }
+            Some(Answers::Yes) => format!("{names} doesn't have the release {release}."),
             None => format!(
-                "The release {release} isn't here. If it is from another computer, open that one's invite link first."
+                "The release {release} isn't here. If it is from another computer or a repository, open the invite link of that first."
             ),
         };
         self.tell(Notice { text, bad: true }, window, cx);
+    }
+
+    /// The build servers and then the repositories with this key.
+    fn sources_with(&self, key: &str) -> Vec<(&Id, Answers)> {
+        let servers = self.data.servers.iter();
+        let servers = servers.filter(|server| server.keys.iter().any(|k| k == key));
+        let servers = servers.map(|server| {
+            let answers = match &server.answer {
+                None => Answers::NotYet,
+                Some(Err(_)) => Answers::No,
+                Some(Ok(())) => Answers::Yes,
+            };
+            (&server.name, answers)
+        });
+        let repositories = self.data.repositories.iter().filter(|r| r.counts());
+        let repositories = repositories.filter(|r| {
+            let mut keys = r.linked.iter().flat_map(|linked| &linked.keys);
+            keys.any(|k| k.id() == key)
+        });
+        let repositories = repositories.map(|r| {
+            let answers = match &r.standing {
+                Standing::Asking => Answers::NotYet,
+                Standing::Answered(_) => Answers::Yes,
+                _ => Answers::No,
+            };
+            (&r.name, answers)
+        });
+        servers.chain(repositories).collect()
     }
 
     /// Shows whose releases this computer would run, and adds the server only if that is agreed.
@@ -391,22 +448,82 @@ impl Launcher {
             let text = format!("{} is trusted already.", server.name);
             return self.tell(Notice { text, bad: false }, window, cx);
         }
-        let name = model::free_name(&linked.name, &self.data.servers);
-        let renamed = (name != linked.name).then(|| {
+        let renamed = self.rename_offered(&mut linked.name);
+        let question = Offer {
+            heading: format!("Trust the build server “{}”?", linked.name),
+            text: "This computer will show and run what this build server signs. Add it only if you know whose it is, and if this key is the one that “rampe key show” prints there.",
+            place: ("Address", linked.url.to_string()),
+            keys: linked.keys.iter().map(|key| key.id()).collect(),
+            note: renamed,
+        };
+        self.offer(question, Intent::AddServer(Box::new(linked)), window, cx);
+    }
+
+    /// The same for a repository on GitHub.
+    fn offer_repository(
+        &mut self,
+        mut linked: LinkedRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = |known: &&LinkedRepository| {
+            known.repository == linked.repository
+                && known.api == linked.api
+                && linked.keys.iter().all(|key| known.keys.contains(key))
+        };
+        let mut known = self.data.repositories.iter();
+        if let Some(known) = known.find(|r| r.linked.as_ref().is_some_and(|l| same(&l))) {
+            let text = match known.counts() {
+                true => format!("{} is trusted already.", known.name),
+                false => known.explain(self.now()),
+            };
+            let bad = !known.counts();
+            return self.tell(Notice { text, bad }, window, cx);
+        }
+        let renamed = self.rename_offered(&mut linked.name);
+        // The same repository with another key is another source. Somebody should notice.
+        let mut known = self.data.repositories.iter().filter(|r| r.counts());
+        let other = known.find(|r| {
+            let known = r.linked.as_ref();
+            known.is_some_and(|known| known.repository == linked.repository)
+        });
+        let other = other.map(|other| {
             format!(
-                "It calls itself “{}”, which is taken on this computer.",
-                linked.name
+                "{} is this repository too, with another key. Its releases and those of this one stay apart.",
+                other.name
             )
         });
-        linked.name = name;
+        let notes: Vec<_> = renamed.into_iter().chain(other).collect();
+        let question = Offer {
+            heading: format!("Trust the releases of “{}”?", linked.name),
+            text: "This computer will show and run releases in this GitHub repository that are signed with this key. Add it only if you know whose the key is, and if it is the one that “rampe key show” prints there. That somebody can write to the repository is not enough.",
+            place: ("On GitHub", linked.repository.to_string()),
+            keys: linked.keys.iter().map(|key| key.id()).collect(),
+            note: (!notes.is_empty()).then(|| notes.join(" ")),
+        };
+        self.offer(
+            question,
+            Intent::AddRepository(Box::new(linked)),
+            window,
+            cx,
+        );
+    }
+
+    /// Gives something that somebody offers a free name, and says so if that isn't its own.
+    fn rename_offered(&self, name: &mut Id) -> Option<String> {
+        let free = model::free_name(name, &self.data);
+        let wanted = std::mem::replace(name, free);
+        (*name != wanted)
+            .then(|| format!("It calls itself “{wanted}”, which is taken on this computer."))
+    }
+
+    fn offer(&self, question: Offer, agreed: Intent, window: &mut Window, cx: &mut Context<Self>) {
         let send = self.send.clone();
-        let agreed = linked.clone();
         let this = cx.weak_entity();
-        parts::confirm_server(
-            linked,
-            renamed,
+        parts::confirm_source(
+            question,
             move |window, cx| {
-                send(Intent::AddServer(Box::new(agreed.clone())));
+                send(agreed.clone());
                 let _ = this.update(cx, |view, cx| view.forget_pasted(window, cx));
             },
             window,
@@ -514,7 +631,7 @@ impl Launcher {
                 self.ask(Intent::Measure);
             }
             if self.section == Section::Settings {
-                self.leave_settings(cx);
+                self.leave_settings(window, cx);
             }
             // What had the keyboard isn't on the screen any more.
             match section {
@@ -992,8 +1109,36 @@ impl Launcher {
         div().w_full().px_2().child(row).into_any_element()
     }
 
+    /// Whether there is a store without any release in it.
+    fn is_empty(&self) -> bool {
+        matches!(&self.data.library, Library::Open(releases) if releases.is_empty())
+    }
+
     /// What to show instead of the pages when there is nothing for them.
-    fn nothing(&self, cx: &App) -> Option<AnyElement> {
+    fn nothing(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // It is the only place without the line below the list that says so.
+        let trouble = self.data.repositories.iter();
+        let trouble: Vec<_> = trouble.filter(|r| r.needs_somebody()).collect();
+        if !trouble.is_empty() && self.is_empty() && self.section == Section::Releases {
+            let lines = trouble.into_iter().map(|repository| {
+                let text = format!("{}: {}", repository.name, repository.explain(self.now()));
+                parts::muted(text, cx).into_any_element()
+            });
+            let lines: Vec<_> = lines.collect();
+            let settings = Button::new("to-settings")
+                .outline()
+                .label("Open Settings")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.go(Section::Settings, window, cx);
+                }));
+            return Some(parts::empty(
+                Lucide::PackageOpen,
+                "No releases yet",
+                lines.into_iter().chain([settings.into_any_element()]),
+                cx,
+            ));
+        }
+        let cx: &App = cx;
         let line = |text: String| parts::muted(text, cx).into_any_element();
         let first_steps = || {
             [
@@ -1029,8 +1174,8 @@ impl Launcher {
                 ],
                 cx,
             )),
-            Library::Open(releases) if releases.is_empty() && self.section == Section::Releases => {
-                let text = "Releases appear here as soon as they are published, here or on a build server that this computer trusts. On this machine:";
+            Library::Open(_) if self.is_empty() && self.section == Section::Releases => {
+                let text = "Releases appear here as soon as they are published: here, on a build server or in a repository on GitHub that this computer trusts. On this machine:";
                 let lines = std::iter::once(line(text.into())).chain(first_steps());
                 Some(parts::empty(
                     Lucide::PackageOpen,

@@ -9,9 +9,11 @@ use rampe_core::building::BuildingQuestion;
 use rampe_core::cleanup::{Decision, Detail, LastCleanup, OverLimit, Policy, Reason, Settings};
 use rampe_core::linked::{Linked, Preparation, Preparing};
 use rampe_core::model::{Commit, Id, is_deceptive};
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::{MadeHere, Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
 
+use crate::repository::{Repository, Secret};
 use crate::settings::{Changing, PolicyChange, Saving};
 
 /// Everything there is to show at one moment. A part that can't be read says why, and the other
@@ -21,6 +23,8 @@ pub struct Snapshot {
     pub library: Library,
     /// The build servers that this computer trusts, by name.
     pub servers: Vec<Server>,
+    /// The repositories on GitHub that it trusts, by name.
+    pub repositories: Vec<Repository>,
     /// Everything that releases come from here, by name: the build servers, repositories on
     /// GitHub, and this computer if something was published on it.
     pub sources: Vec<Source>,
@@ -37,6 +41,7 @@ impl Default for Snapshot {
         Snapshot {
             library: Library::Opening,
             servers: Vec::new(),
+            repositories: Vec::new(),
             sources: Vec::new(),
             runs: Ok(Vec::new()),
             storage: Vec::new(),
@@ -67,6 +72,26 @@ impl Snapshot {
 
     pub fn server(&self, name: &Id) -> Option<&Server> {
         self.servers.iter().find(|s| s.name == *name)
+    }
+
+    pub fn repository(&self, name: &Id) -> Option<&Repository> {
+        self.repositories.iter().find(|r| r.name == *name)
+    }
+
+    /// Whether a build server or a repository is called so.
+    pub fn is_taken(&self, name: &Id) -> bool {
+        self.server(name).is_some() || self.repository(name).is_some()
+    }
+
+    /// Everything that gets something new by itself, by name, with what is prepared of it.
+    pub fn followed(&self) -> Vec<(&Id, &Preparing)> {
+        let servers = self.servers.iter().map(|s| (&s.name, &s.preparing));
+        let repositories = self.repositories.iter().filter(|r| r.counts());
+        let repositories =
+            repositories.filter_map(|r| Some((&r.name, &r.linked.as_ref()?.preparing)));
+        let mut all: Vec<_> = servers.chain(repositories).collect();
+        all.sort_by_key(|(name, _)| *name);
+        all
     }
 
     pub fn source(&self, name: &Id) -> Option<&Source> {
@@ -150,19 +175,14 @@ pub fn paragraphs(question: &BuildingQuestion) -> Vec<String> {
     question.text().lines().map(quoted).collect()
 }
 
-/// What a link to a repository on GitHub gets for an answer. Its releases show once it was added.
-pub const NO_REPOSITORIES: &str = "This link leads to releases on GitHub. The window can't add those yet, “rampe source add” with the link in a terminal can.";
-
-/// The build server that a release is from, if it isn't from this computer.
+/// The build server or repository that a release is from, if it isn't from this computer.
 pub fn server_of(release: &ReleaseRef) -> Option<&Id> {
     Some(&release.source).filter(|name| name.as_str() != Store::LOCAL)
 }
 
-/// `wanted`, or that with a number if a server has the name already.
-pub fn free_name(wanted: &Id, servers: &[Server]) -> Id {
-    let taken = |name: &Id| {
-        name.as_str() == Store::LOCAL || servers.iter().any(|server| server.name == *name)
-    };
+/// `wanted`, or that with a number if something else has the name already.
+pub fn free_name(wanted: &Id, data: &Snapshot) -> Id {
+    let taken = |name: &Id| name.as_str() == Store::LOCAL || data.is_taken(name);
     let numbered = (2..1000).filter_map(|n| format!("{wanted}-{n}").parse().ok());
     std::iter::once(wanted.clone())
         .chain(numbered)
@@ -1029,9 +1049,18 @@ pub enum Intent {
     ForgetServer(Id),
     /// Give a build server another name on this computer.
     RenameServer(Id, Id),
+    /// Trust the releases in a repository on GitHub. Only after a person agreed.
+    AddRepository(Box<LinkedRepository>),
+    ForgetRepository(Id),
+    RenameRepository(Id, Id),
+    /// Give a token to a repository, in place of the one that it has.
+    SetToken(Box<LinkedRepository>, Secret),
+    RemoveToken(Id),
+    /// Ask a repository now, and not when it is its turn.
+    LookNow(Id),
     /// Whether reports and notes go to a build server.
     SetReports(Id, bool),
-    /// What to download of an app of a build server before somebody asks for it.
+    /// What to download of an app of one source before somebody asks for it.
     Prepare(Id, Id, Preparation),
     /// The same for apps that appear there from now on.
     PrepareNewApps(Id, Preparation),
@@ -1157,6 +1186,7 @@ pub fn plain(log: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::Standing;
 
     fn at(text: &str) -> Timestamp {
         text.parse().unwrap()
@@ -1411,11 +1441,24 @@ mod tests {
             reports: true,
             preparing: Preparing::default(),
         };
-        let servers = [server("lab"), server("lab-2")];
-        assert_eq!(free_name(&id("attic"), &servers), id("attic"));
-        assert_eq!(free_name(&id("lab"), &servers), id("lab-3"));
+        let data = Snapshot {
+            servers: vec![server("lab"), server("lab-2")],
+            repositories: vec![Repository {
+                name: id("lab-3"),
+                linked: None,
+                standing: Standing::Unreadable("It says nothing.".into()),
+                looking: false,
+                answered: None,
+                token: None,
+                advice: None,
+            }],
+            ..Snapshot::default()
+        };
+        assert_eq!(free_name(&id("attic"), &data), id("attic"));
+        // Also if that is a repository that counts for nothing.
+        assert_eq!(free_name(&id("lab"), &data), id("lab-4"));
         // That is what was published here.
-        assert_eq!(free_name(&id("local"), &servers), id("local-2"));
+        assert_eq!(free_name(&id("local"), &data), id("local-2"));
     }
 
     #[test]

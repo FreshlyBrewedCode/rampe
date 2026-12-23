@@ -274,11 +274,22 @@ pub fn confirm_or(
     });
 }
 
-/// Asks whether to trust a build server. Other than in [`confirm`], the Enter key only closes it:
-/// this opens by itself when somebody follows a link, maybe while typing something else.
-pub fn confirm_server(
-    linked: rampe_core::linked::Linked,
-    renamed: Option<String>,
+/// A source that a link invites to.
+pub struct Offer {
+    pub heading: String,
+    /// What it means to trust it.
+    pub text: &'static str,
+    /// Where it is, with a word for that.
+    pub place: (&'static str, String),
+    pub keys: Vec<String>,
+    /// What else somebody should notice.
+    pub note: Option<String>,
+}
+
+/// Asks whether to trust a source. Other than in [`confirm`], the Enter key only closes it: this
+/// opens by itself when somebody follows a link, maybe while typing something else.
+pub fn confirm_source(
+    offer: Offer,
     done: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -290,36 +301,40 @@ pub fn confirm_server(
     };
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, _, cx| {
-        let keys = linked.keys.iter().map(|key| {
+        let keys = offer.keys.iter().map(|key| {
             fact(
                 "Key",
-                mono(key.id(), cx)
+                mono(key.clone(), cx)
                     .id("fingerprint")
                     .role(Role::Label)
-                    .aria_label(key.id())
+                    .aria_label(key.clone())
                     .test_support(),
                 cx,
             )
         });
         let keys: Vec<_> = keys.collect();
-        let text = "This computer will show and run what this build server signs. Add it only if \
-                    you know whose it is, and if this key is the one that “rampe key show” prints \
-                    there.";
+        let (what, place) = offer.place.clone();
         let done = done.clone();
         dialog
             .width(px(480.))
-            .title(format!("Trust the build server “{}”?", linked.name))
+            .title(offer.heading.clone())
             .child(
                 v_flex()
                     .gap_4()
-                    .child(muted(text, cx))
+                    .child(muted(offer.text, cx))
                     .child(
                         v_flex()
                             .gap_2()
-                            .child(fact("Address", mono(linked.url.to_string(), cx), cx))
+                            .child(fact(what, mono(place, cx), cx))
                             .children(keys),
                     )
-                    .children(renamed.clone().map(|text| muted(text, cx))),
+                    .children(offer.note.clone().map(|text| {
+                        muted(text.clone(), cx)
+                            .id("offer-note")
+                            .role(Role::Status)
+                            .aria_label(text)
+                            .test_support()
+                    })),
             )
             .footer(
                 DialogFooter::new()
@@ -343,7 +358,7 @@ pub fn confirm_server(
 }
 
 /// Asks whether releases of a source may be built here, `whose` follows “releases”. As in
-/// [`confirm_server`], the Enter key only closes it, and the button that stands out changes
+/// [`confirm_source`], the Enter key only closes it, and the button that stands out changes
 /// nothing.
 pub fn confirm_building(
     whose: String,
