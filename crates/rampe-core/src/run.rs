@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
@@ -472,13 +472,20 @@ impl Running {
     fn wait_for_exit(&mut self, stop: &AtomicBool) -> Result<ExitStatus> {
         let mut asked: Option<Instant> = None;
         let failed = |e| Error::new(Kind::Io, format!("lost track of the app: {e}"));
+        let group = Pid::from_child(&self.child);
         loop {
+            // A process that was just being started when the signal went out can have missed it. On
+            // macOS nothing prevents that. Whoever started it has ended now, so none can follow. The
+            // group can't be another one yet, because nobody has asked for the status so far.
+            let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            if asked.is_some() && matches!(waitid(WaitId::Pid(group), look), Ok(Some(_))) {
+                let _ = kill_process_group(group, Signal::TERM);
+            }
             // Signals are sent only between this check and the next, when the process id can't
             // have been given to another process yet.
             if let Some(status) = self.child.try_wait().map_err(failed)? {
                 return Ok(status);
             }
-            let group = Pid::from_child(&self.child);
             match asked {
                 None if stop.load(Ordering::Relaxed) => {
                     let _ = kill_process_group(group, Signal::TERM);

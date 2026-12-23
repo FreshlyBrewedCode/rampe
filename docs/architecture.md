@@ -202,7 +202,7 @@ A run gets its own directory and the environment variables `RAMPE_RUN_DIR`, `RAM
 
 Rampe records output, exit status and times. The log keeps the first and last 4 MiB of standard output and error together. Anything the app writes to `RAMPE_RUN_DIR` belongs to the report, up to 256 MiB and 1000 files in order of name. What goes over, anything that isn't a plain file, and names that a report can't have (below) are deleted when the run ends and listed as dropped.
 
-An app runs in its own process group. Stopping sends SIGTERM to the group and SIGKILL after five seconds. **If the launcher is killed**, the app keeps running and its run still counts as running, because the app itself holds the run's lock as its standard input. When it ends, the run is `lost`: log and files are there, the exit status isn't.
+An app runs in its own process group. Stopping sends SIGTERM to the group and SIGKILL after five seconds. When the app has ended, what is left of the group gets SIGTERM once more, because a process that was just starting can have missed the first one. **If the launcher is killed**, the app keeps running and its run still counts as running, because the app itself holds the run's lock as its standard input. When it ends, the run is `lost`: log and files are there, the exit status isn't.
 
 ### Reports
 

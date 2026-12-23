@@ -24,6 +24,14 @@ use rampe_ui::app;
 use rampe_ui::model::{Ahead, Intent, Library, Sending, Server, Snapshot, State, Where};
 use rampe_ui::view::{Launcher, Section};
 
+/// With the key that this platform uses. Ctrl-A selects everything on Linux and is Home on a Mac.
+fn shortcut(key: &str) -> String {
+    match cfg!(target_os = "macos") {
+        true => format!("cmd-{key}"),
+        false => format!("ctrl-{key}"),
+    }
+}
+
 /// A window, what it asked for, and the engine behind it. Intents reach the engine only when a
 /// test passes them on, so that a test sees that nothing else happened.
 struct Screen<'a> {
@@ -906,7 +914,7 @@ fn a_run_that_ends_waits_for_whoever_has_just_clicked(cx: &mut TestAppContext) {
     screen.show(&ending.data);
     let actions: [fn(&mut Screen); 3] = [
         |screen| screen.click(("release", 2usize)),
-        |screen| screen.with(|window, cx| window.press("ctrl-3", cx)),
+        |screen| screen.with(|window, cx| window.press(&shortcut("3"), cx)),
         |screen| {
             let far = gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 1.));
             screen.with(|window, cx| window.scroll(("release", 1usize), far, cx));
@@ -997,7 +1005,7 @@ fn what_is_typed_while_the_window_closes_is_kept(cx: &mut TestAppContext) {
         window.click("ok", cx);
         window.render_frame(cx);
         window.click("note-area", cx);
-        window.press("ctrl-a", cx);
+        window.press(&shortcut("a"), cx);
         window.input("Much slower", cx);
     });
     assert_eq!(saved(&run).note.as_deref(), Some("Much slower"));

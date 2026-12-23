@@ -11,7 +11,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use common::front::Front;
-use common::{Answer, LOGIN, Machine, id, raw, send};
+use common::{Answer, LOGIN, Machine, id, raw, send, split};
 use rampe_core::Kind;
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
@@ -28,10 +28,29 @@ const REPORT: &str = "application/x-rampe-report";
 const JSON: &str = "application/json";
 const NOTE: &str = "application/x-rampe-note+json";
 
-/// A request in the shape that launchers use.
+/// A request in the shape that launchers use. Like them it sends the body only when the server
+/// wants it. A server that has said no closes, and a body that is still on its way would then take
+/// the answer away. How much of one fits into the system before that differs between Linux and macOS.
 fn change(address: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> Answer {
-    let headers = ["Rampe-Request: 1", &format!("Content-Type: {content_type}")];
-    post(address, path, &headers, body)
+    let mut stream = TcpStream::connect(address).unwrap();
+    let patience = Some(Duration::from_secs(20));
+    stream.set_read_timeout(patience).unwrap();
+    let length = body.len();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nRampe-Request: 1\r\nContent-Type: {content_type}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let mut byte = [0];
+    while !answer.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() > 0 {
+        answer.push(byte[0]);
+    }
+    if answer.starts_with(b"HTTP/1.1 100 ") {
+        answer.clear();
+        stream.write_all(body).unwrap();
+    }
+    stream.read_to_end(&mut answer).unwrap();
+    split(&answer)
 }
 
 fn post(address: SocketAddr, path: &str, headers: &[&str], body: &[u8]) -> Answer {
@@ -1252,6 +1271,26 @@ fn bad_notes_change_nothing() {
     check("reading", answer, 404, "");
 
     assert_eq!(change(address, &path, NOTE, fine).status, 200);
+}
+
+/// Otherwise the launcher only sees a broken connection, and tries that again and again.
+#[test]
+fn the_reason_arrives_while_a_large_report_is_on_its_way() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut run = run_json(&release);
+    run["note"] = json!("\u{1b}[2J");
+    // More than the system holds for a connection.
+    let body = report(&run, &vec![b'x'; 30_000_000]);
+    let answer = change(address, &path_of(&release), REPORT, &body);
+    assert_eq!(answer.status, 400);
+    assert!(
+        answer.text().contains("control characters"),
+        "{}",
+        answer.text()
+    );
+    assert_eq!(count(&machine.store.root().join("runs")), 0);
 }
 
 #[test]
