@@ -127,12 +127,14 @@ impl Store {
     pub(crate) fn token_for(&self, linked: &LinkedRepository) -> Result<Option<Token>> {
         let name = &linked.name;
         let path = self.token_path(name);
-        if !path.exists() {
-            return Ok(None);
-        }
         let wrong = |e: Error| Error {
             login: Some(Login::Wrong),
             ..e
+        };
+        // Also a link to nowhere is something that somebody put there.
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other.at(&path).map_err(wrong)?,
         };
         let bytes = files::read_private(&path, LARGEST_FILE, "token").map_err(wrong)?;
         let again = format!(

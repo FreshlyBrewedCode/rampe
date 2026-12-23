@@ -2140,8 +2140,24 @@ fn a_token_for_something_else_is_not_sent() {
         assert!(!format!("{state:?}").contains(TOKEN));
         assert!(state.problem.is_some());
     }
-    fs::write(scene.file("apps"), good).unwrap();
+    // One that is there and can't be read isn't none.
+    fs::remove_file(scene.file("apps")).unwrap();
+    std::os::unix::fs::symlink("nowhere", scene.file("apps")).unwrap();
+    scene.github.asked();
+    assert!(scene.fails().contains("it wasn't asked"));
+    assert!(scene.github.asked().is_empty());
+    fs::remove_file(scene.file("apps")).unwrap();
+    scene.set(TOKEN);
     scene.download(&one).unwrap();
+
+    // Everybody on the way could read it there, so such a source is none, whatever its token says.
+    let source = scene.launcher.store.root().join("github/apps.toml");
+    let honest = fs::read_to_string(&source).unwrap();
+    let plain = "http://api.example.com";
+    fs::write(&source, honest.replace(&url, plain)).unwrap();
+    fs::write(scene.file("apps"), good.replace(&url, plain)).unwrap();
+    let error = scene.launcher.store.added(&id("apps")).unwrap_err();
+    assert_eq!(error.kind, Kind::Invalid, "{error}");
 }
 
 /// GitHub locks a person out for a while who comes with wrong tokens again and again.
