@@ -16,7 +16,7 @@ There is no background service on the launcher's computer. Window and CLI share 
 
 ## Manifest
 
-*Built, except for publishing `[source]`.*
+*Built, except for what `[source]` does.*
 
 `rampe.toml` describes how to build and run an app. The publisher reads it. The launcher only reads the signed release made from it.
 
@@ -75,13 +75,13 @@ play = ["tools/islands", "solo"]
 - **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
 - Unknown keys are errors.
 
-`[source]` is checked. Publishing it comes with local builds in wave 2, until then `rampe publish` says that it is left out.
+`[source]` is checked today and left out when publishing. What it becomes is [below](#source-payloads).
 
 **The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown or that can't be seen. In a title or a note such characters are allowed, and the CLI prints a mark in their place. It is for people, nothing is looked up by it.
 
 ## Release and signature
 
-*Built, except for unsigned sources.*
+*Built, except for [source payloads](#source-payloads) with format 3.*
 
 A release is a JSON document plus a detached Ed25519 signature over its exact bytes with a fixed context prefix. It names every payload by SHA-256 and size, so the signature covers the files too.
 
@@ -108,7 +108,7 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 - A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
 - In code this is a chain of types: `TrustedSource` → `Release` → `Build` → `Running`. Each can only be made from the one before, so an unverified release can't be started by mistake.
 - `rampe server invite` prints a link, `rampe://source?url=…&key=…&name=…`. The key travels in the link, not from the server it describes. The launcher shows name, address and fingerprint and asks before adding.
-- Sources without Rampe signatures (a plain git branch, GitHub releases made elsewhere) are possible, but the user picks *unsigned* explicitly and the UI keeps saying so.
+- What has no Rampe signature is never a release. A git branch can be followed as an [unsigned source](#unsigned-branches), which is another type, another place in the store and another command, and says so everywhere.
 
 What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. **An app runs as the user, without a sandbox.** It can change whatever the user can: its own unpacked files, those of other releases and sources, the pinned keys in `sources/`, and on a build machine the publishing key. So the signature says who made what is started, not that it is harmless. Trust a source only as far as you would run its programs by hand.
 
@@ -120,9 +120,46 @@ What this does not cover: whoever controls the build machine's account can publi
 
 Packing refuses links that leave the payload or lead nowhere, and anything that is no file, directory or link. Unpacking checks the hash first, then accepts only what packing makes. It refuses absolute paths, `.` and `..`, hard links, devices, two entries for one path, files whose directory didn't come first, and more or fewer bytes than the signed `unpacked_size`. Links are created last, so nothing is written through one, and each must lead to something inside.
 
+### Source payloads
+
+*Not built.* A release can carry its source: the project's files as they were when it was published, signed like a build. [Local builds](#local-builds) are made from it, and a working copy (wave 3) starts from it. There is one definition for both.
+
+```toml
+[source]                         # alone it says: publish the source too
+exclude = ["art/raw"]            # files or directories that stay out
+targets = ["linux-x86_64"]       # where it can be built, everywhere if left out
+needs = "Godot 4.5 and Rust"     # one line for people, Rampe checks nothing of it
+build = ["tools/islands", "build"]
+[source.run]                     # without it, nobody can build it
+play = ["tools/islands", "solo"]
+```
+
+- **It is the manifest's directory, and in it the files that git tracks**, with the content that they have in the working tree. So changes that aren't committed are in it, and the record says `dirty` as always. Files come from the working tree and not from `git archive`, because that knows only commits.
+- **A file that is neither tracked nor ignored stops publishing**, with its name. It could be a new file without which nothing builds, or a password. Rampe can't tell, and either guess would do harm in silence. `git add` or an ignore rule says it. A tracked file that was deleted is left out. Submodules and sparse checkouts are refused by name unless `exclude` covers them, and so is a directory without git.
+- **`[source]` in the manifest means that every release carries it**, `rampe publish --no-source` leaves it out of one. It is packed before the build commands run, so nothing that they leave gets into it.
+- **It is an archive like any other**, by the rules of [payload archives](#payload-archives) for links, names and modes. Unchanged source is one file in the store, however many releases have it. At most 1 GB unpacked and 100,000 files, checked when publishing, and the error names the largest directories. Every release costs this on the server, and agents publish many.
+- **The record names it as a payload** `{"kind": "source", "sha256": …, "size": …, "unpacked_size": …}` without a target. Every version of Rampe reads that already, in format 1 too. So source alone needs no new format, and launchers that weren't updated go on playing the builds next to it.
+- **Nobody gets it unasked.** `fetch`, Play and preparing take the build for this platform only. `rampe fetch RELEASE --source` gets the source, and `rampe releases unpack RELEASE DIR` puts it, checked, into a new directory outside the store. Neither runs anything.
+
+**Format 3** adds one object, `source`, for what the payload alone doesn't say:
+
+```json
+"source": {
+  "dir": "games/sunward", "left_out": ["art/raw"],
+  "targets": ["linux-x86_64"], "needs": "Godot 4.5 and Rust",
+  "build": ["tools/islands", "build"], "run": { "play": ["tools/islands", "solo"] }
+}
+```
+
+- `dir` is where the manifest's directory is in its repository, missing if that is the top. `left_out` is what `exclude` kept out of it. Whoever puts the files on top of the commit again needs both, or everything that was left out would look deleted.
+- All fields are optional, and an empty object isn't written. A release has format 3 only if it needs one of them. With a manifest at the top of its repository, no `exclude` and no `[source.run]`, it stays format 1 or 2, byte for byte.
+- Readers check what the publisher checks: there is a source payload, `run` names only actions of the record and at least one that isn't hidden, the commands follow the rules of the manifest, `needs` has no characters that deceive, and `build` or `targets` without `run` are refused.
+- The commands are in the record and nowhere else. The `rampe.toml` in the payload is a file like the others and is never read, so there can't be two answers.
+- A release still needs at least one build. Source is what is left when a platform has none, not another way to publish.
+
 ## Sources
 
-*The local directory and build servers are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. GitHub releases and git branches become further implementations.
+*The local directory and build servers are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. [GitHub releases](#github-releases) become a further implementation. A git branch doesn't, because it has nothing to verify.
 
 A build server is added with its address and key and gets a name on this computer, in `sources/<name>.toml`. The name also names the directory of its releases, so a key never counts for anything but its own source. Removing a source removes its releases and keeps its runs.
 
@@ -146,15 +183,69 @@ The same file says whether reports go there. What is [prepared](#launcher) of it
 - **It always ends.** One sync takes at most ten minutes and 10,000 new releases. What it has by then is kept, and the next one goes on. A server that says "nothing changed" to somebody who knows nothing is reported as broken.
 - **The client trusts nothing.** Everything it reads has a limit in size and time, redirects are never followed, proxies aren't used, and plain `http` is accepted only for this computer. Certificates are checked against the public roots.
 
+### GitHub releases
+
+*Not built.* A GitHub repository can be a place for signed releases, as a build server is: the key is pinned when it is added, and GitHub is trusted with nothing. Such a source is as good as a build server, and its releases go the same way from `TrustedSource` to `Running`.
+
+**A Rampe release there** is one GitHub release with the tag `rampe/<app>/<release>` and the assets `release.json`, `release.sig` and one file per payload, named by its SHA-256. Names, texts and dates that GitHub shows count for nothing. A GitHub release with another tag is left out without a word. One with this tag that doesn't hold is refused with the reason, like everywhere.
+
+- **Rampe uploads nothing.** `rampe releases export RELEASE DIR` writes these files into a new directory, and `scripts/publish-github` gives them to `gh`: as a draft first, which is published when all files are there, so that nobody sees half a release. Rampe then needs no code and no token that can write. A CI job can do the same.
+- **That is not publishing over the network.** What the concept puts off is a route by which another computer adds something to a store. Here the release is made and signed on the build machine as always, and a finished copy is laid somewhere else.
+- **Whoever can read the repository can read all of it**, also a source payload with changes that were never pushed. `export` says so if there is one.
+- **Without a key it can't be added**, and a repository that has no such release yet says so. Releases that somebody made without Rampe never appear. They have no manifest, their files have any form, and nothing says how to start them. A browser is better at downloading those. Whoever can add a `rampe.toml` can also publish with Rampe.
+
+**Reading** is GitHub's REST API over the same client, with the same limits.
+
+- The address is `https://api.github.com`, from the source's file, so that tests can bring their own server on loopback. Plain `http` is accepted only there, as for a build server. GitHub Enterprise has a path in its address and is not supported yet.
+- Of an answer only tags, the numbers of assets, their names and sizes are used, and addresses are made from those. An address in an answer is never followed, with one exception: a file is handed out by a redirect to GitHub's storage. Rampe reads it, asks there once with a client that has no token, accepts only `https`, and follows nothing further. The client's own way to follow redirects stays off, although it drops the header too: this must not depend on a default.
+- **A sync ends** after ten minutes, 1000 GitHub releases (ten pages, newest first) or when GitHub says that it was asked too often. What it has by then is kept. **A list that wasn't read to its end says nothing about what is missing**: then nothing counts as expired or gone.
+- A new release costs two requests, and GitHub allows 60 an hour without a token. The newest come first, the rest with a later sync. With a token there are thousands.
+- There is no waiting for changes. While the window is open it asks every five minutes, with the mark of the last answer, and at once with *Look now* or `rampe sync`. After too many questions it rests until the time that GitHub names, at most an hour, and says until when. That is no error.
+- A payload that isn't among the assets is `expired`. A repository that was moved answers with a redirect. That isn't followed, and Rampe says that it has to be added again.
+
+**The token** for a private repository:
+
+- It is one file per source, `tokens/<name>`, mode 0600 in a directory with 0700, refused if others can read it, like the publishing key. Not the Mac's keychain: the app is signed ad hoc, so each new version is another program to it, and a person would be asked again after every update. The file is as safe as the account, and that is said where it is asked for.
+- It is typed into a hidden prompt or a field that never shows it again, or read from standard input (`rampe source token NAME`). It is never an argument, never taken from the environment, and never handed to an app or a build. It goes with its source.
+- It is sent only to the address that the source's file names, which the token's file repeats. In code it is a type that can't be printed or serialized, so no log, error or report can have it.
+- It needs a fine-grained token for this one repository with *Contents: read-only*, and nothing else. For a classic token, which can write to everything, Rampe warns. An app that Rampe starts could read the file, so the less it can do the better.
+
+**Reports stay here.** The source has nowhere to send them, and an issue or a comment would be a third party (principle 5). They don't go to a build server with the same key either: a person has to be able to tell from the source where a report goes. If such a server has the same release, the window says so.
+
+**It is stored** as `github/<name>.toml` with `repository`, `api` and `keys`, never in `sources/`.
+
+- An older Rampe doesn't look there. Its releases are in `releases/<name>/` like others, and since that version knows no key for the name, it shows them as refused. It can neither start them nor break on them.
+- An older Rampe can give the name to a build server, because it sees no source. Then the build server has it, and the GitHub source counts for nothing until the name is free, and `source list` says so. No release changes its key by this: each is checked against the key of the source that has the name.
+- One of these files that can't be read switches off its own source and nothing else. That one bad file stops the whole store is a mistake of `sources/` that isn't repeated.
+- Names are unique among all kinds. `prepare/` and `building/` repeat repository and keys as they do for a build server. Renaming works the same way too, but notes its steps in `github/rename.json`: an older Rampe finds nothing to do for a `rename.json` about a source that it doesn't see, and removes it half done.
+
+### Unsigned branches
+
+*Not built, and whether it will be is open, see the [roadmap](roadmap.md).* A branch of a GitHub repository, as source that is built and run on this computer. Nothing about it is signed, so nothing about it may look as if it were.
+
+- **It is not a source in the sense above.** The types are `UnsignedSource` → `Snapshot` → `UnsignedBuild`, none of them can become a `Release` or a `Build`, and no function takes either. What it is called is `unsigned:NAME/APP@COMMIT`, which is no id anywhere else.
+- **Everything of it is below `unsigned/<name>/`** in the store: its file, its commits, what was built and its runs. Nothing outside refers to it, and an older Rampe never looks inside.
+- **It has commands of its own**, `rampe unsigned add|list|build|run|remove`. `run`, `releases` and `sync` don't know it, so no script gets one by accident. With `--json` it is in lists of its own.
+- **It has only the tip of the branch**, as far as there is a `rampe.toml` with `[source.run]` at the top of the repository, and what a person built of earlier ones. A branch can have thousands of commits, and each would be an entry that somebody has to build first.
+- **Files come as GitHub's archive of the commit**, because a Mac has no `git` without Xcode. Submodules aren't in it, and large files may be only pointers. It has another form than Rampe's archives and gets an unpacker of its own with the same refusals and the limits of a source payload. That it is this commit is only GitHub's word.
+- **Signed commits don't count.** They are another system of keys and identities. Taking GitHub's own mark for them would mean to trust GitHub, and that is what *unsigned* says already.
+- **There is one question**, when it is added, and Enter closes it: *Anybody who can push to `main` of OWNER/REPO decides what runs on this computer, with all your rights. Nothing checks it. Nothing is built or started until you press it.* That allows building as well. Without building there would only be a list of things that can't be used, so an unsigned branch isn't added without it.
+- **Afterwards** it has its own group in the window, never that of a signed app with the same name. *Unsigned* stands on each entry, on its page and on its runs, and in the buttons: *Build unsigned*, *Play unsigned*. A new commit appears and is not built.
+- **Its reports go nowhere.** It keeps the last two that were built, and they never count towards the size at which signed releases have to go.
+
+A branch that people should play without tools is better built on the build machine: a script there fetches it and runs `rampe publish`.
+
 ### Links
 
 *Built.* `rampe://source?url=…&key=…&name=…` adds a build server, `rampe://release?key=<fingerprint>&app=…&release=…` shows a release. The fingerprint says which source is meant, because every launcher names its sources itself. A link with an unknown, missing or repeated part is refused. No link starts anything or trusts anybody: a person presses Play, and a person confirms a build server.
+
+*Not built:* `rampe://source?repository=OWNER/REPO&key=…&name=…` for signed GitHub releases, printed by `rampe key invite --repository OWNER/REPO`. A launcher from before it says that it doesn't know `repository` and asks for an update. There is no link for an unsigned branch and none that carries a token. If two sources have the same key, a release link means the one that has the release, a build server first.
 
 ## Build server
 
 *Built.* [server.md](server.md) says how to run it and lists the routes.
 
-State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.** The server hands out names, signed records and payload files exactly as they are. It never reads the private key.
+State is the store below, a directory and not a database. `rampe publish` writes into it on the same machine under a lock. **There is no network route that publishes.** ([GitHub releases](#github-releases) are copies of what was published here.) The server hands out names, signed records and payload files exactly as they are. It never reads the private key.
 
 It refuses to listen on anything but loopback. `tailscale serve` in front of it speaks TLS and adds `Tailscale-User-Login`. Every route, also an unknown one, needs exactly one such header with an allowed login. Before that, the request must be for a name that the server knows, which is this computer's own or `public_url`, so that no web page can reach it under another one. Without an allowed login the server refuses to start, except with `--unauthenticated-for-development`. The header is only as good as the machine: whoever has an account on it can reach the port and claim any login.
 
@@ -180,9 +271,9 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 ### States
 
-*Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · not for this platform · expired · refused.
+*Built, except for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · built here · not for this platform · expired · refused.
 
-**Preparing in the background** is a setting per app: nothing, the newest release, or all that the server still has. *Built for builds.* Source will only be built where building is allowed. A window that is open does it, or `rampe sync --prepare` once. `rampe-core` decides what comes next (`Store::look_ahead`), the same for both. A prepared release is downloaded, checked and unpacked in the same way as for somebody who presses Play, so that this press then starts it at once. Nothing is ever started.
+**Preparing in the background** is a setting per app: nothing, the newest release, or all that the server still has. *Built.* It never builds and never fetches source, also not where building is allowed: that would run a program from a release that nobody pressed. A window that is open does it, or `rampe sync --prepare` once. `rampe-core` decides what comes next (`Store::look_ahead`), the same for both. A prepared release is downloaded, checked and unpacked in the same way as for somebody who presses Play, so that this press then starts it at once. Nothing is ever started.
 
 - **Only what stays.** What the next cleanup would remove isn't downloaded, and neither is what a person removed from this computer by hand. The latter is a marker in the store, and goes when somebody downloads the release.
 - **Not what somebody stopped.** A download that a person stopped is left alone until somebody asks for that release again, or the window is opened again.
@@ -191,6 +282,43 @@ The window ends its apps when it closes, after asking. Runs that were started el
 - **It is nobody's until somebody wants it.** Preparing doesn't count as [fetched or run](#storage), so what was only prepared is the first to make room for something newer. A press on Download or Play makes it count.
 - **One at a time, and last.** The window waits until nothing has changed for four seconds. It stops at once when somebody presses Play or Download, or while anything runs on this computer, and goes on from there later. A download takes network, disk and processor for its hash. Whether a game stutters from that depends on the game, and Rampe knows nothing about the game, so it never downloads while one runs. A download that a person asked for goes on, as before.
 - **A failure** rests for a minute, then twice as long each time, up to an hour. It is one release that rests, or all of a server that can't be reached. Nothing is asked of a server while it doesn't answer at all. `sync --prepare` doesn't wait: it leaves the rest of a server that can't be reached, and everything after an error of the disk, and names what it left.
+
+### Local builds
+
+*Not built.* A release that has no build for this platform but [source](#source-payloads) for it can be built on this computer, if a person allowed that for its source. It may need whatever the app needs. The normal path stays a build that is ready.
+
+**Allowed** is off for every source, also for `local`. It says that Rampe may offer to build and to start what was built, not that it does so by itself.
+
+- `rampe source set NAME --build on` asks, and so does *Allow building…* in the window: *Building runs programs from releases of NAME on this computer, with all your rights. They are signed by its key, but what they make is checked by nobody. Each build is still your press.* `--yes` answers it for scripts. Nothing else gives this permission, no flag of `run` or `build` either.
+- It is a file `building/<name>.toml` that repeats address or repository and keys, for the same reasons as [`prepare/`](#sources). It is there only while building is allowed. Without it, one for another server or one that can't be read, building isn't allowed. When somebody takes the permission back, what was built can't be started any more either.
+
+**What Play is** in each state. A release with a build for this platform is never built here, so there are never two answers. An expired build stays expired.
+
+| State | `--json` | Window | `rampe run` |
+| --- | --- | --- | --- |
+| Needs building, allowed | `needs-building` | *Build*, with the size of the source and what `needs` says | Ends with 5 and names `--build` |
+| Needs building, not allowed | `building-not-allowed` | No Play. "There is only source for this computer", and *Allow building…* | Ends with 5 and names `source set --build on` |
+| Built here | `built-here` | *Play*, with "built on this computer" beside it | Starts it |
+| The source is gone | `expired` | As today | As today |
+
+As after a download, nothing starts when a build ends in the window. `rampe build RELEASE` builds and ends, `--again` starts over. `rampe run --build` fetches the source, builds and then starts, because whoever types it has said all of that. A release without a build whose `source.targets` leave out this platform is not for this platform.
+
+**It is a type of its own**, `LocalBuild`, made from a `Release`, its verified source and the permission. It can't become a `Build`, because its files are in no signature: the release says who wrote the source, not what a compiler here made of it. `Running` and the record of the run say which of the two was started.
+
+**Where:** `made-here/<id>/tree` in the store. `<id>` is a SHA-256 of the source's hash, the `source` object of the record and the platform. So the same source is built once, and renaming a source doesn't matter.
+
+- The source is checked and unpacked there and built in place, because many tools write absolute paths into what they make. `made.json` appears when the build has succeeded. A directory without it that nobody has locked is garbage and is removed.
+- The result is the whole directory. An action starts there with its command from `source.run`, then variant and extra arguments as always. A program with a `/` must be a file that is really inside, a bare name comes from `PATH`.
+- Every build starts from nothing. Caches outside of it are the business of the app's own tools.
+- It belongs to the releases that it can be made from and goes when their files go. It counts towards the size with them. An older Rampe counts it as other files and leaves it alone, so its cleanup may take older releases sooner than expected.
+
+**How:** the command runs with the person's own environment and rights, no standard input, in its own process group, and *Stop* ends it like an app. `RAMPE_*` variables are removed, then `RAMPE_APP`, `RAMPE_RELEASE` and, if there is one, `RAMPE_COMMIT` are set. There is no repository in the directory, so git is kept from finding one further up (`GIT_CEILING_DIRECTORIES`). A program that a Mac opened from the Finder has a `PATH` with only the system's own programs. So the window asks the person's login shell for its `PATH` before a build, waits five seconds at most, and writes into the log which one it used. A build has no time limit, because nobody knows how long a good one takes, but it is never invisible: the window shows its log, and closing the window asks.
+
+**A build is recorded as a run**, with its log, its end and the action `build`, and has `made_here: "build"`. Starting what was built has `made_here: "run"`. An ordinary run has no such field.
+
+- **A failed build goes back to the build server** like a run that ended badly, by the same setting. Whoever published source that can't be built needs to hear it. One that succeeded or was stopped stays here: `runs wait` would take it for somebody who played.
+- The first line of the log says that this was built, or ran, on that computer from source. A build server from before this drops the field `made_here` and keeps the log, so it can't be mistaken there.
+- The window asks for no note about a build. One can be written.
 
 ## Runs and reports
 
@@ -253,6 +381,9 @@ sources/<source>.toml               a build server: its address and pinned keys,
                                     gets reports
 prepare/<source>.toml               only while something is prepared of its apps: what, and for
                                     which address and keys
+github/<source>.toml                not built: signed releases on GitHub: repository and keys
+tokens/<source>                     not built: what reads a private repository
+building/<source>.toml              not built: only while building is allowed for it
 rename.json                         only while a source gets another name
 keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
@@ -264,6 +395,8 @@ releases/<source>/<app>/<release>.removed
 blobs/<sha256>                      payloads as published or downloaded
 partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
+made-here/<id>/                     not built: made on this computer from a release's source
+unsigned/<name>/                    not built: an unsigned branch with all that is of it
 runs/<run>/                         run.json, output.log, files/, lock. Also received reports
 downloads/<name>                    offered besides releases, unsigned, never cleaned up
 changes.log                         what was changed over the network, and what the server removed
