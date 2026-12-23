@@ -95,16 +95,21 @@ pub async fn change(
             Refusal::new(StatusCode::SERVICE_UNAVAILABLE, why)
         })?),
     };
-    let body = BodyReader {
+    let mut body = BodyReader {
         body,
         silence: shared.silence,
         handle: Handle::current(),
         piece: Bytes::new(),
+        is_open: false,
     };
     let apply = move || {
         let _turn = turn;
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
-        apply(&shared, login, &path, length, body)
+        let answer = apply(&shared, login, &path, length, &mut body);
+        if answer.is_err() {
+            body.finish();
+        }
+        answer
     };
     let done = tokio::task::spawn_blocking(apply).await;
     done.unwrap_or_else(|_| Err(Refusal::broken()))
@@ -115,7 +120,7 @@ fn apply(
     login: Option<String>,
     path: &[&str],
     length: u64,
-    body: BodyReader,
+    body: &mut BodyReader,
 ) -> Result<Answer, Refusal> {
     let store = &shared.store;
     let failed = |e: Error| Refusal::change(&e);
@@ -247,7 +252,7 @@ fn set_policy(
     json(&PolicyAnswer { settings, planned })
 }
 
-fn read_json<T: DeserializeOwned>(body: BodyReader, limit: u64) -> Result<T, Refusal> {
+fn read_json<T: DeserializeOwned>(body: &mut BodyReader, limit: u64) -> Result<T, Refusal> {
     let mut bytes = Vec::new();
     let read = body.take(limit).read_to_end(&mut bytes);
     let bad = |e: String| Refusal::change(&Error::invalid(format!("can't read the request: {e}")));
@@ -265,11 +270,26 @@ struct BodyReader {
     silence: Duration,
     handle: Handle,
     piece: Bytes,
+    /// Whether some of it was read and more can follow.
+    is_open: bool,
+}
+
+impl BodyReader {
+    /// Reads what is left for nothing. Whoever is in the middle of sending would see a connection
+    /// that breaks instead of an answer, and not learn why the server doesn't want it. That is no
+    /// more than its length, which was allowed. A body that nobody has begun to read stays where it
+    /// is: launchers wait before they send it.
+    fn finish(&mut self) {
+        if self.is_open {
+            let _ = io::copy(self, &mut io::sink());
+        }
+    }
 }
 
 impl Read for BodyReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         while self.piece.is_empty() {
+            self.is_open = false;
             let body = &mut self.body;
             let next = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
             let silence = self.silence;
@@ -279,6 +299,7 @@ impl Read for BodyReader {
                 Ok(Some(Err(e))) => return Err(io::Error::other(e)),
                 Ok(Some(Ok(frame))) => self.piece = frame.into_data().unwrap_or_default(),
             }
+            self.is_open = true;
         }
         let read = buffer.len().min(self.piece.len());
         buffer[..read].copy_from_slice(&self.piece.split_to(read));

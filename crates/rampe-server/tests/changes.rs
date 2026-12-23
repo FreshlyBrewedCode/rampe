@@ -1273,6 +1273,26 @@ fn bad_notes_change_nothing() {
     assert_eq!(change(address, &path, NOTE, fine).status, 200);
 }
 
+/// Otherwise the launcher only sees a broken connection, and tries that again and again.
+#[test]
+fn the_reason_arrives_while_a_large_report_is_on_its_way() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let address = machine.serve_openly();
+    let mut run = run_json(&release);
+    run["note"] = json!("\u{1b}[2J");
+    // More than the system holds for a connection.
+    let body = report(&run, &vec![b'x'; 30_000_000]);
+    let answer = change(address, &path_of(&release), REPORT, &body);
+    assert_eq!(answer.status, 400);
+    assert!(
+        answer.text().contains("control characters"),
+        "{}",
+        answer.text()
+    );
+    assert_eq!(count(&machine.store.root().join("runs")), 0);
+}
+
 #[test]
 fn a_run_may_be_called_like_a_part_of_the_path() {
     let machine = Machine::new();

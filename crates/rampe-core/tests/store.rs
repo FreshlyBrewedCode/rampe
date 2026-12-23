@@ -562,17 +562,50 @@ fn nothing_goes_while_it_is_prepared_or_runs() {
     // Stopping it ends the script and its `sleep`, long before the 30 seconds.
     let record = running.wait(&AtomicBool::new(true)).unwrap();
     assert!(matches!(record.outcome, Outcome::Killed { .. }));
-    // The other tests start processes too, and one of them can hold a copy of the lock for an
-    // instant. So it may take more than one look.
+    // The other tests start processes too, and one of them can hold a copy of the lock until its
+    // own program starts. macOS looks at a new program first, which can take a while. So it may take
+    // more than one look, but never as long as the `sleep`.
     let gone = || {
         let cleaned = store.clean(&STRICT, tomorrow(), false).unwrap();
         cleaned.releases[0].reason == Reason::Old
     };
-    assert!((0..100).any(|_| {
+    assert!((0..500).any(|_| {
         std::thread::sleep(Duration::from_millis(20));
         gone()
     }));
     assert_eq!(store.runs().unwrap().len(), 1);
+}
+
+/// Also what the app starts in the moment in which it is stopped.
+#[test]
+fn nothing_of_an_app_survives_that_it_is_stopped() {
+    let machine = Machine::new();
+    let release = machine.publish();
+    let store = &machine.store;
+    let mut runs = Vec::new();
+    for delay in 0..20 {
+        let build = store.prepare(&machine.local(), &release, &Target::current());
+        let request = run::Request {
+            action: Some(id("wait")),
+            ..run::Request::default()
+        };
+        let running = run::start(store, build.unwrap(), request, None).unwrap();
+        std::thread::sleep(Duration::from_millis(delay));
+        let record = running.wait(&AtomicBool::new(true)).unwrap();
+        assert!(matches!(record.outcome, Outcome::Killed { .. }));
+        runs.push(record.run);
+    }
+    // Each process of a run holds the lock of the run. The `sleep` would for 30 seconds.
+    let ended = |run: &Id| {
+        let lock = store.root().join("runs").join(run.as_str()).join("lock");
+        let lock = fs::File::open(lock).unwrap();
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            lock.try_lock_shared().is_ok()
+        })
+    };
+    let left: Vec<_> = runs.iter().filter(|run| !ended(run)).collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
