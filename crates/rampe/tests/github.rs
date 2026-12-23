@@ -10,8 +10,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use common::{Machine, until};
-use fake::{Answer, GitHub, REPOSITORY};
+use common::{Machine, kill, until};
+use fake::{Answer, GitHub, REPOSITORY, has_secret};
 use serde_json::{Value, json};
 
 fn message(error: &Value) -> &str {
@@ -716,9 +716,16 @@ fn a_token_that_is_given_in_another_way_is_not_taken_or_repeated() {
         (&["apps", "--token", TOKEN], 2, "--token"),
         (&["lab"], 2, "is a build server"),
         (&["lab", "--remove"], 0, "had no token"),
-        (&["nobody"], 3, "no source `nobody`"),
-        (&["nobody", "--remove"], 3, "no source `nobody`"),
-        (&["local"], 3, "no source `local`"),
+        (&["nobody"], 3, "is never an argument"),
+        (&["nobody", "--remove"], 3, "is never an argument"),
+        (&["local"], 3, "no source with that name"),
+        // In place of the name, or together with it.
+        (&[TOKEN], 2, "is never an argument"),
+        (&[TOKEN, "--remove"], 2, "take it back on GitHub"),
+        (&[&format!("apps={TOKEN}")], 2, "is never an argument"),
+        (&[&format!("apps:{TOKEN}")], 2, "is never an argument"),
+        (&[&format!("apps {TOKEN}")], 2, "is never an argument"),
+        (&[TOKEN, "apps"], 2, "is never an argument"),
     ];
     for (args, code, words) in cases {
         let args = [&["source", "token"], args].concat();
@@ -731,15 +738,162 @@ fn a_token_that_is_given_in_another_way_is_not_taken_or_repeated() {
         assert_eq!(code, 2, "{said}");
         assert!(said.contains("no token") && !said.contains(TOKEN));
     }
+    // An old one could be the name of a source.
+    let old = "0123456789abcdef0123456789abcdef01234567";
+    for args in [&[old][..], &[old, "--remove"], &[old, "--json"]] {
+        let args = [&["source", "token"], args].concat();
+        let (code, said) = with_input(&here, &args, "");
+        assert_eq!(code, 3, "{said}");
+        assert!(said.contains("take it back on GitHub") && !said.contains(old));
+    }
+    // Where git keeps one.
+    let address = format!("https://x:{TOKEN}@github.com/o/r");
+    let encoded = address.replace('@', "%40");
+    let link = format!("rampe://source?repository={encoded}&key=a&name=b");
+    for args in [
+        &["source", "add", "--repository", &address, "--key", "a"][..],
+        &["source", "add", "--url", &address, "--key", "a"],
+        &["source", "add", "--repository", &encoded, "--key", "a"],
+        &["source", "add", &address],
+        &["source", "add", &link],
+        &["source", "add", &link, &address],
+        &["key", "invite", "--repository", &address],
+        &["server", "invite", "--url", &address],
+    ] {
+        let (code, said) = with_input(&here, args, "");
+        assert_eq!(code, 2, "{args:?}: {said}");
+        assert!(!said.contains(TOKEN), "{args:?}: {said}");
+    }
     let tokens = here.path("store/tokens");
     assert!(!tokens.exists() || fs::read_dir(tokens).unwrap().count() == 0);
+}
+
+/// A terminal, and Rampe that asks for a token there. Returns when it does.
+fn ask_on_terminal(here: &Machine) -> (fs::File, fs::File, std::process::Child, Vec<u8>) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&person).unwrap();
+    unlockpt(&person).unwrap();
+    let name = ptsname(&person, Vec::new()).unwrap();
+    let mut open = fs::OpenOptions::new();
+    let open = open.read(true).write(true);
+    let terminal = open.open(name.to_str().unwrap()).unwrap();
+    let end = |file: &fs::File| Stdio::from(file.try_clone().unwrap());
+    let child = here
+        .command(&["source", "token", "apps"])
+        .stdin(end(&terminal))
+        .stdout(end(&terminal))
+        .stderr(end(&terminal))
+        .spawn()
+        .unwrap();
+    let mut person = fs::File::from(person);
+    let mut said = Vec::new();
+    let mut byte = [0];
+    while !said.ends_with(b"paste it: ") {
+        person.read_exact(&mut byte).unwrap();
+        said.push(byte[0]);
+    }
+    (person, terminal, child, said)
+}
+
+/// Whatever ends Rampe while it asks, except for `kill -9`, leaves a terminal that shows what
+/// somebody types.
+#[test]
+fn a_signal_leaves_the_terminal_as_it_was() {
+    use rustix::termios::{LocalModes, tcgetattr};
+    use std::os::unix::process::ExitStatusExt;
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &GitHub::start());
+    for (name, number) in [("-HUP", 1), ("-INT", 2), ("-QUIT", 3), ("-TERM", 15)] {
+        let (_person, terminal, mut child, _) = ask_on_terminal(&here);
+        let modes = || tcgetattr(&terminal).unwrap().local_modes;
+        let shown = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+        assert!(!modes().intersects(shown), "{name}");
+        kill(name, &child);
+        until("it ends", || child.try_wait().unwrap().is_some());
+        // As if nobody had listened for it.
+        assert_eq!(child.wait().unwrap().signal(), Some(number), "{name}");
+        assert!(modes().contains(shown), "{name}");
+    }
+    assert!(!here.path("store/tokens/apps").exists());
+}
+
+/// What `rampe watch` says about a token is what somebody has to know to help it, whatever it said
+/// before.
+#[test]
+fn whoever_watches_hears_what_is_wrong_with_the_token() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    github.hide(TOKEN);
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    give(&there, &github, &release);
+    add(&here, &there, &github);
+    let set = |token: &str| {
+        let (code, said) = with_input(&here, &["source", "token", "apps"], token);
+        assert_eq!(code, 0, "{said}");
+    };
+    set(TOKEN);
+    let is_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let down = is_down.clone();
+    github.lie(move |_| {
+        let is_down = down.load(std::sync::atomic::Ordering::Relaxed);
+        Some(Answer::new(if is_down { 500 } else { 401 }))
+    });
+    let mut child = here
+        .command(&["watch"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It says nothing if this waits in vain, so somebody ends it.
+    let (lines, heard) = std::sync::mpsc::channel();
+    let errors = BufReader::new(child.stderr.take().unwrap()).lines();
+    std::thread::spawn(move || {
+        for line in errors.map_while(std::io::Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let next = || heard.recv_timeout(std::time::Duration::from_secs(60));
+    let mut hears = |words: &[&str]| {
+        let line = next().unwrap_or_else(|_| {
+            let _ = child.kill();
+            panic!("it never said {words:?}")
+        });
+        for word in words {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        assert!(!line.contains("github_pat_"), "{line}");
+    };
+    let refused = ["doesn't accept the token", "once an hour"];
+    hears(&["answered 500", "Trying again until it works"]);
+    is_down.store(false, std::sync::atomic::Ordering::Relaxed);
+    hears(&refused);
+    // Another one that is as bad.
+    set("github_pat_TEST_wrong");
+    hears(&refused);
+    // One that isn't sent.
+    let file = here.path("store/tokens/apps");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    fs::set_permissions(&file, mode).unwrap();
+    hears(&["chmod 600", "once an hour"]);
+    // The other way around too.
+    is_down.store(true, std::sync::atomic::Ordering::Relaxed);
+    set(TOKEN);
+    hears(&["answered 500", "Trying again until it works"]);
+    github.be_honest();
+    set(TOKEN);
+    hears(&["is back"]);
+    here.json(0, &["source", "remove", "apps"]);
+    hears(&["was removed"]);
+    until("it ends", || child.try_wait().unwrap().is_some());
 }
 
 /// On a terminal it is asked for, and what is typed isn't shown. The terminal is as before then.
 #[test]
 fn a_token_that_is_typed_is_not_shown() {
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    use rustix::termios::tcgetattr;
+    use rustix::termios::{LocalModes, tcgetattr};
     let [here, there] = [Machine::new(), Machine::new()];
     there.text(0, &["key", "create"]);
     add(&here, &there, &GitHub::start());
@@ -750,32 +904,13 @@ fn a_token_that_is_typed_is_not_shown() {
         ("\r".to_owned(), 2, "there is nothing in it"),
         (format!("{TOKEN}\r"), 0, "is set"),
     ] {
-        let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        grantpt(&person).unwrap();
-        unlockpt(&person).unwrap();
-        let name = ptsname(&person, Vec::new()).unwrap();
-        let mut open = fs::OpenOptions::new();
-        let open = open.read(true).write(true);
-        let terminal = open.open(name.to_str().unwrap()).unwrap();
-        let before = tcgetattr(&terminal).unwrap().local_modes;
-        let end = |file: &fs::File| Stdio::from(file.try_clone().unwrap());
-        let mut child = here
-            .command(&["source", "token", "apps"])
-            .stdin(end(&terminal))
-            .stdout(end(&terminal))
-            .stderr(end(&terminal))
-            .spawn()
-            .unwrap();
-        let mut person = fs::File::from(person);
-        let mut said = Vec::new();
+        let (mut person, terminal, mut child, mut said) = ask_on_terminal(&here);
         let mut byte = [0];
-        while !said.ends_with(b"paste it: ") {
-            person.read_exact(&mut byte).unwrap();
-            said.push(byte[0]);
-        }
         person.write_all(typed.as_bytes()).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(code));
-        assert_eq!(tcgetattr(&terminal).unwrap().local_modes, before);
+        let shown = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+        let modes = tcgetattr(&terminal).unwrap().local_modes;
+        assert!(modes.contains(shown | LocalModes::IEXTEN));
         // Its end, so that all of the rest can be read.
         (&terminal).write_all(b"\x07").unwrap();
         while byte != *b"\x07" {
@@ -866,21 +1001,22 @@ fn a_token_is_in_its_file_and_nowhere_else() {
     let (_, renamed) = with_input(&here, &rename, "");
     all += &(said + &renamed);
     assert!(all.contains("RAMPE_RUN_ID=") && all.contains("RAMPE_APP="));
-    assert!(!all.contains(TOKEN));
+    assert!(!has_secret(all.as_bytes(), TOKEN));
     assert!(github.check_token(TOKEN) > 5);
 
+    // The store, the home and the project of whoever did it, and of whoever published.
     let mut files = Vec::new();
-    all_files(&here.path("store"), &mut files);
+    all_files(here.dir.path(), &mut files);
+    all_files(there.dir.path(), &mut files);
+    for place in ["store/tokens/games", "project/rampe.toml"] {
+        assert!(files.contains(&here.path(place)), "{place}");
+    }
     assert!(files.iter().any(|path| path.ends_with("environment")));
-    let has_it = |path: &&PathBuf| {
-        let bytes = fs::read(path).unwrap();
-        let mut parts = bytes.windows(TOKEN.len());
-        parts.any(|part| part == TOKEN.as_bytes())
-    };
+    let has_it = |path: &&PathBuf| has_secret(&fs::read(path).unwrap(), TOKEN);
     let with_it: Vec<_> = files.iter().filter(has_it).collect();
     assert_eq!(with_it, [&here.path("store/tokens/games")]);
     here.json(0, &["source", "remove", "games"]);
     let mut files = Vec::new();
-    all_files(&here.path("store"), &mut files);
+    all_files(here.dir.path(), &mut files);
     assert!(!files.iter().any(|path| has_it(&path)));
 }

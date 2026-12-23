@@ -2152,6 +2152,8 @@ fn a_token_for_something_else_is_not_sent() {
     for text in bad {
         fs::write(scene.file("apps"), &text).unwrap();
         scene.github.asked();
+        let error = scene.sync().unwrap_err();
+        assert!(error.about_token().is_some());
         let message = scene.fails();
         assert!(message.contains("it wasn't asked"), "{message}");
         let message = scene.refuses_download(&one, Kind::Unreachable);
@@ -2161,18 +2163,29 @@ fn a_token_for_something_else_is_not_sent() {
         assert!(!format!("{state:?}").contains(TOKEN));
         assert!(state.problem.is_some());
     }
-    // One that is there and can't be read isn't none.
+    // One that is there and can't be read isn't none. It says nothing about the token, and is tried
+    // again as soon as any other error.
+    let is_of_the_disk = || {
+        scene.github.asked();
+        let mut follow = scene.follow();
+        for _ in 0..2 {
+            let error = scene.soon(|| follow.next(&scene.launcher.store));
+            let error = error.unwrap_err();
+            assert_eq!(error.kind, Kind::Unreachable);
+            assert!(error.about_token().is_none(), "{error}");
+            assert!(error.message.contains("it wasn't asked"), "{error}");
+            assert!(error.message.contains("tokens/apps"), "{error}");
+        }
+        assert!(scene.github.asked().is_empty());
+    };
     fs::remove_file(scene.file("apps")).unwrap();
     std::os::unix::fs::symlink("nowhere", scene.file("apps")).unwrap();
-    scene.github.asked();
-    assert!(scene.fails().contains("it wasn't asked"));
-    assert!(scene.github.asked().is_empty());
+    is_of_the_disk();
     fs::remove_file(scene.file("apps")).unwrap();
     fs::remove_dir(scene.file("")).unwrap();
     let dir = scene.launcher.store.root().join("tokens");
     fs::write(&dir, "").unwrap();
-    assert!(scene.fails().contains("it wasn't asked"));
-    assert!(scene.github.asked().is_empty());
+    is_of_the_disk();
     fs::remove_file(dir).unwrap();
     scene.set(TOKEN);
     scene.download(&one).unwrap();
@@ -2192,11 +2205,13 @@ fn a_token_for_something_else_is_not_sent() {
 fn a_token_that_does_not_work_is_not_tried_again() {
     let blocked = r#"{"message": "Resource not accessible by personal access token"}"#;
     let cases = [
-        (Answer::new(401), "has expired", true),
-        (Answer::new(403).body(blocked), "isn't allowed", false),
-        (Answer::new(404), "or the token isn't allowed", false),
+        (Answer::new(401), "has expired"),
+        (Answer::new(403).body(blocked), "isn't allowed"),
+        (Answer::new(404), "or the token isn't allowed"),
     ];
-    for (answer, words, is_wrong) in cases {
+    assert_eq!(Pace::default().login_rest, Duration::from_secs(60 * 60));
+    for (bad, words) in cases {
+        let answer = bad.clone();
         let scene = Private::new();
         scene.give("One");
         let store = &scene.launcher.store;
@@ -2207,7 +2222,7 @@ fn a_token_that_does_not_work_is_not_tried_again() {
         assert!(message.contains("rampe source token apps"), "{message}");
         assert_eq!(scene.github.asked().len(), 1);
 
-        // For a long time, and a wrong one never.
+        // Only after a long time, which is short here once.
         for login_rest in [pace().login_rest, Duration::from_millis(300)] {
             let mut follow = Follow::at_pace(
                 scene.linked.clone(),
@@ -2216,9 +2231,9 @@ fn a_token_that_does_not_work_is_not_tried_again() {
                     ..pace()
                 },
             );
-            assert!(follow.next(store).is_err());
+            let first = follow.next(store).unwrap_err();
             scene.github.asked();
-            let asks_again = !is_wrong && login_rest < Duration::from_secs(1);
+            let asks_again = login_rest < Duration::from_secs(1);
             std::thread::scope(|scope| {
                 let changing = scope.spawn(|| {
                     std::thread::sleep(Duration::from_millis(1500));
@@ -2230,7 +2245,9 @@ fn a_token_that_does_not_work_is_not_tried_again() {
                 let start = Instant::now();
                 let result = scene.soon(|| {
                     let mut result = follow.next(store);
-                    while asks_again && result.is_err() {
+                    while asks_again && let Err(error) = &result {
+                        // It is still the same one.
+                        assert_eq!(error.about_token(), first.about_token());
                         result = follow.next(store);
                     }
                     result
@@ -2243,11 +2260,12 @@ fn a_token_that_does_not_work_is_not_tried_again() {
             });
             let refused = scene.launcher.titles("apps");
             assert_eq!(refused, ["One"]);
-            let answer = match is_wrong {
-                true => Answer::new(401),
-                false => Answer::new(403).body(blocked),
-            };
+            let answer = bad.clone();
             scene.github.lie(move |_| Some(answer.clone()));
+            // Another one that doesn't work either is news.
+            scene.set(TOKEN);
+            let another = scene.soon(|| follow.next(store)).unwrap_err();
+            assert_ne!(another.about_token(), first.about_token());
         }
     }
 }
@@ -2267,7 +2285,7 @@ fn a_token_that_ends_in_between_is_no_fault_of_a_release() {
             is_file.then(|| Answer::new(status))
         });
         let error = scene.soon(|| follow.next(store)).unwrap_err();
-        assert!(error.is_about_token(), "{error}");
+        assert!(error.about_token().is_some(), "{error}");
         assert_eq!(scene.github.asked().len(), 2);
         // The same if it is the file of the token that changes meanwhile.
         let file = scene.file("apps");
@@ -2416,7 +2434,7 @@ fn a_redirect_takes_no_token_along() {
     assert_eq!(elsewhere.check_token(TOKEN), 0);
 }
 
-/// What GitHub answers never shows a token, even if it has it in it.
+/// What GitHub answers never shows a token, even if it has it in it, whichever question it is to.
 #[test]
 fn an_answer_that_repeats_the_token_shows_it_to_nobody() {
     let scene = Private::new();
@@ -2424,34 +2442,93 @@ fn an_answer_that_repeats_the_token_shows_it_to_nobody() {
     scene.sync().unwrap();
     let asset = |id| json!({"id": id, "name": TOKEN, "size": 1});
     let tag = "rampe/demo/20270101-000000-abcdef";
+    // Nobody is there, and somebody who knows no TLS.
+    let nobody = format!("https://127.0.0.1:1/{TOKEN}");
+    let plain = format!("https://{}/{TOKEN}", scene.github.storage);
     let answers = [
         Answer::new(401).body(TOKEN),
         Answer::new(403).body(format!("{{\"message\": \"{TOKEN}\"}}")),
         Answer::new(404).body(TOKEN),
         Answer::new(429).body(format!("rate limit {TOKEN}")),
         Answer::new(500).body(TOKEN),
-        Answer::new(302).header("Location", format!("https://{TOKEN}.example.com/{TOKEN}")),
+        Answer::new(302).header("Location", nobody),
+        Answer::new(302).header("Location", plain),
+        Answer::new(302).header("Location", format!("https://{TOKEN}@127.0.0.1/")),
         Answer::new(302).header("Location", format!("ftp://{TOKEN}")),
         Answer::new(200).body(TOKEN),
         Answer::json(&json!(TOKEN)),
         Answer::json(&json!([TOKEN])),
+        Answer::json(&json!({"tag_name": TOKEN, "assets": []})),
         Answer::json(&json!([{"tag_name": tag, "assets": TOKEN}])),
         Answer::json(&json!([{"tag_name": tag, "assets": [{"id": TOKEN}]}])),
         Answer::json(&json!([{"tag_name": tag, "assets": [asset(1), asset(2)]}])),
         Answer::json(&json!([{"tag_name": format!("rampe/demo/{TOKEN}"), "assets": []}])),
         Answer::new(200).header(TOKEN, TOKEN).header("Link", TOKEN),
+        Answer::new(200).header("Transfer-Encoding", TOKEN),
+        Answer::new(206).header("Content-Range", TOKEN),
     ];
-    for answer in answers {
-        let (shown, again) = (format!("{answer:?}"), answer.clone());
-        scene.github.lie(move |_| Some(answer.clone()));
-        let said = format!("{:?}", scene.sync());
-        assert!(!said.contains(TOKEN), "{shown}: {said}");
-        // An answer can have made it go.
-        scene.github.be_honest();
-        scene.sync().unwrap();
-        scene.github.lie(move |_| Some(again.clone()));
-        let said = format!("{:?}", scene.download(&one));
-        assert!(!said.contains(TOKEN), "{shown}: {said}");
+    let mut assets = Vec::new();
+    scene.change(|listed| assets = listed.assets.iter().map(|asset| asset.id).collect());
+    assert_eq!(assets.len(), 3);
+    let files = assets.iter();
+    let places = files.flat_map(|id| [format!("/assets/{id}"), format!("/file/{id}")]);
+    let mut places: Vec<String> = places.collect();
+    places.extend(["?per_page=".into(), "/tags/".into()]);
+    let store = &scene.launcher.store;
+    let all = || {
+        let source = scene.linked.online_with(store, pace().patience);
+        let release = source.release(&id("demo"), &one.record().release);
+        // The list goes last. It can say that the release is gone.
+        format!("{release:?} {:?} {:?}", scene.download(&one), scene.sync())
+    };
+    for place in places {
+        for answer in answers.clone() {
+            let what = format!("{place}: {answer:?}");
+            let lied = std::sync::Arc::new(AtomicBool::new(false));
+            let (here, has_lied) = (place.clone(), lied.clone());
+            scene.github.lie(move |asked| {
+                let is_it = match here.starts_with('?') {
+                    true => asked.path.contains(&here),
+                    false => asked.path.contains(&here) || asked.path.ends_with(&here),
+                };
+                has_lied.fetch_or(is_it, std::sync::atomic::Ordering::Relaxed);
+                is_it.then(|| answer.clone())
+            });
+            let said = all();
+            assert!(!said.contains(TOKEN), "{what}: {said}");
+            assert!(lied.load(std::sync::atomic::Ordering::Relaxed), "{what}");
+            // An answer can have made it go, and it can have arrived.
+            scene.github.be_honest();
+            scene.sync().unwrap();
+            store
+                .remove_files(&ReleaseRef::from(&scene.known(&one)))
+                .unwrap();
+        }
+    }
+
+    // As long as GitHub says, so that all of it is read and looked at.
+    let signature = "ab".repeat(64);
+    let fingerprint = "cd".repeat(16);
+    let signed = |key: &str| json!({"key": key, "signature": signature}).to_string();
+    for (name, text, words) in [
+        ("release.sig", signed(TOKEN), "names no key"),
+        ("release.sig", signed(&fingerprint), &*fingerprint),
+        ("release.sig", TOKEN.into(), "can't be read"),
+        ("release.json", TOKEN.into(), "doesn't match"),
+    ] {
+        let mut before = Vec::new();
+        scene.change(|listed| {
+            let asset = listed.asset(name);
+            before = std::mem::replace(&mut asset.bytes, text.clone().into_bytes());
+            asset.size = asset.bytes.len() as u64;
+        });
+        let said = all();
+        assert!(!said.contains(TOKEN) && said.contains(words), "{said}");
+        scene.change(|listed| {
+            let asset = listed.asset(name);
+            asset.size = before.len() as u64;
+            asset.bytes = before;
+        });
     }
 }
 
@@ -2660,6 +2737,89 @@ fn a_rename_that_cannot_be_finished_leaves_the_token() {
     fs::create_dir(root.join("github/rename.json")).unwrap();
     let _ = store.clean_by_policy(Timestamp::now(), false);
     assert!(scene.file("games").exists());
+}
+
+/// What can't be seen for a moment is not gone, and nothing of it is removed.
+#[test]
+fn a_source_that_cannot_be_seen_loses_nothing() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let scene = Private::new();
+    let store = &scene.launcher.store;
+    let root = store.root();
+    scene.give("One");
+    scene.sync().unwrap();
+    let kept = ["tokens/apps", "building/apps.toml", "prepare/apps.toml"];
+    for dir in ["building", "prepare"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("apps.toml"), "of apps").unwrap();
+    }
+    let nothing_goes = || {
+        let _ = store.clean_by_policy(Timestamp::now(), false);
+        let machine = &scene.machine;
+        assert_eq!(
+            store.add_source(&server("apps", machine)).unwrap_err().kind,
+            Kind::Io
+        );
+        assert_eq!(
+            store.add_repository(&scene.linked).unwrap_err().kind,
+            Kind::Io
+        );
+        assert_eq!(store.remove_added(&id("apps")).unwrap_err().kind, Kind::Io);
+        assert_eq!(store.added(&id("apps")).unwrap_err().kind, Kind::Io);
+        for path in kept {
+            assert!(root.join(path).exists(), "{path}");
+        }
+        assert!(!root.join("sources/apps.toml").exists());
+    };
+    // It is a link to another disk, which isn't there now.
+    let (dir, disk) = (root.join("github"), root.join("disk"));
+    fs::rename(&dir, &disk).unwrap();
+    symlink("disk", &dir).unwrap();
+    scene.sync().unwrap();
+    fs::rename(&disk, root.join("away")).unwrap();
+    nothing_goes();
+    fs::remove_file(&dir).unwrap();
+    fs::rename(root.join("away"), &dir).unwrap();
+    // The file itself is one.
+    let file = dir.join("apps.toml");
+    fs::rename(&file, root.join("away")).unwrap();
+    symlink("../nowhere", &file).unwrap();
+    nothing_goes();
+    fs::remove_file(&file).unwrap();
+    fs::rename(root.join("away"), &file).unwrap();
+    // Nobody may look. Root may.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&dir).is_err() {
+        nothing_goes();
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    scene.sync().unwrap();
+}
+
+/// Whoever crashes between writing a token and moving it into place leaves a copy.
+#[test]
+fn no_copy_of_a_token_stays() {
+    let scene = Private::new();
+    let store = &scene.launcher.store;
+    let left = store.root().join("tmp/0123456789abcdef");
+    let crash = || {
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join(".lock"), "").unwrap();
+        fs::write(left.join("token"), scene.text()).unwrap();
+    };
+    crash();
+    scene.set(TOKEN);
+    assert!(!left.exists());
+    crash();
+    assert!(store.remove_token(&id("apps")).unwrap());
+    assert!(!left.exists());
+    // Also if there is no other.
+    crash();
+    assert!(!store.remove_token(&id("apps")).unwrap());
+    assert!(!left.exists());
+    crash();
+    when_free(|| store.remove_added(&id("apps")));
+    assert!(!left.exists());
 }
 
 /// An older Rampe removes and renames a repository and leaves its token.

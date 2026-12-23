@@ -13,13 +13,17 @@ use rampe_core::{Error, Kind, Result};
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use rustix::termios::{tcgetattr, tcsetattr};
 use serde_json::json;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 use crate::github;
 use crate::output::{self, Output};
 
 #[derive(Args)]
 pub struct Token {
-    name: Id,
+    /// Read here and not by clap, which would repeat a token that somebody gives in its place.
+    #[arg(help = "What the source is called on this computer")]
+    name: String,
     /// Forget the token that it has. That doesn't take it back on GitHub.
     #[arg(long)]
     remove: bool,
@@ -28,17 +32,35 @@ pub struct Token {
     never: Vec<String>,
 }
 
+/// For whoever gives something else than the name of a source. It can be a token, so it is never
+/// repeated.
+const NEVER: &str = "A token is never an argument: other programs can see those, and the shell writes them down. If that was one, take it back on GitHub and make another. `rampe source token NAME` asks for it, or reads it from standard input";
+
+/// The source with this name. The error doesn't repeat the name: an old token can look like one.
+fn added(store: &Store, name: &Id) -> Result<Added> {
+    store.added(name).map_err(|e| match e.kind {
+        Kind::NotFound => Error::not_found(format!(
+            "there is no source with that name, see `rampe source list`. {NEVER}"
+        )),
+        _ => e,
+    })
+}
+
 pub fn token(store: &Store, args: Token) -> Result<Output> {
-    let name = &args.name;
     if !args.never.is_empty() {
         return Err(Error::invalid(format!(
-            "a token is never an argument: other programs can see those, and the shell writes them down. If that was one, take it back on GitHub and make another. `rampe source token {name}` asks for it, or reads it from standard input"
+            "that is more than the name of a source. {NEVER}"
         )));
     }
+    let Ok(name) = &args.name.parse::<Id>() else {
+        return Err(Error::invalid(format!(
+            "that is no name of a source, see `rampe source list`. {NEVER}"
+        )));
+    };
     if args.remove {
         return remove(store, name);
     }
-    let linked = match store.added(name)? {
+    let linked = match added(store, name)? {
         Added::GitHub(linked) => linked,
         Added::Server(_) => {
             return Err(Error::invalid(format!(
@@ -73,7 +95,7 @@ fn remove(store: &Store, name: &Id) -> Result<Output> {
         ),
         false => ("unchanged", format!("`{name}` had no token\n")),
     };
-    match store.added(name) {
+    match added(store, name) {
         Ok(source) => done(store, &source, what, text),
         // It was left of a source that is gone, or whose file can't be read.
         Err(_) if was => Ok(Output::new(
@@ -133,11 +155,26 @@ fn warning(is_of: TokenType) -> Option<&'static str> {
 /// The terminal as it was, again at the end of this.
 struct Hidden(Termios);
 
+/// A signal that ends Rampe while it asks would leave the terminal without echo.
+fn show_again_on_signals(before: &Termios) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
+    let before = before.clone();
+    // Until the end of the process: nobody else in this command listens for these.
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &before);
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+    });
+    Ok(())
+}
+
 impl Hidden {
     /// Shows nothing of what is typed, and hands over each key, also Ctrl-C: a signal would end
     /// Rampe and leave the terminal like this.
-    fn start() -> rustix::io::Result<Self> {
+    fn start() -> std::io::Result<Self> {
         let before = tcgetattr(std::io::stdin())?;
+        show_again_on_signals(&before)?;
         let mut hidden = before.clone();
         hidden.local_modes -= LocalModes::ECHO
             | LocalModes::ECHONL
@@ -158,7 +195,7 @@ impl Drop for Hidden {
 }
 
 fn ask() -> Result<Secret> {
-    let failed = |e| Error::new(Kind::Io, format!("can't hide what is typed: {e}"));
+    let failed = |e: std::io::Error| Error::new(Kind::Io, format!("can't hide what is typed: {e}"));
     let hidden = Hidden::start().map_err(failed)?;
     eprint!("Token, not shown while you type or paste it: ");
     let _ = std::io::stderr().flush();

@@ -58,11 +58,17 @@ pub enum TokenType {
 impl Token {
     /// Reads all of it, and leaves out space around the token.
     pub fn read(input: impl Read) -> Result<Self> {
+        // Room for some space around it.
+        const LIMIT: usize = LONGEST + 1024;
         let mut bytes = Vec::new();
         input
-            .take(LONGEST as u64 + 1024)
+            .take(LIMIT as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| Error::new(Kind::Io, format!("can't read the token: {e}")))?;
+        // Whatever comes after that would be left out without a word.
+        if bytes.len() > LIMIT {
+            return Err(Error::invalid("that is no token: it is too long"));
+        }
         Self::from_bytes(bytes.trim_ascii())
     }
 
@@ -91,7 +97,8 @@ impl Token {
         }
     }
 
-    /// For a question to the API that the token is for. The client shows such a header nowhere.
+    /// For a question to the API that the token is for. The client hides such a header where it shows
+    /// a question, and what it sends is in no log, see below.
     pub(crate) fn header(&self) -> Result<HeaderValue> {
         let header = HeaderValue::from_str(&format!("Bearer {}", self.0));
         // Not the error's own words.
@@ -100,6 +107,14 @@ impl Token {
         Ok(header)
     }
 }
+
+/// The client's library writes each request as it is into the log at the level `trace`, where no
+/// mark on a header helps. Nothing in Rampe has a log. So that nobody adds one and gets tokens in
+/// it, `Cargo.toml` takes this level out of every build.
+const _: () = assert!(
+    !matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Trace),
+    "the log would have tokens in it"
+);
 
 /// Which file a token was in. Another one, also with the same token, has another mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,15 +143,20 @@ impl Store {
         let name = &linked.name;
         let path = self.token_path(name);
         let wrong = |e: Error| Error {
-            login: Some(Login::Wrong),
+            login: Some(Login::default()),
             ..e
         };
         // Also a link to nowhere is something that somebody put there.
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other.at(&path).map_err(wrong)?,
+            other => other.at(&path)?,
         };
-        let bytes = files::read_private(&path, LARGEST_FILE, "token").map_err(wrong)?;
+        let bytes = files::read_private(&path, LARGEST_FILE, "token");
+        let bytes = bytes.map_err(|e| match e.kind {
+            // It says nothing about the token if a disk fails. That can pass by itself.
+            Kind::Io => e,
+            _ => wrong(e),
+        })?;
         let again = format!(
             "Set one with `rampe source token {name}`, or remove it with `rampe source token {name} --remove`"
         );
@@ -204,7 +224,9 @@ impl Store {
         self.forget_token(&lock, name)
     }
 
-    pub(crate) fn forget_token(&self, _lock: &StoreLock, name: &Id) -> Result<bool> {
+    pub(crate) fn forget_token(&self, lock: &StoreLock, name: &Id) -> Result<bool> {
+        // Whoever crashed while setting one can have left a copy.
+        self.sweep(lock)?;
         let path = self.token_path(name);
         match fs::remove_file(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -223,7 +245,7 @@ impl Store {
         }
         for name in files::names(&self.root().join("tokens"))? {
             if let Ok(name) = name.parse()
-                && !self.has_repository(&name)
+                && !self.has_repository(&name)?
             {
                 self.forget_token(lock, &name)?;
             }
@@ -249,6 +271,9 @@ mod tests {
             assert!(!format!("{header:?}").contains(good.trim()));
         }
         let long = "x".repeat(LONGEST + 1);
+        // More than is read.
+        let hidden = format!("tok{}secret", " ".repeat(6000));
+        let lines = format!("tok{}secret", "\n".repeat(6000));
         for bad in [
             "",
             " \n",
@@ -256,7 +281,11 @@ mod tests {
             "secret\nX-More: 1",
             "secr\u{e9}t",
             "a\0b",
+            "tok\nsecret",
+            "tok\r\n\r\nsecret\n",
             &long,
+            &hidden,
+            &lines,
         ] {
             let error = Token::read(bad.as_bytes()).unwrap_err();
             assert_eq!(error.kind, Kind::Invalid);

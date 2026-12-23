@@ -196,22 +196,29 @@ impl GitHub {
         self.state.lock().unwrap().private = Some(token.to_owned());
     }
 
-    /// Looks at every question since the start. The token may only be in the header of one to the
-    /// API that is made for it. Returns how many had it.
+    /// Looks at every question since the start. One to the API has the header with this token or no
+    /// login at all, and one to the storage has none. It is nowhere else in any form. Returns how
+    /// many had it.
     #[track_caller]
     pub fn check_token(&self, token: &str) -> usize {
         let ever = self.state.lock().unwrap().ever.clone();
         let mut had_it = 0;
         for asked in ever {
-            let expected = format!("Bearer {token}");
-            let is_its = asked.headers.get("authorization") == Some(&expected);
-            let count = asked.raw.matches(token).count();
-            assert_eq!(count, usize::from(is_its), "{asked:?}");
-            if asked.to_storage {
-                let raw = asked.raw.to_ascii_lowercase();
-                assert!(!raw.contains("authorization") && !raw.contains("cookie"));
+            let expected = format!("authorization: Bearer {token}");
+            let is_login = |line: &&str| {
+                let line = line.to_ascii_lowercase();
+                line.contains("authorization") || line.contains("cookie")
+            };
+            let (logins, rest): (Vec<&str>, Vec<&str>) = asked.raw.lines().partition(is_login);
+            assert!(!has_secret(rest.join("\n").as_bytes(), token), "{asked:?}");
+            match logins[..] {
+                [] => {}
+                [login] if !asked.to_storage => {
+                    assert_eq!(login, expected, "{asked:?}");
+                    had_it += 1;
+                }
+                _ => panic!("{asked:?}"),
             }
-            had_it += count;
         }
         had_it
     }
@@ -298,6 +305,62 @@ impl GitHub {
             false => answer,
         }
     }
+}
+
+/// Whether a secret is in there, as it is or in a way that programs write it: as base64 with
+/// anything around it, percent-encoded or in hex.
+pub fn has_secret(bytes: &[u8], secret: &str) -> bool {
+    let hex = |before: &str, upper: bool| -> String {
+        let digits = secret.bytes().map(|byte| match upper {
+            true => format!("{before}{byte:02X}"),
+            false => format!("{before}{byte:02x}"),
+        });
+        digits.collect()
+    };
+    let mut forms = vec![secret.to_owned()];
+    for upper in [true, false] {
+        forms.extend([hex("%", upper), hex("", upper)]);
+    }
+    // With 0 to 2 bytes before it. Only the digits that are of nothing else.
+    for before in 0..3 {
+        let padded = ["\0".repeat(before), secret.to_owned()].concat();
+        let whole = padded.len() / 3 * 3;
+        let digits = base64(&padded.as_bytes()[..whole]);
+        let own = &digits[(before * 8).div_ceil(6)..];
+        forms.extend([own.to_owned(), own.replace('+', "-").replace('/', "_")]);
+    }
+    forms.iter().any(|form| {
+        let mut parts = bytes.windows(form.len());
+        parts.any(|part| part == form.as_bytes())
+    })
+}
+
+/// Of whole groups of three bytes.
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let groups = bytes.as_chunks::<3>().0.iter().flat_map(|group| {
+        let bits = group
+            .iter()
+            .fold(0, |bits, byte| bits << 8 | usize::from(*byte));
+        [18, 12, 6, 0].map(|shift| char::from(digits[bits >> shift & 63]))
+    });
+    groups.collect()
+}
+
+#[test]
+fn a_secret_is_found_in_every_form() {
+    let secret = "github_pat_TEST_b51c7e0d";
+    // Made with `base64`, of the secret after nothing, `x:` and `me:`.
+    for text in [
+        "a github_pat_TEST_b51c7e0d.",
+        "Z2l0aHViX3BhdF9URVNUX2I1MWM3ZTBk",
+        "eDpnaXRodWJfcGF0X1RFU1RfYjUxYzdlMGQ=",
+        "Ymw6Z2l0aHViX3BhdF9URVNUX2I1MWM3ZTBk",
+        "6769746875625f7061745f544553545f6235316337653064",
+    ] {
+        assert!(has_secret(text.as_bytes(), secret), "{text}");
+    }
+    assert!(!has_secret(b"github_pat_TEST", secret));
 }
 
 fn sum(text: &str) -> u64 {

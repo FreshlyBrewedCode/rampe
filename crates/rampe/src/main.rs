@@ -361,7 +361,7 @@ fn main() -> ExitCode {
     if let Some(code) = window::open() {
         return code;
     }
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| without_logins(e).exit());
     let json = cli.json;
     let (output, code) = match execute(cli) {
         Ok(done) => done,
@@ -382,6 +382,19 @@ fn main() -> ExitCode {
     // A reader that has seen enough, such as `head`, is no reason to fail.
     let _ = std::io::stdout().write_all(text.as_bytes());
     ExitCode::from(code)
+}
+
+/// Clap repeats what it can't read. An address with a login in it must not get into a log like that.
+fn without_logins(mut error: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    for kind in [ContextKind::InvalidValue, ContextKind::InvalidArg] {
+        if let Some(ContextValue::String(text)) = error.get(kind)
+            && (text.contains('@') || text.contains("%40"))
+        {
+            error.insert(kind, ContextValue::String("…".into()));
+        }
+    }
+    error
 }
 
 fn execute(cli: Cli) -> Result<(Output, u8)> {

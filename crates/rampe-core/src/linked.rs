@@ -298,7 +298,7 @@ impl Store {
                 "`{name}` is what was published on this computer, choose another name"
             )));
         }
-        if self.has_source(name) || self.has_repository(name) {
+        if self.has_source(name)? || self.has_repository(name)? {
             return Err(Error::invalid(format!(
                 "there is a source `{name}` already. Choose another name, or remove it with `rampe source remove {name}`"
             )));
@@ -516,7 +516,7 @@ impl Store {
         let Ok(Rename { from, to }) = serde_json::from_slice(&bytes) else {
             return done();
         };
-        if self.has_source(&from)
+        if self.has_source(&from)?
             && let Err(e) = self.move_source(&from, &to)
         {
             self.move_back(&from, &to)?;
@@ -534,7 +534,7 @@ impl Store {
 
     /// The source file goes last. Until then its releases have no key and are refused.
     fn move_source(&self, from: &Id, to: &Id) -> Result<()> {
-        if self.has_source(to) {
+        if self.has_source(to)? {
             return Err(in_the_way(&self.source_path(to)));
         }
         files::remove_empty(&self.releases_of(to));
@@ -576,7 +576,7 @@ impl Store {
     /// Also says whether what is prepared was still in the source file.
     fn read_source(&self, name: &Id) -> Result<(Linked, bool)> {
         let path = self.source_path(name);
-        if !path.exists() {
+        if !files::is_there(&path)? {
             return Err(Error::not_found(format!(
                 "there is no source `{name}`, see `rampe source list`"
             )));
@@ -620,8 +620,9 @@ impl Store {
         })
     }
 
-    pub(crate) fn has_source(&self, name: &Id) -> bool {
-        self.source_path(name).exists()
+    /// Whether there is a file about a build server with this name.
+    pub(crate) fn has_source(&self, name: &Id) -> Result<bool> {
+        files::is_there(&self.source_path(name))
     }
 
     /// Forgets a source with its key and its releases. Its runs stay. Fails before it changes
@@ -640,10 +641,11 @@ impl Store {
         for release in &releases {
             self.check_removable(lock, release)?;
         }
+        // A repository that a build server has hidden is there again after this, with its token.
+        let is_hiding = self.has_source(name)? && self.has_repository(name)?;
         // First, so that nothing is allowed for whoever has the name after a crash.
         self.forget_building(lock, name)?;
-        // A repository that a build server has hidden is there again after this, with its token.
-        if !(self.has_source(name) && self.has_repository(name)) {
+        if !is_hiding {
             self.forget_token(lock, name)?;
         }
         for path in [file, &self.prepare_path(name)] {
@@ -680,7 +682,7 @@ impl Store {
                 })
             }
             // A file about a repository that can't be read is no reason to stop anything else.
-            Err(e) if e.kind == Kind::NotFound || !self.has_source(name) => {
+            Err(e) if e.kind == Kind::NotFound || matches!(self.has_source(name), Ok(false)) => {
                 Ok(TrustedSource::new(name.clone(), Vec::new(), directory))
             }
             Err(e) => Err(e),

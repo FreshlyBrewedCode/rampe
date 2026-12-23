@@ -5857,6 +5857,7 @@ dependencies = [
  "hex",
  "icu_normalizer",
  "jiff 1.1.1",
+ "log",
  "percent-encoding",
  "rustix",
  "serde",

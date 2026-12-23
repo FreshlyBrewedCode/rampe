@@ -3,6 +3,8 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
+use crate::token::Mark;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What went wrong, coarse enough to act on. The CLI maps each kind to an exit code.
@@ -74,13 +76,11 @@ pub struct Error {
     pub(crate) login: Option<Login>,
 }
 
-/// What asking again can change about a login that didn't work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Login {
-    /// Nothing, until there is another token.
-    Wrong,
-    /// Somebody may let the token in later. GitHub doesn't say which it is.
-    NotAllowed,
+/// Which token didn't work, for whoever follows a source. Two of these are the same if nobody has
+/// changed the token in between. It has nothing of the token itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Login {
+    pub(crate) asked_with: Option<Mark>,
 }
 
 impl Error {
@@ -96,9 +96,9 @@ impl Error {
     }
 
     /// Whether it is about the token for a private repository. Then the source isn't asked again
-    /// for a long time, but at once when it gets another token.
-    pub fn is_about_token(&self) -> bool {
-        self.login.is_some()
+    /// for an hour, but at once when it gets another token.
+    pub fn about_token(&self) -> Option<&Login> {
+        self.login.as_ref()
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

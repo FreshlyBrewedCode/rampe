@@ -664,6 +664,8 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
     let mut follow = Follow::new(linked.clone());
     let mut failing = false;
     let mut said = None;
+    // What was said last about the token, and which one that was.
+    let mut denied = None;
     loop {
         match follow.next(store) {
             Ok(synced) => {
@@ -671,6 +673,7 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                     eprintln!("`{name}` is back");
                 }
                 failing = false;
+                denied = None;
                 // It can stay like that for long.
                 if synced.unfinished != said
                     && let Some(why) = &synced.unfinished
@@ -689,15 +692,20 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                 return;
             }
             Err(e) => {
-                if !failing {
+                let now = e
+                    .about_token()
+                    .map(|login| (login.clone(), e.message.clone()));
+                // What helps is something else then, so it counts as news also while it fails.
+                if !failing || now != denied {
                     let why = output::printable(&output::continued(&e.message));
-                    let then = match e.is_about_token() {
-                        true => "It is asked again when it has another token, or much later",
+                    let then = match now.is_some() {
+                        true => "It is asked again when it has another token, and once an hour",
                         false => "Trying again until it works",
                     };
                     eprintln!("warning: `{name}`: {why}. {then}");
                 }
                 failing = true;
+                denied = now;
                 // Some releases can have been learned all the same.
                 if news.send(Synced::default()).is_err() {
                     return;

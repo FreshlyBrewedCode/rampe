@@ -29,7 +29,7 @@ use ureq::{Agent, Body};
 
 use crate::error::{Error, Kind, Login, Result};
 use crate::files;
-use crate::link::{ServerUrl, is_loopback};
+use crate::link::{ServerUrl, check_no_login, is_loopback};
 use crate::linked::gone;
 use crate::model::{BlobId, Id, Payload, Target};
 use crate::release::{RECORD_LIMIT, SIGNATURE_LIMIT, Unverified};
@@ -84,6 +84,7 @@ impl Repository {
 impl FromStr for Repository {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
+        check_no_login(text)?;
         let bad = |why: &str| {
             let text: String = text.chars().take(200).collect();
             let text = text.escape_debug();
@@ -230,6 +231,16 @@ fn is_this_computer(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
+/// What went wrong with a connection, without the names in a certificate. Those are from whoever
+/// answered, or from the address that GitHub gave for a file.
+fn own_words(error: &ureq::Error) -> String {
+    let text = error.to_string();
+    match text.contains("certificate") && (text.contains("valid for") || text.contains('"')) {
+        true => "its certificate is for another name".into(),
+        false => text,
+    }
+}
+
 /// Where GitHub hands out a file, if that is an address that may be asked.
 fn storage_address(location: Option<&str>, api: &ServerUrl) -> std::result::Result<Uri, String> {
     let location = location.ok_or("without an address")?;
@@ -324,7 +335,7 @@ impl GitHub {
                 "not found, or private. Look whether the name is right. A private one needs a token, `rampe source token {name}` asks for it"
             )),
             true => Error {
-                login: Some(Login::NotAllowed),
+                login: Some(Login::default()),
                 ..self.failed(format!(
                     "not found, or the token isn't allowed to read it. Look whether the name is right, and whether the token is for this repository, with the permission Contents: read-only. `rampe source token {name}` sets another one"
                 ))
@@ -335,7 +346,7 @@ impl GitHub {
     fn wrong_token(&self) -> Error {
         let name = &self.linked.name;
         Error {
-            login: Some(Login::Wrong),
+            login: Some(Login::default()),
             ..self.failed(format!(
                 "it doesn't accept the token. That is wrong, has expired or was taken back. `rampe source token {name}` sets a new one"
             ))
@@ -351,7 +362,7 @@ impl GitHub {
         );
         // Before anything is sent. One that can't be used is no reason to ask without it.
         let token = self.store.token_for(&self.linked).map_err(|e| Error {
-            login: e.login,
+            login: e.login.clone(),
             ..self.failed(format!("it wasn't asked: {e}"))
         })?;
         let has_token = token.is_some();
@@ -373,7 +384,7 @@ impl GitHub {
             .timeout_per_read(Some(self.patience.silence))
             .build()
             .call()
-            .map_err(|e| self.failed(e))?;
+            .map_err(|e| self.failed(own_words(&e)))?;
         match response.status() {
             StatusCode::OK => Ok(response),
             StatusCode::NOT_MODIFIED if question.mark.is_some() => Ok(response),
@@ -419,7 +430,7 @@ impl GitHub {
         if !too_often && has_token {
             let name = &self.linked.name;
             return Error {
-                login: Some(Login::NotAllowed),
+                login: Some(Login::default()),
                 ..self.failed(format!(
                     "it answered {status}, so the token isn't allowed to read this repository. It needs the permission Contents: read-only for it, and an organization may have to approve the token. `rampe source token {name}` sets another one"
                 ))
@@ -557,7 +568,7 @@ impl GitHub {
             .timeout_per_read(Some(self.patience.silence))
             .build()
             .call()
-            .map_err(|e| self.failed(format!("its storage: {e}")))?;
+            .map_err(|e| self.failed(format!("its storage: {}", own_words(&e))))?;
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
                 Ok(response)
@@ -842,8 +853,9 @@ pub struct Pace {
     pub all: Duration,
     /// After an error. Doubles with each one, up to `every`.
     pub rest: Duration,
-    /// After GitHub said that the token isn't allowed to read the repository, or that it isn't
-    /// there. Its documentation asks for a long one.
+    /// After GitHub didn't accept the token or didn't let it read the repository, or if it can't be
+    /// sent. Its documentation asks for a long one after a 404, and refuses good tokens of the same
+    /// person too after several bad ones within a short time.
     pub login_rest: Duration,
     /// After GitHub was asked too often, at least. Doubles each time in a row, up to an hour.
     pub least_rest: Duration,
@@ -918,9 +930,6 @@ pub(crate) struct Follow {
     due: Instant,
     /// Which token the last question was asked with. Another one is a reason to ask at once.
     asked_with: Option<Mark>,
-    /// GitHub doesn't accept that token, and never will. After a few more such questions it would
-    /// refuse good ones of the same person for a while too.
-    is_wrong: bool,
     /// When all of the list was read last.
     all_read: Option<Instant>,
     /// Whether the last look left something for the next one.
@@ -951,7 +960,6 @@ impl Follow {
             pace,
             due: Instant::now(),
             asked_with: None,
-            is_wrong: false,
             all_read: None,
             left: false,
             rest: pace.rest,
@@ -980,19 +988,24 @@ impl Follow {
                 github,
             }
         });
-        let result = self.look(store, &online);
+        let mut result = self.look(store, &online);
         self.online = Some(online);
-        match &result {
+        match &mut result {
             Ok(_) => self.rest = self.pace.rest,
             Err(e) => {
-                let rest = match e.login {
+                let rest = match &mut e.login {
                     // Somebody has to change something, here or on GitHub.
-                    Some(_) => self.pace.login_rest,
-                    None => self.rest,
+                    Some(login) => {
+                        login.asked_with = self.asked_with;
+                        self.pace.login_rest
+                    }
+                    None => {
+                        let rest = self.rest;
+                        self.rest = (rest * 2).min(self.pace.every);
+                        rest
+                    }
                 };
-                self.is_wrong = e.login == Some(Login::Wrong);
                 self.due = Instant::now() + rest;
-                self.rest = (self.rest * 2).min(self.pace.every);
             }
         }
         result
@@ -1007,19 +1020,12 @@ impl Follow {
             }
             let token = store.token_mark(&self.linked.name);
             let left = self.due.saturating_duration_since(Instant::now());
-            if token != self.asked_with || left.is_zero() && !self.is_wrong {
+            if token != self.asked_with || left.is_zero() {
                 self.asked_with = token;
-                self.is_wrong = false;
                 return Ok(());
             }
             // Not all at once: whoever removes the source ends this.
-            let second = Duration::from_secs(1);
-            let step = if self.is_wrong {
-                second
-            } else {
-                left.min(second)
-            };
-            std::thread::sleep(step);
+            std::thread::sleep(left.min(Duration::from_secs(1)));
         }
     }
 
@@ -1165,6 +1171,24 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_certificate_says_no_name() {
+        let error = |text: &str| own_words(&ureq::Error::Io(std::io::Error::other(text)));
+        for text in [
+            "invalid peer certificate: certificate not valid for name \"secret.example.com\"; certificate is only valid for DnsName(\"x\")",
+            "invalid peer certificate: certificate not valid for name \"a\"; certificate is not valid for any names (according to its subjectAltName extension) secret",
+            "invalid peer certificate: Other(\"secret\")",
+        ] {
+            assert!(!error(text).contains("secret"), "{}", error(text));
+        }
+        for text in [
+            "invalid peer certificate: UnknownIssuer",
+            "Peer disconnected",
+        ] {
+            assert!(error(text).contains(text));
+        }
+    }
 
     #[test]
     fn a_file_is_only_asked_for_where_it_may_be() {

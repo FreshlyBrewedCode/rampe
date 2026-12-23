@@ -99,6 +99,21 @@ pub fn read_private(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
     read_small(path, limit)
 }
 
+/// Whether there is something at this path. Not knowing is an error and no no: whoever hears no may
+/// remove what belongs to it. `Path::exists` says no for both.
+pub fn is_there(path: &Path) -> Result<bool> {
+    if path.try_exists().at(path)? {
+        return Ok(true);
+    }
+    // A link to a disk that isn't there now is there itself.
+    for link in [Some(path), path.parent()].into_iter().flatten() {
+        if link.is_symlink() {
+            fs::metadata(link).at(link)?;
+        }
+    }
+    Ok(false)
+}
+
 /// Replaces a file so that readers see the old or the new content, never a part.
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
