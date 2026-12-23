@@ -10,10 +10,10 @@ exec > >(tee proof/report.txt) 2>&1
 bin=/Applications/Rampe.app/Contents/MacOS/rampe
 store="$HOME/Library/Application Support/Rampe"
 log="$HOME/Library/Application Support/dev.rampe.Rampe/ui.log"
-failed=0
+failed=""
 
 say() { printf '\n== %s\n' "$*"; }
-check() { local what=$1; shift; if "$@"; then echo "PASS $what"; else echo "FAIL $what"; failed=1; fi; }
+check() { local what=$1; shift; if "$@"; then echo "PASS $what"; else echo "FAIL $what"; failed+="FAIL $what"$'\n'; fi; }
 eventually() { for _ in $(seq 40); do "$@" && return 0; sleep 0.5; done; return 1; }
 logged() { grep -qF -- "$1" "$log" 2>/dev/null; }
 # The window, not a command of the CLI that is running at the same time.
@@ -160,7 +160,28 @@ click 838 256
 check "a switch counts at once" eventually source_is '["reports"]' False
 click 838 256
 check "and back" eventually source_is '["reports"]' True
-click 724 587
+# The second paste replaces the first one. Twice the same link in the field would be refused.
+pasted=$("$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name again | field '["link"]')
+printf %s "$pasted" | pbcopy
+click 358 517
+key 'keystroke "v" using command down'; sleep 1
+key 'keystroke "a" using command down'; sleep 1
+key 'keystroke "v" using command down'; sleep 1
+key 'key code 36'; sleep 2; shot settings-pasted-link
+# What is in the field, or nothing was pasted and the next check says nothing.
+pbcopy </dev/null
+key 'keystroke "a" using command down'; sleep 1
+key 'keystroke "c" using command down'; sleep 1
+key 'key code 53'; sleep 1
+in_field=$(pbpaste)
+check "the link is in the field, once" [ "$in_field" = "$pasted" ]
+check "a pasted link trusts nothing" [ "$(ls "$store/sources")" = lab.toml ]
+# With keys, because it is further down than this screen shows: from the empty field to the switch
+# for what was published here, to the first app, and there from "Nothing" to "The newest". The test
+# `the_first_app_is_two_steps_from_the_link` presses the same.
+click 358 517
+key 'keystroke "a" using command down'; key 'key code 51'; sleep 1
+key 'key code 48'; sleep 0.5; key 'key code 48'; sleep 0.5; key 'key code 124'
 check "The newest is saved for the first app" eventually source_is '["prepare"].get("bell")' newest
 check "it is downloaded with no further click" eventually offered ready
 prepared() { [ -e "$store/releases/lab/bell/$id/prepared" ]; }
@@ -169,15 +190,6 @@ build_is_unpacked() { [ -n "$(find "$store/builds" -name bell -type f)" ]; }
 check "and unpacked" eventually build_is_unpacked
 check "nothing was started" [ "$("$bin" --json runs list | grep -c '"run":')" = "$runs_before" ]
 sleep 2; shot settings-prepared
-# The second paste replaces the first one. Twice the same link in the field would be refused.
-"$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name again | field '["link"]' | tr -d '\n' | pbcopy
-click 358 413
-key 'keystroke "v" using command down'; sleep 1
-key 'keystroke "a" using command down'; sleep 1
-key 'keystroke "v" using command down'; sleep 1
-key 'key code 36'; sleep 2; shot settings-pasted-link
-key 'key code 53'; sleep 1
-check "a pasted link trusts nothing" [ "$(ls "$store/sources")" = lab.toml ]
 
 say "a damaged one is refused by the real codesign"
 trial="$RUNNER_TEMP/a trial"; mkdir -p "$trial/apps"
@@ -229,7 +241,10 @@ check "at the installed one" is_count 1
 "$bin" quit
 check "and that closes when nothing runs" [ $? = 0 ]
 pkill TextEdit
-kill "$server"
+kill "$server"; wait "$server" 2>/dev/null
 
 cp "$log" proof/ui.log
-exit $failed
+[ -z "$failed" ] && exit
+# They can be far above.
+say "what failed"; printf %s "$failed"
+exit 1

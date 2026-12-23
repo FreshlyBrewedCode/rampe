@@ -4,7 +4,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -398,28 +398,31 @@ fn a_token_is_nowhere_but_in_its_file() {
     for secret in [TOKEN, OTHER] {
         assert!(!has_secret(said.as_bytes(), secret));
         for dir in [here.dir.path(), there.publisher.dir.path()] {
-            nowhere_in(dir, &tokens, secret);
+            // The store calls itself by the real path. On a Mac the temporary directory is
+            // behind a link.
+            let dir = fs::canonicalize(dir).unwrap();
+            let found = places_of(&dir, &tokens, secret);
+            assert!(found.is_empty(), "besides {tokens:?} also in {found:?}");
         }
     }
 }
 
-/// Looks into every file below `dir` but not into `except`, and at every name.
-fn nowhere_in(dir: &Path, except: &Path, secret: &str) {
+/// Every file and directory below `dir` that has the secret in it or in its name. What is in
+/// `except` doesn't count.
+fn places_of(dir: &Path, except: &Path, secret: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        assert!(!has_secret(name.as_encoded_bytes(), secret), "{path:?}");
-        if path == except {
-            continue;
+        let in_name = has_secret(entry.file_name().as_encoded_bytes(), secret);
+        let in_file = || has_secret(&fs::read(&path).unwrap_or_default(), secret);
+        if path != except && path.is_dir() {
+            found.extend(places_of(&path, except, secret));
         }
-        match path.is_dir() {
-            true => nowhere_in(&path, except, secret),
-            false => {
-                let bytes = fs::read(&path).unwrap_or_default();
-                assert!(!has_secret(&bytes, secret), "{path:?}");
-            }
+        if in_name || (!path.is_dir() && in_file()) {
+            found.push(path);
         }
     }
+    found
 }
 
 /// Lets a question wait until the test says so.

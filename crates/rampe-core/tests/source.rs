@@ -41,6 +41,11 @@ fn git(dir: &Path, args: &[&str]) {
             // It would go on by itself, and change files while a test looks at them.
             "-c",
             "maintenance.auto=false",
+            // Names that it refuses to add have to get into a repository all the same.
+            "-c",
+            "core.protectHFS=false",
+            "-c",
+            "core.protectNTFS=false",
         ])
         .args(args)
         .current_dir(dir)
@@ -83,6 +88,8 @@ impl Project {
         project.write("app", "#!/bin/sh\necho hello\n");
         project.write(".gitignore", "out/\nignored\n");
         project.git(&["init", "--quiet"]);
+        // As git has it on a Mac, for what Rampe itself asks git.
+        project.git(&["config", "core.protectHFS", "true"]);
         project.commit();
         project
     }
@@ -1861,6 +1868,12 @@ fn what_is_excluded_stops_nothing() {
         project.write(file, "");
     }
     project.commit();
+    // On most Macs the second one went into the first.
+    let are_two = tree(&project.path("t")).contains(&"X".to_owned());
+    let x = match are_two {
+        true => r#""t/x", "t/X""#,
+        false => r#""t/x""#,
+    };
     project.source(r#"exclude = ["t"]"#);
     project.publish();
     fs::remove_dir_all(project.path("out")).unwrap();
@@ -1870,16 +1883,22 @@ fn what_is_excluded_stops_nothing() {
     project.git(&["rm", "--quiet", "--cached", "t/a\nb"]);
     fs::remove_file(project.path("t/a\nb")).unwrap();
     // One part of the repository is enough for git to find none.
-    project.source(r#"exclude = ["t/bare/HEAD", "t/other/g/.g\u200Cit", "t/x", "t/X"]"#);
+    let parts = r#""t/bare/HEAD", "t/other/g/.g\u200Cit""#;
+    project.source(&format!("exclude = [{parts}, {x}]"));
     project.publish();
     fs::remove_dir_all(project.path("out")).unwrap();
-    project.source(r#"exclude = ["t/bare", "t/x", "t/X"]"#);
+    project.source(&format!("exclude = [\"t/bare\", {x}]"));
     project.refused(&["repositories of their own", "g\\u{200c}it"]);
-    project.source(r#"exclude = ["t/other", "t/x", "t/X"]"#);
+    project.source(&format!("exclude = [\"t/other\", {x}]"));
     project.refused(&["repositories of their own", ": t/bare. "]);
+    if !are_two {
+        // Git has it as `t/x` only.
+        project.source(r#"exclude = ["t/bare", "t/other", "t/X"]"#);
+        project.refused(&["what git doesn't know here", ": t/X. "]);
+    }
     // A Mac can't tell what is there from what was left out.
     project.source(&format!("exclude = [\"t/bare\", {rest}]"));
-    if tree(&project.path("t")).contains(&"x".to_owned()) {
+    if are_two {
         project.refused(&["most Macs", ": t/X. "]);
         // Nor what is below a directory.
         project.write("raw/one", "");
@@ -1994,8 +2013,6 @@ fn a_manifest_in_what_could_be_a_repository_is_refused() {
         let project = Project::new();
         let text = fs::read_to_string(project.path("rampe.toml")).unwrap();
         project.write(&format!("{dir}/rampe.toml"), &text);
-        // Or git itself would refuse it.
-        project.git(&["config", "core.protectNTFS", "false"]);
         project.commit();
         let request = |no_source| publish::Request {
             manifest: project.path(dir).join("rampe.toml"),
