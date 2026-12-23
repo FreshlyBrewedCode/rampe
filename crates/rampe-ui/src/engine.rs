@@ -11,24 +11,26 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use jiff::Timestamp;
-use rampe_core::ahead::Care;
+use rampe_core::ahead::{Care, Space};
 use rampe_core::changes::Changes;
 use rampe_core::cleanup::{Cleaned, Usage};
 use rampe_core::linked::{Linked, Preparation, SourceChange};
+use rampe_core::login::{self, SearchPath};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Effort;
 use rampe_core::repositories::Added;
+use rampe_core::run::Running;
 use rampe_core::server::PolicyRequest;
 use rampe_core::source::Refused;
-use rampe_core::store::{ReleaseRef, Store};
+use rampe_core::store::{self, ReleaseRef, Store};
 use rampe_core::sync::{self, Follow, Synced};
 use rampe_core::{Error, Kind, Result, run};
 
 use crate::load;
 use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
-    Where,
+    Step, Where,
 };
 use crate::settings::{PolicyChange, Saving};
 
@@ -44,6 +46,11 @@ const LOG_LINES: usize = 200;
 /// How long the last reports and notes may take when the window closes. What isn't sent by then
 /// goes the next time.
 const LAST_REPORTS: Duration = Duration::from_secs(10);
+
+/// How long everything may take to end when the window closes. An app or a build gets some seconds
+/// before it is killed. What a build made has to go too, and that can be a lot.
+const LAST_RUNS: Duration = Duration::from_secs(8);
+const LAST_BUILDS: Duration = Duration::from_secs(25);
 
 /// How often to show how far a preparation is. Nobody waits for one.
 const QUIET_PROGRESS: Duration = Duration::from_millis(500);
@@ -110,6 +117,8 @@ pub struct Work {
     wake: mpsc::Sender<Wake>,
     events: async_channel::Sender<Event>,
     pace: Pace,
+    /// Whom to ask for the `PATH` of this person before something is built or started from that.
+    shell: PathBuf,
 }
 
 type Flag = Arc<AtomicBool>;
@@ -117,13 +126,15 @@ type Flag = Arc<AtomicBool>;
 /// What is going on in this process and isn't in the store.
 #[derive(Default)]
 struct Live {
-    /// Releases that are being started. Setting the flag gives up.
-    preparing: BTreeMap<ReleaseRef, Flag>,
+    /// Releases that are about to start or to be built.
+    preparing: BTreeMap<ReleaseRef, Beginning>,
     downloads: BTreeMap<ReleaseRef, Download>,
-    /// Apps this window started. Setting the flag stops them.
-    running: BTreeMap<Id, (ReleaseRef, Flag)>,
+    /// Apps and builds this window started.
+    running: BTreeMap<Id, Begun>,
     /// All runs this window started, also those that have ended.
     started: BTreeSet<Id>,
+    /// Builds that somebody stopped here and that made nothing, however well they ended.
+    stopped: BTreeSet<Id>,
     problems: BTreeMap<ReleaseRef, Problem>,
     /// What goes to each build server. Gone when there is nothing left.
     outboxes: BTreeMap<Id, Outbox>,
@@ -138,6 +149,22 @@ struct Live {
     log: Option<Id>,
     ahead: Ahead,
     cleanup: ByItself,
+}
+
+/// Something that somebody asked for and that has no run yet.
+struct Beginning {
+    /// Setting it gives up.
+    stop: Flag,
+    /// How far a build is. `None` if an app is going to start.
+    build: Option<Step>,
+}
+
+/// A run of this window.
+struct Begun {
+    release: ReleaseRef,
+    /// Setting it stops the run.
+    stop: Flag,
+    is_build: bool,
 }
 
 /// Downloading releases before anybody asks for them. One at a time, and only while nobody plays
@@ -316,6 +343,12 @@ enum Wake {
 }
 
 impl Live {
+    /// Whether this window is starting, running or building it already.
+    fn is_busy(&self, release: &ReleaseRef) -> bool {
+        self.preparing.contains_key(release)
+            || self.running.values().any(|begun| begun.release == *release)
+    }
+
     /// Whether somebody is playing or waiting for something. A download takes disk, processor and
     /// network from a game, and each of them can make it stutter.
     fn is_wanted(&self) -> bool {
@@ -335,10 +368,11 @@ fn words(e: &Error) -> String {
 impl Engine {
     /// Starts watching the store in `root`, which doesn't have to exist.
     pub fn start(root: PathBuf) -> (Self, Receiver<Event>) {
-        Self::start_at(root, Pace::default())
+        Self::start_with(root, Pace::default(), login::shell())
     }
 
-    pub fn start_at(root: PathBuf, pace: Pace) -> (Self, Receiver<Event>) {
+    /// `shell` is asked for its `PATH`, as a login shell.
+    pub fn start_with(root: PathBuf, pace: Pace, shell: PathBuf) -> (Self, Receiver<Event>) {
         let (events, incoming) = async_channel::unbounded();
         let (wake, woken) = mpsc::channel();
         let work = Work {
@@ -347,6 +381,7 @@ impl Engine {
             wake,
             events,
             pace,
+            shell,
         };
         let alive = Arc::new(());
         let watch = Watch {
@@ -389,9 +424,21 @@ impl Work {
                 self.wake(Wake::Show);
             }
             Intent::Stop(run) => {
-                if let Some((_, stop)) = locked(&self.live).running.get(&run) {
+                if let Some(begun) = locked(&self.live).running.get(&run) {
+                    begun.stop.store(true, Ordering::Relaxed);
+                }
+                self.wake(Wake::Show);
+            }
+            Intent::StopBuild(release) => {
+                let live = locked(&self.live);
+                // It may have begun to run since, and the same press means that.
+                let beginning = live.preparing.get(&release).filter(|b| b.build.is_some());
+                let mut running = live.running.values();
+                let running = running.find(|b| b.is_build && b.release == release);
+                if let Some(stop) = beginning.map(|b| &b.stop).or(running.map(|b| &b.stop)) {
                     stop.store(true, Ordering::Relaxed);
                 }
+                drop(live);
                 self.wake(Wake::Show);
             }
             Intent::StopDownload(release) => {
@@ -419,13 +466,16 @@ impl Work {
                 variant,
             } => self.play(release, action, variant),
             Intent::Download(release) => self.download(release),
+            Intent::Build { release, again } => self.build(release, again),
             Intent::ChangePolicy(at, change) => self.change_policy(at, change),
             Intent::AddServer(_)
             | Intent::ForgetServer(_)
             | Intent::RenameServer(..)
             | Intent::SetReports(..)
             | Intent::Prepare(..)
-            | Intent::PrepareNewApps(..) => self.change_servers(intent),
+            | Intent::PrepareNewApps(..)
+            | Intent::AllowBuilding(_)
+            | Intent::ForbidBuilding(_) => self.change_servers(intent),
             other => self.aside(move |work| work.perform(other)),
         }
     }
@@ -461,7 +511,11 @@ impl Work {
         // Nothing else says that these didn't work: the switch just goes back.
         let is_setting = matches!(
             intent,
-            Intent::SetReports(..) | Intent::Prepare(..) | Intent::PrepareNewApps(..)
+            Intent::SetReports(..)
+                | Intent::Prepare(..)
+                | Intent::PrepareNewApps(..)
+                | Intent::AllowBuilding(_)
+                | Intent::ForbidBuilding(_)
         );
         match self.try_perform(intent) {
             Ok(None) => {}
@@ -575,6 +629,12 @@ impl Work {
                 };
                 store.change_source(&name, &change)?;
             }
+            Intent::AllowBuilding(question) => {
+                store.allow_building(&question)?;
+            }
+            Intent::ForbidBuilding(name) => {
+                store.forbid_building(&name)?;
+            }
             Intent::ChangePolicy(Where::Here, change) => {
                 self.save_policy(None, change)?;
             }
@@ -586,6 +646,8 @@ impl Work {
             Intent::Play { .. }
             | Intent::Download(_)
             | Intent::StopDownload(_)
+            | Intent::Build { .. }
+            | Intent::StopBuild(_)
             | Intent::Stop(_)
             | Intent::Measure
             | Intent::ShowLog(_) => {}
@@ -599,16 +661,18 @@ impl Work {
         let stop = Flag::default();
         {
             let mut live = locked(&self.live);
-            let busy = live.preparing.contains_key(&release)
-                || live.running.values().any(|(r, _)| *r == release);
             // A double click is one start.
-            if busy {
+            if live.is_busy(&release) {
                 return;
             }
             live.problems.remove(&release);
             live.ahead.stopped.remove(&release);
             live.ahead.give_way();
-            live.preparing.insert(release.clone(), stop.clone());
+            let beginning = Beginning {
+                stop: stop.clone(),
+                build: None,
+            };
+            live.preparing.insert(release.clone(), beginning);
         }
         self.wake(Wake::Show);
         self.aside(move |work| {
@@ -616,7 +680,7 @@ impl Work {
             {
                 let mut live = locked(&work.live);
                 live.preparing.remove(&release);
-                live.running.retain(|_, (r, _)| *r != release);
+                live.running.retain(|_, begun| begun.release != release);
                 if let Err(e) = result {
                     let heading = "It didn't start";
                     let text = words(&e);
@@ -632,16 +696,32 @@ impl Work {
         let source = store.trusted(&id.source)?;
         // What the window showed may be old, so everything is checked again.
         let release = source.release(&id.app, &id.release)?;
-        let build = store.prepare(&source, &release, &Target::current())?;
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
+        let target = Target::current();
         let request = run::Request {
             action: Some(action),
             variant,
             ..run::Request::default()
         };
-        let running = match run::start(&store, build, request, None) {
+        // Without a build for this platform it is what was built here, or nothing. It is never
+        // built because somebody wants to start it.
+        let running = match release.record().buildable(&target) {
+            None => {
+                let build = store.prepare(&source, &release, &target)?;
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                run::start(&store, build, request, None)
+            }
+            Some(_) => {
+                let build = store.local_build(&source, &release, &target)?;
+                let build = build.looking_in(self.search_path(stop));
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                run::start_local(&store, build, request, None)
+            }
+        };
+        let running = match running {
             Ok(running) => running,
             Err(e) => {
                 // That it couldn't be started is what its author needs to hear.
@@ -649,12 +729,29 @@ impl Work {
                 return Err(e);
             }
         };
+        self.watch_run(id, running, false, stop)?;
+        Ok(())
+    }
+
+    /// Waits for a run to end. `is_build` if it doesn't start the app.
+    fn watch_run(
+        &self,
+        id: &ReleaseRef,
+        running: Running,
+        is_build: bool,
+        stop: &Flag,
+    ) -> Result<Id> {
         let run = running.record().run.clone();
         {
             let mut live = locked(&self.live);
             live.preparing.remove(id);
             live.started.insert(run.clone());
-            live.running.insert(run, (id.clone(), stop.clone()));
+            let begun = Begun {
+                release: id.clone(),
+                stop: stop.clone(),
+                is_build,
+            };
+            live.running.insert(run.clone(), begun);
         }
         self.wake(Wake::Read);
         let ended = running.wait(stop)?;
@@ -662,12 +759,153 @@ impl Work {
             // Before this counts as over, so that a window that closes waits for it.
             self.send_soon(&id.source, ended.run, Effort::Waiting);
         }
+        Ok(run)
+    }
+
+    /// The `PATH` that this person has in a terminal. Takes five seconds at most.
+    fn search_path(&self, stop: &Flag) -> SearchPath {
+        SearchPath::from_shell(&self.shell, &|| !stop.load(Ordering::Relaxed))
+    }
+
+    // Building
+
+    fn build(&self, release: ReleaseRef, again: bool) {
+        let stop = Flag::default();
+        {
+            let mut live = locked(&self.live);
+            if live.is_busy(&release) {
+                return;
+            }
+            live.problems.remove(&release);
+            live.ahead.give_way();
+            let beginning = Beginning {
+                stop: stop.clone(),
+                build: Some(Step::Unpacking),
+            };
+            live.preparing.insert(release.clone(), beginning);
+        }
+        self.wake(Wake::Show);
+        self.aside(move |work| {
+            let result = work.make(&release, again, &stop);
+            {
+                let mut live = locked(&work.live);
+                live.preparing.remove(&release);
+                live.running.retain(|_, begun| begun.release != release);
+                // Who stopped it needn't hear that it stopped.
+                if let Err(e) = result
+                    && !stop.load(Ordering::Relaxed)
+                {
+                    let heading = "It wasn't built";
+                    let text = words(&e);
+                    live.problems.insert(release, Problem { heading, text });
+                }
+            }
+            work.wake(Wake::Read);
+        });
+    }
+
+    /// The same steps as `rampe build`, with the permission asked for before anything is
+    /// downloaded.
+    fn make(&self, id: &ReleaseRef, again: bool, stop: &Flag) -> Result<()> {
+        let store = Store::open(&self.root)?;
+        let source = store.trusted(&id.source)?;
+        let release = source.release(&id.app, &id.release)?;
+        let target = Target::current();
+        let go_on = || !stop.load(Ordering::Relaxed);
+        if store.check_making(&source, &release, &target)? && !again {
+            return Ok(());
+        }
+        self.fetch_source(&store, id, &release, stop)?;
+        let says = release.record().buildable(&target);
+        let path = says.and_then(|says| says.build.as_ref());
+        let path = path.map(|_| self.search_path(stop));
+        if !go_on() {
+            return Ok(());
+        }
+        let making = store.start_making(&source, &release, &target, again, &go_on)?;
+        // Another one has built it since.
+        let Some(making) = making else {
+            return Ok(());
+        };
+        if !go_on() {
+            return making.discard(&store);
+        }
+        let making = match path {
+            Some(path) => making.looking_in(path),
+            None => making,
+        };
+        let running = match run::build(&store, making, false, run::Limits::default(), None) {
+            Ok(running) => running,
+            Err(e) => {
+                // Whoever published it needs to hear that.
+                self.send_waiting(&id.source, Effort::Waiting);
+                return Err(e);
+            }
+        };
+        // Nothing had to run.
+        let Some(running) = running else {
+            return Ok(());
+        };
+        let run = self.watch_run(id, running, true, stop)?;
+        // Whether that made something isn't in how it ended. It can have been over already.
+        if !go_on() && store.state(&release, &target) != store::State::BuiltHere {
+            locked(&self.live).stopped.insert(run);
+        }
         Ok(())
+    }
+
+    fn fetch_source(
+        &self,
+        store: &Store,
+        id: &ReleaseRef,
+        release: &Release,
+        stop: &Flag,
+    ) -> Result<()> {
+        let payload = release.record().source();
+        let Some(payload) = payload.filter(|p| !store.has_file(&p.sha256)) else {
+            return Ok(());
+        };
+        let size = payload.size;
+        let step = |step: Step| {
+            if let Some(beginning) = locked(&self.live).preparing.get_mut(id) {
+                beginning.build = Some(step);
+            }
+            self.wake(Wake::Show);
+        };
+        step(Step::Source { have: 0, size });
+        self.warn_of_full_disk(
+            store.space_for_bytes(size, &self.pace.care.margin)?,
+            release,
+        );
+        let mut told: Option<Instant> = None;
+        store.download_source(&store.online(&id.source)?, release, &mut |have| {
+            if told.is_none_or(|at| at.elapsed() >= PROGRESS) {
+                told = Some(Instant::now());
+                step(Step::Source { have, size });
+            }
+            match stop.load(Ordering::Relaxed) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        })?;
+        step(Step::Unpacking);
+        Ok(())
+    }
+
+    fn warn_of_full_disk(&self, space: Space, release: &Release) {
+        if !space.is_enough() {
+            let free = model::bytes(space.free);
+            let title = &release.record().title;
+            self.tell(
+                format!("Only {free} are free on this computer. With “{title}” its disk gets full, or nearly."),
+                true,
+            );
+        }
     }
 
     /// Stops everything this window started and waits until that is recorded.
     pub fn stop_all(&self) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let begin = Instant::now();
         {
             let ahead = &mut locked(&self.live).ahead;
             ahead.holds += 1;
@@ -676,15 +914,25 @@ impl Work {
         for download in locked(&self.live).downloads.values() {
             download.stop.store(true, Ordering::Relaxed);
         }
-        while Instant::now() < deadline {
+        loop {
             {
                 let live = locked(&self.live);
-                let running = live.running.values().map(|(_, stop)| stop);
-                let flags: Vec<_> = live.preparing.values().chain(running).collect();
-                if flags.is_empty() {
+                let running = live
+                    .running
+                    .values()
+                    .map(|begun| (&begun.stop, begun.is_build));
+                let preparing = live.preparing.values();
+                let preparing = preparing.map(|b| (&b.stop, b.build.is_some()));
+                let all: Vec<_> = preparing.chain(running).collect();
+                let longest = match all.iter().any(|(_, is_build)| *is_build) {
+                    true => LAST_BUILDS,
+                    false => LAST_RUNS,
+                };
+                if all.is_empty() || begin.elapsed() >= longest {
                     return;
                 }
-                flags.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+                all.iter()
+                    .for_each(|(stop, _)| stop.store(true, Ordering::Relaxed));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -735,14 +983,7 @@ impl Work {
         let target = Target::current();
         let size = release.record().build(&target).map_or(0, |p| p.size);
         let space = store.space_for(&release, &target, &self.pace.care.margin)?;
-        if !space.is_enough() {
-            let free = model::bytes(space.free);
-            let title = &release.record().title;
-            self.tell(
-                format!("Only {free} are free on this computer. With “{title}” its disk gets full, or nearly."),
-                true,
-            );
-        }
+        self.warn_of_full_disk(space, &release);
         let source = store.added(&id.source)?.online();
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
@@ -1384,7 +1625,22 @@ impl Watch {
             Ok(releases) => releases,
             Err(e) => return self.closed(Err(words(&e))),
         };
+        let sources = match load::sources(store, &releases) {
+            Ok(sources) => sources,
+            Err(e) => return self.closed(Err(words(&e))),
+        };
+        // Somebody has allowed it, here or with the command. What was refused before that has
+        // nothing to do with now.
+        let was = |name: &Id| self.shown.source(name).is_some_and(|s| s.building);
+        let new = sources.iter().filter(|s| s.building && !was(&s.name));
+        let new: BTreeSet<_> = new.map(|s| &s.name).collect();
+        if !new.is_empty() {
+            let mut live = locked(&self.work.live);
+            live.problems
+                .retain(|release, _| !new.contains(&release.source));
+        }
         self.shown.servers = servers;
+        self.shown.sources = sources;
         self.shown.runs = load::runs(store, &releases).map_err(|e| words(&e));
         self.shown.library = Library::Open(releases);
         if self.shown.storage.is_empty() {
@@ -1432,12 +1688,19 @@ fn is_empty(path: &Path) -> bool {
 }
 
 fn add_live(snapshot: &mut Snapshot, live: &Live) {
-    let mut running = BTreeSet::new();
+    // Whether it is a build, and whether that is asked to stop.
+    let mut running: BTreeMap<ReleaseRef, (bool, bool)> = BTreeMap::new();
+    for begun in live.running.values() {
+        // Its run may not have been read yet.
+        let stopping = begun.stop.load(Ordering::Relaxed);
+        running.insert(begun.release.clone(), (begun.is_build, stopping));
+    }
     if let Ok(runs) = &mut snapshot.runs {
         for run in runs {
             run.here = live.started.contains(&run.id);
             let stop = live.running.get(&run.id);
-            run.stopping = stop.is_some_and(|(_, stop)| stop.load(Ordering::Relaxed));
+            run.stopping = stop.is_some_and(|begun| begun.stop.load(Ordering::Relaxed));
+            run.stopped = live.stopped.contains(&run.id);
             let outbox = live.outboxes.get(&run.release.source);
             if outbox.is_some_and(|outbox| outbox.now.as_ref() == Some(&run.id)) {
                 // Once the report is there, only the note can be on its way.
@@ -1448,7 +1711,9 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
                 *what = Some(Sending::Now);
             }
             if run.is_running() {
-                running.insert(run.release.clone());
+                running
+                    .entry(run.release.clone())
+                    .or_insert((run.is_build(), run.stopping));
             }
         }
     }
@@ -1486,12 +1751,21 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
     }
     if let Library::Open(releases) = &mut snapshot.library {
         for release in releases {
-            release.activity = if live.preparing.contains_key(&release.id) {
-                Some(Activity::Preparing)
-            } else if running.contains(&release.id) {
-                Some(Activity::Running)
-            } else {
-                None
+            let beginning = live.preparing.get(&release.id);
+            release.activity = match (beginning, running.get(&release.id)) {
+                (Some(Beginning { stop, build }), _) => Some(match build {
+                    Some(step) => Activity::Building {
+                        step: *step,
+                        stopping: stop.load(Ordering::Relaxed),
+                    },
+                    None => Activity::Preparing,
+                }),
+                (None, Some((true, stopping))) => Some(Activity::Building {
+                    step: Step::Running,
+                    stopping: *stopping,
+                }),
+                (None, Some((false, _))) => Some(Activity::Running),
+                (None, None) => None,
             };
             release.problem = live.problems.get(&release.id).cloned();
             add_ahead(release, live);

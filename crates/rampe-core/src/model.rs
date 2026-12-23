@@ -726,6 +726,15 @@ impl ReleaseRecord {
         source.filter(|_| self.build(target).is_none())
     }
 
+    /// Whether an action can be started on a platform: from the build for it, or from what is built
+    /// there if there is none.
+    pub fn starts_on(&self, action: &Action, target: &Target) -> bool {
+        match self.buildable(target) {
+            Some(says) => says.run.contains_key(&action.id),
+            None => action.run.contains_key(target),
+        }
+    }
+
     /// What a platform can have of it: the build for it, or else the source.
     pub(crate) fn needed_on(&self, target: &Target) -> Option<&Payload> {
         self.build(target).or_else(|| self.source())
@@ -993,6 +1002,23 @@ pub fn printable(text: &str) -> String {
     text.chars().map(harmless).collect()
 }
 
+/// Arguments as one line in which each can be told from the next, whatever is in it. They can come
+/// from another computer.
+pub fn arguments(args: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
+    let shown = args.iter().map(|arg| match arg.is_empty() {
+        false if arg.chars().all(plain) => arg.clone(),
+        // What Rust shows as it is although it can't be seen.
+        _ => (format!("{arg:?}").chars())
+            .map(|c| match is_deceptive(c) {
+                true => c.escape_unicode().to_string(),
+                false => c.to_string(),
+            })
+            .collect(),
+    });
+    shown.collect::<Vec<_>>().join(" ")
+}
+
 /// At most `limit` characters of a text, in a form that `check_text` accepts.
 pub(crate) fn shortened(text: &str, limit: usize) -> String {
     let mut chars = text.chars().map(harmless);
@@ -1053,6 +1079,24 @@ pub(crate) fn check_text(what: &str, text: &str, limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_are_told_apart() {
+        let args = [
+            "--seed=7",
+            "",
+            "two words",
+            "a\"b'c",
+            "\u{1b}[2J\n| ok\u{202e}",
+            "\u{3164}",
+        ];
+        let text = arguments(&args.map(str::to_owned));
+        assert_eq!(
+            text,
+            r#"--seed=7 "" "two words" "a\"b'c" "\u{1b}[2J\n| ok\u{202e}" "\u{3164}""#
+        );
+        assert_eq!(printable(&text), text);
+    }
 
     #[test]
     fn ids_are_safe_file_names() {

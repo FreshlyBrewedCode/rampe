@@ -13,6 +13,7 @@ use std::time::Duration;
 use rampe_core::ahead::Care;
 use rampe_core::cleanup::Policy;
 use rampe_core::linked::{Linked, Preparation, SourceChange};
+use rampe_core::login::SearchPath;
 use rampe_core::made::{LocalBuild, Making};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
@@ -280,7 +281,10 @@ fn a_release_is_built_from_its_source_and_starts() {
     let scene = Scene::new();
     let release = scene.publish();
     assert_eq!(scene.state(&release), State::BuildingNotAllowed);
+    let before = scene.store.changes().unwrap();
     scene.allow();
+    let allowed = scene.store.changes().unwrap();
+    assert_ne!(before, allowed);
     assert_eq!(scene.state(&release), State::NeedsBuilding);
     refused(
         scene.local(&release),
@@ -289,6 +293,7 @@ fn a_release_is_built_from_its_source_and_starts() {
     );
 
     let built = scene.build(&release).unwrap();
+    assert_ne!(allowed, scene.store.changes().unwrap());
     assert_eq!(scene.state(&release), State::BuiltHere);
     assert_eq!(built.made_here, Some(MadeHere::Build));
     assert_eq!((built.action.as_str(), &built.variant), ("build", &None));
@@ -393,6 +398,68 @@ fn a_run_gets_the_same_as_from_a_published_build() {
         "it has loud",
     );
     refused(bad(|r| r.args = vec!["\0".into()]), Kind::Invalid, "NUL");
+}
+
+/// A program that a Mac opened from the Finder doesn't have the `PATH` of its person's terminal.
+#[test]
+fn a_build_and_what_it_made_find_what_the_login_shell_finds() {
+    let scene = Scene::new();
+    let script = |name: &str, text: &str| {
+        let path = scene.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let tool = "echo \"tool: $* $PATH\"";
+    script("my tools/rampe-test-tool", tool);
+    // Something of the same name that a release brings is nobody's tool.
+    let bad = format!(
+        "#!/bin/sh\necho bad >> '{}'\n",
+        scene.path("mark").display()
+    );
+    scene.write("bin/rampe-test-tool", &bad);
+    let says = "needs = \"a tool\"\nbuild = [\"rampe-test-tool\", \"build\"]\nrun.play = [\"rampe-test-tool\", \"play\"]\nrun.test = [\"nowhere-at-all\"]";
+    let release = scene.publish_for(other(), says);
+    scene.allow();
+    let making = || once_free(|| scene.making(&release, true)).unwrap();
+    // Nothing without it.
+    refused(
+        finish(&scene.store, making()),
+        Kind::BuildFailed,
+        "there is no program `rampe-test-tool`",
+    );
+
+    let tools = scene.path("my tools");
+    let path = format!("{}:bin:.:/usr/bin:/bin", tools.display());
+    let shell = script("zsh", &format!("PATH='{path}'; echo Welcome; eval \"$3\""));
+    let path = SearchPath::from_shell(&shell, &|| true);
+    let built = finish(&scene.store, making().looking_in(path.clone())).unwrap();
+    assert!(built.outcome.is_success());
+    let local = || scene.local(&release).unwrap().looking_in(path.clone());
+    let run = start(&scene.store, local()).unwrap();
+    let dirs = format!("{}:/usr/bin:/bin", tools.display());
+    for (run, does) in [(built, "build"), (run, "play")] {
+        let log = scene.log(&run);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        let said = format!(
+            "[rampe: PATH=\"{dirs}\", from the login shell {}, without what is no absolute path in it]",
+            shell.display()
+        );
+        assert_eq!(lines[1], said);
+        // It has it too, for what it starts itself.
+        assert_eq!(lines[2], format!("tool: {does} {dirs}"));
+        // What Rampe wrote is no output.
+        assert_eq!(run.output_bytes, lines[2].len() as u64 + 1);
+    }
+    assert!(scene.marks().is_empty());
+    let request = Request {
+        action: Some(id("test")),
+        ..Request::default()
+    };
+    let missing = run::start_local(&scene.store, local(), request, None);
+    refused(missing, Kind::Unavailable, "nowhere-at-all");
 }
 
 /// What can happen to the permission or the source of a release, and what is said then.

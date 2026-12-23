@@ -15,9 +15,9 @@ pub struct Changes(Vec<(PathBuf, SystemTime)>);
 impl Store {
     /// Looks only at the times of directories, so it is cheap to ask every second. Everything in
     /// a store appears and disappears by a rename, which changes the directory it is in.
-    /// Only the policy, the sources and what is prepared of them may be edited in place, so those
-    /// files are looked at too, and the last cleanup, which changes nothing else if there was
-    /// nothing to do.
+    /// Only the policy, the sources, what is prepared of them and whether they may be built may be
+    /// edited in place, so those files are looked at too, and the last cleanup, which changes
+    /// nothing else if there was nothing to do.
     ///
     /// The one thing it misses is a launcher that was killed. Read the runs that were running
     /// again to notice that.
@@ -30,9 +30,12 @@ impl Store {
             ("keys", 0),
             ("sources", 1),
             ("prepare", 1),
+            ("building", 1),
             ("github", 1),
             ("blobs", 0),
             ("builds", 0),
+            // What is built appears beside the directory that it is in.
+            ("made-here", 1),
             ("runs", 1),
             ("releases", 3),
         ] {

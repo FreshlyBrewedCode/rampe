@@ -10,13 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::front::{Front, TOO_OLD};
-use common::{Desk, Machine, id, state, there};
+use common::{Desk, Machine, foreign, id, state, there};
 use rampe_core::ahead::{Care, Margin};
 use rampe_core::cleanup::Settings;
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{Id, Target};
 use rampe_core::repositories::LinkedRepository;
-use rampe_core::run;
 use rampe_core::run::Outcome;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_ui::engine::Pace;
@@ -140,7 +139,7 @@ fn a_release_that_needs_building_says_so_and_does_not_start() {
     let release = data.release(&needs).unwrap();
     assert!(!release.can_start());
     let text = release.explain();
-    for part in ["only source for this computer", "can't do that yet"] {
+    for part in ["only source for this computer", "isn't allowed for"] {
         assert!(text.contains(part), "{part}: {text}");
     }
     // What the publisher wrote is never in a sentence of Rampe's own.
@@ -159,35 +158,6 @@ fn a_release_that_needs_building_says_so_and_does_not_start() {
     assert!(problem.text.contains(how), "{problem:?}");
     assert_eq!(state(&data, &needs), Some(State::BuildingNotAllowed));
     assert!(machine.store.runs().unwrap().is_empty());
-
-    // The window shows the same where the command could build it or has done that, and starts
-    // nothing.
-    let store = &machine.store;
-    let question = store.building_question(&needs.source).unwrap();
-    store.allow_building(&question).unwrap();
-    let source = store.trusted(&needs.source).unwrap();
-    let release = source.release(&needs.app, &needs.release).unwrap();
-    for built in [false, true] {
-        if built {
-            let making = store.start_making(&source, &release, &here, false, &|| true);
-            let making = making.unwrap().unwrap();
-            let done = run::build(store, making, false, run::Limits::default(), None);
-            assert!(done.unwrap().is_none());
-        }
-        let mut desk = Desk::at(machine.root());
-        let data = desk.until("three", |d| d.releases().len() == 3);
-        let shown = data.release(&needs).unwrap();
-        assert_eq!(shown.state, State::BuildingNotAllowed);
-        assert!(!shown.can_start() && shown.explain().contains("only source for this computer"));
-        desk.play(&needs, "play", None);
-        let data = desk.until("the reason", |d| {
-            d.release(&needs).is_some_and(|r| r.problem.is_some())
-        });
-        let problem = data.release(&needs).unwrap().problem.clone().unwrap();
-        let how = if built { "rampe run" } else { "rampe build" };
-        assert!(problem.text.contains(how), "{problem:?}");
-        assert!(store.runs().unwrap().is_empty());
-    }
 }
 
 #[test]
@@ -231,13 +201,6 @@ fn what_a_record_says_wrongly_of_its_source_is_refused() {
             }
             other => panic!("{reason}: {other:?}"),
         }
-    }
-}
-
-fn foreign() -> &'static str {
-    match cfg!(target_os = "macos") {
-        true => "linux-x86_64",
-        false => "macos-arm64",
     }
 }
 

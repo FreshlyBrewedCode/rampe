@@ -53,6 +53,9 @@
     "title_bar.background": "#fdfcfa",
     "switch.background": "#d3cec3",
     "title_bar.border": "#e4e0d8",
+    "scrollbar.background": "#00000000",
+    "scrollbar.thumb.background": "#7a756c4d",
+    "scrollbar.thumb.hover.background": "#7a756c80",
     "selection.background": "#2f6b5b40",
     "success.background": "#2f6b5b"
   }

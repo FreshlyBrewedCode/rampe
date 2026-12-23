@@ -22,6 +22,7 @@ use crate::building::Trust;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::linked::gone;
+use crate::login::SearchPath;
 use crate::model::{BlobId, BuildCommand, Id, ReleaseRecord, SourceBuild, Target};
 use crate::release::Release;
 use crate::source::TrustedSource;
@@ -65,6 +66,7 @@ pub struct LocalBuild {
     trust: Trust,
     id: BlobId,
     tree: PathBuf,
+    path: Option<SearchPath>,
     _lease: Lease,
     _lock: MadeLock,
 }
@@ -80,6 +82,16 @@ impl LocalBuild {
 
     pub fn dir(&self) -> &Path {
         &self.tree
+    }
+
+    /// Starts it with this `PATH` instead of the one that this process has.
+    pub fn looking_in(self, path: SearchPath) -> Self {
+        let path = Some(path);
+        LocalBuild { path, ..self }
+    }
+
+    pub(crate) fn path(&self) -> Option<&SearchPath> {
+        self.path.as_ref()
     }
 
     pub(crate) fn trust(&self) -> &Trust {
@@ -99,6 +111,7 @@ pub struct Making {
     trust: Trust,
     id: BlobId,
     dir: PathBuf,
+    path: Option<SearchPath>,
     _lease: Lease,
     _lock: MadeLock,
 }
@@ -106,6 +119,16 @@ pub struct Making {
 impl Making {
     pub fn release(&self) -> &Release {
         &self.release
+    }
+
+    /// Builds it with this `PATH` instead of the one that this process has.
+    pub fn looking_in(self, path: SearchPath) -> Self {
+        let path = Some(path);
+        Making { path, ..self }
+    }
+
+    pub(crate) fn path(&self) -> Option<&SearchPath> {
+        self.path.as_ref()
     }
 
     pub(crate) fn target(&self) -> &Target {
@@ -154,8 +177,9 @@ impl Making {
         store.replace(&lock, &self.dir.join(MADE), &bytes)
     }
 
-    /// Removes it with all that was made so far.
-    pub(crate) fn discard(self, store: &Store) -> Result<()> {
+    /// Removes it with all that was made so far. For whoever doesn't want it any more before it is
+    /// built. After that, the build does it.
+    pub fn discard(self, store: &Store) -> Result<()> {
         let workspace = {
             let lock = store.lock()?;
             let workspace = store.workspace(&lock)?;
@@ -198,8 +222,15 @@ fn made_id(place: &str, record: &ReleaseRecord, target: &Target) -> Option<BlobI
 
 /// The file to start for a command in `tree`, which has no links in its own path. Asked right
 /// before that, because programs of the release have made what is there.
-pub(crate) fn program(tree: &Path, command: &BuildCommand) -> Result<PathBuf> {
-    find_program(tree, command, std::env::var_os("PATH").as_deref())
+pub(crate) fn program(
+    tree: &Path,
+    command: &BuildCommand,
+    path: Option<&SearchPath>,
+) -> Result<PathBuf> {
+    match path {
+        Some(path) => find_program(tree, command, Some(path.dirs())),
+        None => find_program(tree, command, std::env::var_os("PATH").as_deref()),
+    }
 }
 
 fn find_program(tree: &Path, command: &BuildCommand, path: Option<&OsStr>) -> Result<PathBuf> {
@@ -463,6 +494,7 @@ impl Store {
                 trust,
                 id,
                 dir,
+                path: None,
                 _lease: lease,
                 _lock: MadeLock(held),
             };
@@ -512,6 +544,7 @@ impl Store {
             trust,
             id,
             tree: dir.join(TREE),
+            path: None,
             _lock: MadeLock(held),
         })
     }

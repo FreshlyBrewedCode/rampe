@@ -12,7 +12,9 @@ use gpui_kit::{
     px,
 };
 
-use crate::model::{Mood, State, Where};
+use rampe_core::building::BuildingQuestion;
+
+use crate::model::{self, Mood, State, Where};
 
 /// Text that explains rather than leads.
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -58,14 +60,18 @@ pub fn named(at: &Where, what: &str) -> SharedString {
 }
 
 pub fn mono(text: impl Into<SharedString>, cx: &App) -> Div {
+    monospaced(cx).child(text.into())
+}
+
+/// A box for text in which every character is as wide as the next.
+pub fn monospaced(cx: &App) -> Div {
     div()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(px(12.5))
-        .child(text.into())
 }
 
 /// A name and its value, aligned with the others below each other.
-pub fn fact(name: &'static str, value: impl IntoElement, cx: &App) -> Div {
+pub fn fact(name: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
     h_flex()
         .w_full()
         .items_start()
@@ -196,7 +202,8 @@ pub fn state_icon(state: &State, cx: &App) -> AnyElement {
         State::Ready => icon(IconName::CircleCheck, theme.primary),
         State::Available => icon(Lucide::Download, quiet),
         State::Downloading { .. } => return busy(cx),
-        State::BuildingNotAllowed => icon(Lucide::Hammer, quiet),
+        State::BuildingNotAllowed | State::NeedsBuilding => icon(Lucide::Hammer, quiet),
+        State::BuiltHere => icon(IconName::CircleCheck, theme.primary),
         State::Expired => icon(Lucide::Archive, quiet),
         State::OtherPlatform => icon(Lucide::MonitorOff, quiet),
         State::Refused { .. } => icon(Lucide::ShieldX, theme.danger),
@@ -328,6 +335,72 @@ pub fn confirm_server(
                             .label("Trust and add")
                             .on_click(move |_, window, cx| {
                                 done(window, cx);
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+/// Asks whether releases of a source may be built here, `whose` follows “releases”. As in
+/// [`confirm_server`], the Enter key only closes it, and the button that stands out changes
+/// nothing.
+pub fn confirm_building(
+    whose: String,
+    question: BuildingQuestion,
+    done: impl Fn(BuildingQuestion) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::{
+        WindowExt,
+        button::{Button, ButtonVariants},
+        dialog::DialogFooter,
+        scroll::ScrollableElement,
+    };
+    let done = std::rc::Rc::new(done);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let text = model::paragraphs(&question);
+        let whole = text.join("\n");
+        let paragraphs = text.into_iter().map(|text| div().w_full().child(text));
+        let (done, agreed) = (done.clone(), question.clone());
+        let highest = (window.viewport_size().height - px(220.)).max(px(120.));
+        dialog
+            .width(px(540.))
+            .title(format!("Allow building releases {whose}?"))
+            .child(
+                div()
+                    .id("question-page")
+                    .w_full()
+                    .max_h(highest)
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .id("question")
+                            .role(Role::Document)
+                            .aria_label(whole)
+                            .test_support()
+                            .w_full()
+                            .gap_3()
+                            .text_color(cx.theme().muted_foreground)
+                            .children(paragraphs),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    // The first one has the keyboard.
+                    .child(
+                        Button::new("cancel")
+                            .primary()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("allow")
+                            .outline()
+                            .label("Allow building")
+                            .on_click(move |_, window, cx| {
+                                done(agreed.clone());
                                 window.close_dialog(cx);
                             }),
                     ),

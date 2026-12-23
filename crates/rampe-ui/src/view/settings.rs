@@ -27,7 +27,7 @@ use rampe_core::model::Id;
 
 use super::parts::{self, fact, mono, muted, named, part};
 use super::{Launcher, Section};
-use crate::model::{self, Intent, Kept, Library, Notice, Place, Server, Where};
+use crate::model::{self, Intent, Kept, Library, Notice, Place, Server, Source, SourceKind, Where};
 use crate::settings::{self, App as KnownApp, Changing, Number, PolicyChange, Saving};
 
 /// A number is saved when nobody has typed for this long. Enter and leaving the field don't wait.
@@ -479,6 +479,20 @@ impl Launcher {
         if !self.data.servers.is_empty() {
             groups.push(part("Apps", self.apps(cx)));
         }
+        let others = self.data.sources.iter();
+        let others: Vec<_> = others.filter(|s| s.kind != SourceKind::Server).collect();
+        if !others.is_empty() {
+            let others = others.into_iter().map(|s| self.other_source(s, cx));
+            let others: Vec<_> = others.collect();
+            let about = "What can be decided here about releases that are from no build server.";
+            groups.push(part(
+                "Other sources",
+                v_flex()
+                    .w_full()
+                    .child(muted(about, cx).text_size(px(13.)))
+                    .children(others),
+            ));
+        }
         for place in &self.data.storage {
             let heading = match &place.at {
                 Where::Here => "Cleanup on this computer".to_owned(),
@@ -645,6 +659,45 @@ impl Launcher {
                     .children(keys),
             )
             .child(reports)
+            .children(self.data.source(&server.name).map(|s| self.building(s, cx)))
+    }
+
+    /// Something that releases come from and that has no other setting.
+    fn other_source(&self, source: &Source, cx: &mut Context<Self>) -> Div {
+        let (name, repository) = match &source.kind {
+            SourceKind::Repository(repository) => (source.name.to_string(), Some(repository)),
+            _ => ("Published on this computer".to_owned(), None),
+        };
+        v_flex()
+            .w_full()
+            .pt_4()
+            .gap_1()
+            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+            .children(repository.map(|r| fact("On GitHub", mono(r.clone(), cx), cx)))
+            .child(self.building(source, cx))
+    }
+
+    /// Whether releases of a source may be built here. Switching it on asks first.
+    fn building(&self, source: &Source, cx: &mut Context<Self>) -> Div {
+        let name = source.name.clone();
+        let title = "Build from source on this computer";
+        let label = format!(
+            "Build releases {} from source on this computer",
+            source.whose()
+        );
+        row(
+            title,
+            source.about_building(),
+            Switch::new(SharedString::from(format!("building-{name}")))
+                .checked(source.building)
+                .disabled(!source.building && source.question.is_none())
+                .accessibility_label(label)
+                .on_change(cx.listener(move |this, on: &bool, window, cx| match on {
+                    true => this.allow_building(&name, window, cx),
+                    false => this.ask(Intent::ForbidBuilding(name.clone())),
+                })),
+            cx,
+        )
     }
 
     fn name_field(&self, cx: &mut Context<Self>) -> Div {
