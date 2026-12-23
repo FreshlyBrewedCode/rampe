@@ -214,13 +214,16 @@ pub struct Details {
     pub revision: Option<String>,
     /// The fingerprint of the key that signed it.
     pub key: String,
-    /// Bytes to download for this computer, or for all others if there is nothing for this one.
+    /// Bytes to download for this computer. Without a build for it those of the source, and without
+    /// that those of all builds for others.
     pub size: u64,
     /// The actions for people that run on this computer. The first is the main one.
     pub actions: Vec<Action>,
     /// All of them, for the names in runs.
     pub variants: Vec<Choice>,
     pub targets: Vec<String>,
+    /// Bytes of the source, if the release carries it.
+    pub source: Option<u64>,
 }
 
 /// What this computer can do with a release.
@@ -234,7 +237,7 @@ pub enum State {
         size: u64,
         stopping: bool,
     },
-    /// There is only source for this platform. Comes with local builds.
+    /// There is only source for this platform. Nothing here builds it yet.
     NeedsBuilding,
     Expired,
     OtherPlatform,
@@ -335,7 +338,10 @@ impl Release {
                 0 => format!("Asking {} for the files.", self.id.source),
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
-            (State::NeedsBuilding, _) => "There is only source for this computer.".into(),
+            (State::NeedsBuilding, _) => {
+                "There is only source for this computer, and this version of Rampe can't build it."
+                    .into()
+            }
             (State::Expired, _) if self.server().is_some() => format!(
                 "{} doesn't have its files any more. To get them back, it has to be published again.",
                 self.id.source
@@ -1004,6 +1010,7 @@ mod tests {
                 actions: Vec::new(),
                 variants: Vec::new(),
                 targets: Vec::new(),
+                source: None,
             };
             let parts = super::origin(&details).into_iter();
             let parts = parts.map(|(word, text)| match word {

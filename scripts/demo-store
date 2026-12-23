@@ -74,11 +74,11 @@ release() { # when, id, size in kB, title, notes
   echo "$4" >change
   git add -A && git commit -qm "$4"
   [ "${dirty:-}" ] && echo "$dirty" >>change
-  [ "${unpacked:-}" ] && export GIT_DIR=/nonexistent
+  [ "${unpacked:-}" ] && mv .git .git-away
   rampe_at "$1" --json publish --manifest "$2.toml" --title "$4" --notes "$5" \
     ${revision:+--revision "$revision"} |
     sed -n 's/^  "release": "\(.*\)",$/\1/p'
-  unset GIT_DIR
+  if [ "${unpacked:-}" ]; then mv .git-away .git; fi
 }
 
 rampe key create >/dev/null
@@ -124,6 +124,8 @@ manifest clock "Tiny Clock" $here >clock.toml
 release -27h clock 900 "Bigger hands" "Is it readable from the sofa?" >/dev/null
 manifest clock "Tiny Clock" $other >clock.toml
 release -3d clock 850 "A clock for the other computer" "Nothing to see on this one." >/dev/null
+printf '[source]\n' >>clock.toml
+release -4d clock 840 "A clock that shows how it is made" "Its source is in it." >/dev/null
 
 # What format 2 of a release can say: a default variant and a revision, a variant that has to be
 # picked, and another button with variants of its own.

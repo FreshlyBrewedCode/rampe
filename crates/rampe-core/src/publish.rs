@@ -7,16 +7,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::archive;
+use crate::archive::{self, Packed};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::manifest::{Build, Manifest};
+use crate::git;
+use crate::manifest::{Build, Manifest, Source};
 use crate::model::{
-    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, Target, Variant,
+    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, Target, Variant, size_text,
 };
 use crate::release::{self, Release};
 use crate::source::TrustedSource;
 use crate::store::{ReleaseRef, Store};
+use crate::worktree::SourceTree;
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
@@ -30,6 +32,8 @@ pub struct Request {
     pub revision: Option<String>,
     /// All that the manifest can build if empty.
     pub targets: Vec<Target>,
+    /// Leaves the source out of this release, whatever the manifest says.
+    pub no_source: bool,
 }
 
 /// A checked request: what would be built and what the release would say.
@@ -44,6 +48,8 @@ pub struct Plan {
     pub version: String,
     pub commit: Option<Commit>,
     pub revision: Option<String>,
+    /// What goes into the release as its source.
+    pub source: Option<SourceTree>,
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
@@ -68,7 +74,11 @@ pub fn plan(request: Request) -> Result<Plan> {
             )));
         }
     }
-    let commit = commit(&dir);
+    let source = match &manifest.source {
+        Some(source) if !request.no_source => Some(source_tree(source, &dir)?),
+        _ => None,
+    };
+    let commit = git::commit(&dir);
     let version = request.version.unwrap_or_else(|| match &commit {
         Some(Commit { id, dirty }) => {
             format!("{}{}", &id[..10], if *dirty { "+changes" } else { "" })
@@ -76,7 +86,7 @@ pub fn plan(request: Request) -> Result<Plan> {
         None => files::now().strftime("%Y-%m-%d %H:%M").to_string(),
     });
     let title = request.title.unwrap_or_else(|| {
-        let subject = git(&dir, &["log", "-1", "--format=%s"]).unwrap_or_default();
+        let subject = git::subject(&dir).unwrap_or_default();
         let subject: String = subject
             .chars()
             .filter(|c| !c.is_control())
@@ -96,10 +106,21 @@ pub fn plan(request: Request) -> Result<Plan> {
         version,
         commit,
         revision: request.revision,
+        source,
     };
     // Finds a bad title now and not after a long build.
     plan.check_texts()?;
     Ok(plan)
+}
+
+/// Refuses what the record couldn't say about it, and lists the rest.
+fn source_tree(source: &Source, dir: &Path) -> Result<SourceTree> {
+    if !source.exclude.is_empty() {
+        return Err(Error::invalid(
+            "`exclude` in [source] can't be published yet: the release couldn't say what was left out, and for whoever puts its files back into the repository that would look deleted. It comes with record format 3. Until then take it out of the manifest, or publish without source with --no-source",
+        ));
+    }
+    SourceTree::list(dir)
 }
 
 impl Plan {
@@ -149,6 +170,16 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
     let workspace = store.workspace(&store.lock()?)?;
     let mut payloads = Vec::new();
     let mut blobs = Vec::new();
+    // Before anything is built, so nothing that a build leaves can get into it.
+    let mut source = None;
+    if let Some(tree) = &plan.source {
+        let (count, bytes) = (tree.count(), size_text(tree.bytes()));
+        progress(&format!("packing the source: {count} files, {bytes}"));
+        let file = workspace.path("source");
+        let packed = tree.pack(&file)?;
+        blobs.push((packed.sha256.clone(), file));
+        source = Some(payload(PayloadKind::Source, None, packed));
+    }
     for target in &plan.targets {
         let build = plan.build(target);
         if let Some(command) = &build.command {
@@ -161,14 +192,9 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         let file = workspace.path(target.as_str());
         let packed = archive::pack(&output, &file)?;
         blobs.push((packed.sha256.clone(), file));
-        payloads.push(Payload {
-            kind: PayloadKind::Build,
-            target: Some(target.clone()),
-            sha256: packed.sha256,
-            size: packed.size,
-            unpacked_size: packed.unpacked_size,
-        });
+        payloads.push(payload(PayloadKind::Build, Some(target.clone()), packed));
     }
+    payloads.extend(source);
     let created = files::now();
     let mut record = ReleaseRecord {
         format: 0,
@@ -194,6 +220,16 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
     store.add_release(&store.lock()?, &workspace, &name, &signed, &blobs)?;
     // Read back the way everybody else will.
     TrustedSource::local(store)?.release(&name.app, &name.release)
+}
+
+fn payload(kind: PayloadKind, target: Option<Target>, packed: Packed) -> Payload {
+    Payload {
+        kind,
+        target,
+        sha256: packed.sha256,
+        size: packed.size,
+        unpacked_size: packed.unpacked_size,
+    }
 }
 
 fn run_build(command: &BuildCommand, dir: &Path) -> Result<()> {
@@ -244,26 +280,4 @@ fn check_output(output: &Path, target: &Target, actions: &[Action]) -> Result<()
         )));
     }
     Ok(())
-}
-
-fn commit(dir: &Path) -> Option<Commit> {
-    let id = git(dir, &["rev-parse", "HEAD"])?;
-    let changes = git(dir, &["status", "--porcelain"])?;
-    Some(Commit {
-        id,
-        dirty: !changes.is_empty(),
-    })
-}
-
-/// What git prints, or nothing if this isn't a repository or git isn't installed.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    output.status.success().then_some(text)
 }

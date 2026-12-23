@@ -21,6 +21,7 @@ pub mod cleanup;
 pub mod downloads;
 pub mod error;
 mod files;
+mod git;
 pub mod keys;
 pub mod link;
 pub mod linked;
@@ -34,5 +35,6 @@ pub mod server;
 pub mod source;
 pub mod store;
 pub mod sync;
+pub mod worktree;
 
 pub use error::{Error, Kind, Result};

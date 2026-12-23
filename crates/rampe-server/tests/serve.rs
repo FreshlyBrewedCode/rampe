@@ -173,6 +173,60 @@ fn a_store_is_served_byte_for_byte_without_the_private_key() {
 }
 
 #[test]
+fn source_is_handed_out_like_a_build() {
+    let machine = Machine::new();
+    let plain = machine.publish("demo", "First", b"data");
+    let project = machine.dir.path().join("project-demo");
+    fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    for args in [&["init", "--quiet"] as &[&str], &["add", "."]] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status();
+        assert!(git.unwrap().success());
+    }
+    let release = machine.publish_as("demo", "Second", b"data", "[source]\n", None);
+    let source = release.record().source().unwrap();
+    let build = &release.record().build(&Target::current()).unwrap().sha256;
+    let address = machine.serve_openly();
+    let mut offered = offer(address).payloads;
+    offered.sort();
+    let mut expected = vec![build.clone(), source.sha256.clone()];
+    expected.sort();
+    assert_eq!(offered, expected);
+    let path = format!("/v1/blobs/{}", source.sha256);
+    let file = machine
+        .store
+        .root()
+        .join("blobs")
+        .join(source.sha256.as_str());
+    let whole = get(address, &path);
+    assert_eq!((whole.status, whole.body), (200, fs::read(&file).unwrap()));
+
+    let page = |release: &rampe_core::release::Release| {
+        let path = format!("/releases/demo/{}", release.record().release);
+        get(address, &path).text()
+    };
+    assert!(page(&release).contains("Has source, "));
+    assert!(!page(&plain).contains("source"));
+    // It isn't something that this runs on.
+    let (_, runs_on) = page(&release).split_once("Runs on").map(own).unwrap();
+    let (list, _) = runs_on.split_once("</ul>").map(own).unwrap();
+    assert!(!list.contains("source"), "{list}");
+
+    // Without its source it can still be opened, and without its build not.
+    fs::remove_file(&file).unwrap();
+    assert_eq!(get(address, &path).status, 404);
+    assert!(!page(&release).contains("Has source"));
+    assert!(page(&release).contains("rampe://release"));
+}
+
+fn own((a, b): (&str, &str)) -> (String, String) {
+    (a.to_owned(), b.to_owned())
+}
+
+#[test]
 fn paths_lead_nowhere_else() {
     let machine = Machine::new();
     let release = machine.publish("demo", "First", b"data");

@@ -416,13 +416,17 @@ impl ReleaseRecord {
         }
         let mut targets = BTreeSet::new();
         for payload in &self.payloads {
-            if payload.target.is_some() != (payload.kind == PayloadKind::Build) {
-                return Err(Error::invalid(
-                    "a build payload needs a target, and source can't have one",
-                ));
-            }
+            let twice = match (payload.kind, &payload.target) {
+                (PayloadKind::Build, None) | (PayloadKind::Source, Some(_)) => {
+                    return Err(Error::invalid(
+                        "a build payload needs a target, and source can't have one",
+                    ));
+                }
+                (PayloadKind::Build, Some(_)) => "two payloads are for the same target",
+                (PayloadKind::Source, None) => "two payloads are source, and there can be one",
+            };
             if !targets.insert(&payload.target) {
-                return Err(Error::invalid("two payloads are for the same target"));
+                return Err(Error::invalid(twice));
             }
         }
         // As in the manifest: whatever is offered can be started, and the other way round.
@@ -444,15 +448,26 @@ impl ReleaseRecord {
         Ok(())
     }
 
-    /// The build for a platform.
-    pub fn build(&self, target: &Target) -> Option<&Payload> {
+    /// The builds, one for each platform that it has any for.
+    pub fn builds(&self) -> impl Iterator<Item = &Payload> {
         self.payloads
             .iter()
-            .find(|p| p.target.as_ref() == Some(target))
+            .filter(|p| p.kind == PayloadKind::Build)
     }
 
+    /// The build for a platform.
+    pub fn build(&self, target: &Target) -> Option<&Payload> {
+        self.builds().find(|p| p.target.as_ref() == Some(target))
+    }
+
+    /// The platforms that there is a build for.
     pub fn targets(&self) -> impl Iterator<Item = &Target> {
-        self.payloads.iter().filter_map(|p| p.target.as_ref())
+        self.builds().filter_map(|p| p.target.as_ref())
+    }
+
+    /// The files that it was made from, if it carries them. Nothing in here can be started.
+    pub fn source(&self) -> Option<&Payload> {
+        self.payloads.iter().find(|p| p.kind == PayloadKind::Source)
     }
 }
 

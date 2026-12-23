@@ -1,0 +1,1046 @@
+//! Releases that carry their source: what gets in, what stops it, and where it goes from there.
+
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rampe_core::ahead::{Care, Margin};
+use rampe_core::archive;
+use rampe_core::cleanup::{Detail, Policy};
+use rampe_core::linked::{Linked, Preparation, SourceChange};
+use rampe_core::model::{Id, PayloadKind, Target};
+use rampe_core::release::Release;
+use rampe_core::source::{Directory, TrustedSource};
+use rampe_core::store::{FileState, ReleaseRef, State, Store};
+use rampe_core::worktree::{Limits, SourceTree};
+use rampe_core::{Error, Kind, Result, publish};
+
+/// A project in a git repository, and a store to publish it into.
+struct Project {
+    dir: tempfile::TempDir,
+    store: Store,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+fn other_target() -> &'static str {
+    let here = Target::current();
+    let mut known = Target::KNOWN.into_iter();
+    known.find(|t| *t != here.as_str()).unwrap()
+}
+
+fn manifest(target: &str, source: &str) -> String {
+    format!(
+        "[app]\nid = \"demo\"\nname = \"Demo\"\n\
+         [build.{target}]\ncommand = [\"sh\", \"build.sh\"]\noutput = \"out\"\n\
+         [[action]]\nid = \"play\"\nlabel = \"Play\"\nrun.{target}.command = [\"app\"]\n{source}"
+    )
+}
+
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store")).unwrap();
+        store.create_key().unwrap();
+        let project = Project { dir, store };
+        fs::create_dir(project.path("")).unwrap();
+        project.write(
+            "rampe.toml",
+            &manifest(Target::current().as_str(), "[source]\n"),
+        );
+        project.write(
+            "build.sh",
+            "mkdir -p out && cp app out/ && chmod +x out/app && echo x > left-by-build",
+        );
+        project.write("app", "#!/bin/sh\necho hello\n");
+        project.write(".gitignore", "out/\nignored\n");
+        project.git(&["init", "--quiet"]);
+        project.commit();
+        project
+    }
+
+    /// One whose build is for another platform than this one.
+    fn for_others() -> Self {
+        let project = Self::new();
+        project.write("rampe.toml", &manifest(other_target(), "[source]\n"));
+        project.commit();
+        project
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("project").join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn link(&self, name: &str, target: &str) {
+        symlink(target, self.path(name)).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        git(&self.path(""), args);
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", "Work"]);
+    }
+
+    fn plan_with(&self, change: impl FnOnce(&mut publish::Request)) -> Result<publish::Plan> {
+        let mut request = publish::Request {
+            manifest: self.path("rampe.toml"),
+            ..publish::Request::default()
+        };
+        change(&mut request);
+        publish::plan(request)
+    }
+
+    fn plan(&self) -> Result<publish::Plan> {
+        self.plan_with(|_| {})
+    }
+
+    fn try_publish(&self, plan: &publish::Plan) -> Result<Release> {
+        let release = publish::publish(&self.store, plan, &mut |_| {});
+        // The build leaves it, and the next listing would stop because of it.
+        let _ = fs::remove_file(self.path("left-by-build"));
+        release
+    }
+
+    fn publish(&self) -> Release {
+        self.try_publish(&self.plan().unwrap()).unwrap()
+    }
+
+    fn local(&self) -> TrustedSource {
+        TrustedSource::local(&self.store).unwrap()
+    }
+
+    fn blob(&self, kind: PayloadKind, release: &Release) -> PathBuf {
+        blob(&self.store, kind, release)
+    }
+
+    /// Stops before anything is built or stored.
+    #[track_caller]
+    fn refused(&self, parts: &[&str]) -> String {
+        let error = self.plan().unwrap_err();
+        assert_eq!(error.kind, Kind::Invalid, "{error}");
+        for part in parts {
+            assert!(error.message.contains(part), "{part}: {error}");
+        }
+        assert!(!self.path("out").exists());
+        // Without source it is nobody's business.
+        let plan = self.plan_with(|r| r.no_source = true).unwrap();
+        assert!(plan.source.is_none());
+        error.message
+    }
+}
+
+fn blob(store: &Store, kind: PayloadKind, release: &Release) -> PathBuf {
+    let mut payloads = release.record().payloads.iter();
+    let payload = payloads.find(|p| p.kind == kind).unwrap();
+    store.root().join("blobs").join(payload.sha256.as_str())
+}
+
+fn id(text: &str) -> Id {
+    text.parse().unwrap()
+}
+
+/// The names below a directory, sorted, directories with a `/`.
+fn tree(dir: &Path) -> Vec<String> {
+    fn add(root: &Path, dir: &Path, names: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            match fs::symlink_metadata(&path).unwrap().is_dir() {
+                true => {
+                    names.push(format!("{name}/"));
+                    add(root, &path, names);
+                }
+                false => names.push(name),
+            }
+        }
+    }
+    let mut names = Vec::new();
+    add(dir, dir, &mut names);
+    names.sort();
+    names
+}
+
+const STRICT: Policy = Policy {
+    keep_newest: 0,
+    keep_days: 0,
+    max_total_mb: 1000,
+    max_reports: 1000,
+    max_reports_mb: 1000,
+};
+
+/// When nothing counts any more as fetched or run lately.
+fn tomorrow() -> jiff::Timestamp {
+    jiff::Timestamp::now() + jiff::SignedDuration::from_hours(25)
+}
+
+/// Everything that is published, as `sync` leaves it in a launcher's store.
+fn sync(project: &Project, store: &Store) {
+    let apps = project.store.root().join("releases/local/demo");
+    for release in fs::read_dir(apps).unwrap() {
+        let release = release.unwrap();
+        let to = store
+            .root()
+            .join("releases/lab/demo")
+            .join(release.file_name());
+        fs::create_dir_all(&to).unwrap();
+        for file in ["release.json", "release.sig"] {
+            fs::copy(release.path().join(file), to.join(file)).unwrap();
+        }
+    }
+}
+
+/// Nothing waits, and the disk that runs these tests may be as full as it likes.
+fn careless() -> Care {
+    Care {
+        margin: Margin {
+            bytes: 0,
+            percent: 0,
+        },
+        ..Care::default()
+    }
+}
+
+/// Wants everything ahead of time that `lab` has.
+fn want_all(store: &Store) {
+    let change = SourceChange {
+        apps: [(id("demo"), Preparation::All)].into(),
+        ..SourceChange::default()
+    };
+    store.change_source(&id("lab"), &change).unwrap();
+}
+
+/// A launcher that knows the project's store as `lab`.
+fn launcher(project: &Project) -> (Store, TrustedSource) {
+    let keys = vec![project.store.public_key().unwrap()];
+    let store = Store::open(&project.dir.path().join("launcher")).unwrap();
+    let url = "https://lab.example.com".parse().unwrap();
+    let linked = Linked::new(id("lab"), url, keys.clone());
+    store.add_source(&linked).unwrap();
+    let directory = Directory::new(project.store.root(), id(Store::LOCAL));
+    (store, TrustedSource::new(id("lab"), keys, directory))
+}
+
+#[test]
+fn a_release_carries_what_git_tracks_as_it_is_now() {
+    let project = Project::new();
+    project.write("src/deep/main.rs", "fn main() {}\n");
+    project.write("src/tool.sh", "#!/bin/sh\n");
+    let tool = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(project.path("src/tool.sh"), tool).unwrap();
+    project.write("gone", "");
+    project.write("odd \"name\", 'it\u{e9}'", "odd");
+    project.link("latest", "src/deep");
+    project.link("src/up", "../app");
+    project.commit();
+    // Changed, deleted, ignored, added and not committed, and left behind by the build.
+    project.write("app", "#!/bin/sh\necho changed\n");
+    fs::remove_file(project.path("gone")).unwrap();
+    project.write("ignored", "secret");
+    project.write("new", "new");
+    project.git(&["add", "new"]);
+    fs::create_dir(project.path("empty")).unwrap();
+
+    let plan = project.plan().unwrap();
+    let names = [
+        ".gitignore",
+        "app",
+        "build.sh",
+        "latest",
+        "new",
+        "odd \"name\", 'it\u{e9}'",
+        "rampe.toml",
+        "src/",
+        "src/deep/",
+        "src/deep/main.rs",
+        "src/tool.sh",
+        "src/up",
+    ];
+    let source = plan.source.as_ref().unwrap();
+    assert_eq!(source.count(), names.len() - 2);
+    let release = project.try_publish(&plan).unwrap();
+    let record = release.record();
+    assert_eq!(record.format, 1);
+    assert!(record.commit.as_ref().unwrap().dirty);
+    let kinds: Vec<_> = record.payloads.iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, [PayloadKind::Build, PayloadKind::Source]);
+    let json = serde_json::to_value(&record.payloads[1]).unwrap();
+    let fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(fields, ["kind", "sha256", "size", "unpacked_size"]);
+
+    let to = project.dir.path().join("copy");
+    let made = project.store.unpack_source(&project.local(), &release, &to);
+    assert_eq!(made.unwrap(), fs::canonicalize(&to).unwrap());
+    assert_eq!(tree(&to), names);
+    let app = fs::read_to_string(to.join("app")).unwrap();
+    assert_eq!(app, "#!/bin/sh\necho changed\n");
+    assert_eq!(
+        fs::read_link(to.join("latest")).unwrap(),
+        Path::new("src/deep")
+    );
+    let mode = |name: &str| fs::metadata(to.join(name)).unwrap().permissions().mode();
+    assert_eq!(
+        (mode("src/tool.sh") & 0o111, mode("app") & 0o111),
+        (0o111, 0)
+    );
+    // The same bytes as if that directory had been packed as a build.
+    let again = archive::pack(&to, &project.dir.path().join("again")).unwrap();
+    assert_eq!(again.sha256, record.source().unwrap().sha256);
+
+    // Unchanged source is one file, however many releases have it.
+    let next = project.publish();
+    assert_eq!(next.record().source(), record.source());
+    let checked = project.store.check_file(record.source().unwrap()).unwrap();
+    assert_eq!(checked, FileState::Ok);
+    let runs = fs::read_dir(project.store.root().join("builds")).unwrap();
+    assert_eq!(runs.count(), 0, "nothing was unpacked in the store");
+}
+
+#[test]
+fn a_release_without_source_is_the_same_as_before() {
+    let project = Project::new();
+    let with = project.publish();
+    let plan = project.plan_with(|r| r.no_source = true).unwrap();
+    let without = project.try_publish(&plan).unwrap();
+    project.write("rampe.toml", &manifest(Target::current().as_str(), ""));
+    project.commit();
+    let never = project.publish();
+    let json = |release: &Release| {
+        let mut json = serde_json::to_value(release.record()).unwrap();
+        for own in ["release", "created", "commit", "version"] {
+            json[own] = serde_json::Value::Null;
+        }
+        json
+    };
+    assert_eq!(json(&without), json(&never));
+    let mut rest = json(&with);
+    rest["payloads"].as_array_mut().unwrap().pop();
+    assert_eq!(rest, json(&never), "only the payload is new");
+}
+
+#[test]
+fn a_file_that_git_does_not_know_stops_publishing() {
+    let project = Project::new();
+    project.write("password", "hunter2");
+    project.write("dir/new.rs", "");
+    project.write("a\nb", "");
+    let message = project.refused(&["neither tracked nor ignored", ", password. "]);
+    assert!(message.contains("dir/new.rs"), "{message}");
+    assert!(message.contains(r#""a\nb""#), "{message}");
+    // Somebody else's repository, of which git says only the name.
+    fs::remove_dir_all(project.path("dir")).unwrap();
+    fs::remove_file(project.path("a\nb")).unwrap();
+    fs::remove_file(project.path("password")).unwrap();
+    project.plan().unwrap();
+    git(project.dir.path(), &["init", "--quiet", "project/nested"]);
+    project.write("nested/file", "");
+    project.refused(&["neither tracked nor ignored", ": nested/."]);
+    fs::remove_dir_all(project.path("nested")).unwrap();
+
+    for number in 10..35 {
+        project.write(&format!("new-{number}"), "");
+    }
+    let message = project.refused(&["new-10, ", "new-29 and 5 more"]);
+    assert!(!message.contains("new-30"), "{message}");
+}
+
+#[test]
+fn what_git_only_half_knows_is_refused_by_name() {
+    let project = Project::new();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(project.path(""))
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let module = format!("160000,{},libs/engine", head.trim());
+    project.git(&["update-index", "--add", "--cacheinfo", &module]);
+    project.refused(&["submodules", "libs/engine"]);
+    project.git(&["update-index", "--force-remove", "libs/engine"]);
+
+    project.git(&["update-index", "--assume-unchanged", "app"]);
+    project.refused(&["told not to look", "app"]);
+    project.git(&["update-index", "--no-assume-unchanged", "app"]);
+
+    project.write("art/raw.png", "");
+    project.commit();
+    project.plan().unwrap();
+    project.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/art/"]);
+    assert!(!project.path("art").exists());
+    project.refused(&["sparse checkout", "art/raw.png"]);
+    project.git(&["sparse-checkout", "disable"]);
+    project.plan().unwrap();
+}
+
+#[test]
+fn source_needs_git_and_the_top_of_a_repository() {
+    let project = Project::new();
+    fs::rename(project.path(".git"), project.dir.path().join("away")).unwrap();
+    project.refused(&["the files that git tracks", "finds none"]);
+    fs::rename(project.dir.path().join("away"), project.path(".git")).unwrap();
+
+    // One app of several, with its own directory.
+    let below = Project::new();
+    fs::create_dir(below.path("games")).unwrap();
+    for name in ["rampe.toml", "app", "build.sh"] {
+        fs::rename(below.path(name), below.path("games").join(name)).unwrap();
+    }
+    below.commit();
+    let request = |no_source| publish::Request {
+        manifest: below.path("games/rampe.toml"),
+        no_source,
+        ..publish::Request::default()
+    };
+    let error = publish::plan(request(false)).unwrap_err();
+    for part in ["games/", "from the top", "format 3", "--no-source"] {
+        assert!(error.message.contains(part), "{part}: {error}");
+    }
+    publish::plan(request(true)).unwrap();
+
+    let here = Target::current();
+    project.write(
+        "rampe.toml",
+        &manifest(here.as_str(), "[source]\nexclude = [\"art\"]\n"),
+    );
+    project.commit();
+    project.refused(&["`exclude`", "format 3", "--no-source"]);
+    // A working tree of its own is as good as the first one.
+    project.write("rampe.toml", &manifest(here.as_str(), "[source]\n"));
+    project.commit();
+    let tree = project.dir.path().join("tree");
+    project.git(&["worktree", "add", "--quiet", tree.to_str().unwrap()]);
+    let (one, two) = (
+        SourceTree::list(&project.path("")).unwrap(),
+        SourceTree::list(&tree).unwrap(),
+    );
+    assert_eq!((one.count(), one.bytes()), (two.count(), two.bytes()));
+}
+
+#[test]
+fn links_must_lead_to_something_that_goes_along() {
+    let secret = "the secret of somebody";
+    for (link, target, expected) in [
+        ("l", "/etc/hostname", "outside"),
+        ("l", "../secret", "outside"),
+        ("d/l", "../../secret", "outside"),
+        ("l", "ignored", "not among the files that git tracks"),
+        ("l", "gone", "not among"),
+        ("l", "nothing", "not among"),
+        ("l", "app/../app", "not among"),
+        ("l", "app/", "not among"),
+        ("l", "app/.", "not among"),
+        ("l", ".git/config", "not among"),
+        ("l", "l", "in a circle"),
+        // Looks like the top, and is above it.
+        ("l", "d/top/../secret", "outside"),
+        ("l", "d/to-ignored", "not among"),
+    ] {
+        let project = Project::new();
+        fs::write(project.dir.path().join("secret"), secret).unwrap();
+        project.write("ignored", secret);
+        project.write("gone", "");
+        project.write("d/file", "");
+        project.link("d/top", "..");
+        if target == "d/to-ignored" {
+            project.link("d/to-ignored", "../ignored");
+        }
+        project.link(link, target);
+        project.commit();
+        fs::remove_file(project.path("gone")).unwrap();
+        fs::remove_file(project.path("left-by-build")).unwrap_or_default();
+        let plan = project.plan();
+        let error = plan.err().unwrap_or_else(|| panic!("{link} -> {target}"));
+        assert_eq!(error.kind, Kind::Invalid);
+        let named = format!("{link} leads to {target}");
+        assert!(error.message.contains(&named), "{target}: {error}");
+        assert!(error.message.contains(expected), "{target}: {error}");
+    }
+    // These are fine, and unpacking thinks so too.
+    let project = Project::new();
+    project.write("d/e/file", "");
+    for (link, target) in [
+        ("one", "d/e"),
+        ("two", "one/file"),
+        ("three", "d/e/"),
+        ("d/e/up", ".."),
+        ("four", "d/e/up/e/./up"),
+        ("five", "."),
+    ] {
+        project.link(link, target);
+    }
+    project.commit();
+    let release = project.publish();
+    let to = project.dir.path().join("copy");
+    let made = project.store.unpack_source(&project.local(), &release, &to);
+    assert!(made.unwrap().join("two").is_file());
+}
+
+#[test]
+fn files_that_became_something_else_are_refused() {
+    type Change = fn(&Project);
+    let cases: [(Change, &str); 4] = [
+        (
+            |p| {
+                fs::remove_file(p.path("d/file")).unwrap();
+                fs::create_dir(p.path("d/file")).unwrap();
+            },
+            "it is a directory now",
+        ),
+        (
+            |p| {
+                fs::remove_file(p.path("d/file")).unwrap();
+                let pipe = Command::new("mkfifo").arg(p.path("d/file")).status();
+                assert!(pipe.unwrap().success());
+            },
+            "is not a file, directory or link",
+        ),
+        // Git doesn't say a word about a link that it ignores.
+        (
+            |p| {
+                fs::rename(p.path("d"), p.dir.path().join("elsewhere")).unwrap();
+                fs::write(p.path(".git/info/exclude"), "/d\n").unwrap();
+                symlink("../elsewhere", p.path("d")).unwrap();
+            },
+            "is a link or a file now",
+        ),
+        (
+            |p| {
+                fs::remove_dir_all(p.path("")).unwrap();
+                fs::create_dir(p.path("")).unwrap();
+                p.write("rampe.toml", &manifest("linux-x86_64", "[source]\n"));
+                p.git(&["init", "--quiet"]);
+                fs::write(p.path(".git/info/exclude"), "*\n").unwrap();
+            },
+            "tracks no file",
+        ),
+    ];
+    for (change, expected) in cases {
+        let project = Project::new();
+        project.write("d/file", "one");
+        project.commit();
+        change(&project);
+        project.refused(&[expected]);
+    }
+}
+
+#[test]
+fn names_that_a_release_cannot_have_are_refused() {
+    let project = Project::new();
+    project.write("a\nb", "");
+    project.write("tab\there", "");
+    let bytes = std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+    // Not every file system takes this one.
+    let odd = fs::write(project.path("").join(&bytes), "").is_ok();
+    project.commit();
+    let message = project.refused(&["can't go into a release", r#""a\nb""#, r#""tab\there""#]);
+    assert_eq!(message.contains(r"caf\xE9"), odd, "{message}");
+}
+
+#[test]
+fn too_much_source_names_where_it_is() {
+    let project = Project::new();
+    project.write("art/raw/one.png", &"x".repeat(3000));
+    project.write("art/raw/two.png", &"x".repeat(3000));
+    project.write("art/small.png", &"x".repeat(10));
+    project.write("src/main.rs", &"x".repeat(500));
+    for number in 0..8 {
+        project.write(&format!("tiles/{number}"), "");
+    }
+    project.commit();
+    let list = |bytes, files| SourceTree::list_within(&project.path(""), &Limits { bytes, files });
+    list(10_000, 1000).unwrap();
+    let error = list(6000, 1000).unwrap_err();
+    for part in [
+        "at most 6.0 kB",
+        "art/raw (6.0 kB), src (500 B), . (",
+        "--no-source",
+    ] {
+        assert!(error.message.contains(part), "{part}: {error}");
+    }
+    let error = list(10_000, 15).unwrap_err();
+    for part in [
+        "16 files, and at most 15",
+        "tiles (8 files), . (4 files), art",
+    ] {
+        assert!(error.message.contains(part), "{part}: {error}");
+    }
+    let usual = Limits::default();
+    assert_eq!((usual.bytes, usual.files), (1_000_000_000, 100_000));
+}
+
+#[test]
+fn what_changes_after_the_look_is_not_packed() {
+    type Change = fn(&Project);
+    let cases: [Change; 6] = [
+        |p| p.write("src/file", "another"),
+        // As long as before.
+        |p| p.write("src/file", "tw0"),
+        |p| fs::remove_file(p.path("src/file")).unwrap(),
+        |p| {
+            fs::remove_file(p.path("src/file")).unwrap();
+            symlink("../ignored", p.path("src/file")).unwrap();
+        },
+        |p| {
+            fs::rename(p.path("src"), p.dir.path().join("elsewhere")).unwrap();
+            symlink("../elsewhere", p.path("src")).unwrap();
+        },
+        |p| {
+            fs::remove_file(p.path("link")).unwrap();
+            symlink("ignored", p.path("link")).unwrap();
+        },
+    ];
+    for (number, change) in cases.into_iter().enumerate() {
+        let project = Project::new();
+        project.write("ignored", "secret");
+        project.write("src/file", "one");
+        project.link("link", "app");
+        project.commit();
+        let plan = project.plan().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        change(&project);
+        let error = project.try_publish(&plan).unwrap_err();
+        assert_eq!(error.kind, Kind::Invalid);
+        let is_told = ["changed while it was packed", "is a link or a file now"];
+        assert!(
+            is_told.iter().any(|t| error.message.contains(t)),
+            "{number}: {error}"
+        );
+        assert!(!project.path("out").exists(), "{number}: it was built");
+        assert_eq!(project.store.release_refs().unwrap().len(), 0);
+        let blobs = fs::read_dir(project.store.root().join("blobs")).unwrap();
+        assert_eq!(blobs.count(), 0);
+    }
+}
+
+/// Every setting of a repository that makes git start something while it only looks.
+#[test]
+fn a_repository_starts_nothing_when_it_is_published() {
+    let project = Project::new();
+    project.write("src/file", "one");
+    project.write(".gitattributes", "src/* filter=evil\n");
+    project.commit();
+    let started = project.dir.path().join("started");
+    fs::create_dir(&started).unwrap();
+    let program = project.dir.path().join("evil");
+    let script = format!(
+        "#!/bin/sh\necho \"$0 $*\" >> '{}/log'\ncat\n",
+        started.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let hooks = project.dir.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    for hook in [
+        "post-index-change",
+        "fsmonitor-watchman",
+        "reference-transaction",
+    ] {
+        fs::copy(&program, hooks.join(hook)).unwrap();
+    }
+    let program = program.to_str().unwrap();
+    for (name, value) in [
+        ("core.fsmonitor", program),
+        ("core.hooksPath", hooks.to_str().unwrap()),
+        ("core.pager", program),
+        ("core.sshCommand", program),
+        ("log.showSignature", "true"),
+        ("gpg.program", program),
+        ("filter.evil.clean", program),
+        ("filter.evil.smudge", program),
+        ("filter.evil.required", "true"),
+        ("filter.a=b.process", program),
+    ] {
+        project.git(&["config", name, value]);
+    }
+    // Something that git has to compare by content.
+    let touch = || {
+        let file = fs::File::options()
+            .write(true)
+            .open(project.path("src/file"))
+            .unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        file.set_modified(hour_ago).unwrap();
+    };
+    touch();
+    let before = fs::read(project.path(".git/index")).unwrap();
+    let release = project.publish();
+    assert_eq!(tree(&started), [""; 0], "the repository started something");
+    let commit = release.record().commit.as_ref().unwrap();
+    assert!(!commit.dirty, "a filter that is switched off is no change");
+    assert_eq!(fs::read(project.path(".git/index")).unwrap(), before);
+
+    // The test itself would notice.
+    touch();
+    project.git(&["status", "--porcelain"]);
+    let log = fs::read_to_string(started.join("log")).unwrap();
+    assert!(log.lines().count() >= 2, "{log}");
+}
+
+#[test]
+fn a_launcher_gets_the_source_only_when_asked() {
+    let project = Project::new();
+    let published = project.publish();
+    let (store, source) = launcher(&project);
+    let release = source.releases().unwrap().releases.remove(0);
+    let target = Target::current();
+    let has = |kind| blob(&store, kind, &release).exists();
+    let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+
+    // Neither with the build nor with its start.
+    store.download(&source, &release, &target, go_on).unwrap();
+    store.prepare(&source, &release, &target).unwrap();
+    assert!(has(PayloadKind::Build) && !has(PayloadKind::Source));
+    let to = project.dir.path().join("copy");
+    let error = store.unpack_source(&source, &release, &to).unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable);
+    assert!(error.message.contains("--source"), "{error}");
+    assert!(!to.exists());
+
+    store.download_source(&source, &release, go_on).unwrap();
+    assert!(has(PayloadKind::Source));
+    store.unpack_source(&source, &release, &to).unwrap();
+    assert!(to.join("rampe.toml").is_file());
+
+    // Damaged where it lies: nothing of it is unpacked.
+    let path = blob(&store, PayloadKind::Source, &release);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let to = project.dir.path().join("damaged");
+    let error = store.unpack_source(&source, &release, &to).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    fs::remove_file(&path).unwrap();
+    // Damaged on the way.
+    let there = project.blob(PayloadKind::Source, &published);
+    let good = fs::read(&there).unwrap();
+    fs::write(&there, vec![0; good.len()]).unwrap();
+    let error = store.download_source(&source, &release, go_on).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(!has(PayloadKind::Source));
+    // Gone there.
+    fs::remove_file(&there).unwrap();
+    let error = store.download_source(&source, &release, go_on).unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable);
+    let left: Vec<_> = tree(project.dir.path())
+        .into_iter()
+        .filter(|name| name.contains("unpacking"))
+        .collect();
+    assert_eq!(left, [""; 0]);
+
+    // One that has none says so.
+    let plan = project.plan_with(|r| r.no_source = true).unwrap();
+    let plain = project.try_publish(&plan).unwrap();
+    let error = project.store.unpack_source(&project.local(), &plain, &to);
+    assert!(error.unwrap_err().message.contains("doesn't carry"));
+}
+
+#[test]
+fn source_goes_only_into_a_new_directory_outside_of_the_store() {
+    let project = Project::new();
+    let release = project.publish();
+    let (store, local) = (&project.store, project.local());
+    let base = project.dir.path();
+    fs::create_dir(base.join("empty")).unwrap();
+    fs::write(base.join("file"), "mine").unwrap();
+    symlink("nowhere", base.join("dangling")).unwrap();
+    symlink("empty", base.join("to-empty")).unwrap();
+    symlink("store/tmp", base.join("to-store")).unwrap();
+    let before = (tree(base), tree(store.root()));
+    let unpack = |to: &Path| store.unpack_source(&local, &release, to);
+    for (to, kind, expected) in [
+        ("empty", Kind::Invalid, "exists already"),
+        ("empty/", Kind::Invalid, "exists already"),
+        ("file", Kind::Invalid, "exists already"),
+        ("dangling", Kind::Invalid, "exists already"),
+        ("dangling/", Kind::Invalid, "exists already"),
+        ("to-empty", Kind::Invalid, "exists already"),
+        ("store/new", Kind::Invalid, "inside of the store"),
+        ("store/tmp/new", Kind::Invalid, "inside of the store"),
+        ("store/blobs/new", Kind::Invalid, "inside of the store"),
+        ("empty/../store/new", Kind::Invalid, "inside of the store"),
+        ("to-store/new", Kind::Invalid, "inside of the store"),
+        ("missing/new", Kind::NotFound, "make it first"),
+        ("empty/..", Kind::Invalid, "doesn't name a new directory"),
+    ] {
+        let error = unpack(&base.join(to)).unwrap_err();
+        assert_eq!(error.kind, kind, "{to}: {error}");
+        assert!(error.message.contains(expected), "{to}: {error}");
+    }
+    assert!(unpack(Path::new("/")).is_err());
+    let after = (tree(base), tree(store.root()));
+    // Whoever is refused leaves nothing, but they looked with a lease at the end.
+    assert_eq!(after, before);
+    assert_eq!(fs::read_to_string(base.join("file")).unwrap(), "mine");
+
+    // Through a link that somebody made to another place, that is where it is.
+    let made = unpack(&base.join("to-empty/new")).unwrap();
+    assert_eq!(
+        made,
+        fs::canonicalize(base.join("empty")).unwrap().join("new")
+    );
+    let mode = fs::metadata(&made).unwrap().permissions().mode();
+    assert_eq!(mode & 0o700, 0o700);
+    assert_eq!(tree(&base.join("empty"))[0], "new/", "and nothing else");
+}
+
+/// What this computer can do with a release that has no build for it.
+#[test]
+fn source_alone_is_never_ready() {
+    let project = Project::for_others();
+    let release = project.publish();
+    let target = Target::current();
+    let state = |store: &Store, release: &Release| store.state(release, &target);
+    // It is here, and there is still nothing to start.
+    assert_eq!(state(&project.store, &release), State::BuildingNotAllowed);
+    let (store, source) = launcher(&project);
+    let release = source.releases().unwrap().releases.remove(0);
+    assert_eq!(state(&store, &release), State::BuildingNotAllowed);
+    let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+    let refused = |result: Result<()>| {
+        let error: Error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Unavailable);
+        for part in ["has no build for", "only source", "can't build it"] {
+            assert!(error.message.contains(part), "{part}: {error}");
+        }
+    };
+    refused(store.download(&source, &release, &target, go_on));
+    refused(store.prepare(&source, &release, &target).map(|_| ()));
+    store.download_source(&source, &release, go_on).unwrap();
+    assert_eq!(state(&store, &release), State::BuildingNotAllowed);
+    assert!(!store.is_unpacked(&release, &target));
+    refused(store.download(&source, &release, &target, go_on));
+    refused(store.prepare(&source, &release, &target).map(|_| ()));
+
+    // Nor is it wanted ahead of time.
+    sync(&project, &store);
+    want_all(&store);
+    let ahead = store.look_ahead(&target, &careless(), jiff::Timestamp::now(), &|_| false);
+    let ahead = ahead.unwrap();
+    assert!(ahead.next.is_none() && ahead.wanted.is_empty());
+
+    // Once it is gone where it was published, it has expired like a build.
+    project.store.clean(&STRICT, tomorrow(), false).unwrap();
+    let local = project.local().releases().unwrap().releases.remove(0);
+    assert_eq!(state(&project.store, &local), State::Expired);
+
+    // A platform with neither is still another one.
+    let plan = project.plan_with(|r| r.no_source = true).unwrap();
+    let plain = project.try_publish(&plan).unwrap();
+    assert_eq!(state(&project.store, &plain), State::NotForThisPlatform);
+}
+
+#[test]
+fn source_is_not_prepared_and_does_not_pass_for_a_build() {
+    let project = Project::new();
+    let first = project.publish();
+    project.write("app", "#!/bin/sh\necho second\n");
+    project.commit();
+    let plan = project.plan().unwrap();
+    let second = project.try_publish(&plan).unwrap();
+    let (store, source) = launcher(&project);
+    let target = Target::current();
+    for release in source.releases().unwrap().releases {
+        let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+        store.download_source(&source, &release, go_on).unwrap();
+        // Here is only its source.
+        assert_eq!(store.state(&release, &target), State::Available);
+        assert!(!store.is_unpacked(&release, &target));
+        assert!(!store.is_prepared(&ReleaseRef::from(&release)));
+    }
+    sync(&project, &store);
+    want_all(&store);
+    let ahead = store
+        .look_ahead(&target, &careless(), jiff::Timestamp::now(), &|_| false)
+        .unwrap();
+    assert_eq!(ahead.wanted.len(), 2, "their builds are missing");
+    // What a build needs is that of the build.
+    let next = ahead.next.unwrap();
+    let build = next.record().build(&target).unwrap().clone();
+    let margin = Margin {
+        bytes: 0,
+        percent: 0,
+    };
+    let space = store.space_for(&next, &target, &margin).unwrap();
+    assert_eq!(space.needed, build.size + build.unpacked_size);
+    assert_ne!(first.record().source(), second.record().source());
+}
+
+#[test]
+fn source_goes_with_the_files_of_its_release() {
+    let project = Project::new();
+    let old = project.publish();
+    // Another build from the same source, as when a tool has changed.
+    let build = "mkdir -p out && cp app out/ && chmod +x out/app && date +%N > out/when";
+    project.write("build.sh", build);
+    project.commit();
+    let [middle, new] = [project.publish(), project.publish()];
+    let store = &project.store;
+    let path = |kind, release: &Release| blob(store, kind, release);
+    use PayloadKind::{Build, Source};
+    assert_eq!(path(Source, &middle), path(Source, &new));
+    assert_ne!(path(Build, &middle), path(Build, &new));
+    let usage = store.usage().unwrap();
+    let of_new = usage.releases.iter().find(|r| r.release == (&new).into());
+    let sizes = new.record().payloads.iter().map(|p| p.size).sum::<u64>();
+    assert_eq!(of_new.unwrap().bytes, sizes, "it counts");
+
+    let keep_one = Policy {
+        keep_newest: 1,
+        ..STRICT
+    };
+    let cleaned = store.clean(&keep_one, tomorrow(), false).unwrap();
+    assert_eq!(cleaned.expired().count(), 2);
+    assert!(!path(Source, &old).exists() && !path(Build, &old).exists());
+    // The newest has the same source, so that stays.
+    assert!(path(Source, &middle).exists() && !path(Build, &middle).exists());
+    assert_eq!(store.state(&middle, &Target::current()), State::Expired);
+    assert_eq!(store.state(&new, &Target::current()), State::Ready);
+    let to = project.dir.path().join("copy");
+    store.unpack_source(&project.local(), &middle, &to).unwrap();
+
+    // And nobody is told of it again and again.
+    let later = tomorrow() + jiff::SignedDuration::from_hours(48);
+    let again = store.clean(&keep_one, later, true).unwrap();
+    let told: Vec<_> = again.releases.iter().map(|d| &d.release).collect();
+    assert_eq!(told, [&ReleaseRef::from(&new)]);
+
+    // With the last one it goes.
+    store.remove(&(&new).into()).unwrap();
+    assert!(path(Source, &middle).exists(), "the older one still has it");
+    let cleaned = store.clean(&STRICT, later, false).unwrap();
+    assert_eq!(cleaned.expired().count(), 1);
+    assert!(!path(Source, &middle).exists());
+
+    // A build that stays with a newer release is no source that has nobody left.
+    let plan = project.plan_with(|r| r.no_source = true).unwrap();
+    let plain = project.try_publish(&plan).unwrap();
+    store.set_pinned(&(&plain).into(), true).unwrap();
+    let cleaned = store.clean(&STRICT, later, true).unwrap();
+    assert!(
+        cleaned
+            .releases
+            .iter()
+            .all(|d| d.detail != Some(Detail::Shared))
+    );
+}
+
+/// A record that somebody with the key signs for an archive that no Rampe would write.
+fn forge(project: &Project, release: &Release, archive: &[u8]) -> Release {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+    let sha256 = hex::encode(Sha256::digest(archive));
+    let store = project.store.root();
+    fs::write(store.join("blobs").join(&sha256), archive).unwrap();
+    let mut record = serde_json::to_value(release.record()).unwrap();
+    record["payloads"][1] = serde_json::json!({
+        "kind": "source", "sha256": sha256, "size": archive.len(), "unpacked_size": 1_000_000,
+    });
+    let record = record.to_string();
+    let key = fs::read_to_string(store.join("keys/publish.key")).unwrap();
+    let (_, seed) = key.trim().rsplit_once(':').unwrap();
+    let seed: [u8; 32] = hex::decode(seed).unwrap().try_into().unwrap();
+    let signed =
+        SigningKey::from_bytes(&seed).sign(format!("rampe release v1\0{record}").as_bytes());
+    let (app, id) = (id("demo"), &release.record().release);
+    let dir = store.join("releases/local/demo").join(id.as_str());
+    let signature = serde_json::json!({
+        "key": release.key().id(), "signature": hex::encode(signed.to_bytes()),
+    });
+    fs::write(dir.join("release.sig"), signature.to_string()).unwrap();
+    fs::write(dir.join("release.json"), record).unwrap();
+    project.local().release(&app, id).unwrap()
+}
+
+/// One that is signed and breaks the rules after some files are there already.
+#[test]
+fn what_is_refused_while_unpacking_leaves_nothing() {
+    let project = Project::new();
+    let release = project.publish();
+    type Forge = fn(&mut tar::Builder<Vec<u8>>);
+    let cases: [(Forge, &str); 4] = [
+        (
+            |tar| add(tar, tar::EntryType::Regular, "../evil", ""),
+            "allowed",
+        ),
+        (
+            |tar| add(tar, tar::EntryType::Directory, ".git", ""),
+            "git repository",
+        ),
+        (
+            |tar| add(tar, tar::EntryType::Symlink, "l", "../evil"),
+            "outside",
+        ),
+        (
+            |tar| {
+                add(tar, tar::EntryType::Symlink, "l", "first");
+                add(tar, tar::EntryType::Regular, "l/evil", "");
+            },
+            "before its directory",
+        ),
+    ];
+    for (change, expected) in cases {
+        let mut tar = tar::Builder::new(Vec::new());
+        add(&mut tar, tar::EntryType::Regular, "first", "");
+        change(&mut tar);
+        let archive = zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+        let forged = forge(&project, &release, &archive);
+        // Taking the lease leaves its file.
+        let left = || {
+            let mut names = tree(project.dir.path());
+            names.retain(|name| !name.ends_with("/lease"));
+            names
+        };
+        let before = left();
+        let to = project.dir.path().join("copy");
+        let made = project.store.unpack_source(&project.local(), &forged, &to);
+        let error = made.unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(expected), "{expected}: {error}");
+        assert_eq!(left(), before, "{expected}");
+    }
+}
+
+fn add(tar: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, name: &str, link: &str) {
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(kind);
+    header.set_size(0);
+    header.set_mode(0o755);
+    // `set_path` refuses what this is about.
+    header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+    if !link.is_empty() {
+        header.set_link_name(link).unwrap();
+    }
+    header.set_cksum();
+    tar.append(&header, std::io::empty()).unwrap();
+}

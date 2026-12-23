@@ -1,0 +1,266 @@
+//! Asking git about the repository around a manifest.
+//!
+//! Reading a repository can run programs: its configuration names some that git starts to find out
+//! what changed, to convert files or to check a signature. Publishing only wants to know, so
+//! nothing that a repository says is started here. What the person configured for all of their
+//! repositories, such as the filter of Git LFS, still is.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use crate::error::{Error, Result};
+use crate::model::Commit;
+
+/// They say which repository is meant, and are set where a hook of another one publishes.
+const OF_ANOTHER_REPOSITORY: [&str; 12] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Values for `--config-env`, which takes a setting whatever is in its name.
+const NOTHING: &str = "RAMPE_GIT_NOTHING";
+const FALSE: &str = "RAMPE_GIT_FALSE";
+
+fn command(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    for name in OF_ANOTHER_REPOSITORY {
+        git.env_remove(name);
+    }
+    git.arg("-C")
+        .arg(dir)
+        .arg("--no-pager")
+        // Asked for changed files, and by `ls-files` too.
+        .args(["-c", "core.fsmonitor=false"])
+        // `post-index-change`, and whatever a later git calls.
+        .args(["-c", "core.hooksPath=/dev/null"])
+        // `git log` would start `gpg.program`.
+        .args(["-c", "log.showSignature=false"])
+        // Reading leaves the index as it is.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // A partial clone would get what is missing through `core.sshCommand` or a helper. The
+        // second is for a git that doesn't know the first.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(NOTHING, "")
+        .env(FALSE, "false")
+        .stdin(Stdio::null());
+    git
+}
+
+fn succeeded(command: &mut Command) -> Option<Vec<u8>> {
+    let output = command.output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// What git prints, or nothing if this isn't a repository or git isn't installed.
+fn text(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = succeeded(command(dir).args(args))?;
+    Some(String::from_utf8_lossy(&output).trim().to_owned())
+}
+
+/// Where the repository is. `None` if there is none, or no commit in it yet.
+pub(crate) fn commit(dir: &Path) -> Option<Commit> {
+    let id = text(dir, &["rev-parse", "HEAD"])?;
+    let mut status = command(dir);
+    status.args(without_filters(dir)?);
+    let args = ["status", "--porcelain", "-z", "--no-renames"];
+    let changes = succeeded(status.args(args).arg("--untracked-files=normal"))?;
+    Some(Commit {
+        id,
+        dirty: !changes.is_empty(),
+    })
+}
+
+/// The first line of the current commit's message.
+pub(crate) fn subject(dir: &Path) -> Option<String> {
+    text(dir, &["log", "-1", "--format=%s"])
+}
+
+/// To tell whether a file changed, `git status` sends it through the filter that its attributes
+/// name, and the configuration says which program that is. This switches off those that the
+/// repository's own configuration names, and gives a name back to whatever it has outside.
+fn without_filters(dir: &Path) -> Option<Vec<OsString>> {
+    let args = ["config", "-z", "--show-scope", "--get-regexp", r"^filter\."];
+    let output = command(dir).args(args).output().ok()?;
+    // 1 means that there are none.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let mut own = BTreeMap::new();
+    let mut parts = output.stdout.split(|b| *b == 0);
+    while let (Some(scope), Some(setting)) = (parts.next(), parts.next()) {
+        let (name, value) = match setting.iter().position(|b| *b == b'\n') {
+            Some(end) => (&setting[..end], Some(&setting[end + 1..])),
+            None => (setting, None),
+        };
+        // From the outermost to the innermost, so the last one from outside is what counts there.
+        let outside = own.entry(name).or_insert((false, None));
+        match scope {
+            b"local" | b"worktree" => outside.0 = true,
+            _ => outside.1 = Some(value),
+        }
+    }
+    let mut args = Vec::new();
+    for (name, (is_own, outside)) in own {
+        if !is_own {
+            continue;
+        }
+        let setting = match outside {
+            Some(Some(value)) if !name.contains(&b'=') => {
+                args.push("-c".into());
+                [name, b"=", value].concat()
+            }
+            _ => {
+                args.push("--config-env".into());
+                let value = match name.ends_with(b".required") {
+                    true => FALSE,
+                    false => NOTHING,
+                };
+                [name, b"=", value.as_bytes()].concat()
+            }
+        };
+        args.push(OsString::from_vec(setting));
+    }
+    Some(args)
+}
+
+/// What git knows about the files of a directory. Names are as git has them, whatever is in them.
+#[derive(Debug, Default)]
+pub(crate) struct Files {
+    pub tracked: Vec<PathBuf>,
+    /// Neither tracked nor ignored. A repository in the repository is one name with a `/`.
+    pub unknown: Vec<PathBuf>,
+    pub submodules: Vec<PathBuf>,
+    /// Those that a sparse checkout leaves out, and those that git was told not to look at.
+    pub unwatched: Vec<PathBuf>,
+}
+
+/// All files of the working tree whose top is `dir`.
+pub(crate) fn files(dir: &Path) -> Result<Files> {
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
+        let output = command(dir).args(args).output();
+        let output = output.map_err(|e| {
+            Error::invalid(format!(
+                "[source] publishes the files that git tracks, and git could not be started: {e}"
+            ))
+        })?;
+        let Output { status, stdout, .. } = &output;
+        match status.success() {
+            true => Ok(stdout.clone()),
+            false => Err(Error::invalid(format!(
+                "[source] publishes the files that git tracks, and git finds none for {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))),
+        }
+    };
+    let place = run(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])?;
+    let below = match place.strip_prefix(b"true\n") {
+        Some(below) => below.strip_suffix(b"\n").unwrap_or(below),
+        None => {
+            return Err(Error::invalid(format!(
+                "[source] publishes the files that git tracks, and {} is in no working tree",
+                dir.display()
+            )));
+        }
+    };
+    if !below.is_empty() {
+        let below = Path::new(OsStr::from_bytes(below));
+        return Err(Error::invalid(format!(
+            "the manifest is in {} of its repository, and [source] can only be published from the top of one so far: the release can't say yet where in the repository its files belong. That comes with record format 3. Until then move the manifest to the top, or publish without source with --no-source",
+            below.display()
+        )));
+    }
+    // One question, so that the answers are about the same moment.
+    let args = ["ls-files", "-z", "-v", "--stage", "--cached", "--others"];
+    parse(&run(&[&args[..], &["--exclude-standard"]].concat())?)
+}
+
+/// Reads entries such as `? new.txt` and `H 100644 <id> 0<tab>src/main.rs`, each ended by a zero.
+fn parse(listing: &[u8]) -> Result<Files> {
+    let strange = || Error::invalid("git lists the files in a way that this Rampe doesn't know");
+    let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+    let mut files = Files::default();
+    let mut rest = listing;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|b| *b == 0).ok_or_else(strange)?;
+        let entry = &rest[..end];
+        rest = &rest[end + 1..];
+        if let Some(name) = entry.strip_prefix(b"? ") {
+            files.unknown.push(path(name));
+            continue;
+        }
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(strange)?;
+        let name = path(&entry[tab + 1..]);
+        let known: Vec<_> = entry[..tab].split(|b| *b == b' ').collect();
+        let [&[tag], mode, _, _] = known[..] else {
+            return Err(strange());
+        };
+        match (mode, tag) {
+            (b"160000", _) => files.submodules.push(name),
+            (_, b'S') => files.unwatched.push(name),
+            (_, tag) if tag.is_ascii_lowercase() => files.unwatched.push(name),
+            (b"100644" | b"100755" | b"120000", _) => files.tracked.push(name),
+            _ => return Err(strange()),
+        }
+    }
+    // While a merge isn't finished, a file is listed once for each side.
+    for list in [&mut files.tracked, &mut files.submodules] {
+        list.dedup();
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_taken_as_they_are() {
+        let id = "0123456789012345678901234567890123456789";
+        let entry = |tag: &str, mode: &str, name: &str| format!("{tag} {mode} {id} 0\t{name}\0");
+        let listing = [
+            "? new\n? H 100644\0".to_owned(),
+            "? nested/\0".to_owned(),
+            entry("H", "100644", "a\tb \"c\"\n? d"),
+            entry("M", "100755", "both"),
+            entry("M", "100755", "both"),
+            entry("H", "120000", "link"),
+            entry("H", "160000", "module"),
+            entry("S", "100644", "sparse"),
+            entry("h", "100644", "assumed"),
+        ];
+        let files = parse(listing.concat().as_bytes()).unwrap();
+        let names = |paths: &[PathBuf]| -> Vec<String> {
+            paths.iter().map(|p| p.display().to_string()).collect()
+        };
+        assert_eq!(names(&files.unknown), ["new\n? H 100644", "nested/"]);
+        assert_eq!(names(&files.tracked), ["a\tb \"c\"\n? d", "both", "link"]);
+        assert_eq!(names(&files.submodules), ["module"]);
+        assert_eq!(names(&files.unwatched), ["sparse", "assumed"]);
+        for bad in [
+            "H 100644 x 0\tname",
+            "name\0",
+            "H 040000 x 0\tname\0",
+            "H 100644 0\tname\0",
+            "HH 100644 x 0\tname\0",
+            "\0",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+}

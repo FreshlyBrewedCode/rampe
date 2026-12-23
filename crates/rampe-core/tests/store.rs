@@ -265,6 +265,8 @@ fn a_release_without_new_things_is_written_as_before() {
         title: Some(text("title")),
         notes: text("notes"),
         version: Some(text("version")),
+        // Its manifest has `[source]`, and it is in no repository.
+        no_source: true,
         ..publish::Request::default()
     })
     .unwrap();
@@ -315,6 +317,7 @@ fn publishing_for_one_platform_leaves_no_loose_ends() {
         let plan = publish::plan(publish::Request {
             manifest: manifest.clone(),
             targets: targets.iter().map(|t| t.parse().unwrap()).collect(),
+            no_source: true,
             ..publish::Request::default()
         });
         publish::publish(&store, &plan.unwrap(), &mut |_| {}).unwrap()

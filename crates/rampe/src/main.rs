@@ -22,7 +22,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
-use rampe_core::store::{FileState, State, Store};
+use rampe_core::store::{FileState, State, Store, only_source};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -71,7 +71,12 @@ enum Command {
         source: Option<Id>,
     },
     /// Download the build for this platform. Goes on where an earlier attempt stopped.
-    Fetch { release: String },
+    Fetch {
+        release: String,
+        /// Download the source that the release carries, and not the build.
+        #[arg(long)]
+        source: bool,
+    },
     /// Start a release and record its output, files and exit status.
     Run(Run),
     /// What happened when releases were run.
@@ -123,6 +128,9 @@ struct Publish {
     /// Build only this target. Can be repeated. Default: all in the manifest.
     #[arg(long, value_name = "TARGET")]
     target: Vec<Target>,
+    /// Leave the source out of this release, although the manifest has [source].
+    #[arg(long)]
+    no_source: bool,
     /// Check the manifest and show what would be built, without building.
     #[arg(long)]
     dry_run: bool,
@@ -136,6 +144,13 @@ enum Releases {
     Show { release: String },
     /// Check signatures and read all files. Default: every release.
     Verify { release: Option<String> },
+    /// Put the source of a release into DIR, checked. Runs nothing. `rampe fetch --source` gets it
+    /// first.
+    Unpack {
+        release: String,
+        /// A new directory, outside of the store.
+        dir: PathBuf,
+    },
     /// Keep a release's files through every cleanup.
     Pin(Named),
     /// Leave a release to the cleanup policy again.
@@ -363,7 +378,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Source(command) => network::source(&store, command, cli.json)?,
         Command::Sync { source, prepare } => return network::sync(&store, source, prepare),
         Command::Watch { source } => return network::watch(store, source, cli.json),
-        Command::Fetch { release } => network::fetch(&store, &release)?,
+        Command::Fetch { release, source } => network::fetch(&store, &release, source)?,
         Command::Serve(args) => return network::serve(store, args, cli.json),
         Command::Server(command) => network::server(&store, command)?,
         Command::Run(args) => return run(&store, args, cli.json),
@@ -470,14 +485,15 @@ fn publish(store: &Store, args: Publish) -> Result<Output> {
         version: args.version,
         revision: args.revision,
         targets: args.target,
+        no_source: args.no_source,
     })?;
     if plan.commit.as_ref().is_some_and(|c| c.dirty) {
         eprintln!(
             "warning: the working tree has changes that are not in the commit. The release says so, but nobody can look them up"
         );
     }
-    if plan.manifest.source.is_some() {
-        eprintln!("warning: [source] is checked but not published yet, only builds are");
+    if let Some(missing) = output::unpublished(&plan) {
+        eprintln!("warning: {missing}");
     }
     if args.dry_run {
         return Ok(output::plan(&plan));
@@ -501,6 +517,12 @@ fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
             output::release(store, &source.release(&found.app, &found.release)?)
         }
         Releases::Verify { release } => return verify(store, release),
+        Releases::Unpack { release, dir } => {
+            let found = store.find(&release)?;
+            let source = store.trusted(&found.source)?;
+            let release = source.release(&found.app, &found.release)?;
+            output::unpacked(&release, &store.unpack_source(&source, &release, &dir)?)
+        }
         Releases::Pin(named) => {
             let found = store.find(&named.release)?;
             match named.on_server {
@@ -686,8 +708,12 @@ fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Resu
             Some(older) => format!("The newest that has one is {}", older.release),
             None => "No other release has one either".to_owned(),
         };
+        let source = match newest.record().source() {
+            Some(_) => format!(". {}", only_source(&newest.into(), target)),
+            None => String::new(),
+        };
         return Err(Error::unavailable(format!(
-            "the newest release {app}/{id} has no build for {target}. {hint}"
+            "the newest release {app}/{id} has no build for {target}{source}. {hint}"
         )));
     }
     Ok(newest.clone())

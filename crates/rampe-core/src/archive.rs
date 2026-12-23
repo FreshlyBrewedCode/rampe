@@ -62,26 +62,97 @@ impl<T: Write> Write for Meter<T> {
     }
 }
 
+/// An archive that is being written. Whatever is packed goes through here, so equal files give
+/// equal bytes and nothing gets in that [`unpack`] would refuse by its kind.
+pub(crate) struct Packer {
+    tar: Builder<Meter<zstd::Encoder<'static, Meter<File>>>>,
+    to: PathBuf,
+}
+
+impl Packer {
+    pub fn create(to: &Path) -> Result<Self> {
+        let file = Meter::new(File::create_new(to).at(to)?);
+        let zstd = zstd::Encoder::new(file, LEVEL).at(to)?;
+        Ok(Packer {
+            tar: Builder::new(Meter::new(zstd)),
+            to: to.to_owned(),
+        })
+    }
+
+    fn header(kind: EntryType, size: u64, executable: bool) -> Header {
+        let mut header = Header::new_gnu();
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(size);
+        header.set_mode(if executable { 0o755 } else { 0o644 });
+        header.set_entry_type(kind);
+        header
+    }
+
+    /// Before everything in it.
+    pub fn dir(&mut self, relative: &Path) -> io::Result<()> {
+        let mut header = Self::header(EntryType::Directory, 0, true);
+        self.tar.append_data(&mut header, relative, io::empty())
+    }
+
+    /// Returns whether `from` had all the `size` bytes. More aren't read.
+    pub fn file(
+        &mut self,
+        relative: &Path,
+        size: u64,
+        executable: bool,
+        from: impl Read,
+    ) -> io::Result<bool> {
+        let mut header = Self::header(EntryType::Regular, size, executable);
+        let mut from = from.take(size);
+        self.tar.append_data(&mut header, relative, &mut from)?;
+        Ok(from.limit() == 0)
+    }
+
+    pub fn link(&mut self, relative: &Path, target: &Path) -> io::Result<()> {
+        let mut header = Self::header(EntryType::Symlink, 0, true);
+        self.tar.append_link(&mut header, relative, target)
+    }
+
+    pub fn finish(self) -> Result<Packed> {
+        let to = &self.to;
+        let tar = self.tar.into_inner().at(to)?;
+        let unpacked_size = tar.bytes;
+        let file = tar.inner.finish().at(to)?;
+        file.inner.sync_all().at(to)?;
+        let size = file.bytes;
+        Ok(Packed {
+            sha256: file.sha256().parse()?,
+            size,
+            unpacked_size,
+        })
+    }
+}
+
 /// Packs the contents of `from` into the new file `to`.
 pub fn pack(from: &Path, to: &Path) -> Result<Packed> {
     let root = fs::canonicalize(from).at(from)?;
-    let file = Meter::new(File::create_new(to).at(to)?);
-    let zstd = zstd::Encoder::new(file, LEVEL).at(to)?;
-    let mut tar = Builder::new(Meter::new(zstd));
-    add_dir(&mut tar, &root, Path::new(""))?;
-    let tar = tar.into_inner().at(to)?;
-    let unpacked_size = tar.bytes;
-    let file = tar.inner.finish().at(to)?;
-    file.inner.sync_all().at(to)?;
-    let size = file.bytes;
-    Ok(Packed {
-        sha256: file.sha256().parse()?,
-        size,
-        unpacked_size,
-    })
+    let mut packer = Packer::create(to)?;
+    add_dir(&mut packer, &root, Path::new(""))?;
+    packer.finish()
 }
 
-fn add_dir(tar: &mut Builder<impl Write>, root: &Path, dir: &Path) -> Result<()> {
+pub(crate) fn changed_meanwhile(path: &Path) -> Error {
+    Error::invalid(format!(
+        "{} changed while it was packed, publish again when nothing writes to it",
+        path.display()
+    ))
+}
+
+pub(crate) fn no_plain_file(path: &Path) -> Error {
+    Error::invalid(format!(
+        "{} is not a file, directory or link, so it can't be published",
+        path.display()
+    ))
+}
+
+fn add_dir(packer: &mut Packer, root: &Path, dir: &Path) -> Result<()> {
     let path = root.join(dir);
     let mut names = Vec::new();
     for entry in fs::read_dir(&path).at(&path)? {
@@ -93,44 +164,24 @@ fn add_dir(tar: &mut Builder<impl Write>, root: &Path, dir: &Path) -> Result<()>
         let path = root.join(&relative);
         inside(&relative).map_err(|e| Error::invalid(e.message))?;
         let meta = fs::symlink_metadata(&path).at(&path)?;
-        let mut header = Header::new_gnu();
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_size(0);
-        header.set_mode(0o755);
         if meta.is_dir() {
-            header.set_entry_type(EntryType::Directory);
-            tar.append_data(&mut header, &relative, io::empty())
-                .at(&path)?;
-            add_dir(tar, root, &relative)?;
+            packer.dir(&relative).at(&path)?;
+            add_dir(packer, root, &relative)?;
         } else if meta.is_file() {
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(meta.len());
-            if meta.permissions().mode() & 0o100 == 0 {
-                header.set_mode(0o644);
-            }
-            let mut file = File::open(&path).at(&path)?.take(meta.len());
-            tar.append_data(&mut header, &relative, &mut file)
-                .at(&path)?;
-            if file.limit() != 0 {
-                return Err(Error::invalid(format!(
-                    "{} changed while it was packed, publish again when nothing writes to it",
-                    path.display()
-                )));
+            let executable = meta.permissions().mode() & 0o100 != 0;
+            let file = File::open(&path).at(&path)?;
+            let complete = packer.file(&relative, meta.len(), executable, file);
+            if !complete.at(&path)? {
+                return Err(changed_meanwhile(&path));
             }
         } else if meta.is_symlink() {
             let target = fs::read_link(&path).at(&path)?;
             check_link(&relative, &target)
                 .and_then(|()| ends_inside(root, &path))
                 .map_err(|e| Error::invalid(e.message))?;
-            header.set_entry_type(EntryType::Symlink);
-            tar.append_link(&mut header, &relative, &target).at(&path)?;
+            packer.link(&relative, &target).at(&path)?;
         } else {
-            return Err(Error::invalid(format!(
-                "{} is not a file, directory or link, so it can't be published",
-                path.display()
-            )));
+            return Err(no_plain_file(&path));
         }
     }
     Ok(())
@@ -193,6 +244,20 @@ impl<R: Read> Read for Bounded<R> {
 /// Unpacks into the new directory `into`. On an error the directory is left half full, so unpack
 /// to a temporary place and rename.
 pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {
+    unpack_with(archive, unpacked_size, into, inside)
+}
+
+/// The same for source, which has one rule more, see [`in_source`].
+pub(crate) fn unpack_source(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {
+    unpack_with(archive, unpacked_size, into, in_source)
+}
+
+fn unpack_with(
+    archive: impl Read,
+    unpacked_size: u64,
+    into: &Path,
+    allowed: fn(&Path) -> Result<PathBuf>,
+) -> Result<()> {
     let bad = |e: io::Error| Error::refused(format!("the archive is not usable: {e}"));
     fs::create_dir(into).at(into)?;
     let root = fs::canonicalize(into).at(into)?;
@@ -205,7 +270,7 @@ pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()>
     let mut dirs = BTreeSet::from([PathBuf::new()]);
     for entry in tar.entries().map_err(bad)? {
         let mut entry = entry.map_err(bad)?;
-        let relative = inside(&entry.path().map_err(bad)?)?;
+        let relative = allowed(&entry.path().map_err(bad)?)?;
         let path = root.join(&relative);
         if !dirs.contains(relative.parent().unwrap_or(Path::new(""))) {
             return Err(Error::refused(format!(
@@ -288,8 +353,25 @@ fn inside(path: &Path) -> Result<PathBuf> {
     Ok(path.components().collect())
 }
 
+/// The path of an entry in an archive of source. Git never tracks anything below a `.git`, so
+/// packing never makes one. It would be a repository whose configuration and hooks run programs as
+/// soon as somebody uses git in the unpacked directory.
+pub(crate) fn in_source(path: &Path) -> Result<PathBuf> {
+    let relative = inside(path)?;
+    if relative
+        .iter()
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        let shown = relative.display();
+        return Err(Error::refused(format!(
+            "{shown} belongs to a git repository, which is no source"
+        )));
+    }
+    Ok(relative)
+}
+
 /// The part of the link rule that needs no file system: relative, and never above the root.
-fn check_link(link: &Path, target: &Path) -> Result<()> {
+pub(crate) fn check_link(link: &Path, target: &Path) -> Result<()> {
     let mut depth = link.components().count() as i64 - 1;
     for part in target.components() {
         match part {
@@ -362,15 +444,25 @@ mod tests {
             let tar = self.0.into_inner().unwrap();
             unpack_tar(&tar, tar.len() as u64)
         }
+
+        fn unpack_source(self) -> Result<Vec<String>> {
+            let tar = self.0.into_inner().unwrap();
+            let (packed, size) = (zstd::encode_all(&tar[..], 1).unwrap(), tar.len() as u64);
+            unpack_beside(|into| super::unpack_source(&packed[..], size, into))
+        }
     }
 
     /// Unpacks next to a file that must survive, and lists what was made.
     fn unpack_tar(tar: &[u8], size: u64) -> Result<Vec<String>> {
+        let packed = zstd::encode_all(tar, 1).unwrap();
+        unpack_beside(|into| unpack(&packed[..], size, into))
+    }
+
+    fn unpack_beside(unpack: impl FnOnce(&Path) -> Result<()>) -> Result<Vec<String>> {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("outside"), "untouched").unwrap();
         let into = dir.path().join("build");
-        let packed = zstd::encode_all(tar, 1).unwrap();
-        let result = unpack(&packed[..], size, &into);
+        let result = unpack(&into);
         let outside = fs::read_to_string(dir.path().join("outside")).unwrap();
         assert_eq!(outside, "untouched");
         assert_eq!(files::names(dir.path()).unwrap(), ["build", "outside"]);
@@ -521,6 +613,31 @@ mod tests {
         refused(unpack_tar(&padded, size), "more than");
         // A header that promises more than there is.
         refused(unpack_tar(&tar[..514], 514), "middle of a file");
+    }
+
+    #[test]
+    fn source_is_unpacked_by_the_same_rules_and_has_no_repository() {
+        let made = Forge::new().dir("d").file("d/a").link("l", "d/a");
+        assert_eq!(made.unpack_source().unwrap(), ["d", "l"]);
+        let looks_similar = Forge::new().file(".gitignore").dir("a.git").file("git");
+        looks_similar.unpack_source().unwrap();
+        for bad in [
+            Forge::new().dir(".git"),
+            Forge::new().dir("d").file("d/.git"),
+            Forge::new().dir(".GIT"),
+            Forge::new().file("f").link(".Git", "f"),
+        ] {
+            refused(bad.unpack_source(), "belongs to a git repository");
+        }
+        // A build may have one, whatever for.
+        Forge::new().dir(".git").unpack().unwrap();
+        refused(Forge::new().file("../outside").unpack_source(), "allowed");
+        refused(Forge::new().link("l", "..").unpack_source(), "outside");
+        refused(Forge::new().link("l", "gone").unpack_source(), "lead");
+        let through = Forge::new().dir("d").link("l", "d").file("l/x");
+        refused(through.unpack_source(), "before its directory");
+        let hard = Forge::new().file("f").add(EntryType::Link, "x", "f", b"");
+        refused(hard.unpack_source(), "only files, directories");
     }
 
     #[test]

@@ -117,13 +117,13 @@ Reading, with GET:
 | Path | Answer |
 | --- | --- |
 | `/` | A page with all releases and downloads |
-| `/releases/APP/RELEASE` | A page with title, notes, variants, targets, revision, commit and a `rampe://release?…` link. Hidden actions, and variants only for them, are left out |
+| `/releases/APP/RELEASE` | A page with title, notes, variants, targets, whether it has source, revision, commit and a `rampe://release?…` link. Hidden actions, and variants only for them, are left out |
 | `/health` | `{"ok": true}` |
 | `/v1/releases` | `{token, releases: [{app, release}], payloads: [sha256]}`. Only names |
 | `/v1/releases?after=TOKEN` | The same as soon as it differs from what `TOKEN` stands for, or 204 after 25 seconds |
 | `/v1/releases/APP/RELEASE/release.json` | The signed bytes |
 | `/v1/releases/APP/RELEASE/release.sig` | The signature |
-| `/v1/blobs/SHA256` | A payload file. Understands one `Range` |
+| `/v1/blobs/SHA256` | A payload file, a build or [source](architecture.md#source-payloads). Understands one `Range` |
 | `/downloads/NAME` | An offered file, to be saved and not shown. Understands one `Range` |
 | `/v1/storage` | Usage and policy, like `rampe storage show --json`, and `remote_policy`: whether launchers may change the policy |
 
@@ -144,7 +144,7 @@ A change also needs the header `Rampe-Request: 1`, exactly the content type of i
 
 The note has a content type of its own because of older servers: they refuse one they don't know before they look at anything else, so a launcher can say "that Rampe is older" instead of guessing. For a run whose report isn't here the answer is 404, for a run of this machine or of another release 400.
 
-What is served are the releases published into this store, not those synced from other servers. Whoever knows the hash of a payload gets it, whatever its source.
+What is served are the releases published into this store, not those synced from other servers. Whoever knows the hash of a payload gets it, whatever its source. So whoever may use the server can read the source of a release that carries it.
 
 ## What the log holds
 

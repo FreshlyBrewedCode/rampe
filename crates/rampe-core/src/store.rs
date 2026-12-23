@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -21,7 +21,7 @@ use crate::archive;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::keys::{PublicKey, SecretKey};
-use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target};
+use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target, size_text};
 use crate::release::{Release, Unverified};
 use crate::source::{TrustedSource, read_signed};
 
@@ -61,8 +61,12 @@ pub enum State {
     Ready,
     /// The build server has a build for this platform. It isn't on this computer yet.
     Available,
-    /// There was a build for this platform, but cleanup removed it where it was published.
+    /// There was a build for this platform, or source if there is no build, but cleanup removed it
+    /// where it was published.
     Expired,
+    /// There is no build for this platform, only source, and nothing here may build it. So nothing
+    /// of it can be started.
+    BuildingNotAllowed,
     NotForThisPlatform,
 }
 
@@ -634,12 +638,17 @@ impl Store {
     // Getting ready to run
 
     pub fn state(&self, release: &Release, target: &Target) -> State {
-        match release.record().build(target) {
-            None => State::NotForThisPlatform,
-            Some(p) if self.has_payload(&p.sha256) => State::Ready,
-            Some(_) if release.source().as_str() == Self::LOCAL => State::Expired,
-            Some(_) if self.is_expired_there(&release.into()) => State::Expired,
-            Some(_) => State::Available,
+        let gone =
+            release.source().as_str() == Self::LOCAL || self.is_expired_there(&release.into());
+        let record = release.record();
+        // Source is never `Ready`, wherever it is: there is nothing in it to start.
+        match (record.build(target), record.source()) {
+            (Some(build), _) if self.has_payload(&build.sha256) => State::Ready,
+            (Some(_), _) if gone => State::Expired,
+            (Some(_), _) => State::Available,
+            (None, Some(source)) if gone && !self.has_file(&source.sha256) => State::Expired,
+            (None, Some(_)) => State::BuildingNotAllowed,
+            (None, None) => State::NotForThisPlatform,
         }
     }
 
@@ -681,6 +690,59 @@ impl Store {
             return Ok(());
         }
         self.fetch(source, &release.into(), payload, progress)
+    }
+
+    /// Downloads the source of a release if it isn't here yet. Only this one does. Whoever wants to
+    /// start something gets the build and never hears of the source.
+    pub fn download_source(
+        &self,
+        source: &TrustedSource,
+        release: &Release,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        let payload = source_of(release)?;
+        let _lease = self.lease(source, release, true)?;
+        self.fetch(source, &release.into(), payload, progress)
+    }
+
+    /// Checks the source of a release and unpacks it into `to`, a new directory outside of the
+    /// store. Runs nothing. `to` appears when all of it is there.
+    pub fn unpack_source(
+        &self,
+        source: &TrustedSource,
+        release: &Release,
+        to: &Path,
+    ) -> Result<PathBuf> {
+        let payload = source_of(release)?;
+        let place = NewDir::at(self, to)?;
+        let name = ReleaseRef::from(release);
+        // Cleanup must not take the file away, and somebody who wants this can want it again.
+        let _lease = self.lease(source, release, true)?;
+        let path = self.blob_path(&payload.sha256);
+        let mut file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let gone = name.source.as_str() == Self::LOCAL || self.is_expired_there(&name);
+                return Err(Error::unavailable(match gone {
+                    true => format!(
+                        "the source of {name} has expired. Publish it again, and pin what should stay"
+                    ),
+                    false => format!(
+                        "the source of {name} is not on this computer yet ({}), get it with `rampe fetch {name} --source`",
+                        size_text(payload.size)
+                    ),
+                }));
+            }
+            other => other.at(&path)?,
+        };
+        let refused = |e: Error| match e.kind {
+            Kind::Refused => Error::refused(format!("the source of {name} is refused: {e}")),
+            _ => e,
+        };
+        archive::check_blob(&mut file, &payload.sha256, payload.size).map_err(refused)?;
+        let work = place.work()?;
+        let new = work.0.join("source");
+        archive::unpack_source(file, payload.unpacked_size, &new).map_err(refused)?;
+        place.appear(&new)
     }
 
     /// Fetches and unpacks a build that nobody has asked for, in the same way as for somebody who
@@ -752,7 +814,8 @@ impl Store {
             }
         } else {
             let mut payloads = release.record().payloads.iter();
-            // Somebody may have fetched it, and it only gets unpacked now.
+            // Somebody may have fetched it, and it only gets unpacked now. That can also have been
+            // its source, and then it is still wanted.
             if !path.exists() || !payloads.any(|p| self.has_payload(&p.sha256)) {
                 files::write_synced(&prepared, b"")?;
             }
@@ -866,6 +929,97 @@ impl Store {
     }
 }
 
+/// Where a directory outside of the store is about to appear.
+struct NewDir {
+    /// Without links in it.
+    parent: PathBuf,
+    path: PathBuf,
+}
+
+/// A directory of ours beside it, for as long as it isn't finished.
+struct Work(PathBuf);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl NewDir {
+    fn at(store: &Store, path: &Path) -> Result<Self> {
+        let shown = path.display();
+        // `file_name` has nothing for `/`, `.` and what ends with `..`.
+        let Some(name) = path.file_name() else {
+            return Err(Error::invalid(format!(
+                "`{shown}` doesn't name a new directory"
+            )));
+        };
+        let parent = match path.parent() {
+            Some(parent) if parent != Path::new("") => parent,
+            _ => Path::new("."),
+        };
+        let parent = match fs::canonicalize(parent) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::not_found(format!(
+                    "there is no directory {}, make it first",
+                    parent.display()
+                )));
+            }
+            other => other.at(parent)?,
+        };
+        // By what they are and not by their names: those can differ where upper and lower case are
+        // the same.
+        let is = |path: &Path| fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        let root = is(store.root()).at(store.root())?;
+        for dir in parent.ancestors() {
+            if is(dir).at(dir)? == root {
+                return Err(Error::invalid(format!(
+                    "{shown} is inside of the store, where nothing else may be. Name a directory elsewhere"
+                )));
+            }
+        }
+        let path = parent.join(name);
+        // Also a link that leads nowhere.
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::invalid(format!(
+                "{shown} exists already, name a new directory"
+            )));
+        }
+        Ok(NewDir { parent, path })
+    }
+
+    /// On the same disk, so that what is finished can be renamed. Only the person can look into it.
+    fn work(&self) -> Result<Work> {
+        let name = format!(".rampe-unpacking-{}", files::random_hex::<8>()?);
+        let dir = self.parent.join(name);
+        DirBuilder::new().mode(0o700).create(&dir).at(&dir)?;
+        Ok(Work(dir))
+    }
+
+    /// Puts it into place, unless something else is there by now.
+    fn appear(self, finished: &Path) -> Result<PathBuf> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        let path = &self.path;
+        let exists = || Error::invalid(format!("{} exists by now", path.display()));
+        match renameat_with(CWD, finished, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return Err(exists()),
+            // Not every file system can do that. What could be lost without it is an empty
+            // directory that somebody has made since this look.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+                if fs::symlink_metadata(path).is_ok() {
+                    return Err(exists());
+                }
+                fs::rename(finished, path).at(path)?;
+            }
+            Err(e) => return Err(io::Error::from(e)).at(path),
+        }
+        files::sync_dir(&self.parent)?;
+        Ok(self.path)
+    }
+}
+
 /// A payload that is unpacked for as long as `progress` says so. It is there completely, and that
 /// is what `progress` hears each time.
 struct Stoppable<'a> {
@@ -886,12 +1040,33 @@ impl Read for Stoppable<'_> {
 }
 
 fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
-    release.record().build(target).ok_or_else(|| {
-        let targets: Vec<_> = release.record().targets().map(Target::as_str).collect();
+    let record = release.record();
+    record.build(target).ok_or_else(|| {
+        let name = ReleaseRef::from(release);
+        let targets: Vec<_> = record.targets().map(Target::as_str).collect();
+        let source = match record.source() {
+            Some(_) => format!(". {}", only_source(&name, target)),
+            None => String::new(),
+        };
         Error::unavailable(format!(
-            "{} has no build for {target}, only for {}",
-            ReleaseRef::from(release),
+            "{name} has no build for {target}, only for {}{source}",
             targets.join(", ")
+        ))
+    })
+}
+
+/// What it means that there is source and no build, in a line.
+pub fn only_source(release: &ReleaseRef, target: &Target) -> String {
+    format!(
+        "For {target} there is only source, and this Rampe can't build it. To look at it: `rampe fetch {release} --source`, then `rampe releases unpack {release} DIR`"
+    )
+}
+
+fn source_of(release: &Release) -> Result<&Payload> {
+    release.record().source().ok_or_else(|| {
+        Error::unavailable(format!(
+            "{} doesn't carry its source",
+            ReleaseRef::from(release)
         ))
     })
 }

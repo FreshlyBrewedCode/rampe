@@ -227,6 +227,117 @@ fn a_publisher_killed_at_any_moment_leaves_a_sound_store() {
 }
 
 #[test]
+fn an_unpacking_killed_at_any_moment_leaves_no_half_directory() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    for file in 0..300 {
+        fs::write(machine.path("project").join(format!("f{file}")), "text").unwrap();
+    }
+    machine.git(&["add", "."]);
+    let id = machine.publish();
+    let whole = |dir: &std::path::Path| fs::read_dir(dir).unwrap().count() == 304;
+    let start = Instant::now();
+    let run =
+        |to: &std::path::Path| machine.command(&["releases", "unpack", &id, to.to_str().unwrap()]);
+    let to = machine.path("first");
+    assert!(run(&to).output().unwrap().status.success());
+    assert!(whole(&to));
+    let time = start.elapsed();
+    let mut broken_off = 0;
+    for step in 0..20 {
+        let to = machine.path(&format!("copy-{step}"));
+        let null = std::process::Stdio::null;
+        let mut command = run(&to);
+        let mut unpacking = command.stdout(null()).stderr(null()).spawn().unwrap();
+        std::thread::sleep(time * step / 18);
+        let _ = unpacking.kill();
+        unpacking.wait().unwrap();
+        match to.exists() {
+            true => assert!(whole(&to), "step {step}"),
+            false => broken_off += 1,
+        }
+    }
+    assert!(broken_off > 0);
+}
+
+#[test]
+fn source_goes_with_a_release_unless_told_otherwise() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    // As the documentation shows it, without what can't be published yet.
+    machine.add_source(
+        "[source]\ntargets = [\"linux-arm64\"]\nneeds = \"a shell\"\n\
+         build = [\"sh\", \"build.sh\"]\nrun.play = [\"sh\", \"app.sh\"]",
+    );
+    let dry = machine.json(0, &["publish", "--dry-run"]);
+    let files = [".gitignore", "app.sh", "build.sh", "rampe.toml"];
+    assert_eq!(dry["source_payload"]["files"], files.len());
+    // What a hook of another repository sets, says nothing about this one.
+    let mut hooked = machine.command(&["publish", "--dry-run", "--json"]);
+    for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+        hooked.env(name, "/nonexistent");
+    }
+    let hooked = hooked.output().unwrap();
+    check(0, &["publish", "in a hook"], &hooked);
+    let hooked: Value = serde_json::from_slice(&hooked.stdout).unwrap();
+    assert_eq!(hooked, dry);
+    let left_out = json!(["targets", "needs", "build", "run"]);
+    assert_eq!(dry["source_payload"]["left_out"], left_out);
+    let output = machine.command(&["publish"]).output().unwrap();
+    check(0, &["publish"], &output);
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        warning.contains("`targets`, `needs`, `build`, `run`"),
+        "{warning}"
+    );
+    assert!(warning.contains("format 3"), "{warning}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("of it source")
+    );
+
+    let list = machine.json(0, &["releases", "list"]);
+    let id = list["releases"][0]["release"].as_str().unwrap();
+    let shown = machine.json(0, &["releases", "show", id]);
+    assert_eq!(shown["source"], "local", "where it is from, as ever");
+    assert_eq!(shown["source_payload"]["here"], true);
+    let id = shown["release"].as_str().unwrap();
+    let text = machine.text(0, &["releases", "show", id]);
+    assert!(
+        text.contains(&format!("`rampe releases unpack hello/{id} DIR`")),
+        "{text}"
+    );
+    let verified = machine.json(0, &["releases", "verify"]);
+    let kinds = verified["releases"][0]["files"].as_array().unwrap();
+    assert_eq!(
+        (&kinds[0]["kind"], &kinds[1]["kind"]),
+        (&json!("build"), &json!("source"))
+    );
+
+    let unpacked = machine.json(0, &["releases", "unpack", id, "../copy"]);
+    assert_eq!(unpacked["done"], "unpacked");
+    let dir = fs::canonicalize(machine.path("copy")).unwrap();
+    assert_eq!(unpacked["dir"], dir.to_str().unwrap());
+    assert!(dir.join("build.sh").exists() && !dir.join("out").exists());
+    let again = machine.json(2, &["releases", "unpack", id, "../copy"]);
+    assert!(message(&again).contains("exists already"), "{again}");
+    let inside = machine.json(2, &["releases", "unpack", id, "../store/copy"]);
+    assert!(message(&inside).contains("inside of the store"), "{inside}");
+
+    fs::write(machine.path("project/forgotten"), "").unwrap();
+    let refused = machine.json(2, &["publish"]);
+    assert!(message(&refused).contains("forgotten"), "{refused}");
+    machine.json(2, &["publish", "--dry-run"]);
+    let without = machine.json(0, &["publish", "--no-source"]);
+    assert_eq!(without["source_payload"], Value::Null);
+    let id = without["release"].as_str().unwrap();
+    let error = machine.json(5, &["releases", "unpack", id, "../none"]);
+    assert!(message(&error).contains("doesn't carry"), "{error}");
+}
+
+#[test]
 fn an_app_learns_nothing_of_rampes_own_settings() {
     let machine = Machine::new();
     let script = "#!/bin/sh\nenv | grep ^RAMPE_ | cut -d= -f1 | sort\n";

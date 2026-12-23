@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::error::{At, Error, Result};
 use crate::model::{
     Action, App, BuildCommand, Id, RelativePath, Target, Variant, check_actions, check_choices,
-    check_line, check_variants,
+    check_line, check_variants, is_deceptive,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -21,7 +21,7 @@ pub struct Manifest {
     pub actions: Vec<Action>,
     #[serde(default, rename = "variant")]
     pub variants: Vec<Variant>,
-    pub source: Option<SourceBuild>,
+    pub source: Option<Source>,
 }
 
 /// How to make the payload for one target.
@@ -34,12 +34,69 @@ pub struct Build {
     pub output: RelativePath,
 }
 
-/// How a launcher may build the app itself. Checked, but not published yet.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceBuild {
+/// `[source]`: every release carries its source too. The rest says what is left out of it, and how
+/// a launcher may build the app itself. That is checked and not published yet, because the record
+/// has no place for it before format 3.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Source {
+    /// Files or directories that stay out.
+    pub exclude: Vec<RelativePath>,
+    /// Where it can be built. Everywhere if not given.
+    pub targets: Option<Vec<Target>>,
+    /// What building needs, in a line for people.
+    pub needs: Option<String>,
     pub build: Option<BuildCommand>,
     pub run: BTreeMap<Id, BuildCommand>,
+}
+
+impl Source {
+    fn check(&self, actions: &[Action]) -> Result<()> {
+        for id in self.run.keys() {
+            if !actions.iter().any(|a| a.id == *id) {
+                return Err(Error::invalid(format!(
+                    "[source.run] names `{id}`, which is not an action"
+                )));
+            }
+        }
+        let for_people = |id: &Id| actions.iter().any(|a| a.id == *id && !a.hidden);
+        if !self.run.is_empty() && !self.run.keys().any(for_people) {
+            return Err(Error::invalid(
+                "all actions in [source.run] are hidden, one must be for people",
+            ));
+        }
+        if self.run.is_empty() && (self.build.is_some() || self.targets.is_some()) {
+            return Err(Error::invalid(
+                "[source] says how or where to build it, but without [source.run] nothing could be started after that",
+            ));
+        }
+        if self.targets.as_ref().is_some_and(Vec::is_empty) {
+            return Err(Error::invalid(
+                "`targets` in [source] is empty, leave it out if it can be built everywhere",
+            ));
+        }
+        if let Some(needs) = &self.needs {
+            check_line("`needs` in [source]", needs, 200)?;
+            if needs.chars().any(is_deceptive) {
+                return Err(Error::invalid(
+                    "`needs` in [source] has characters that change how text is shown",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What it says that a release can't say yet.
+    pub fn unpublished(&self) -> Vec<&'static str> {
+        let known = [
+            (self.targets.is_some(), "targets"),
+            (self.needs.is_some(), "needs"),
+            (self.build.is_some(), "build"),
+            (!self.run.is_empty(), "run"),
+        ];
+        let known = known.into_iter().filter(|(is_there, _)| *is_there);
+        known.map(|(_, name)| name).collect()
+    }
 }
 
 impl Manifest {
@@ -88,14 +145,9 @@ impl Manifest {
                 )));
             }
         }
-        for id in self.source.iter().flat_map(|s| s.run.keys()) {
-            if !self.actions.iter().any(|a| a.id == *id) {
-                return Err(Error::invalid(format!(
-                    "[source.run] names `{id}`, which is not an action"
-                )));
-            }
-        }
-        Ok(())
+        self.source
+            .as_ref()
+            .map_or(Ok(()), |source| source.check(&self.actions))
     }
 }
 
@@ -135,6 +187,43 @@ play = ["tools/islands", "solo"]
         let (_, rest) = docs.split_once("```toml\n").unwrap();
         let (example, _) = rest.split_once("```").unwrap();
         assert!(Manifest::parse(example).unwrap().actions[1].hidden);
+        // The other one is only its last section, about an action of this one.
+        let (_, rest) = rest.split_once("```toml\n[source] ").unwrap();
+        let (source, _) = rest.split_once("```").unwrap();
+        let (start, _) = example.split_once("[source] ").unwrap();
+        let manifest = Manifest::parse(&format!("{start}[source] {source}")).unwrap();
+        let source = manifest.source.unwrap();
+        assert_eq!(source.exclude[0].as_str(), "art/raw");
+        assert_eq!(source.unpublished(), ["targets", "needs", "build", "run"]);
+    }
+
+    #[test]
+    fn a_source_section_can_be_empty_but_not_half() {
+        let (start, _) = GOOD.split_once("[source]").unwrap();
+        let start = start.replacen("[[variant]]", "[[action]]\nid = \"bench\"\nlabel = \"Bench\"\nhidden = true\nrun.macos-arm64.command = [\"b\"]\n\n[[variant]]", 1);
+        let parse = |source: &str| Manifest::parse(&format!("{start}[source]\n{source}"));
+        assert!(parse("").unwrap().source.unwrap().unpublished().is_empty());
+        let run = "run.play = [\"tools/solo\"]";
+        parse(run).unwrap();
+        parse("exclude = [\"art/raw\"]\nneeds = \"Godot 4.5\"").unwrap();
+        for (source, expected) in [
+            ("build = [\"make\"]", "without [source.run]"),
+            ("targets = [\"linux-x86_64\"]", "without [source.run]"),
+            (&format!("targets = []\n{run}"), "is empty"),
+            (&format!("targets = [\"linux\"]\n{run}"), "known target"),
+            ("run.bench = [\"b\"]", "are hidden"),
+            ("run.fly = [\"b\"]", "not an action"),
+            ("exclude = [\"../x\"]", "relative path"),
+            ("exclude = [\"/x\"]", "relative path"),
+            ("exclude = \"art\"", "sequence"),
+            ("needs = \"\"", "is empty"),
+            ("needs = \"a\\nb\"", "single line"),
+            ("needs = \"a\\u202eb\"", "how text is shown"),
+            ("dir = \"x\"", "unknown field"),
+        ] {
+            let error = parse(source).unwrap_err();
+            assert!(error.message.contains(expected), "{source}: {error}");
+        }
     }
 
     #[test]

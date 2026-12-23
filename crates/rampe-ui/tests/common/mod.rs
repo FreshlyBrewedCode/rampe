@@ -113,6 +113,25 @@ impl Machine {
         publish::publish(&self.store, &plan.unwrap(), &mut |_| {}).unwrap()
     }
 
+    /// One that carries its source too.
+    pub fn publish_with_source(&self, title: &str, target: &str) -> ReleaseRef {
+        let project = self.dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(".gitignore"), "out/\n").unwrap();
+        fs::write(project.join("rampe.toml"), "").unwrap();
+        for args in [&["init", "--quiet"] as &[&str], &["add", "."]] {
+            let git = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&project)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status();
+            assert!(git.unwrap().success());
+        }
+        let parts = action("play", "Play", "") + "[source]\n";
+        let release = self.publish_parts(title, target, title.as_bytes(), &parts, None);
+        ReleaseRef::from(&release)
+    }
+
     /// Changes a record after it was signed.
     pub fn tamper(&self, release: &ReleaseRef) {
         let dir = self

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use jiff::Timestamp;
-use rampe_core::ahead::{Care, Margin};
+use rampe_core::ahead::{Care, Margin, Space};
 use rampe_core::keys::PublicKey;
 use rampe_core::link::{Link, ServerUrl};
 use rampe_core::linked::{Linked, Preparation, SourceChange};
@@ -18,7 +18,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Sending};
 use rampe_core::run::RunRecord;
 use rampe_core::server::{BuildServer, PolicyRequest};
-use rampe_core::source::Listing;
+use rampe_core::source::{Listing, TrustedSource};
 use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
@@ -560,13 +560,34 @@ fn follow(store: &Store, linked: Linked, news: &mpsc::Sender<Synced>) {
     }
 }
 
-pub fn fetch(store: &Store, release: &str) -> Result<Output> {
+pub fn fetch(store: &Store, release: &str, source: bool) -> Result<Output> {
     let found = store.find(release)?;
     let release = store
         .trusted(&found.source)?
         .release(&found.app, &found.release)?;
+    if source {
+        let new = download_source(store, &release)?;
+        return Ok(output::fetched_source(store, &release, new));
+    }
     let new = download(store, &release)?;
     Ok(output::fetched(store, &release, new))
+}
+
+/// Where the files of a release are.
+fn origin(store: &Store, release: &Release) -> Result<TrustedSource> {
+    match release.source().as_str() {
+        Store::LOCAL => store.trusted(release.source()),
+        _ => Ok(store.source(release.source())?.online()),
+    }
+}
+
+fn warn_of_full_disk(space: Space) {
+    if !space.is_enough() {
+        eprintln!(
+            "warning: only {} are free on the disk of the store. With this release it gets full, or nearly",
+            size_text(space.free)
+        );
+    }
 }
 
 /// Gets the build for this platform from the release's source. Returns whether it had to.
@@ -575,19 +596,22 @@ pub fn download(store: &Store, release: &Release) -> Result<bool> {
     if store.state(release, &target) == State::Ready {
         return Ok(false);
     }
-    let source = match release.source().as_str() {
-        Store::LOCAL => store.trusted(release.source())?,
-        _ => store.source(release.source())?.online(),
-    };
+    let source = origin(store, release)?;
     let size = release.record().build(&target).map_or(0, |p| p.size);
-    let space = store.space_for(release, &target, &Margin::default())?;
-    if !space.is_enough() {
-        eprintln!(
-            "warning: only {} are free on the disk of the store. With this release it gets full, or nearly",
-            size_text(space.free)
-        );
-    }
+    warn_of_full_disk(store.space_for(release, &target, &Margin::default())?);
     store.download(&source, release, &target, &mut telling(size))?;
+    Ok(true)
+}
+
+/// The same for the source that it carries. That stays packed in the store.
+fn download_source(store: &Store, release: &Release) -> Result<bool> {
+    let payload = release.record().source();
+    if payload.is_some_and(|p| store.has_file(&p.sha256)) {
+        return Ok(false);
+    }
+    let size = payload.map_or(0, |p| p.size);
+    warn_of_full_disk(store.space_for_bytes(size, &Margin::default())?);
+    store.download_source(&origin(store, release)?, release, &mut telling(size))?;
     Ok(true)
 }
 

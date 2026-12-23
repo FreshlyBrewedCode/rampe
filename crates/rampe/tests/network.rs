@@ -180,6 +180,95 @@ fn a_release_travels_to_another_computer() {
 }
 
 #[test]
+fn source_travels_only_when_asked_for() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    there.add_source("[source]");
+    let id = there.publish();
+    // And one that isn't built for this platform.
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let manifest = there.path("project/rampe.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace(&common::target(), foreign)).unwrap();
+    let only_source = there.publish();
+    let blob = |id: &str, kind: &str| {
+        let record: Value = serde_json::from_slice(&fs::read(there.record(id)).unwrap()).unwrap();
+        let mut payloads = record["payloads"].as_array().unwrap().iter();
+        let payload = payloads.find(|p| p["kind"] == kind).unwrap();
+        payload["sha256"].as_str().unwrap().to_owned()
+    };
+    let is_here = |blob: &str| here.path("store/blobs").join(blob).exists();
+
+    let (server, link) = serve(&there);
+    here.json(0, &["source", "add", &link, "--yes"]);
+    here.json(0, &["sync"]);
+    let shown = here.json(0, &["releases", "show", &id]);
+    assert_eq!(shown["source_payload"]["here"], false);
+    let error = here.json(5, &["releases", "unpack", &id, "../copy"]);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--source"), "{message}");
+
+    // Nobody asked for it.
+    let run = here.json(0, &["run", "hello", &id, "--fetch"]);
+    assert_eq!(run["release"], *id);
+    here.json(0, &["fetch", &id]);
+    assert!(is_here(&blob(&id, "build")) && !is_here(&blob(&id, "source")));
+    let fetched = here.json(0, &["fetch", &id, "--source"]);
+    assert_eq!(fetched["source_payload"]["here"], true);
+    assert_eq!(fetched["state"], "ready");
+    let unpacked = here.json(0, &["releases", "unpack", &id, "../copy"]);
+    assert_eq!(unpacked["source"], "lab");
+    let build = |machine: &Machine, dir| fs::read(machine.path(dir).join("build.sh")).unwrap();
+    assert_eq!(build(&here, "copy"), build(&there, "project"));
+
+    // With the source alone there is nothing to start, by no way.
+    let state = |expected: &str| {
+        let shown = here.json(0, &["releases", "show", &only_source]);
+        assert_eq!(shown["state"], expected);
+    };
+    state("building-not-allowed");
+    for args in [
+        &["fetch", &only_source] as &[&str],
+        &["run", "hello", &only_source],
+        &["run", "hello", &only_source, "--fetch"],
+    ] {
+        let error = here.json(5, args);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("only source"), "{args:?}: {message}");
+    }
+    assert!(!is_here(&blob(&only_source, "source")));
+    here.json(0, &["fetch", &only_source, "--source"]);
+    state("building-not-allowed");
+    here.json(5, &["run", "hello", &only_source]);
+    let text = here.text(0, &["releases", "show", &only_source]);
+    assert!(text.contains("can't build it"), "{text}");
+    // Whoever names no release hears which one would start.
+    let error = here.json(5, &["run", "hello"]);
+    assert!(error["error"]["message"].as_str().unwrap().contains(&id));
+
+    // The server loses both sources. That matters only where there is nothing else.
+    let third = Machine::new();
+    third.json(0, &["source", "add", &link, "--yes"]);
+    for id in [&id, &only_source] {
+        fs::remove_file(there.path("store/blobs").join(blob(id, "source"))).unwrap();
+    }
+    third.json(0, &["sync"]);
+    let state = |id: &str| third.json(0, &["releases", "show", id])["state"].clone();
+    assert_eq!(
+        (state(&id), state(&only_source)),
+        ("available".into(), "expired".into())
+    );
+    let error = third.json(5, &["fetch", &only_source, "--source"]);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("expired"), "{message}");
+    drop(server);
+    here.json(0, &["fetch", &id, "--source"]);
+}
+
+#[test]
 fn a_source_is_renamed_and_set() {
     let (there, here) = (Machine::new(), Machine::new());
     there.text(0, &["key", "create"]);

@@ -49,6 +49,7 @@ rampe runs show 20261222-1015                              # the start of an id 
 - If the app can't start without a variant, give the action a `default_variant`, or `requires_variant = true` if people should choose.
 - An action for agents, such as a smoke test, gets `hidden = true` and is started with `--action`.
 - If the manifest is in another repository than the app, say what the app was: `--revision "$(git -C ../game describe --always)"`.
+- To let other computers see how it was made, add an empty `[source]` to the manifest. Then each release carries the [files that git tracks](architecture.md#source-payloads), as they are now. The manifest must be at the top of its repository. A file that is neither tracked nor ignored stops publishing, so `git add` it or ignore it. `--no-source` publishes without.
 - To try something once, pass arguments instead of publishing again: `rampe run clock -- --seed=7`. They are in the run and in its report.
 
 ## Use another machine's releases
@@ -98,7 +99,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | Command | Does |
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
-| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--dry-run]` | Builds and adds a release. `REV` is the [app's own revision](architecture.md#manifest), one line |
+| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--no-source] [--dry-run]` | Builds and adds a release, with its source if the manifest has `[source]`. `REV` is the [app's own revision](architecture.md#manifest), one line |
 | `server invite [--url URL] [--name NAME]` | Prints the link that adds this machine as a source. The address is `public_url` in `server.toml`, or `--url` if there is none |
 | `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
@@ -109,9 +110,10 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later |
 | `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads and unpacks what `source set --prepare` says, once, as the window [does by itself](architecture.md#states) while it is open. If a server can't be reached or the disk can't be written, it doesn't try what that would stop too. Starts nothing |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
-| `fetch RELEASE` | Downloads the build for this platform. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
+| `fetch RELEASE [--source]` | Downloads the build for this platform, or with `--source` only the source that the release carries. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
-| `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, and variants |
+| `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, variants, and whether it carries source |
+| `releases unpack RELEASE DIR` | Checks the source of a release and puts it into `DIR`, a new directory outside of the store. Needs `fetch --source` first if the release is from a build server. Runs nothing |
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
@@ -141,7 +143,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 2 | `invalid` | The command line or the manifest is wrong |
 | 3 | `not-found` | No such app, release, run, action, variant, key or download |
 | 4 | `refused` | A signature, hash, archive or stored report failed its check, or a build server doesn't allow this |
-| 5 | `unavailable` | No build for this platform, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
+| 5 | `unavailable` | No build for this platform, no source in the release, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
 | 6 | `build-failed` | A build command failed, nothing was published |
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use, or the window is still open |
@@ -165,9 +167,10 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
-| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}]}` |
+| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}], source_payload}`. `source_payload` is `null` or `{files, bytes, left_out}`, with the fields of `[source]` that aren't published yet |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
-| `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{target, sha256, state}]}]}`. `state` is `ok`, `expired` or `damaged` |
+| `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{kind, target, sha256, state}]}]}`. `kind` is `build` or `source`, which has no `target`. `state` is `ok`, `expired` or `damaged` |
+| `releases unpack` | `{source, app, release, done, dir}` |
 | `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
 | `run`, `runs show`, `runs note`, `runs wait` | A *run* |
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
@@ -179,7 +182,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (there is only source for this platform, and this Rampe can't build it) or `not-for-this-platform`. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
 A **run**:
 

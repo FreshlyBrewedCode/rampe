@@ -132,6 +132,13 @@ label = "Loud"
         release["release"].as_str().unwrap().to_owned()
     }
 
+    /// From now on releases carry their source.
+    pub fn add_source(&self, section: &str) {
+        let path = self.path("project/rampe.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{manifest}\n{section}\n")).unwrap();
+    }
+
     /// Makes it look as if nobody had fetched or run anything here since yesterday.
     pub fn forget_use(&self) {
         let releases = |dir: PathBuf| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());

@@ -99,6 +99,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::Ready => State::Ready,
             store::State::Available => State::Available,
             store::State::Expired => State::Expired,
+            store::State::BuildingNotAllowed => State::NeedsBuilding,
             store::State::NotForThisPlatform => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
@@ -118,6 +119,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
                 .collect(),
             variants: variants(None),
             targets: record.targets().map(Target::to_string).collect(),
+            source: record.source().map(|p| p.size),
         }),
         activity: None,
         ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))
@@ -129,7 +131,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
 }
 
 fn size(record: &ReleaseRecord, target: &Target) -> u64 {
-    match record.build(target) {
+    match record.build(target).or_else(|| record.source()) {
         Some(payload) => payload.size,
         None => record.payloads.iter().map(|p| p.size).sum(),
     }

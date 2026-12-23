@@ -12,6 +12,7 @@ use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage, explain_blocked
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::{Linked, Preparation};
+use rampe_core::manifest::Source;
 use rampe_core::model::{
     Action, Id, Payload, ReleaseRecord, Target, Variant, is_deceptive, size_text as size,
 };
@@ -20,7 +21,7 @@ use rampe_core::release::Release;
 use rampe_core::report::Sending;
 use rampe_core::run::{Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
-use rampe_core::store::{FileState, ReleaseRef, State, Store};
+use rampe_core::store::{FileState, ReleaseRef, State, Store, only_source};
 use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -212,11 +213,46 @@ pub fn plan(plan: &Plan) -> Output {
             build.output
         ));
     }
+    if let Some(source) = &plan.source {
+        let (count, bytes) = (source.count(), size(source.bytes()));
+        text.push_str(&format!("  source  {count} files, {bytes}\n"));
+    }
+    let source = plan.source.as_ref().map(|source| {
+        json!({"files": source.count(), "bytes": source.bytes(), "left_out": left_out(plan)})
+    });
     let json = json!({
+        "source_payload": source,
         "dry_run": true, "app": app, "version": plan.version, "title": plan.title,
         "notes": plan.notes, "commit": plan.commit, "revision": plan.revision, "builds": builds,
     });
     Output::new(json, text)
+}
+
+/// What `[source]` says that isn't in the release.
+fn left_out(plan: &Plan) -> Vec<&'static str> {
+    let source = plan.manifest.source.as_ref();
+    source.map(Source::unpublished).unwrap_or_default()
+}
+
+/// The same for somebody who may think that it is.
+pub fn unpublished(plan: &Plan) -> Option<String> {
+    plan.source.as_ref()?;
+    let missing: Vec<_> = left_out(plan).iter().map(|n| format!("`{n}`")).collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the release carries the source, but not what [source] says with {}. That comes with record format 3, and until then no launcher can build it",
+            missing.join(", ")
+        )
+    })
+}
+
+/// The source that a release carries, in the words of the JSON. `source` is taken by where the
+/// release is from.
+fn source_payload(store: &Store, release: &Release) -> Value {
+    let payload = release.record().source().map(|p| {
+        json!({"size": p.size, "unpacked_size": p.unpacked_size, "here": store.has_file(&p.sha256)})
+    });
+    payload.unwrap_or_default()
 }
 
 pub fn release_json(store: &Store, release: &Release) -> Value {
@@ -227,6 +263,7 @@ pub fn release_json(store: &Store, release: &Release) -> Value {
             "key": release.key().id(),
             "state": store.state(release, &Target::current()),
             "pinned": store.is_pinned(&release.into()),
+            "source_payload": source_payload(store, release),
         }),
     )
 }
@@ -236,6 +273,7 @@ fn state(store: &Store, release: &Release) -> String {
         State::Ready => "ready",
         State::Available => "available",
         State::Expired => "expired",
+        State::BuildingNotAllowed => "only source",
         State::NotForThisPlatform => "other platform",
     };
     let pinned = store.is_pinned(&release.into());
@@ -245,8 +283,12 @@ fn state(store: &Store, release: &Release) -> String {
 pub fn published(store: &Store, release: &Release) -> Output {
     let record = release.record();
     let bytes = record.payloads.iter().map(|p| p.size).sum();
+    let source = match record.source() {
+        Some(source) => format!(", {} of it source", size(source.size)),
+        None => String::new(),
+    };
     let text = format!(
-        "published {}/{} \"{}\", {}\nrun it with: rampe run {} {}\n",
+        "published {}/{} \"{}\", {}{source}\nrun it with: rampe run {} {}\n",
         record.app.id,
         record.release,
         record.title,
@@ -521,8 +563,30 @@ pub fn fetched(store: &Store, release: &Release, new: bool) -> Output {
     Output::new(release_json(store, release), text)
 }
 
+/// After getting the source of a release.
+pub fn fetched_source(store: &Store, release: &Release, new: bool) -> Output {
+    let name = ReleaseRef::from(release);
+    let text = match new {
+        true => format!(
+            "the source of {name} is here, put it into a new directory with: rampe releases unpack {name} DIR\n"
+        ),
+        false => format!("the source of {name} was here already\n"),
+    };
+    Output::new(release_json(store, release), text)
+}
+
+pub fn unpacked(release: &Release, dir: &Path) -> Output {
+    let name = ReleaseRef::from(release);
+    let json = with(&name, json!({"done": "unpacked", "dir": dir}));
+    Output::new(
+        json,
+        format!("the source of {name} is in {}\n", dir.display()),
+    )
+}
+
 pub fn release(store: &Store, release: &Release) -> Output {
     let record = release.record();
+    let name = ReleaseRef::from(release);
     let mut text = format!("{}\n\n", record.title);
     let commit = record.commit.as_ref().map(|c| {
         let changes = if c.dirty {
@@ -541,11 +605,23 @@ pub fn release(store: &Store, release: &Release) -> Output {
         row(["created", &time(record.created)]),
     ];
     rows.extend(record.revision.as_ref().map(|r| row(["revision", r])));
+    rows.extend(record.source().map(|source| {
+        let place = match store.has_file(&source.sha256) {
+            true => format!("is here, `rampe releases unpack {name} DIR`"),
+            false => format!("not here, `rampe fetch {name} --source`"),
+        };
+        let (packed, unpacked) = (size(source.size), size(source.unpacked_size));
+        row(["source", &format!("{packed}, unpacked {unpacked}, {place}")])
+    }));
     rows.extend([
         row(["commit", commit.as_deref().unwrap_or("unknown")]),
         row(["signed by", &key]),
     ]);
     text.push_str(&table(rows));
+    if store.state(release, &Target::current()) == State::BuildingNotAllowed {
+        let what = only_source(&name, &Target::current());
+        text.push_str(&format!("\n{what}\n"));
+    }
     if !record.notes.is_empty() {
         text.push_str(&format!("\n{}", quoted(record.notes.trim_end())));
     }
@@ -610,12 +686,17 @@ pub fn verified(results: &[Verified]) -> Output {
         let files: Vec<_> = result
             .files
             .iter()
-            .map(|(p, state)| with(state, json!({"target": p.target, "sha256": p.sha256})))
+            .map(|(p, state)| {
+                with(
+                    state,
+                    json!({"kind": p.kind, "target": p.target, "sha256": p.sha256}),
+                )
+            })
             .collect();
         let expired = result.files.iter().any(|(_, s)| *s == FileState::Expired);
         text.push_str(&match (&result.reason, expired) {
             (Some(reason), _) => format!("REFUSED  {}\n", continued(reason)),
-            (None, true) => format!("ok       {}, some files expired\n", result.release),
+            (None, true) => format!("ok       {}, some files are not here\n", result.release),
             (None, false) => format!("ok       {}\n", result.release),
         });
         let more = json!({"ok": result.reason.is_none(), "reason": result.reason, "files": files});
