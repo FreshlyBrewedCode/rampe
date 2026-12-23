@@ -82,7 +82,9 @@ nix develop -c scripts/shot --window dist/shots    # the real program in a virtu
 
 ## Mac app
 
-`scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures.
+`scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures. What failed is listed once more at the end of the report.
+
+On the Settings page the script finds what it clicks by its accessible name and scrolls to it, because every new setting moves those below it. Whoever changes such a name changes it there too.
 
 The app is signed ad hoc and not notarised. There are two ways onto a Mac: a line in Terminal **for the first time**, and a release **for every new version** after that.
 
