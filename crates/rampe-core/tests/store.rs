@@ -1959,13 +1959,13 @@ fn a_rename_that_cant_go_on_is_taken_back() {
         let root = store.root();
         assert!(!root.join("rename.json").exists(), "{path}");
         assert!(root.join(path).exists(), "{path}");
-        assert_eq!(store.source(&id("lab")).unwrap(), linked, "{path}");
+        assert_eq!(store.added(&id("lab")).unwrap(), linked, "{path}");
         assert_eq!(playable(&store, "lab"), 1, "{path}");
         let release = store.run(run.as_str()).unwrap().release;
         assert_eq!(release.source, id("lab"), "{path}");
         // Then it is as if nobody had tried.
         let now = store.rename_source(&id("lab"), &id("attic")).unwrap();
-        assert_eq!(now.preparing, linked.preparing, "{path}");
+        assert_eq!(now.preparing, *linked.preparing(), "{path}");
         assert_eq!(playable(&store, "attic"), 1, "{path}");
     }
 }
@@ -2059,7 +2059,7 @@ fn an_older_rampe_reads_the_sources_whatever_is_prepared() {
         let now = store.change_source(&id("lab"), &change).unwrap();
         check(sends);
         assert_eq!(prepare.exists(), prepares, "{change:?}");
-        assert_eq!(store.source(&id("lab")).unwrap(), now, "{change:?}");
+        assert_eq!(store.added(&id("lab")).unwrap(), now, "{change:?}");
     }
     assert_eq!(store.source(&id("lab")).unwrap(), linked);
     // A comment that somebody wrote stays, as long as the file itself doesn't change.
@@ -2142,9 +2142,9 @@ fn what_is_prepared_is_kept_with_the_source() {
         ..SourceChange::default()
     };
     let now = change(new_apps).unwrap();
-    assert_eq!(now.preparing.of(&id("demo")), Preparation::Nothing);
-    assert_eq!(now.preparing.of(&id("later")), Preparation::All);
-    assert_eq!(store.source(&id("lab")).unwrap(), now);
+    assert_eq!(now.preparing().of(&id("demo")), Preparation::Nothing);
+    assert_eq!(now.preparing().of(&id("later")), Preparation::All);
+    assert_eq!(store.added(&id("lab")).unwrap(), now);
 
     let demo = SourceChange {
         apps: [(id("demo"), Preparation::Newest)].into(),
@@ -2152,10 +2152,10 @@ fn what_is_prepared_is_kept_with_the_source() {
         ..SourceChange::default()
     };
     let now = change(demo).unwrap();
-    assert_eq!(now.preparing.of(&id("demo")), Preparation::Newest);
-    assert_eq!(now.preparing.new_apps, Preparation::All);
-    assert!(!now.reports);
-    assert!(now.is_same_server(&linked));
+    assert_eq!(now.preparing().of(&id("demo")), Preparation::Newest);
+    assert_eq!(now.preparing().new_apps, Preparation::All);
+    assert!(!store.source(&id("lab")).unwrap().reports);
+    assert!(now.is_same(&linked.into()));
 
     let before = text();
     let unknown = SourceChange {
@@ -2168,7 +2168,7 @@ fn what_is_prepared_is_kept_with_the_source() {
     assert_eq!(text(), before);
     assert!("some".parse::<Preparation>().is_err());
     let renamed = once_free(|| store.rename_source(&id("lab"), &id("workshop")));
-    assert_eq!(renamed.preparing, now.preparing);
+    assert_eq!(renamed.preparing, *now.preparing());
 }
 
 /// A launcher that knows everything `machine` published, as `sync` leaves it, and none of the files.

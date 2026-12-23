@@ -74,6 +74,20 @@ pub struct Error {
     pub(crate) rests_until: Option<Timestamp>,
     /// GitHub doesn't let this token in, or it can't be sent at all.
     pub(crate) login: Option<Login>,
+    pub(crate) token_trouble: Option<TokenTrouble>,
+}
+
+/// What a person could change about the token of a repository after an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenTrouble {
+    /// There is none, and GitHub finds no such repository, or doesn't show it.
+    Missing,
+    /// GitHub doesn't accept it.
+    Refused,
+    /// GitHub accepts it, and it isn't allowed to read this repository, if there is one.
+    NotAllowed,
+    /// It can't be used, so nothing was sent.
+    Unusable,
 }
 
 /// Which token didn't work, for whoever follows a source. Two of these are the same if nobody has
@@ -92,6 +106,7 @@ impl Error {
             answered: false,
             rests_until: None,
             login: None,
+            token_trouble: None,
         }
     }
 
@@ -99,6 +114,12 @@ impl Error {
     /// for an hour, but at once when it gets another token.
     pub fn about_token(&self) -> Option<&Login> {
         self.login.as_ref()
+    }
+
+    /// If another token, or one at all, could help. Unlike [`about_token`](Error::about_token) this
+    /// is also said of a repository without one.
+    pub fn token_trouble(&self) -> Option<TokenTrouble> {
+        self.token_trouble
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

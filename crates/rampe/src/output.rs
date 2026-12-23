@@ -12,7 +12,7 @@ use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage, explain_blocked
 use rampe_core::github::Repository;
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
-use rampe_core::linked::{Linked, Preparation};
+use rampe_core::linked::Preparation;
 use rampe_core::model::{
     Action, Id, Payload, PlainPath, ReleaseRecord, SourceBuild, Target, Variant, arguments,
     is_deceptive, size_text as size,
@@ -420,36 +420,33 @@ pub fn synced(store: &Store, results: &[(Added, Result<Synced, Error>)]) -> Outp
 }
 
 pub fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
-    let build = store.allows_building(source.name());
+    let same = json!({
+        "prepare": prepared(store, source)?,
+        "prepare_new_apps": source.preparing().new_apps,
+        "build": store.allows_building(source.name()),
+    });
     let source = match source {
         Added::Server(linked) => linked,
-        Added::GitHub(linked) => {
-            return Ok(with(
-                &github::source_json(store, linked),
-                json!({"build": build}),
-            ));
-        }
+        Added::GitHub(linked) => return Ok(with(&github::source_json(store, linked), same)),
     };
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
-    Ok(json!({
+    let json = json!({
         "name": source.name,
         "kind": "build-server",
         "url": source.url,
         "repository": null,
         "keys": keys,
         "reports": source.reports,
-        "prepare": prepared(store, source)?,
-        "prepare_new_apps": source.preparing.new_apps,
-        "build": build,
-    }))
+    });
+    Ok(with(&json, same))
 }
 
 /// What is prepared of each app that is known, whether somebody chose that or not.
-fn prepared(store: &Store, source: &Linked) -> Result<BTreeMap<Id, Preparation>, Error> {
-    let mut apps = store.apps_of(&source.name)?;
-    apps.extend(source.preparing.apps.keys().cloned());
-    let what = |app: Id| (app.clone(), source.preparing.of(&app));
+fn prepared(store: &Store, source: &Added) -> Result<BTreeMap<Id, Preparation>, Error> {
+    let mut apps = store.apps_of(source.name())?;
+    apps.extend(source.preparing().apps.keys().cloned());
+    let what = |app: Id| (app.clone(), source.preparing().of(&app));
     Ok(apps.into_iter().map(what).collect())
 }
 
@@ -462,29 +459,22 @@ fn building_use(store: &Store, name: &Id) -> &'static str {
 
 /// How a source is used, in lines below its name.
 fn source_use(store: &Store, source: &Added) -> Result<String, Error> {
-    let building = building_use(store, source.name());
-    let source = match source {
-        Added::Server(linked) => linked,
-        Added::GitHub(linked) => {
-            let token = github::token_use(store, linked);
-            return Ok(format!(
-                "  {token}\n  runs of its releases stay on this computer, nobody takes reports there\n{building}"
-            ));
-        }
+    let mut text = match source {
+        Added::Server(linked) if linked.reports => "  reports and notes go there\n".to_owned(),
+        Added::Server(_) => "  gets no reports and no notes\n".to_owned(),
+        Added::GitHub(linked) => format!(
+            "  {}\n  runs of its releases stay on this computer, nobody takes reports there\n",
+            github::token_use(store, linked)
+        ),
     };
-    let reports = match source.reports {
-        true => "reports and notes go there",
-        false => "gets no reports and no notes",
-    };
-    let mut text = format!("  {reports}\n");
     for (app, what) in prepared(store, source)? {
         text.push_str(&format!("  prepares {what} of {app}\n"));
     }
-    let new_apps = source.preparing.new_apps;
+    let new_apps = source.preparing().new_apps;
     text.push_str(&format!(
         "  prepares {new_apps} of apps that appear later\n"
     ));
-    text.push_str(building);
+    text.push_str(building_use(store, source.name()));
     Ok(text)
 }
 
@@ -508,19 +498,15 @@ pub fn sources(
     }
     let mut prepares = String::new();
     for source in sources {
-        let source = match source {
-            Added::Server(linked) => linked,
-            Added::GitHub(linked) => {
-                if store.token_state(linked).is_some() {
-                    let token = github::token_use(store, linked);
-                    prepares.push_str(&format!("{} {token}\n", linked.name));
-                }
-                continue;
-            }
-        };
+        if let Added::GitHub(linked) = source
+            && store.token_state(linked).is_some()
+        {
+            let token = github::token_use(store, linked);
+            prepares.push_str(&format!("{} {token}\n", linked.name));
+        }
         for (app, what) in prepared(store, source)? {
             if what != Preparation::Nothing {
-                prepares.push_str(&format!("prepares {what} of {}/{app}\n", source.name));
+                prepares.push_str(&format!("prepares {what} of {}/{app}\n", source.name()));
             }
         }
     }

@@ -50,8 +50,8 @@ pub enum Source {
     Show { name: Id },
     /// Give one another name on this computer. Its releases and runs go with it.
     Rename { name: Id, new_name: Id },
-    /// Change how one is used: whether its releases may be built here, and for a build server what
-    /// goes back to it and what the window downloads by itself.
+    /// Change how one is used: what the window downloads by itself, whether its releases may be
+    /// built here, and for a build server what goes back to it.
     Set(Box<Set>),
     /// Give a private GitHub repository the token that reads it. Asks for it without showing it, or
     /// reads it from standard input. It should be a fine-grained one for this repository with
@@ -284,8 +284,11 @@ fn set(store: &Store, args: Set, json: bool) -> Result<Output> {
     // Before anything is changed: it can be refused, and so can the question.
     let old = match nothing {
         true => None,
-        false => Some(build_server(store, name)?),
+        false => Some(store.added(name)?),
     };
+    if change.reports.is_some() {
+        build_server(store, name)?;
+    }
     let question = match args.build {
         Some(Switch::On) => {
             let question = store.building_question(name)?;

@@ -133,6 +133,46 @@ fn a_release_travels_through_a_repository() {
 }
 
 #[test]
+fn a_repository_can_be_prepared_like_a_build_server() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    give(&there, &github, &there.publish());
+    add(&here, &there, &github);
+    here.json(0, &["sync"]);
+    let set = |code, what: &[&str]| here.json(code, &[&["source", "set", "apps"], what].concat());
+    let before = here.json(0, &["source", "show", "apps"]);
+    assert_eq!(
+        (&before["prepare"], &before["prepare_new_apps"]),
+        (&json!({"hello": "nothing"}), &json!("nothing"))
+    );
+    // One part of it is refused, so nothing changes.
+    let error = set(2, &["--prepare", "hello=all", "--reports", "off"]);
+    assert!(message(&error).contains("only possible with a build server"));
+    set(3, &["--prepare", "nobody=all"]);
+    assert_eq!(here.json(0, &["source", "show", "apps"]), before);
+
+    let changed = set(
+        0,
+        &["--prepare", "hello=newest", "--prepare-new-apps", "all"],
+    );
+    assert_eq!(changed["done"], "changed");
+    assert_eq!(changed["source"]["prepare"], json!({"hello": "newest"}));
+    assert_eq!(changed["source"]["prepare_new_apps"], "all");
+    assert_eq!(set(0, &["--prepare", "hello=newest"])["done"], "unchanged");
+    let shown = here.text(0, &["source", "show", "apps"]);
+    assert!(shown.contains("prepares newest of hello"), "{shown}");
+    let list = here.text(0, &["source", "list"]);
+    assert!(list.contains("prepares newest of apps/hello"), "{list}");
+    let prepared = &here.json(0, &["sync", "--prepare"])["prepared"];
+    assert_eq!(prepared.as_array().unwrap().len(), 1, "{prepared}");
+    // It starts without a question to anybody.
+    github.asked();
+    here.json(0, &["run", "hello"]);
+    assert!(github.asked().is_empty());
+}
+
+#[test]
 fn sources_of_both_kinds_are_shown_renamed_and_removed() {
     let [here, there] = [Machine::new(), Machine::new()];
     let github = GitHub::start();

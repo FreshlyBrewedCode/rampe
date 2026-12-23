@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use fake::{Answer, Asked, GitHub, Listed, REPOSITORY};
 use jiff::Timestamp;
+use rampe_core::ahead::{Care, Margin};
 use rampe_core::github::{Pace, Repository, Unfinished, tag};
 use rampe_core::keys::PublicKey;
-use rampe_core::linked::Linked;
+use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Sending;
@@ -2840,4 +2841,236 @@ fn a_cleanup_removes_tokens_of_nobody() {
     // Whoever doesn't want to wait for that can take it away too.
     fs::write(scene.file("gone"), scene.text()).unwrap();
     assert!(store.remove_token(&id("gone")).unwrap());
+}
+
+// Somebody who wants to know now, and what a window needs to know
+
+/// Follows it, with an hour between two looks, until `next` returned once.
+fn waiting(scene: &Scene) -> Follow {
+    let every = Duration::from_secs(3600);
+    let mut follow = Follow::at_pace(scene.linked.clone(), Pace { every, ..pace() });
+    let _ = follow.next(&scene.launcher.store);
+    scene.github.asked();
+    follow
+}
+
+/// What `next` gives if somebody asks for a look while it waits.
+fn look_now(scene: &Private, follow: &mut Follow) -> Result<Synced> {
+    let handle = follow.handle().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            handle.look_now();
+        });
+        scene.soon(|| follow.next(&scene.launcher.store))
+    })
+}
+
+#[test]
+fn whoever_wants_to_know_now_hears_it_also_if_nothing_is_new() {
+    let scene = Private(Scene::new());
+    scene.give("Good");
+    let bad = scene.give("Bad");
+    scene.github.change(|releases| {
+        let files = releases.iter_mut().find(|r| r.tag == tag_of(&bad));
+        files.unwrap().asset("release.sig").bytes = vec![0; 64];
+    });
+    let mut follow = waiting(&scene);
+    let before = follow.handle().unwrap().answered().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let synced = look_now(&scene, &mut follow).unwrap();
+    assert!(synced.new.is_empty() && synced.unfinished.is_none());
+    // Still, and no question was spent on it.
+    assert_eq!(synced.refused.len(), 1);
+    assert_eq!(scene.github.asked().len(), 1);
+    assert!(follow.answered().unwrap() > before);
+
+    // One that has no files yet rests for a minute at least, but not for whoever asks.
+    let new = scene.give("New");
+    breaks(&scene, &new, "release.json", 404);
+    for _ in 0..2 {
+        let synced = look_now(&scene, &mut follow).unwrap();
+        assert_eq!(synced.unfinished, Some(Unfinished::Missing));
+        let asked = scene.github.asked().into_iter();
+        assert_eq!(asked.filter(|a| a.path.contains("/assets/")).count(), 1);
+    }
+    scene.github.be_honest();
+    assert_eq!(look_now(&scene, &mut follow).unwrap().new.len(), 1);
+    let mut titles = scene.launcher.titles("apps");
+    titles.sort();
+    assert_eq!(titles, ["Good", "New"]);
+}
+
+/// What was asked for once is looked at once, and a press while GitHub rests is no question later.
+#[test]
+fn nobody_asks_before_the_time_that_github_named() {
+    let scene = Private(Scene::new());
+    scene.give("One");
+    scene.github.lie(|_| Some(limited(429, &[])));
+    let pace = Pace {
+        least_rest: Duration::from_secs(2),
+        every: Duration::from_secs(3600),
+        ..pace()
+    };
+    let store = &scene.launcher.store;
+    let mut follow = Follow::at_pace(scene.linked.clone(), pace);
+    let synced = follow.next(store).unwrap();
+    let Some(Unfinished::AskedTooOften { until }) = synced.unfinished else {
+        panic!("{synced:?}");
+    };
+    assert_eq!(follow.answered(), None);
+    scene.github.be_honest();
+    scene.github.asked();
+    assert_eq!(look_now(&scene, &mut follow).unwrap().new.len(), 1);
+    assert!(Timestamp::now().as_second() >= until.as_second());
+    // The list, the tag's two files, and nothing for the press.
+    let lists = scene.github.asked().into_iter();
+    assert_eq!(lists.filter(|a| a.path.contains("page=1")).count(), 1);
+}
+
+/// What a person can do about it is told by the kind and not by the words.
+#[test]
+fn each_trouble_with_a_token_has_its_kind() {
+    use rampe_core::TokenTrouble::{Missing, NotAllowed, Refused, Unusable};
+    let scene = Private::without_token();
+    scene.give("One");
+    let trouble = || scene.sync().unwrap_err().token_trouble();
+    assert_eq!(trouble(), Some(Missing));
+    scene.set(TOKEN);
+    for (status, expected) in [
+        (401, Some(Refused)),
+        (403, Some(NotAllowed)),
+        (404, Some(NotAllowed)),
+        (500, None),
+    ] {
+        scene.github.lie(move |_| Some(Answer::new(status)));
+        assert_eq!(trouble(), expected, "{status}");
+    }
+
+    // It rests for an hour after that, unless somebody wants to know now.
+    scene.github.lie(|_| Some(Answer::new(401)));
+    let mut follow = waiting(&scene);
+    scene.github.be_honest();
+    assert_eq!(look_now(&scene, &mut follow).unwrap().new.len(), 1);
+
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    fs::set_permissions(scene.file("apps"), open).unwrap();
+    scene.github.asked();
+    assert_eq!(trouble(), Some(Unusable));
+    assert!(scene.github.asked().is_empty());
+}
+
+// What is prepared of a repository
+
+fn all_of_it() -> SourceChange {
+    SourceChange {
+        new_apps: Some(Preparation::All),
+        ..SourceChange::default()
+    }
+}
+
+/// The disk that runs these tests may be as full as it likes.
+fn careless() -> Care {
+    Care {
+        margin: Margin {
+            bytes: 0,
+            percent: 0,
+        },
+        ..Care::default()
+    }
+}
+
+#[test]
+fn a_release_of_a_repository_is_prepared() {
+    let scene = Private::new();
+    let store = &scene.launcher.store;
+    let one = scene.give("One");
+    scene.sync().unwrap();
+    let care = careless();
+    let next = || {
+        let ahead = store.look_ahead(&Target::current(), &care, Timestamp::now(), &|_| false);
+        ahead.unwrap().next
+    };
+    assert!(next().is_none());
+    let demo = SourceChange {
+        apps: [(id("demo"), Preparation::Newest)].into(),
+        ..SourceChange::default()
+    };
+    let changed = store.change_source(&id("apps"), &demo).unwrap();
+    assert_eq!(store.added(&id("apps")).unwrap(), changed);
+    assert!(changed.is_same(&scene.linked.clone().into()));
+    let release = next().unwrap();
+    assert_eq!(release.record(), one.record());
+    let mut go_on = |_| ControlFlow::Continue(());
+    let now = Timestamp::now();
+    store
+        .prepare_ahead(&release, &Target::current(), &care, now, &mut go_on)
+        .unwrap();
+    assert!(store.is_unpacked(&release, &Target::current()));
+    assert!(next().is_none());
+}
+
+#[test]
+fn what_is_prepared_counts_for_one_repository() {
+    let scene = Scene::new();
+    let store = &scene.launcher.store;
+    let root = store.root();
+    // Nobody there takes reports. That is refused before anything changes.
+    for reports in [true, false] {
+        let change = SourceChange {
+            reports: Some(reports),
+            ..all_of_it()
+        };
+        let error = store.change_source(&id("apps"), &change).unwrap_err();
+        assert_eq!(error.kind, Kind::Invalid);
+    }
+    let path = root.join("prepare/apps.toml");
+    assert!(!path.exists());
+    store.change_source(&id("apps"), &all_of_it()).unwrap();
+    let kept = fs::read_to_string(&path).unwrap();
+    let prepares = || {
+        let added = store.added(&id("apps")).unwrap();
+        !added.preparing().is_nothing()
+    };
+    assert!(prepares());
+
+    /// How a Rampe reads it that prepares nothing of a repository.
+    #[derive(serde::Deserialize)]
+    struct Older {
+        #[allow(dead_code)]
+        url: String,
+    }
+    assert!(toml::from_str::<Older>(&kept).is_err());
+
+    // Under the same name another one, which an older Rampe added, or a file that says too little.
+    let about = root.join("github/apps.toml");
+    let honest = fs::read_to_string(&about).unwrap();
+    let theirs = Machine::new().key().to_string();
+    for (from, to) in [
+        (REPOSITORY, "owner/other"),
+        (&*scene.github.url(), "http://127.0.0.1:9"),
+        (&*scene.machine.key().to_string(), &*theirs),
+    ] {
+        fs::write(&about, honest.replace(from, to)).unwrap();
+        assert!(!prepares(), "{to}");
+    }
+    fs::write(&about, &honest).unwrap();
+    let url = format!("url = \"{}\"\n{kept}", scene.github.url());
+    let api = format!("api = \"{}\"\n", scene.github.url());
+    for bad in ["", "new_apps", &url, &kept.replace(&api, "")] {
+        fs::write(&path, bad).unwrap();
+        assert!(!prepares(), "{bad}");
+    }
+    fs::write(&path, &kept).unwrap();
+    assert!(prepares());
+
+    // It goes along, and it goes when its source goes. Whoever gets the name has nothing of it.
+    let renamed = when_free(|| store.rename_added(&id("apps"), &id("games")));
+    assert_eq!(renamed.preparing().new_apps, Preparation::All);
+    assert!(!path.exists());
+    when_free(|| store.remove_added(&id("games")));
+    assert!(!root.join("prepare/games.toml").exists());
+    fs::write(&path, &kept).unwrap();
+    store.add_repository(&scene.linked).unwrap();
+    assert!(!prepares() && !path.exists());
 }

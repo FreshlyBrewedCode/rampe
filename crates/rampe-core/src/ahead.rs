@@ -1,5 +1,5 @@
-//! Downloading and unpacking releases before anybody asks for them, as the settings of each build
-//! server say. Nothing in here starts one.
+//! Downloading and unpacking releases before anybody asks for them, as the settings of each
+//! source say. Nothing in here starts one.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,17 +85,17 @@ impl Store {
     ) -> Result<Ahead> {
         let policy = Settings::read(self)?.applied();
         let mut wanted = Vec::new();
-        for linked in self.sources()? {
-            if linked.preparing.is_nothing() {
+        for added in self.all_added()? {
+            if added.preparing().is_nothing() {
                 continue;
             }
-            let places = self.places(&linked.name)?;
-            let mut releases = self.trusted(&linked.name)?.releases()?.releases;
+            let places = self.places(added.name())?;
+            let mut releases = self.trusted(added.name())?.releases()?.releases;
             releases.sort_by_key(|r| Reverse((r.record().created, r.record().release.clone())));
             let mut seen: BTreeSet<Id> = BTreeSet::new();
             for release in releases {
                 let app = release.record().app.id.clone();
-                let what = linked.preparing.of(&app);
+                let what = added.preparing().of(&app);
                 let state = self.state(&release, target);
                 if what == Preparation::Nothing || !matches!(state, State::Ready | State::Available)
                 {
@@ -171,7 +171,7 @@ impl Store {
         now: Timestamp,
         progress: Progress<'_>,
     ) -> Result<()> {
-        let source = self.source(release.source())?.online();
+        let source = self.online(release.source())?;
         let id = ReleaseRef::from(release);
         if !self.space_for(release, target, &care.margin)?.is_enough() {
             let message = format!("there is too little free space on the disk for {id}");

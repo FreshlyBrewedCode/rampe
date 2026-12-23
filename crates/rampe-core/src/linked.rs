@@ -78,7 +78,7 @@ impl FromStr for Preparation {
     }
 }
 
-/// What is prepared of a build server's apps.
+/// What is prepared of a source's apps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preparing {
     /// For apps that nothing was said about.
@@ -128,16 +128,45 @@ struct SourceFile {
     prepare: Option<BTreeMap<Id, Preparation>>,
 }
 
-/// `prepare/<name>.toml`, only while something is prepared. It says for which server, because an
-/// older Rampe removes a source and gives its name to another one without knowing this file.
-#[derive(Serialize, Deserialize)]
+/// `prepare/<name>.toml`, only while something is prepared. It says for which source, because an
+/// older Rampe removes one and gives its name to another without knowing this file. That of a
+/// repository has no `url`. Before that was built no Rampe wrote one, and those that read it all
+/// the same can't, so they prepare nothing.
+#[derive(PartialEq, Serialize, Deserialize)]
 struct PrepareFile {
-    url: ServerUrl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<ServerUrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<Repository>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api: Option<ServerUrl>,
     keys: Vec<String>,
     #[serde(default)]
     new_apps: Preparation,
     #[serde(default)]
     apps: BTreeMap<Id, Preparation>,
+}
+
+impl PrepareFile {
+    /// What it has to say if it is about this source.
+    fn of(source: &Added, preparing: Preparing) -> Self {
+        let (url, repository, api) = match source {
+            Added::Server(linked) => (Some(linked.url.clone()), None, None),
+            Added::GitHub(linked) => (
+                None,
+                Some(linked.repository.clone()),
+                Some(linked.api.clone()),
+            ),
+        };
+        PrepareFile {
+            url,
+            repository,
+            api,
+            keys: source.keys().iter().map(ToString::to_string).collect(),
+            new_apps: preparing.new_apps,
+            apps: preparing.apps,
+        }
+    }
 }
 
 /// `rename.json` in the store, from the first step of a rename to the last.
@@ -280,7 +309,7 @@ impl Store {
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.forget_building(&lock, &linked.name)?;
         self.forget_token(&lock, &linked.name)?;
-        self.write_preparing(&lock, linked)?;
+        self.write_preparing(&lock, &linked.clone().into())?;
         self.write_source(&lock, linked)
     }
 
@@ -318,9 +347,9 @@ impl Store {
     }
 
     /// Writes down what is prepared of a source. No file says that nothing is.
-    fn write_preparing(&self, lock: &StoreLock, linked: &Linked) -> Result<()> {
-        let path = self.prepare_path(&linked.name);
-        let mut preparing = linked.preparing.clone();
+    pub(crate) fn write_preparing(&self, lock: &StoreLock, source: &Added) -> Result<()> {
+        let path = self.prepare_path(source.name());
+        let mut preparing = source.preparing().clone();
         preparing.tidy();
         if preparing == Preparing::default() {
             return match fs::remove_file(&path) {
@@ -328,12 +357,7 @@ impl Store {
                 _ => Ok(()),
             };
         }
-        let file = PrepareFile {
-            url: linked.url.clone(),
-            keys: linked.key_texts(),
-            new_apps: preparing.new_apps,
-            apps: preparing.apps,
-        };
+        let file = PrepareFile::of(source, preparing);
         let dir = self.root().join("prepare");
         fs::create_dir_all(&dir).at(&dir)?;
         self.write_toml(lock, &path, &file)
@@ -360,8 +384,7 @@ impl Store {
         let lock = self.lock()?;
         for name in self.source_names()? {
             if let Ok((linked, true)) = self.read_source(&name) {
-                self.write_preparing(&lock, &linked)?;
-                self.write_source(&lock, &linked)?;
+                self.write_source_anew(&lock, &linked)?;
             }
         }
         Ok(())
@@ -376,37 +399,65 @@ impl Store {
             .collect())
     }
 
+    /// Both files, also if one of them says the same as before. What is prepared goes first: without
+    /// it, whoever reads the other one would take that for all there is.
+    fn write_source_anew(&self, lock: &StoreLock, linked: &Linked) -> Result<()> {
+        self.write_preparing(lock, &linked.clone().into())?;
+        self.write_source(lock, linked)
+    }
+
     /// Changes how a source is used. Where it is and which keys it has never changes. Comments in
-    /// a file that has to be written again are lost.
-    pub fn change_source(&self, name: &Id, change: &SourceChange) -> Result<Linked> {
+    /// a file that has to be written again are lost. A repository takes no reports, so nothing can
+    /// be said about them.
+    pub fn change_source(&self, name: &Id, change: &SourceChange) -> Result<Added> {
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
-        let (old, is_old) = self.read_source(name)?;
-        let mut new = old.clone();
+        self.finish_renames(&lock)?;
+        let mut new = self.added(name)?;
+        let old = new.preparing().clone();
         let known = self.apps_of(name)?;
         for app in change.apps.keys() {
-            if !known.contains(app) && !old.preparing.apps.contains_key(app) {
+            if !known.contains(app) && !old.apps.contains_key(app) {
                 return Err(Error::not_found(format!(
                     "`{name}` has no app `{app}`, see `rampe releases list`"
                 )));
             }
         }
+        let mut preparing = old.clone();
         if let Some(new_apps) = change.new_apps {
             for app in known {
-                let as_before = old.preparing.of(&app);
-                new.preparing.apps.entry(app).or_insert(as_before);
+                let as_before = old.of(&app);
+                preparing.apps.entry(app).or_insert(as_before);
             }
-            new.preparing.new_apps = new_apps;
+            preparing.new_apps = new_apps;
         }
         let apps = change.apps.iter().map(|(app, what)| (app.clone(), *what));
-        new.preparing.apps.extend(apps);
-        new.preparing.tidy();
-        new.reports = change.reports.unwrap_or(old.reports);
-        if is_old || new.preparing != old.preparing {
-            self.write_preparing(&lock, &new)?;
+        preparing.apps.extend(apps);
+        preparing.tidy();
+        let is_other = preparing != old;
+        *new.preparing_mut() = preparing;
+        match (&mut new, change.reports) {
+            (Added::Server(linked), reports) => {
+                let reports = reports.unwrap_or(linked.reports);
+                let was = std::mem::replace(&mut linked.reports, reports);
+                // One that says in itself what is prepared is written again as it should be.
+                if self.read_source(name)?.1 {
+                    self.write_source_anew(&lock, linked)?;
+                    return Ok(new);
+                }
+                if was != reports {
+                    self.write_source(&lock, linked)?;
+                }
+            }
+            (Added::GitHub(linked), Some(_)) => {
+                return Err(Error::invalid(format!(
+                    "`{name}` is {} on GitHub, and nobody takes reports there",
+                    linked.repository
+                )));
+            }
+            (Added::GitHub(_), None) => {}
         }
-        if is_old || new.reports != old.reports {
-            self.write_source(&lock, &new)?;
+        if is_other {
+            self.write_preparing(&lock, &new)?;
         }
         Ok(new)
     }
@@ -603,21 +654,29 @@ impl Store {
                 new_apps: file.prepare_new_apps.unwrap_or_default(),
                 apps: file.prepare.unwrap_or_default(),
             },
-            false => self.preparing_of(&linked).unwrap_or_default(),
+            false => self.preparing_of(&linked.clone().into()),
         };
         Ok((linked, is_old))
     }
 
-    /// Nothing if the file is about another server or can't be read, for example because a newer
+    /// Nothing if the file is about another source or can't be read, for example because a newer
     /// Rampe wrote it. Then nothing is prepared, and everything else about the source works.
-    fn preparing_of(&self, linked: &Linked) -> Option<Preparing> {
-        let text = files::read_small(&self.prepare_path(&linked.name), LARGEST_FILE).ok()?;
-        let file: PrepareFile = toml::from_str(std::str::from_utf8(&text).ok()?).ok()?;
-        let is_its = file.url == linked.url && file.keys == linked.key_texts();
-        is_its.then_some(Preparing {
+    pub(crate) fn preparing_of(&self, source: &Added) -> Preparing {
+        let read = || -> Option<PrepareFile> {
+            let text = files::read_small(&self.prepare_path(source.name()), LARGEST_FILE).ok()?;
+            toml::from_str(std::str::from_utf8(&text).ok()?).ok()
+        };
+        let Some(file) = read() else {
+            return Preparing::default();
+        };
+        let preparing = Preparing {
             new_apps: file.new_apps,
-            apps: file.apps,
-        })
+            apps: file.apps.clone(),
+        };
+        match file == PrepareFile::of(source, preparing.clone()) {
+            true => preparing,
+            false => Preparing::default(),
+        }
     }
 
     /// Whether there is a file about a build server with this name.
