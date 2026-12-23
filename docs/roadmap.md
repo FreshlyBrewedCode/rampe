@@ -36,8 +36,16 @@ Roughly in this order. The first group is small and goes first.
 
 Items 1 to 5 are built and reviewed, and the build server runs them. They wait for the second playtest on the user's Mac, which decides whether Settings does what was asked for.
 
-6. **Other sources**: GitHub releases and git branches, marked unsigned unless they carry Rampe signatures.
-7. **Source payloads and opt-in local builds**, including the fallback when a release has no build for this platform.
+6. **Other sources**: [GitHub releases that carry Rampe signatures](architecture.md#github-releases), first of public repositories, then with a token for private ones, then in the window. *Designed.* Needs nothing of item 7.
+7. **[Source payloads](architecture.md#source-payloads) and opt-in [local builds](architecture.md#local-builds)**, including the fallback when a release has no build for this platform. *Designed.*
+
+Item 7 goes first, because wave 3 starts from its source payloads too. First a release carries its source without a new record format, then format 3 says how to build it, then the commands that build, then the window. **A launcher that knows format 3 has to be on the Mac before the first release uses it.**
+
+**Left out of wave 2:**
+
+- **Unsigned git branches.** They are [designed](architecture.md#unsigned-branches), small and last. On a computer without the app's tools they are only a list, so they wait until local builds are in use and somebody still asks for them.
+- **GitHub releases made without Rampe.** Nothing says how to start them. A browser downloads them.
+- Other git hosts, GitHub Enterprise, signed commits, building in the background, releases with source only.
 
 ## Wave 3 · working copies
 
