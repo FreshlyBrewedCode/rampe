@@ -21,13 +21,14 @@ use rampe_core::publish::Plan;
 use rampe_core::release::Release;
 use rampe_core::report::Sending;
 use rampe_core::repositories::{Added, KnownRepository};
-use rampe_core::run::{Outcome, RunListing, RunRecord};
+use rampe_core::run::{MadeHere, Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::building::Built;
 use crate::github;
 use crate::network::Prepared;
 
@@ -312,7 +313,9 @@ fn state(store: &Store, release: &Release) -> String {
         State::Ready => "ready",
         State::Available => "available",
         State::Expired => "expired",
-        State::BuildingNotAllowed => "needs building",
+        State::BuildingNotAllowed => "building not allowed",
+        State::NeedsBuilding => "needs building",
+        State::BuiltHere => "built here",
         State::NotForThisPlatform => "other platform",
     };
     let pinned = store.is_pinned(&release.into());
@@ -433,9 +436,12 @@ pub fn synced(store: &Store, results: &[(Added, Result<Synced, Error>)]) -> Outp
 }
 
 fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
+    let build = store.allows_building(source.name());
     let source = match source {
         Added::Server(linked) => linked,
-        Added::GitHub(linked) => return Ok(github::source_json(linked)),
+        Added::GitHub(linked) => {
+            return Ok(with(&github::source_json(linked), json!({"build": build})));
+        }
     };
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
@@ -448,6 +454,7 @@ fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
         "reports": source.reports,
         "prepare": prepared(store, source)?,
         "prepare_new_apps": source.preparing.new_apps,
+        "build": build,
     }))
 }
 
@@ -459,12 +466,20 @@ fn prepared(store: &Store, source: &Linked) -> Result<BTreeMap<Id, Preparation>,
     Ok(apps.into_iter().map(what).collect())
 }
 
+fn building_use(store: &Store, name: &Id) -> &'static str {
+    match store.allows_building(name) {
+        true => "  its releases may be built from source on this computer\n",
+        false => "  its releases are not built on this computer\n",
+    }
+}
+
 /// How a source is used, in lines below its name.
 fn source_use(store: &Store, source: &Added) -> Result<String, Error> {
+    let building = building_use(store, source.name());
     let Added::Server(source) = source else {
-        return Ok(
-            "  runs of its releases stay on this computer, nobody takes reports there\n".to_owned(),
-        );
+        return Ok(format!(
+            "  runs of its releases stay on this computer, nobody takes reports there\n{building}"
+        ));
     };
     let reports = match source.reports {
         true => "reports and notes go there",
@@ -478,6 +493,7 @@ fn source_use(store: &Store, source: &Added) -> Result<String, Error> {
     text.push_str(&format!(
         "  prepares {new_apps} of apps that appear later\n"
     ));
+    text.push_str(building);
     Ok(text)
 }
 
@@ -486,15 +502,17 @@ pub fn sources(
     sources: &[Added],
     unusable: &[KnownRepository],
 ) -> Result<Output, Error> {
-    let mut rows = vec![row(["NAME", "ADDRESS", "KEY", "REPORTS"])];
+    let mut rows = vec![row(["NAME", "ADDRESS", "KEY", "REPORTS", "BUILDS HERE"])];
     for source in sources {
         let keys: Vec<_> = source.keys().iter().map(PublicKey::id).collect();
         let reports = matches!(source, Added::Server(linked) if linked.reports);
+        let word = |yes: bool| if yes { "yes" } else { "no" };
         rows.push(row([
             source.name().as_str(),
             &place(source),
             &keys.join(", "),
-            if reports { "yes" } else { "no" },
+            word(reports),
+            word(store.allows_building(source.name())),
         ]));
     }
     let mut prepares = String::new();
@@ -533,6 +551,34 @@ fn place(source: &Added) -> String {
 pub fn source(store: &Store, source: &Added) -> Result<Output, Error> {
     let text = source_details(source) + &source_use(store, source)?;
     Ok(Output::new(source_json(store, source)?, text))
+}
+
+/// What was published on this computer, which is no source that somebody added. `done` is what was
+/// done about it.
+pub fn local(store: &Store, done: Option<&str>) -> Result<Output, Error> {
+    let name: Id = Store::LOCAL.parse()?;
+    let key = store.public_key()?;
+    let source = json!({
+        "name": name,
+        "kind": "local",
+        "url": null,
+        "repository": null,
+        "keys": [{"key": key.to_string(), "id": key.id()}],
+        "reports": false,
+        "prepare": {},
+        "prepare_new_apps": Preparation::Nothing,
+        "build": store.allows_building(&name),
+    });
+    let first = match done {
+        Some("changed") => format!("changed `{name}`\n"),
+        Some(_) => format!("`{name}` was like that already\n"),
+        None => format!("  {name}, published here with the key {}\n", key.id()),
+    };
+    let json = match done {
+        Some(done) => json!({"source": source, "done": done}),
+        None => source,
+    };
+    Ok(Output::new(json, first + building_use(store, &name)))
 }
 
 /// What is said about removing a source whose file can't be read.
@@ -669,6 +715,53 @@ pub fn fetched_source(store: &Store, release: &Release, new: bool) -> Output {
         false => format!("the source of {name} was here already\n"),
     };
     Output::new(release_json(store, release), text)
+}
+
+/// What a build here and what comes of it start, before any of it does. The words are those of the
+/// release and may have any character.
+pub fn commands(name: &ReleaseRef, says: &SourceBuild, action: Option<&Id>) -> String {
+    let mut rows = Vec::new();
+    if let Some(needs) = &says.needs {
+        rows.push(row([
+            "  ",
+            "needs",
+            &Value::from(needs.as_str()).to_string(),
+        ]));
+    }
+    let build = says.build.as_ref();
+    let build = build.map_or("nothing to do".to_owned(), |c| arguments(c.words()));
+    rows.push(row(["  ", "build", &build]));
+    for (id, command) in &says.run {
+        if action.is_none_or(|action| action == id) {
+            rows.push(row([
+                "  ",
+                &format!("run {id}"),
+                &arguments(command.words()),
+            ]));
+        }
+    }
+    format!(
+        "building {name} on this computer, with its commands:\n{}",
+        table(rows)
+    )
+}
+
+/// After a build on this computer.
+pub fn built(store: &Store, release: &Release, built: &Built) -> Output {
+    let name = ReleaseRef::from(release);
+    let (done, text) = match built.new {
+        true => ("built", format!("built {name} on this computer")),
+        false => ("unchanged", format!("{name} was built here already")),
+    };
+    let text = format!(
+        "{text}, run it with: rampe run {} {}\n",
+        name.app, name.release
+    );
+    let json = with(
+        &release_json(store, release),
+        json!({"done": done, "run": built.run}),
+    );
+    Output::new(json, text)
 }
 
 pub fn unpacked(release: &Release, dir: &Path) -> Output {
@@ -989,6 +1082,17 @@ pub fn run_details(store: &Store, run: &RunRecord) -> Output {
         row(["action", run.action.as_str()]),
         row(["variant", run.variant.as_ref().map_or("-", |v| v.as_str())]),
     ];
+    rows.extend(run.made_here.map(|made| {
+        let place = match run.received {
+            Some(_) => "the computer that it is from",
+            None => "this computer",
+        };
+        let what = match made {
+            MadeHere::Build => format!("this was the build, on {place}"),
+            MadeHere::Run => format!("from source, on {place}"),
+        };
+        row(["built", &what])
+    }));
     if !run.args.is_empty() {
         rows.push(row(["arguments", &arguments(&run.args)]));
     }
@@ -1108,11 +1212,12 @@ pub fn policy(known: &Known, changed: bool) -> Output {
 
 pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
     let mut text = format!(
-        "{} in {}\n  payloads {}, unpacked {}, runs {}, temporary {}\n  downloads {}\n  reports from other computers {}\n",
+        "{} in {}\n  payloads {}, unpacked {}, built here {}, runs {}, temporary {}\n  downloads {}\n  reports from other computers {}\n",
         size(usage.total),
         place,
         size(usage.payloads),
         size(usage.builds),
+        size(usage.made_here),
         size(usage.runs.saturating_sub(usage.reports)),
         size(usage.temporary),
         size(usage.downloads),

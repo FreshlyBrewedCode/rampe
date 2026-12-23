@@ -1,6 +1,7 @@
 //! The `rampe` command. Parses arguments, calls `rampe-core` and prints. `docs/cli.md` documents
 //! the commands, the JSON and the exit codes.
 
+mod building;
 mod downloads;
 mod github;
 mod network;
@@ -24,7 +25,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
-use rampe_core::store::{FileState, State, Store};
+use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -79,6 +80,10 @@ enum Command {
         #[arg(long)]
         source: bool,
     },
+    /// Build a release from its source on this computer, if it has no build for this platform and
+    /// `rampe source set --build on` has allowed that. Gets the source first. Starts nothing after
+    /// that.
+    Build(building::Build),
     /// Start a release and record its output, files and exit status.
     Run(Run),
     /// What happened when releases were run.
@@ -201,6 +206,10 @@ struct Run {
     /// Download the build first if it isn't here yet.
     #[arg(long)]
     fetch: bool,
+    /// Get the source and build it here first, if the release has no build for this platform. Only
+    /// if `rampe source set --build on` has allowed that.
+    #[arg(long)]
+    build: bool,
     /// Don't send the report back to the build server that the release is from.
     #[arg(long)]
     no_report: bool,
@@ -396,6 +405,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Fetch { release, source } => network::fetch(&store, &release, source)?,
         Command::Serve(args) => return network::serve(store, args, cli.json),
         Command::Server(command) => network::server(&store, command)?,
+        Command::Build(args) => building::build(&store, args, cli.json)?,
         Command::Run(args) => return run(&store, args, cli.json),
         Command::Runs(Runs::List { app }) => {
             let mut listing = readable_runs(&store)?;
@@ -622,7 +632,7 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
             let source = store.trusted(&found.source)?;
             source.release(&found.app, &found.release)?
         }
-        None => newest(store, args.source.as_ref(), &args.app, &target)?,
+        None => newest(store, args.source.as_ref(), &args.app, &target, args.build)?,
     };
     let request = run::Request {
         action: args.action,
@@ -634,28 +644,51 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
     };
     // What is missing or too long is better known before a long download than after it. Preparing
     // has the message for a release without a build for this platform.
-    if release.record().build(&target).is_some() {
-        run::pick(release.record(), &target, &request)?;
-    }
-    if args.fetch {
+    let from_source = matches!(
+        store.state(&release, &target),
+        State::NeedsBuilding | State::BuiltHere
+    );
+    let picked = match release.record().build(&target).is_some() || from_source {
+        true => Some(run::pick(release.record(), &target, &request)?.0.id.clone()),
+        false => None,
+    };
+    if args.fetch && !from_source {
         network::download(store, &release)?;
     }
     check_downloaded(store, &release, &target)?;
     let source = store.trusted(release.source())?;
 
-    // From here on a signal ends the app and records that, instead of ending only Rampe.
-    let stop = Arc::new(AtomicBool::new(false));
-    let ended = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, ended.clone())
-            .and_then(|_| signal_hook::flag::register(signal, stop.clone()))
-            .map_err(|e| Error::new(Kind::Io, format!("can't handle signals: {e}")))?;
+    let signals = Signals::watch()?;
+    if from_source && args.build {
+        let wish = building::Wish {
+            again: false,
+            no_report: request.keep_report,
+            json,
+        };
+        building::make(store, &source, &release, picked.as_ref(), &wish, &signals)?;
     }
-    let build = store.prepare(&source, &release, &target)?;
+    // From here on a signal ends the app and records that, instead of ending only Rampe.
+    signals.hold();
     let echo = (!json).then(|| Box::new(std::io::stderr()) as Box<dyn Write + Send>);
-    let record = run::start(store, build, request, echo).and_then(|running| running.wait(&stop));
+    let running = match from_source {
+        true => {
+            let build = store.local_build(&source, &release, &target)?;
+            // The last look before it starts.
+            if signals.has_stopped() {
+                let name = ReleaseRef::from(&release);
+                let message = format!("{name} was not started, because somebody asked to stop");
+                return Err(Error::new(Kind::BuildFailed, message));
+            }
+            run::start_local(store, build, request, echo)
+        }
+        false => {
+            let build = store.prepare(&source, &release, &target)?;
+            run::start(store, build, request, echo)
+        }
+    };
+    let record = running.and_then(|running| running.wait(&signals.stop));
     // Nothing is lost if this is interrupted. The next run or sync sends it.
-    ended.store(true, Ordering::Relaxed);
+    signals.let_go();
     // Also if the app couldn't be started: that is what its author needs to hear.
     network::send_waiting(store, release.source(), Effort::Waiting)?;
     let record = store.run(record?.run.as_str())?;
@@ -664,6 +697,37 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
         false => APP_FAILED,
     };
     Ok((output::run(store, &record), code))
+}
+
+/// What a signal that asks Rampe to end does. At once, or while something is held by setting `stop`.
+struct Signals {
+    stop: Arc<AtomicBool>,
+    at_once: Arc<AtomicBool>,
+}
+
+impl Signals {
+    fn watch() -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let at_once = Arc::new(AtomicBool::new(true));
+        for signal in [SIGINT, SIGTERM, SIGHUP] {
+            signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, at_once.clone())
+                .and_then(|_| signal_hook::flag::register(signal, stop.clone()))
+                .map_err(|e| Error::new(Kind::Io, format!("can't handle signals: {e}")))?;
+        }
+        Ok(Signals { stop, at_once })
+    }
+
+    fn hold(&self) {
+        self.at_once.store(false, Ordering::Relaxed);
+    }
+
+    fn let_go(&self) {
+        self.at_once.store(true, Ordering::Relaxed);
+    }
+
+    fn has_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
 }
 
 /// Unpacks source, and cleans up if a signal ends that.
@@ -711,7 +775,15 @@ fn check_downloaded(store: &Store, release: &Release, target: &Target) -> Result
 
 /// The newest release of an app. Never an older one instead because the newest doesn't run here:
 /// the caller would believe that they saw the newest.
-fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Result<Release> {
+///
+/// One that has to be built here counts if that was done, or if it is about to be.
+fn newest(
+    store: &Store,
+    source: Option<&Id>,
+    app: &Id,
+    target: &Target,
+    build: bool,
+) -> Result<Release> {
     let sources: Vec<TrustedSource> = match source {
         Some(source) => vec![store.trusted(source)?],
         None => store.all_trusted()?,
@@ -740,7 +812,12 @@ fn newest(store: &Store, source: Option<&Id>, app: &Id, target: &Target) -> Resu
             other.source()
         )));
     }
-    if newest.record().build(target).is_none() {
+    let starts = match store.state(newest, target) {
+        State::BuiltHere => true,
+        State::NeedsBuilding => build,
+        _ => newest.record().build(target).is_some(),
+    };
+    if !starts {
         let id = &newest.record().release;
         let older = listing.releases.iter().map(Release::record);
         let hint = match older.clone().find(|r| r.build(target).is_some()) {

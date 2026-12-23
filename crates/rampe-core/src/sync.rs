@@ -336,14 +336,14 @@ pub(crate) fn update_states(
     store.lock_for(added)?;
     for release in known {
         let id = ReleaseRef::from(release);
-        let payloads = &release.record().payloads;
         let needed = release.record().needed_on(&Target::current());
         let offered = offered(&name(release), needed.map(|p| &p.sha256));
         let is_there = offered == Offered::Files;
         if !is_there && !all {
             continue;
         }
-        let has_files = || payloads.iter().any(|p| store.has_payload(&p.sha256));
+        let files = || store.files_of(&id, release.record());
+        let has_files = || files().iter().any(|f| store.has_any(f));
         let done = if offered == Offered::Nothing && !has_files() {
             store.remove_release(&store.lock_for(added)?, &id)
         } else if store.is_expired_there(&id) == is_there {

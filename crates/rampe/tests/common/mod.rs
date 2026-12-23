@@ -233,7 +233,9 @@ args = ["frames=600"]
         let mut run = String::new();
         until("the app writes its file", || {
             let runs = self.json(0, &["runs", "list"]);
-            let Some(first) = runs["runs"].as_array().unwrap().first().cloned() else {
+            // An earlier run has such a file too.
+            let first = runs["runs"].as_array().unwrap().first().cloned();
+            let Some(first) = first.filter(|run| run["action"] == "wait") else {
                 return false;
             };
             run = first["run"].as_str().unwrap().to_owned();

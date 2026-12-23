@@ -490,6 +490,34 @@ fn what_a_release_says_about_its_source_travels_and_is_checked() {
     here.json(0, &["releases", "unpack", &good, "../copy"]);
     assert!(here.path("copy/build.sh").exists() && !here.path("copy/art").exists());
 
+    // It is built like one of a build server, and nobody hears of it.
+    let set = ["source", "set", "apps", "--build", "on", "--yes"];
+    let done = here.json(0, &set);
+    assert_eq!(
+        (
+            &done["source"]["kind"],
+            &done["source"]["build"],
+            &done["done"]
+        ),
+        (&json!("github"), &json!(true), &json!("changed"))
+    );
+    here.json(2, &["source", "set", "apps", "--reports", "on"]);
+    here.json(
+        2,
+        &["source", "set", "apps", "--reports", "on", "--build", "off"],
+    );
+    assert_eq!(here.json(0, &["source", "show", "apps"])["build"], true);
+    let run = here.json(0, &["run", "hello", &good, "--build"]);
+    assert_eq!(
+        (
+            &run["made_here"],
+            &run["repository"],
+            &run["report"]["state"]
+        ),
+        (&json!("run"), &json!(REPOSITORY), &json!("off"))
+    );
+    here.json(0, &["source", "set", "apps", "--build", "off"]);
+
     // A repository without the source has nothing left to build from.
     let source = shown["payloads"][1]["sha256"].as_str().unwrap();
     let there_still = there.path("store/blobs").join(source);

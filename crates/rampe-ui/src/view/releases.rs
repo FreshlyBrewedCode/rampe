@@ -280,6 +280,7 @@ impl Launcher {
         let id = release.id.clone();
         self.row(
             ("release", at).into(),
+            release.title.clone().into(),
             (release.title.clone().into(), second.into()),
             icon,
             is_selected(release, self.release.as_ref()),
@@ -770,6 +771,7 @@ impl Launcher {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(run.outcome()),
             )
+            .children(run.kind().map(|kind| muted(kind, cx)))
             .children(run.variant.clone().map(|v| muted(v, cx)))
             .child(div().flex_1())
             .child(muted(lasted, cx));
@@ -845,7 +847,12 @@ impl Launcher {
         let theme = cx.theme();
         let lines = runs.iter().take(SHOWN).enumerate().map(|(at, run)| {
             let id = run.id.clone();
-            let note = run.note.lines().next().unwrap_or_default().to_owned();
+            let note = run.note.lines().next().unwrap_or_default();
+            let note = match run.kind() {
+                Some(kind) if note.is_empty() => kind.to_owned(),
+                Some(kind) => format!("{kind} · {note}"),
+                None => note.to_owned(),
+            };
             h_flex()
                 .id(("run-of-release", at))
                 .test_support()

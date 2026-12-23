@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{BlobId, size_text};
+use crate::made::MADE_HERE;
+use crate::model::{BlobId, Target, size_text};
 use crate::store::{ReleaseRef, Store, StoreLock};
 
 /// A release stays if it is among the newest or young enough. If the store is still too large
@@ -278,7 +279,7 @@ struct Item {
     used_lately: bool,
     /// Those that are here.
     blobs: BTreeSet<BlobId>,
-    /// None of its builds are. What is left of it is its source.
+    /// None of its builds are, and nothing that was built here. What is left of it is its source.
     builds_gone: bool,
 }
 
@@ -703,6 +704,9 @@ pub struct Usage {
     pub payloads: u64,
     /// Unpacked builds.
     pub builds: u64,
+    /// What was built there from source. Older servers don't say, and count it only in `total`.
+    #[serde(default)]
+    pub made_here: u64,
     /// Output and files of runs, with the reports from other computers.
     pub runs: u64,
     /// The part of `runs` that is reports from other computers.
@@ -827,6 +831,7 @@ impl Store {
             total: survey.parts.values().sum::<u64>() + temporary,
             payloads: size("blobs"),
             builds: size("builds"),
+            made_here: size(MADE_HERE),
             runs: size(RUNS),
             reports: self.report_bytes()?,
             temporary,
@@ -863,10 +868,12 @@ impl Store {
                 .or_default();
             let rank = *next;
             *next += 1;
-            let builds_gone = !record.builds().any(|p| self.has_payload(&p.sha256));
-            let mut blobs: BTreeSet<_> = record.payloads.into_iter().map(|p| p.sha256).collect();
+            let made = self.made_id(&release.source, &record, &Target::current());
+            let builds_gone = !record.builds().any(|p| self.has_payload(&p.sha256))
+                && !made.is_some_and(|id| self.made_path(&id).exists());
+            let mut blobs = self.files_of(&release, &record);
             referenced.extend(blobs.iter().cloned());
-            blobs.retain(|blob| self.has_payload(blob));
+            blobs.retain(|blob| self.has_any(blob));
             releases.push(Item {
                 created: record.created,
                 rank,
@@ -917,7 +924,12 @@ impl Store {
     }
 
     fn payload_bytes(&self, blob: &BlobId) -> u64 {
-        files::size(&self.blob_path(blob)) + files::size(&self.build_path(blob))
+        let paths = [
+            self.blob_path(blob),
+            self.build_path(blob),
+            self.made_path(blob),
+        ];
+        paths.iter().map(|path| files::size(path)).sum()
     }
 
     /// One that can't be read is as good as none. The next cleanup replaces it.
@@ -937,7 +949,7 @@ impl Store {
         for release in self.release_refs()? {
             hash.update(format!("{}/{release}\n", release.source));
         }
-        for dir in ["blobs", "builds"] {
+        for dir in ["blobs", "builds", MADE_HERE] {
             for name in files::names(&self.root().join(dir))? {
                 hash.update(format!("{dir} {name}\n"));
             }
@@ -1210,6 +1222,7 @@ impl Store {
         if !dry_run {
             self.sweep(&lock)?;
             self.settle_lost_runs(&lock)?;
+            self.sweep_made(&lock, &self.workspace(&lock)?)?;
         }
 
         let mut survey = self.survey(now)?;
@@ -1324,7 +1337,9 @@ impl Store {
     fn payloads_except(&self, referenced: &BTreeSet<BlobId>) -> Result<BTreeSet<BlobId>> {
         let mut found = BTreeSet::new();
         let blobs = |name: &str| files::names(&self.root().join(Path::new(name)));
-        for name in blobs("blobs")?.into_iter().chain(blobs("builds")?) {
+        let packed = blobs("blobs")?.into_iter();
+        found.extend(self.stray_made()?);
+        for name in packed.chain(blobs("builds")?) {
             if let Ok(blob) = name.parse()
                 && !referenced.contains(&blob)
             {

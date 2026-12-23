@@ -270,6 +270,7 @@ impl Store {
         let dir = self.root().join("github");
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
+        self.forget_building(&lock, &linked.name)?;
         let file = RepositoryFile {
             repository: linked.repository.clone(),
             api: linked.api.clone(),
@@ -358,6 +359,7 @@ impl Store {
             files::remove_empty(&self.releases_of(to));
             move_once(&self.releases_of(from), &self.releases_of(to))?;
             move_once(&self.prepare_path(from), &self.prepare_path(to))?;
+            move_once(&self.building_path(from), &self.building_path(to))?;
         }
         move_once(&self.repository_path(from), &self.repository_path(to))
     }

@@ -93,7 +93,23 @@ rampe runs wait --note "$run" --since 2026-12-22T10:40:12.345Z --timeout 86400 -
 
 Agents: use `--json`, open the files by the paths in it, and don't change into their directory. [They come from another computer](architecture.md#reports). In the text output, lines that start with `|` go on with a note, an error or a log, and are not from Rampe.
 
-The network is used by `sync`, `watch`, `fetch`, `run --fetch`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
+The network is used by `sync`, `watch`, `fetch`, `build`, `run --fetch`, `run --build`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
+
+## Build a release here
+
+A release can have no build for this computer and [carry its source](architecture.md#source-payloads) instead. Then it can be built here, if a person allows that for where it comes from:
+
+```sh
+rampe source set build --build on                          # says what that means and asks
+rampe build 20261222-1015                                  # gets the source, shows the commands, builds
+rampe run clock                                            # starts what was built
+rampe run clock --build                                    # or all of it at once
+```
+
+- **Agents: this permission is the person's to give.** It lets releases of that source run programs here with all their rights. Don't answer the question with `--yes` unless they said so.
+- Rampe installs nothing. `releases show` has what the publisher says is needed.
+- If the build fails, its log is in `rampe runs show`, and goes to the build server like the report of a run. There, `made_here` is `build`.
+- What was built goes when the files of its release go.
 
 ## Give releases away through GitHub
 
@@ -131,12 +147,14 @@ rampe sync games
 | `serve [--listen ADDR] [--allow-login LOGIN]… [--public-url URL]` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
 | `source add LINK`, `source add --repository OWNER/REPO --key KEY` | The same for the [signed releases in a public GitHub repository](architecture.md#github-releases) |
-| `source list`, `source show NAME`, `source remove NAME` | Removing takes its key and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
+| `source list`, `source show NAME`, `source remove NAME` | `show local` works too. Removing takes its key and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
 | `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later. Only for a build server |
+| `source set NAME --build on\|off [--yes]` | Whether releases of it may be [built on this computer](architecture.md#local-builds), and started after that. Off until somebody says otherwise. `on` says what it means and asks unless `--yes` is given. Without a terminal to ask on it ends with 2 and changes nothing. Also for GitHub and for `local` |
 | `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads and unpacks what `source set --prepare` says, once, as the window [does by itself](architecture.md#states) while it is open. If a server can't be reached or the disk can't be written, it doesn't try what that would stop too. Starts nothing |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
 | `fetch RELEASE [--source]` | Downloads the build for this platform, or with `--source` only the source that the release carries. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
+| `build RELEASE [--again] [--no-report]` | Builds a release from its source, if it has no build for this platform, says how to build it here, and `source set --build on` has allowed that. Gets the source first and prints the commands before it starts one. Starts nothing after that. Does nothing if it was built already, unless with `--again`. The build is recorded as a run. If it fails, its log goes to the build server like the report of a run, unless `--no-report` is given. Ctrl-C stops it, and then it doesn't count, however it ended |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
 | `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, variants, and whether it carries source |
 | `releases unpack RELEASE DIR` | Checks the source of a release and puts it into `DIR`, a new directory outside of the store. Needs `fetch --source` first if the release is from a build server or GitHub. Runs nothing. Ctrl-C leaves nothing behind |
@@ -145,10 +163,10 @@ rampe sync games
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
 | `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
-| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--no-report] [-- ARGS…]` | Starts it and waits for its end. Without `--variant` it uses the action's default, and if there is none and one is required, it lists them and ends with 2. `ARGS` go to the app after its own. Downloads only with `--fetch`. Sends the report back unless `--no-report` is given |
+| `run APP [RELEASE] [--source S] [--action A] [--variant V] [--note N] [--fetch] [--build] [--no-report] [-- ARGS…]` | Starts it and waits for its end. Without `--variant` it uses the action's default, and if there is none and one is required, it lists them and ends with 2. `ARGS` go to the app after its own. Downloads only with `--fetch`. With `--build` it first does what `rampe build` does, if the release needs that and it was allowed. What was built here starts without it. Sends the report back unless `--no-report` is given |
 | `runs list [APP]`, `runs show RUN` | What happened, here and in reports from other computers. `list` warns about each run that it can't read and leaves it out |
 | `runs note RUN TEXT` | Changes your note about a run that has ended here, an empty one removes it. Also sends it to the build server that gets the report, at any time later. If that is away, the note goes with the next `run`, `sync` or `runs send`, and if the Rampe there is too old for it, with the first `sync` or `runs send` after the update |
-| `runs send [RUN]` | Sends the reports and notes that are waiting, also those that a server was too old for, or those of this run in any case |
+| `runs send [RUN]` | Sends the reports and notes that are waiting, also those that a server was too old for, or those of this run in any case. Not a build here that went well: there, it would pass for somebody who tried the app |
 | `runs wait [--app A] [--release R] [--after RUN] [--timeout SECONDS]` | Waits for a report from another computer. With `--release` or `--after`, one that is here already counts too |
 | `runs wait --note RUN [--since TIME] [--timeout SECONDS]` | Waits for the note about a report that is here. One that is here already counts, with `--since` only one that changed after that time |
 | `quit [--timeout SECONDS]` | Only with the window: asks the one that is open on this store to close, as its menu does, and waits up to 60 seconds for that. The window asks first if an app is running. 3 if none is open, 8 if it is still open |
@@ -170,10 +188,10 @@ rampe sync games
 | 2 | `invalid` | The command line or the manifest is wrong |
 | 3 | `not-found` | No such app, release, run, action, variant, key or download |
 | 4 | `refused` | A signature, hash, archive or stored report failed its check, or a build server doesn't allow this |
-| 5 | `unavailable` | No build for this platform, no source in the release, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
-| 6 | `build-failed` | A build command failed, nothing was published |
+| 5 | `unavailable` | No build for this platform, building it here isn't allowed or wasn't done, no source in the release, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
+| 6 | `build-failed` | A build command failed or was stopped. Nothing was published, or for `build` and `run --build` nothing was started |
 | 7 | | The app ran and ended badly. The result is printed as usual |
-| 8 | `busy` | The release is pinned or in use, or the window is still open |
+| 8 | `busy` | The release is pinned, in use or being built, or the window is still open |
 | 9 | `unreachable` | A build server or GitHub didn't answer, broke off or doesn't accept the login. Or a repository isn't found |
 | 10 | `timeout` | `runs wait` saw no report or note in time |
 
@@ -185,12 +203,13 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | --- | --- |
 | `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
 | `publish`, `releases show`, `fetch` | A *release* |
+| `build` | A *release* and `done`, which is `built`, or `unchanged` if it was built before, and `run`: the id of the run with the log, or `null` if nothing had to run |
 | `server invite`, `key invite` | `{link, key, id}` |
 | `server offer` | A *download*: `{name, path, size, offered, sha256}`. `path` comes after the address of the server |
 | `server offers` | `{downloads: [download]}` |
 | `server withdraw` | `{name, done}` |
 | `serve` | `{listening}`, then nothing more |
-| `source list` | `{sources: [source]}`, a *source* is `{name, kind, url, repository, keys: [{key, id}], reports, prepare, prepare_new_apps}`. `kind` is `build-server`, or `github` with `repository` instead of `url` and also `api`. `prepare` has an entry per app, such as `{"hello": "newest"}`. Also `unusable: [{name, repository, problem}]`: repositories that count for nothing now |
+| `source list` | `{sources: [source]}`, a *source* is `{name, kind, url, repository, keys: [{key, id}], reports, prepare, prepare_new_apps, build}`. `kind` is `build-server`, or `github` with `repository` instead of `url` and also `api`. `build` says whether its releases may be built here. `source show` and `source set` have `local` too, with the `kind` `local` and neither address. `prepare` has an entry per app, such as `{"hello": "newest"}`. Also `unusable: [{name, repository, problem}]`: repositories that count for nothing now |
 | `source show` | A *source* |
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null, unfinished}]}`. The exit code is that of the first error. `unfinished` is `null`, or if something is left for a later sync `{why, message}`, with `why` one of `asked-too-often` (also `until`), `too-many`, `out-of-time`, `unsteady` and `missing` (GitHub lists a release and doesn't find its files). That is no error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
@@ -205,13 +224,13 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
 | `runs send` | `{runs: [run]}`, those that it tried |
 | `quit` | `{closed: true}` |
-| `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
+| `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, made_here, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `made_here` is what was built there from source. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
 | `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
 | `storage policy` | `{store, policy, automatic, last_cleanup}`. After a change also `changed`, which is `false` if it was like that already, and `planned`, a document like that of `storage clean --dry-run` |
 | `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, which Rampe can't do yet) or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, and nobody has allowed that), `needs-building` (the same, and allowed), `built-here` (that was done, `run` starts it) or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
 A **run**:
 
@@ -230,10 +249,12 @@ A **run**:
 }
 ```
 
+A run of something that was built from source on the computer where it ran also has `made_here`: `build` if this was the build, with the action `build`, or `run` if it started what that made. `runs wait` gets reports of both, so look at it before you take one for somebody who tried the app.
+
 `args` are the extra arguments, always as a list. In the text output of `runs show`, those with anything but plain characters are quoted and escaped.
 
 `outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.
 
-A run of a release from GitHub also has `repository`, and both reports are `off` with a `reason`.
+A run of a release from GitHub also has `repository`, and both reports are `off` with a `reason`. So are those of a build here that went well.
 
 `report.state` is `off`, `unsent`, `sent` with `at`, or `failed` with `at`, `reason` and `retry`, which says whether it is tried again by itself. `note_report` says the same about the note as it is now. It is `off` if there never was one or if it stays here, and `unsent` while the report itself hasn't arrived, because it goes with that. It has one more state, `server-too-old` with `at` and `reason`: the build server has the report and can't take the note until Rampe is updated there. Both are `off` as well when something would still have to go but the source gets no reports any more or is gone. On the build machine a report from another computer has `received: {at, login, note: {at, login}}`. `note` in it says when the note last changed there, and is `null` if there never was one. `note_written` is the time by the clock of the computer where it was written, or that of its arrival if that clock was far ahead. A report that could not be sent doesn't change the exit code of `run`.
