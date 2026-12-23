@@ -365,6 +365,12 @@ mod tests {
         );
     }
 
+    /// The same as Rampe writes it, with what may be missing in formats 1 and 2.
+    fn as_written(record: Value) -> Value {
+        let record = ReleaseRecord::parse(record.to_string().as_bytes()).unwrap();
+        serde_json::to_value(record).unwrap()
+    }
+
     /// A record that uses everything of format 3, and needs nothing of format 2.
     fn record_with_source() -> Value {
         let mut json = serde_json::to_value(record()).unwrap();
@@ -392,10 +398,10 @@ mod tests {
         let written: Value = serde_json::from_slice(&again.record).unwrap();
         assert_eq!(written["source"], good["source"]);
         verify(again, &[key.public()]).unwrap();
-        // With everything of format 2 too, and without anything new, which is unusual and harmless.
-        let mut both = newer_record();
+        // With everything of format 2 too.
+        let mut both = as_written(newer_record());
         both["format"] = json!(3);
-        check(&both).unwrap();
+        refused(check(&both), "as it needs only 2");
         both["payloads"] = good["payloads"].clone();
         both["source"] = good["source"].clone();
         check(&both).unwrap();
@@ -590,13 +596,104 @@ mod tests {
         assert!(sign(&lying, &key).unwrap_err().message.contains("needs 3"));
     }
 
+    /// A release that was signed once has to be read by every later Rampe. So this text never
+    /// changes, also if something here begins to write times or numbers in another way.
+    const FORMAT_3: &str = r#"{
+        "format": 3, "app": {"id": "demo", "name": "Demo"},
+        "release": "r1", "version": "1", "title": "First", "notes": "",
+        "created": "2026-12-23T04:05:06.12Z", "commit": {"id": "3e4942a6", "dirty": false},
+        "revision": "dusk-study 4f2a1c9",
+        "actions": [
+            {"id": "play", "label": "Play", "default_variant": "split",
+                "run": {"linux-x86_64": {"command": ["run.sh"]}}},
+            {"id": "bench", "label": "Benchmark", "requires_variant": true, "hidden": true,
+                "run": {"linux-x86_64": {"command": ["run.sh", "", "two words"]}}}],
+        "variants": [
+            {"id": "split", "label": "Split", "args": [], "env": {}},
+            {"id": "long", "label": "Long", "actions": ["bench"], "args": ["10"],
+                "env": {"LOOK": ""}}],
+        "payloads": [
+            {"kind": "build", "target": "linux-x86_64",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "size": 1, "unpacked_size": 1},
+            {"kind": "source",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "size": 1, "unpacked_size": 1}],
+        "source": {"dir": "games/sunward", "left_out": ["art"],
+            "targets": ["linux-x86_64", "macos-arm64"], "needs": "Rust",
+            "build": ["cargo", "build"], "run": {"play": ["target/app"]}}
+    }"#;
+
+    #[test]
+    fn format_3_has_one_way_to_say_something() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        verify(sign_text(&key, FORMAT_3), &[key.public()]).unwrap();
+        let good: Value = serde_json::from_str(FORMAT_3).unwrap();
+        check(&good).unwrap();
+        // What may be missing: that isn't left out, and the other way round.
+        for (parent, name, value) in [
+            ("", "revision", Value::Null),
+            ("", "created", json!("2026-12-23T04:05:06.120Z")),
+            ("", "created", json!("2026-12-23T05:05:06.12+01:00")),
+            ("/actions/0", "hidden", json!(false)),
+            ("/actions/0", "requires_variant", json!(false)),
+            ("/actions/1", "default_variant", Value::Null),
+            ("/variants/0", "actions", Value::Null),
+            ("/payloads/1", "target", Value::Null),
+            ("/source", "dir", Value::Null),
+            ("/source", "left_out", json!([])),
+        ] {
+            let mut bad = good.clone();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            println!("{parent}/{name} {}", bad.pointer(parent).unwrap()[name]);
+            let part = parent.split('/').nth(1).unwrap_or(name);
+            refused(check(&bad), &format!("in `{part}` in another way"));
+        }
+        for (parent, name) in [
+            ("", "commit"),
+            ("/variants/0", "args"),
+            ("/variants/0", "env"),
+        ] {
+            let mut bad = good.clone();
+            let parts = bad.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            parts.remove(name).unwrap();
+            println!("no {parent}/{name}");
+            let part = parent.split('/').nth(1).unwrap_or(name);
+            refused(check(&bad), &format!("in `{part}` in another way"));
+        }
+        // Formats 1 and 2 accept all of these, now as before.
+        let mut old = good.clone();
+        old.as_object_mut().unwrap().remove("source");
+        old["format"] = json!(2);
+        old["revision"] = Value::Null;
+        old["created"] = json!("2026-12-23T05:05:06.12000+01:00");
+        old["actions"][0]["hidden"] = json!(false);
+        old["actions"][0]["requires_variant"] = json!(false);
+        old["actions"][1]["default_variant"] = Value::Null;
+        old["variants"][0] = json!({"id": "split", "label": "Split", "actions": null});
+        old["payloads"][1]["target"] = Value::Null;
+        old.as_object_mut().unwrap().remove("commit");
+        assert_eq!(check(&old).unwrap().record().format, 2);
+        let mut old = serde_json::to_value(record()).unwrap();
+        old.as_object_mut().unwrap().remove("commit");
+        old["payloads"][0]["target"] = json!("linux-x86_64");
+        old["variants"] = json!([{"id": "split", "label": "Split"}]);
+        assert_eq!(check(&old).unwrap().record().format, 1);
+        // Also one that says a higher format than it needs.
+        old["format"] = json!(2);
+        check(&old).unwrap();
+        old["format"] = json!(3);
+        refused(check(&old), "as it needs only 1");
+    }
+
     /// Of two values with one name, one reader takes the last and another one the first. So the same
     /// signed bytes would start two different programs.
     #[test]
     fn no_name_is_there_twice_in_format_3() {
         let key = SecretKey::generate().unwrap();
         let check = |text: &str| verify(sign_text(&key, text), &[key.public()]);
-        let mut good = newer_record();
+        let mut good = as_written(newer_record());
         let with_source = record_with_source();
         for name in ["format", "payloads", "source"] {
             good[name] = with_source[name].clone();

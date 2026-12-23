@@ -584,13 +584,33 @@ impl ReleaseRecord {
             ));
         }
         record.check()?;
-        // What is built from it will be found by this object, so there is one way to say it.
-        if given.get("source") != written.get("source") {
-            return Err(Error::refused(
-                "the release record says something about its source in another way than Rampe writes it, with an empty field, or `targets` that are there twice or not in order",
-            ));
+        if format >= 3 {
+            record.check_spelling(&given, &written)?;
         }
         Ok(record)
+    }
+
+    /// From format 3 on there is one way to say something: what Rampe writes for it, apart from
+    /// space and the order of names. Older formats never asked for that, and releases exist.
+    fn check_spelling(&self, given: &Value, written: &Value) -> Result<()> {
+        if self.format != self.lowest_format() {
+            return Err(Error::refused(format!(
+                "the release record says format {} in another way than Rampe writes it, as it needs only {}",
+                self.format,
+                self.lowest_format()
+            )));
+        }
+        let objects = [given, written].into_iter().filter_map(Value::as_object);
+        let names: BTreeSet<&String> = objects.flat_map(|object| object.keys()).collect();
+        match names
+            .iter()
+            .find(|name| given.get(name) != written.get(name))
+        {
+            None => Ok(()),
+            Some(name) => Err(Error::refused(format!(
+                "the release record says something in `{name}` in another way than Rampe writes it, such as with an empty field or a list that is not in order"
+            ))),
+        }
     }
 
     /// The oldest format that has everything this record says. Launchers that don't know a newer
