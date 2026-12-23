@@ -86,6 +86,20 @@ impl Machine {
     }
 }
 
+/// Tries again while something is in use. Another test that starts a program at this moment has a
+/// copy of every lock for as long as that takes.
+fn when_free<T>(mut change: impl FnMut() -> Result<T>) -> T {
+    let start = Instant::now();
+    loop {
+        match change() {
+            Err(e) if e.kind == Kind::Busy && start.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 fn tag_of(release: &Release) -> String {
     tag(&release.record().app.id, &release.record().release)
 }
@@ -139,6 +153,7 @@ fn pace() -> Pace {
         },
         every: Duration::from_millis(100),
         rest: Duration::from_millis(10),
+        missing_rest: Duration::from_millis(1),
         ..Pace::default()
     }
 }
@@ -288,7 +303,7 @@ fn a_release_travels_through_a_repository_and_runs() {
     assert_eq!(run.note_report, Sending::Off);
 
     // A build server with the same key and even the same name gets nothing of it either.
-    store.remove_added(&id("apps")).unwrap();
+    when_free(|| store.remove_added(&id("apps")));
     let url = "http://127.0.0.1:9".parse().unwrap();
     let server = Linked::new(id("apps"), url, vec![scene.machine.key()]);
     store.add_source(&server).unwrap();
@@ -1115,7 +1130,7 @@ fn a_repository_is_renamed_with_everything_and_removed_with_its_releases() {
     let run = running.wait(&AtomicBool::new(false)).unwrap();
 
     let mut follow = scene.follow();
-    let Added::GitHub(new) = store.rename_added(&id("apps"), &id("games")).unwrap() else {
+    let Added::GitHub(new) = when_free(|| store.rename_added(&id("apps"), &id("games"))) else {
         panic!("it is no build server");
     };
     assert_eq!(
@@ -1141,7 +1156,7 @@ fn a_repository_is_renamed_with_everything_and_removed_with_its_releases() {
         Kind::Busy
     );
     store.set_pinned(&kept, false).unwrap();
-    store.remove_added(&id("games")).unwrap();
+    when_free(|| store.remove_added(&id("games")));
     assert!(store.all_added().unwrap().is_empty());
     assert!(store.release_refs().unwrap().is_empty());
     assert_eq!(sync::sync(store, &new).unwrap_err().kind, Kind::NotFound);
@@ -1617,7 +1632,7 @@ fn removing_the_files_asks_nobody_and_keeps_the_offer() {
     assert_eq!(scene.states(), [State::Ready]);
     store.set_pinned(&name, false).unwrap();
     scene.github.asked();
-    store.remove_files(&name).unwrap();
+    when_free(|| store.remove_files(&name));
     assert!(scene.github.asked().is_empty());
     assert_eq!(scene.states(), [State::Available]);
     assert!(store.was_removed(&name));
@@ -1630,7 +1645,7 @@ fn removing_the_files_asks_nobody_and_keeps_the_offer() {
         .github
         .change(|releases| releases[0].assets.retain(|a| a.name.contains("release")));
     scene.sync().unwrap();
-    store.remove_files(&name).unwrap();
+    when_free(|| store.remove_files(&name));
     assert_eq!(scene.states(), [State::Expired]);
 
     // What was published here has nobody who offers it.
@@ -1821,7 +1836,7 @@ fn a_rename_takes_only_the_runs_of_its_own_kind_along() {
         if server_moves {
             take_name(&scene);
         }
-        store.rename_added(&id("apps"), &id("moved")).unwrap();
+        when_free(|| store.rename_added(&id("apps"), &id("moved")));
         let name = |run: &Id| store.run(run.as_str()).unwrap().release.source;
         let [ours, other] = match server_moves {
             true => ["apps", "moved"],
@@ -1889,4 +1904,54 @@ fn a_rename_that_cannot_be_finished_stops_every_new_name() {
         let names: Vec<_> = names.iter().map(|a| a.name().to_string()).collect();
         assert_eq!(names, ["apps", "lab"]);
     }
+}
+
+/// GitHub counts each question by the hour, so one that stays missing can't cost one each time.
+#[test]
+fn a_release_that_stays_missing_is_left_alone_for_a_while() {
+    let scene = Scene::new();
+    let one = scene.give("One");
+    breaks(&scene, &one, "release.json", 404);
+    let store = &scene.launcher.store;
+    let missing_rest = Duration::from_secs(3600);
+    let mut follow = Follow::at_pace(
+        scene.linked.clone(),
+        Pace {
+            missing_rest,
+            ..pace()
+        },
+    );
+    let for_files = || {
+        let asked = scene.github.asked().into_iter();
+        asked.filter(|a| a.path.contains("/assets/")).count()
+    };
+    scene.github.asked();
+    assert_eq!(
+        follow.next(store).unwrap().unfinished,
+        Some(Unfinished::Missing)
+    );
+    assert_eq!(for_files(), 1);
+    for _ in 0..3 {
+        let synced = follow.next(store).unwrap();
+        assert_eq!(synced.unfinished, Some(Unfinished::Missing));
+        assert_eq!(for_files(), 0);
+    }
+    // It keeps no other one away.
+    scene.give("Two");
+    assert_eq!(follow.next(store).unwrap().new.len(), 1);
+    assert_eq!(scene.launcher.titles("apps"), ["Two"]);
+    for_files();
+
+    // Whoever asks now gets an answer now.
+    assert_eq!(scene.sync().unwrap().unfinished, Some(Unfinished::Missing));
+    assert_eq!(for_files(), 1);
+    scene.github.be_honest();
+    assert_eq!(
+        follow.next(store).unwrap().unfinished,
+        Some(Unfinished::Missing)
+    );
+    assert_eq!(sync::sync(store, &scene.linked).unwrap().new.len(), 1);
+    // And the one that waited hears that nothing is missing any more.
+    let synced = follow.next(store).unwrap();
+    assert_eq!((synced.new.len(), synced.unfinished), (0, None));
 }

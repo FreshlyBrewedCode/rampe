@@ -615,7 +615,7 @@ impl fmt::Display for Unfinished {
                 f.write_str("it took too long, the rest comes with the next sync")
             }
             Unfinished::Missing => f.write_str(
-                "GitHub lists a release and doesn't find its files. It is asked for them again next time",
+                "GitHub lists a release and doesn't find its files. It is asked for them again later, and at once with the next `rampe sync`",
             ),
             Unfinished::Unsteady => f.write_str(
                 "the list of releases changed while it was read, so nothing counts as gone this time",
@@ -774,6 +774,9 @@ pub struct Pace {
     pub rest: Duration,
     /// After GitHub was asked too often, at least. Doubles each time in a row, up to an hour.
     pub least_rest: Duration,
+    /// How long a release rests that is in the list and has no files. Doubles each time, up to an
+    /// hour.
+    pub missing_rest: Duration,
 }
 
 impl Default for Pace {
@@ -785,7 +788,48 @@ impl Default for Pace {
             all: Duration::from_secs(60 * 60),
             rest: Duration::from_secs(10),
             least_rest: LEAST_REST,
+            missing_rest: Duration::from_secs(60),
         }
+    }
+}
+
+/// Releases that are in the list and have no files. Each look would spend a question on each of
+/// them, and GitHub counts by the hour.
+#[derive(Default)]
+struct Missing(BTreeMap<(Id, Id), Rest>);
+
+struct Rest {
+    /// As listed then. With other files there is a new reason to ask.
+    assets: Vec<Asset>,
+    length: Duration,
+    until: Instant,
+}
+
+impl Missing {
+    /// Forgets those that aren't listed any more, or not with the same files.
+    fn keep(&mut self, listed: &BTreeMap<(Id, Id), Files>) {
+        self.0.retain(|name, rest| {
+            let files = listed.get(name);
+            files.is_some_and(|files| files.assets == rest.assets)
+        });
+    }
+
+    fn rests(&self, name: &(Id, Id), now: Instant) -> bool {
+        self.0.get(name).is_some_and(|rest| now < rest.until)
+    }
+
+    /// It was asked for and isn't there.
+    fn add(&mut self, name: (Id, Id), assets: Vec<Asset>, first: Duration, now: Instant) {
+        let longest = Duration::from_secs(LONGEST_REST.unsigned_abs());
+        let before = self.0.get(&name).map(|rest| rest.length);
+        let length = before.map_or(first, |length| length * 2).min(longest);
+        let until = now + length;
+        let rest = Rest {
+            assets,
+            length,
+            until,
+        };
+        self.0.insert(name, rest);
     }
 }
 
@@ -809,6 +853,8 @@ pub(crate) struct Follow {
     /// Those that were refused, with their files then. As long as they have the same ones, there
     /// is no reason to spend two questions on each again.
     refused: BTreeMap<(Id, Id), (Vec<Asset>, String)>,
+    /// Only here, so that whoever starts anew asks for all of them at once.
+    missing: Missing,
     answered: Option<Timestamp>,
 }
 
@@ -830,6 +876,7 @@ impl Follow {
             rest: pace.rest,
             refusals: 0,
             refused: BTreeMap::new(),
+            missing: Missing::default(),
             answered: None,
         }
     }
@@ -920,7 +967,10 @@ impl Follow {
         let mut names: Vec<_> = names.collect();
         names.sort_by(|a, b| b.1.cmp(&a.1));
         let mut end = end;
-        let mut missing = false;
+        let mut is_missing = false;
+        self.missing.keep(&there);
+        let missing = &mut self.missing;
+        let first = self.pace.missing_rest;
         let refused = &mut self.refused;
         let source = &self.source;
         let kept = keep_new(store, &added, names.into_iter(), |app, release| {
@@ -934,6 +984,10 @@ impl Follow {
             let name = (app.clone(), release.clone());
             if let Some((_, reason)) = refused.get(&name) {
                 return Err(Error::refused(reason.clone()));
+            }
+            if missing.rests(&name, Instant::now()) {
+                is_missing = true;
+                return Ok(None);
             }
             match source.verified(app, release) {
                 Err(e) if e.rests_until.is_some() => {
@@ -949,7 +1003,9 @@ impl Follow {
                 }
                 // The list has it. So it isn't gone, and the list will say nothing new about it.
                 Err(e) if e.kind == Kind::NotFound => {
-                    missing = true;
+                    is_missing = true;
+                    let assets = there.get(&name).map(|files| files.assets.clone());
+                    missing.add(name, assets.unwrap_or_default(), first, Instant::now());
                     Ok(None)
                 }
                 other => other.map(Some),
@@ -974,7 +1030,7 @@ impl Follow {
             None => kept.done()?,
         };
         synced.unfinished = match end {
-            End::Complete => missing.then_some(Unfinished::Missing),
+            End::Complete => is_missing.then_some(Unfinished::Missing),
             End::Stopped(why) => Some(why),
         };
         Ok(synced)
@@ -1046,6 +1102,47 @@ mod tests {
         ] {
             assert_eq!(storage_address(Some(to), &test).is_ok(), may, "{to}");
         }
+    }
+
+    #[test]
+    fn a_missing_release_rests_twice_as_long_each_time() {
+        let name = |release: &str| ("demo".parse().unwrap(), release.parse().unwrap());
+        let (one, two) = (name("one"), name("two"));
+        let files = |size| {
+            let id = 1;
+            let name = RECORD.to_owned();
+            Files::new(vec![Asset { id, name, size }])
+        };
+        let mut listed = BTreeMap::from([(one.clone(), files(1)), (two.clone(), files(1))]);
+        let mut missing = Missing::default();
+        let first = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut now = start;
+        assert!(!missing.rests(&one, now));
+        let mut asked = 0;
+        for minutes in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+            missing.add(one.clone(), listed[&one].assets.clone(), first, now);
+            missing.keep(&listed);
+            asked += usize::from(now - start < Duration::from_secs(3600));
+            // The others are none of its business.
+            assert!(!missing.rests(&two, now));
+            now += Duration::from_secs(minutes * 60);
+            assert!(missing.rests(&one, now - Duration::from_secs(1)));
+            assert!(!missing.rests(&one, now), "{minutes}");
+        }
+        assert_eq!(asked, 6);
+
+        // With other files it is asked for at once, and starts from the beginning.
+        missing.add(one.clone(), listed[&one].assets.clone(), first, now);
+        assert!(missing.rests(&one, now));
+        listed.insert(one.clone(), files(2));
+        missing.keep(&listed);
+        assert!(!missing.rests(&one, now));
+        missing.add(one.clone(), listed[&one].assets.clone(), first, now);
+        assert!(!missing.rests(&one, now + first));
+        listed.clear();
+        missing.keep(&listed);
+        assert!(missing.0.is_empty());
     }
 
     #[test]

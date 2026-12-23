@@ -395,3 +395,46 @@ fn a_release_that_is_not_there_yet_is_said() {
     assert!(text.contains("doesn't find its files"), "{text}");
     assert!(!text.contains("no Rampe release yet"), "{text}");
 }
+
+#[test]
+fn source_travels_through_a_repository_when_asked_for() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    there.add_source("[source]");
+    let release = there.publish();
+    let dir = there.path("looked-at");
+    let export = ["releases", "export", &release, dir.to_str().unwrap()];
+    let output = there.command(&export).output().unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        said.contains("Everybody who can read the repository can read it"),
+        "{said}"
+    );
+    let exported = give(&there, &github, &release);
+    assert_eq!(exported["has_source"], true);
+    let record: Value = serde_json::from_slice(&fs::read(there.record(&release)).unwrap()).unwrap();
+    let payloads = record["payloads"].as_array().unwrap();
+    let source = payloads.iter().find(|p| p["kind"] == "source").unwrap();
+    let names = exported["files"].as_array().unwrap().iter();
+    assert!(names.map(|f| &f["name"]).any(|n| *n == source["sha256"]));
+
+    add(&here, &there, &github);
+    here.json(0, &["sync"]);
+    here.json(0, &["fetch", &release]);
+    let error = here.json(5, &["releases", "unpack", &release, "../copy"]);
+    assert!(message(&error).contains("--source"), "{error}");
+    let fetched = here.json(0, &["fetch", &release, "--source"]);
+    assert_eq!(
+        (&fetched["repository"], &fetched["source_payload"]["here"]),
+        (&json!(REPOSITORY), &json!(true))
+    );
+    here.json(0, &["releases", "unpack", &release, "../copy"]);
+    let build = |machine: &Machine, dir| fs::read(machine.path(dir).join("build.sh")).unwrap();
+    assert_eq!(build(&here, "copy"), build(&there, "project"));
+    let text = here.text(0, &["releases", "show", &release]);
+    assert!(
+        text.contains(REPOSITORY) && text.contains("releases unpack"),
+        "{text}"
+    );
+}

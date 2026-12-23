@@ -13,13 +13,16 @@ use rampe_core::cleanup::{Detail, Policy};
 use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, PayloadKind, Target};
 use rampe_core::release::Release;
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::source::{Directory, TrustedSource};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::worktree::{Limits, SourceTree};
-use rampe_core::{Error, Kind, Result, publish};
+use rampe_core::{Error, Kind, Result, github, publish, sync};
 
 #[path = "common/alone.rs"]
 mod alone;
+#[path = "common/github.rs"]
+mod fake;
 
 /// A project in a git repository, and a store to publish it into.
 struct Project {
@@ -35,6 +38,9 @@ fn git(dir: &Path, args: &[&str]) {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
+            // It would go on by itself, and change files while a test looks at them.
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .current_dir(dir)
@@ -970,6 +976,10 @@ fn source_goes_with_the_files_of_its_release() {
 
 /// A record that somebody with the key signs for an archive that no Rampe would write.
 fn forge(project: &Project, release: &Release, archive: &[u8]) -> Release {
+    forge_sized(project, release, archive, 1_000_000)
+}
+
+fn forge_sized(project: &Project, release: &Release, archive: &[u8], unpacked: usize) -> Release {
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     let sha256 = hex::encode(Sha256::digest(archive));
@@ -977,7 +987,7 @@ fn forge(project: &Project, release: &Release, archive: &[u8]) -> Release {
     fs::write(store.join("blobs").join(&sha256), archive).unwrap();
     let mut record = serde_json::to_value(release.record()).unwrap();
     record["payloads"][1] = serde_json::json!({
-        "kind": "source", "sha256": sha256, "size": archive.len(), "unpacked_size": 1_000_000,
+        "kind": "source", "sha256": sha256, "size": archive.len(), "unpacked_size": unpacked,
     });
     let record = record.to_string();
     let key = fs::read_to_string(store.join("keys/publish.key")).unwrap();
@@ -1287,8 +1297,15 @@ fn what_a_killed_unpacking_left_is_removed_by_the_next() {
     }
     assert!(fs::symlink_metadata(&link).is_ok());
     drop(lock);
-    unpack("two");
-    assert!(!busy.exists());
+    // Another test that starts git at this moment has a copy of the lock for as long as that takes.
+    for more in 0.. {
+        unpack(&format!("two-{more}"));
+        if !busy.exists() {
+            break;
+        }
+        assert!(more < 100);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -1450,4 +1467,219 @@ fn a_commit_that_is_replaced_here_is_the_real_one_in_the_record() {
     project.git(&["update-ref", "HEAD", real.trim()]);
     let commit = project.publish().record().commit.clone().unwrap();
     assert_eq!((commit.id.as_str(), commit.dirty), (real.trim(), true));
+}
+
+/// A launcher that has these releases from a repository on GitHub, which is called `apps`, and
+/// nothing of their files.
+struct FromGitHub {
+    dir: tempfile::TempDir,
+    github: fake::GitHub,
+    store: Store,
+    linked: LinkedRepository,
+}
+
+impl FromGitHub {
+    fn new(project: &Project, releases: &[&Release]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let github = fake::GitHub::start();
+        for release in releases {
+            let id = &release.record().release;
+            let export = dir.path().join(id.as_str());
+            project.store.export(release, &export).unwrap();
+            github.publish_dir(&github::tag(&release.record().app.id, id), &export);
+        }
+        let store = Store::open(&dir.path().join("store")).unwrap();
+        let keys = vec![project.store.public_key().unwrap()];
+        let repository = fake::REPOSITORY.parse().unwrap();
+        let linked = LinkedRepository {
+            api: github.url().parse().unwrap(),
+            ..LinkedRepository::new(id("apps"), repository, keys)
+        };
+        store.add_repository(&linked).unwrap();
+        let synced = sync::sync(&store, &linked).unwrap();
+        assert_eq!(synced.new.len(), releases.len());
+        FromGitHub {
+            dir,
+            github,
+            store,
+            linked,
+        }
+    }
+
+    /// As it is known here.
+    fn known(&self, release: &Release) -> Release {
+        let source = self.store.trusted(&id("apps")).unwrap();
+        source
+            .release(&id("demo"), &release.record().release)
+            .unwrap()
+    }
+
+    fn fetch(&self, release: &Release) -> Result<()> {
+        let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+        self.store
+            .download_source(&self.linked.online(), &self.known(release), go_on)
+    }
+
+    fn unpack(&self, release: &Release) -> Result<PathBuf> {
+        let source = self.store.trusted(&id("apps")).unwrap();
+        let to = self.dir.path().join("copy");
+        self.store
+            .unpack_source(&source, &self.known(release), &to, &|| true)
+    }
+}
+
+#[test]
+fn source_travels_through_a_repository_on_github() {
+    let project = Project::new();
+    let release = project.publish();
+    let export = project.dir.path().join("export");
+    let exported = project.store.export(&release, &export).unwrap();
+    let source = release.record().source().unwrap();
+    assert!(exported.has_source);
+    let file = (source.sha256.to_string(), source.size);
+    assert!(exported.files.contains(&file) && exported.files.len() == 4);
+    let there = fs::read(project.blob(PayloadKind::Source, &release)).unwrap();
+    assert_eq!(fs::read(export.join(&file.0)).unwrap(), there);
+
+    let here = FromGitHub::new(&project, &[&release]);
+    let known = here.known(&release);
+    let has = |kind| blob(&here.store, kind, &known).exists();
+    let target = Target::current();
+    let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+    here.store
+        .download(&here.linked.online(), &known, &target, go_on)
+        .unwrap();
+    assert!(has(PayloadKind::Build) && !has(PayloadKind::Source));
+    assert_eq!(here.unpack(&release).unwrap_err().kind, Kind::Unavailable);
+    // It can't be given on without the source that its record names.
+    let again = here.dir.path().join("again");
+    let error = here.store.export(&known, &again).unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable);
+    assert!(!again.exists());
+
+    here.fetch(&release).unwrap();
+    let copy = here.unpack(&release).unwrap();
+    let names = [".gitignore", "app", "build.sh", "rampe.toml"];
+    assert_eq!(tree(&copy), names);
+    for name in names {
+        let bytes = |dir: &Path| fs::read(dir.join(name)).unwrap();
+        assert_eq!(bytes(&copy), bytes(&project.path("")));
+    }
+    assert!(here.store.export(&known, &again).unwrap().has_source);
+    assert_eq!(tree(&again), tree(&export));
+    // All of this leaves what says where it is from.
+    let record = here.store.root().join("releases/apps/demo");
+    let origin = record
+        .join(known.record().release.as_str())
+        .join("repository");
+    assert_eq!(fs::read_to_string(origin).unwrap(), "owner/apps\n");
+
+    // The files go, and it is still on offer with both.
+    let name = ReleaseRef::from(&known);
+    // Another test that starts git at this moment has a copy of every lock.
+    let start = std::time::Instant::now();
+    while let Err(e) = here.store.remove_files(&name) {
+        assert!(
+            e.kind == Kind::Busy && start.elapsed().as_secs() < 10,
+            "{e}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!has(PayloadKind::Build) && !has(PayloadKind::Source));
+    assert_eq!(
+        here.store.state(&here.known(&release), &target),
+        State::Available
+    );
+
+    // GitHub hands out something else, then has lost it. The build is as before.
+    here.github.change(|releases| {
+        let asset = releases[0].asset(&file.0);
+        asset.bytes = vec![0; asset.bytes.len()];
+    });
+    assert_eq!(here.fetch(&release).unwrap_err().kind, Kind::Refused);
+    here.github.change(|releases| {
+        releases[0].assets.retain(|asset| asset.name != file.0);
+    });
+    let error = here.fetch(&release).unwrap_err();
+    assert_eq!(error.kind, Kind::Unavailable, "{error}");
+    assert!(!has(PayloadKind::Source));
+    sync::sync(&here.store, &here.linked).unwrap();
+    assert_eq!(
+        here.store.state(&here.known(&release), &target),
+        State::Available
+    );
+}
+
+/// Where it came from makes no difference to what happens with it.
+#[test]
+fn source_from_github_is_refused_like_that_from_a_build_server() {
+    use tar::EntryType::{Directory, Regular};
+    type Entries<'a> = &'a [(tar::EntryType, &'a str)];
+    let refused: [(Entries, &str); 5] = [
+        (&[(Directory, ".git")], "for a repository"),
+        (
+            &[(Directory, "d"), (Directory, "d/.GIT")],
+            "for a repository",
+        ),
+        (
+            &[(Regular, "HEAD"), (Directory, "refs")],
+            "for a repository",
+        ),
+        (
+            &[
+                (Directory, "d"),
+                (Directory, "d/objects"),
+                (Regular, "d/HEAD"),
+            ],
+            "for a repository",
+        ),
+        (&[(Regular, "../evil")], "allowed"),
+    ];
+    // Publishing refuses these. Only the disk can say whether they are one name on it.
+    let one_on_a_mac: [Entries; 2] = [
+        &[(Regular, "README"), (Regular, "Readme")],
+        &[(Regular, "caf\u{e9}"), (Regular, "cafe\u{301}")],
+    ];
+    let refused = refused.map(|(entries, why)| (entries, Some(why)));
+    let one_on_a_mac = one_on_a_mac.map(|entries| (entries, None));
+    for (entries, expected) in refused.into_iter().chain(one_on_a_mac) {
+        let project = Project::new();
+        let release = project.publish();
+        let mut tar = tar::Builder::new(Vec::new());
+        for (kind, name) in entries {
+            add(&mut tar, *kind, name, "");
+        }
+        let tar = tar.into_inner().unwrap();
+        let archive = zstd::encode_all(&tar[..], 1).unwrap();
+        let forged = forge_sized(&project, &release, &archive, tar.len());
+
+        let (store, server) = launcher(&project);
+        let theirs = server.releases().unwrap().releases.remove(0);
+        let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+        store.download_source(&server, &theirs, go_on).unwrap();
+        let to = project.dir.path().join("copy");
+        let from_server = store.unpack_source(&server, &theirs, &to, &|| true);
+
+        let here = FromGitHub::new(&project, &[&forged]);
+        here.fetch(&forged).unwrap();
+        match (here.unpack(&forged), from_server) {
+            (Ok(ours), Ok(theirs)) => {
+                assert!(expected.is_none(), "{expected:?}");
+                assert_eq!(tree(&ours), tree(&theirs));
+                assert_eq!(tree(&ours).len(), entries.len());
+            }
+            (Err(ours), Err(theirs)) => {
+                assert_eq!(ours.kind, Kind::Refused, "{ours}");
+                assert_eq!(theirs.kind, Kind::Refused, "{theirs}");
+                let expected = expected.unwrap_or("two entries");
+                for error in [&ours, &theirs] {
+                    assert!(error.message.contains(expected), "{expected}: {error}");
+                }
+                assert!(!here.dir.path().join("copy").exists() && !to.exists());
+            }
+            (ours, theirs) => panic!("{ours:?} and {theirs:?}"),
+        }
+        let left = tree_top(here.dir.path());
+        assert!(!left.iter().any(|n| n.contains("unpacking")), "{left:?}");
+    }
 }

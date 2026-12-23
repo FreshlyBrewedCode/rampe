@@ -138,7 +138,7 @@ rampe sync games
 | `fetch RELEASE [--source]` | Downloads the build for this platform, or with `--source` only the source that the release carries. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
 | `releases list [APP]` | Of all sources, newest first, and what is refused |
 | `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, variants, and whether it carries source |
-| `releases unpack RELEASE DIR` | Checks the source of a release and puts it into `DIR`, a new directory outside of the store. Needs `fetch --source` first if the release is from a build server. Runs nothing. Ctrl-C leaves nothing behind |
+| `releases unpack RELEASE DIR` | Checks the source of a release and puts it into `DIR`, a new directory outside of the store. Needs `fetch --source` first if the release is from a build server or GitHub. Runs nothing. Ctrl-C leaves nothing behind |
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
 | `releases export RELEASE DIR` | Writes the signed record and all files into the new directory `DIR`, checked on the way, and says the tag for GitHub. All of them must be on this computer |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
