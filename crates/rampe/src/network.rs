@@ -30,6 +30,7 @@ use crate::downloads;
 use crate::exit_code;
 use crate::github::{self, build_server};
 use crate::output::{self, Output};
+use crate::token;
 use crate::{PolicyChange, Switch};
 
 const DEFAULT_LISTEN: SocketAddr =
@@ -52,7 +53,11 @@ pub enum Source {
     /// Change how one is used: whether its releases may be built here, and for a build server what
     /// goes back to it and what the window downloads by itself.
     Set(Box<Set>),
-    /// Forget one with its key and releases. Runs stay.
+    /// Give a private GitHub repository the token that reads it. Asks for it without showing it, or
+    /// reads it from standard input. It should be a fine-grained one for this repository with
+    /// Contents: read-only. Nobody is asked whether it works, `rampe sync` shows that.
+    Token(token::Token),
+    /// Forget one with its key, its token and releases. Runs stay.
     Remove { name: Id },
 }
 
@@ -92,7 +97,7 @@ pub struct Add {
     /// Instead of a link: a build server.
     #[arg(long, group = "place", requires = "key", conflicts_with = "link")]
     url: Option<ServerUrl>,
-    /// Instead of a link: a public repository on GitHub.
+    /// Instead of a link: a repository on GitHub. A private one also needs `rampe source token`.
     #[arg(long, group = "place", requires = "key", conflicts_with = "link")]
     #[arg(value_name = "OWNER/REPO")]
     repository: Option<Repository>,
@@ -237,6 +242,7 @@ pub fn source(store: &Store, command: Source, json: bool) -> Result<Output> {
             Ok(output::source_done(store, &linked, "renamed")?.and("before", &name))
         }
         Source::Set(args) => set(store, *args, json),
+        Source::Token(args) => token::token(store, args),
         Source::Remove { name } => {
             let done = match store.added(&name) {
                 Ok(source) => output::source_done(store, &source, "removed")?,
@@ -658,6 +664,8 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
     let mut follow = Follow::new(linked.clone());
     let mut failing = false;
     let mut said = None;
+    // What was said last about the token, and which one that was.
+    let mut denied = None;
     loop {
         match follow.next(store) {
             Ok(synced) => {
@@ -665,6 +673,7 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                     eprintln!("`{name}` is back");
                 }
                 failing = false;
+                denied = None;
                 // It can stay like that for long.
                 if synced.unfinished != said
                     && let Some(why) = &synced.unfinished
@@ -683,11 +692,20 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                 return;
             }
             Err(e) => {
-                if !failing {
+                let now = e
+                    .about_token()
+                    .map(|login| (login.clone(), e.message.clone()));
+                // What helps is something else then, so it counts as news also while it fails.
+                if !failing || now != denied {
                     let why = output::printable(&output::continued(&e.message));
-                    eprintln!("warning: `{name}`: {why}. Trying again until it works");
+                    let then = match now.is_some() {
+                        true => "It is asked again when it has another token, and once an hour",
+                        false => "Trying again until it works",
+                    };
+                    eprintln!("warning: `{name}`: {why}. {then}");
                 }
                 failing = true;
+                denied = now;
                 // Some releases can have been learned all the same.
                 if news.send(Synced::default()).is_err() {
                     return;

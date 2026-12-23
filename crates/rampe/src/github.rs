@@ -77,20 +77,39 @@ pub fn unusable_json(unusable: &[KnownRepository]) -> Value {
     json.collect()
 }
 
-pub fn source_json(source: &LinkedRepository) -> Value {
+pub fn source_json(store: &Store, source: &LinkedRepository) -> Value {
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
+    let token = store.token_state(source);
+    let token = token.map(|token| json!({"set": token.set, "problem": token.problem}));
     json!({
         "name": source.name,
         "kind": "github",
         "url": null,
         "repository": source.repository,
         "api": source.api,
+        "token": token,
         "keys": keys,
         "reports": false,
         "prepare": {},
         "prepare_new_apps": "nothing",
     })
+}
+
+/// Whether it has a token, and nothing about that. After its name or some space.
+pub fn token_use(store: &Store, source: &LinkedRepository) -> String {
+    let Some(token) = store.token_state(source) else {
+        return "is read without a token, so it has to be public".into();
+    };
+    let since = token.set.map(output::time);
+    let since = since.map_or_else(String::new, |at| format!(", set {at}"));
+    match token.problem {
+        None => format!("is read with a token{since}"),
+        Some(why) => format!(
+            "has a token{since}, but it can't be used: {}",
+            output::continued(&why)
+        ),
+    }
 }
 
 /// Where it is, for people.

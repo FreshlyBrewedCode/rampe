@@ -563,7 +563,7 @@ impl Store {
     pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
         let lock = self.lock()?;
         self.remove_release(&lock, release)?;
-        match self.has_source(&release.source) || self.has_repository(&release.source) {
+        match self.has_source(&release.source)? || self.has_repository(&release.source)? {
             true => files::write_synced(&self.removed_path(release), b""),
             false => Ok(()),
         }
@@ -572,7 +572,7 @@ impl Store {
     /// Removes the files of a release from this computer and keeps it on offer, as if its source had
     /// been asked at once whether it still has it. For one that can't be asked that often.
     pub fn remove_files(&self, release: &ReleaseRef) -> Result<()> {
-        if !(self.has_source(&release.source) || self.has_repository(&release.source)) {
+        if !(self.has_source(&release.source)? || self.has_repository(&release.source)?) {
             return self.remove(release);
         }
         let source = self.trusted(&release.source)?;

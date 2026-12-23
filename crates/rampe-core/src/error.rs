@@ -3,6 +3,8 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
+use crate::token::Mark;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What went wrong, coarse enough to act on. The CLI maps each kind to an exit code.
@@ -70,6 +72,15 @@ pub struct Error {
     pub(crate) answered: bool,
     /// GitHub was asked too often, and wants to be left alone until then.
     pub(crate) rests_until: Option<Timestamp>,
+    /// GitHub doesn't let this token in, or it can't be sent at all.
+    pub(crate) login: Option<Login>,
+}
+
+/// Which token didn't work, for whoever follows a source. Two of these are the same if nobody has
+/// changed the token in between. It has nothing of the token itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Login {
+    pub(crate) asked_with: Option<Mark>,
 }
 
 impl Error {
@@ -80,7 +91,14 @@ impl Error {
             message,
             answered: false,
             rests_until: None,
+            login: None,
         }
+    }
+
+    /// Whether it is about the token for a private repository. Then the source isn't asked again
+    /// for an hour, but at once when it gets another token.
+    pub fn about_token(&self) -> Option<&Login> {
+        self.login.as_ref()
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

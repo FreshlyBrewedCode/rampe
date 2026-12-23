@@ -156,7 +156,7 @@ fn row<const N: usize>(cells: [&str; N]) -> Vec<String> {
     cells.map(str::to_owned).to_vec()
 }
 
-fn time(at: jiff::Timestamp) -> String {
+pub fn time(at: jiff::Timestamp) -> String {
     at.strftime("%Y-%m-%d %H:%M UTC").to_string()
 }
 
@@ -419,12 +419,15 @@ pub fn synced(store: &Store, results: &[(Added, Result<Synced, Error>)]) -> Outp
     Output::new(json!({"sources": json}), text)
 }
 
-fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
+pub fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
     let build = store.allows_building(source.name());
     let source = match source {
         Added::Server(linked) => linked,
         Added::GitHub(linked) => {
-            return Ok(with(&github::source_json(linked), json!({"build": build})));
+            return Ok(with(
+                &github::source_json(store, linked),
+                json!({"build": build}),
+            ));
         }
     };
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
@@ -460,10 +463,14 @@ fn building_use(store: &Store, name: &Id) -> &'static str {
 /// How a source is used, in lines below its name.
 fn source_use(store: &Store, source: &Added) -> Result<String, Error> {
     let building = building_use(store, source.name());
-    let Added::Server(source) = source else {
-        return Ok(format!(
-            "  runs of its releases stay on this computer, nobody takes reports there\n{building}"
-        ));
+    let source = match source {
+        Added::Server(linked) => linked,
+        Added::GitHub(linked) => {
+            let token = github::token_use(store, linked);
+            return Ok(format!(
+                "  {token}\n  runs of its releases stay on this computer, nobody takes reports there\n{building}"
+            ));
+        }
     };
     let reports = match source.reports {
         true => "reports and notes go there",
@@ -501,8 +508,15 @@ pub fn sources(
     }
     let mut prepares = String::new();
     for source in sources {
-        let Added::Server(source) = source else {
-            continue;
+        let source = match source {
+            Added::Server(linked) => linked,
+            Added::GitHub(linked) => {
+                if store.token_state(linked).is_some() {
+                    let token = github::token_use(store, linked);
+                    prepares.push_str(&format!("{} {token}\n", linked.name));
+                }
+                continue;
+            }
         };
         for (app, what) in prepared(store, source)? {
             if what != Preparation::Nothing {

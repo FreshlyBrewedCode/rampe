@@ -706,7 +706,7 @@ impl Store {
             return Err(Error::invalid(format!("{run} can't be sent: {why}")));
         }
         let source = &record.release.source;
-        if !self.has_source(source) && self.has_repository(source) {
+        if !self.has_source(source)? && self.has_repository(source)? {
             return Err(Error::invalid(format!(
                 "{run} can't be sent: `{source}` is a repository on GitHub, where nobody takes reports"
             )));

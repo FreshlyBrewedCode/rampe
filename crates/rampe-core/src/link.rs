@@ -65,9 +65,20 @@ pub(crate) fn is_loopback(host: &str) -> bool {
     host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Refuses an address with a login in it, such as `https://name:token@host`, without a word of it.
+pub(crate) fn check_no_login(text: &str) -> Result<()> {
+    match text.contains('@') || text.contains("%40") {
+        false => Ok(()),
+        true => Err(Error::invalid(
+            "there is a login in that address, so it isn't repeated here. Rampe takes none. If there was a token or a password in it, take that back: other programs could see it, and the shell writes it down",
+        )),
+    }
+}
+
 impl FromStr for ServerUrl {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
+        check_no_login(text)?;
         let bad = |why: &str| {
             let text = text.escape_debug();
             Error::invalid(format!("`{text}` is not the address of a server: {why}"))
@@ -285,6 +296,34 @@ impl FromStr for Link {
 mod tests {
     use super::*;
     use crate::keys::SecretKey;
+
+    /// Somebody can have copied it from where git keeps it, with a token in it.
+    #[test]
+    fn an_address_with_a_login_is_not_repeated() {
+        for text in [
+            "https://x:SECRET@example.com/o/r",
+            "https://SECRET@example.com",
+            "x:SECRET@example.com:o/r",
+        ] {
+            let errors = [
+                text.parse::<ServerUrl>().unwrap_err(),
+                text.parse::<Repository>().unwrap_err(),
+                format!("rampe://source?repository={text}&key=a&name=b")
+                    .parse::<Link>()
+                    .unwrap_err(),
+                format!(
+                    "rampe://source?url={}&key=a&name=b",
+                    text.replace('@', "%40")
+                )
+                .parse::<Link>()
+                .unwrap_err(),
+            ];
+            for error in errors {
+                assert!(!error.message.contains("SECRET"), "{error}");
+                assert!(error.message.contains("take that back"), "{error}");
+            }
+        }
+    }
 
     #[test]
     fn server_addresses() {

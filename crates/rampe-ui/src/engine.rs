@@ -984,7 +984,7 @@ impl Work {
         let size = release.record().build(&target).map_or(0, |p| p.size);
         let space = store.space_for(&release, &target, &self.pace.care.margin)?;
         self.warn_of_full_disk(space, &release);
-        let source = store.added(&id.source)?.online();
+        let source = store.added(&id.source)?.online(&store);
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
             if told.is_none_or(|at| at.elapsed() >= PROGRESS) {

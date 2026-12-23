@@ -113,7 +113,7 @@ rampe run clock --build                                    # or all of it at onc
 
 ## Give releases away through GitHub
 
-A public repository can stand in for the build server. It only keeps the files: a launcher trusts [the key and not GitHub](architecture.md#github-releases). Reports don't come back this way.
+A repository can stand in for the build server. It only keeps the files: a launcher trusts [the key and not GitHub](architecture.md#github-releases). Reports don't come back this way.
 
 On the build machine, with `gh` logged in:
 
@@ -131,8 +131,20 @@ rampe sync games
 ```
 
 - **Everybody who can read the repository can read all of it.** `export` warns if the source of the app is among the files.
-- A private repository doesn't work yet, that needs a token.
-- GitHub answers 60 questions an hour for all computers behind one address, and each new release takes two. `sync` says if it has to wait and until when, and goes on with the rest later. It ends with 0 then.
+- GitHub answers 60 questions an hour for all computers behind one address, and each new release takes two. `sync` says if it has to wait and until when, and goes on with the rest later. It ends with 0 then. With a token it answers 5,000.
+
+**A private repository** needs a token on each computer that reads it:
+
+```sh
+rampe source token games                                   # asks for it and doesn't show it
+rampe source token games < file                            # or reads it from standard input
+rampe sync games                                           # shows whether it works
+```
+
+- Make a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for this one repository with the permission *Contents: read-only* and no other. It can then read this repository and what is public, and change nothing.
+- **It is a file in the store that every program of yours can read**, also an app that Rampe starts. So don't use a classic token or that of `gh`: whoever has one that reads a private repository can also write to all of yours. Rampe warns about those and takes them, because in somebody else's repository a classic one can be the only kind that works.
+- A token ends some day, after 30 days if you don't choose. Then `sync` says so, and you set another one. To take one back, delete it on GitHub too: `--remove` only forgets it here.
+- Agents: a token is the person's to give. Never put one into a command, a link or a variable.
 
 ## Commands
 
@@ -146,11 +158,12 @@ rampe sync games
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
 | `serve [--listen ADDR] [--allow-login LOGIN]… [--public-url URL]` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
-| `source add LINK`, `source add --repository OWNER/REPO --key KEY` | The same for the [signed releases in a public GitHub repository](architecture.md#github-releases) |
-| `source list`, `source show NAME`, `source remove NAME` | `show local` works too. Removing takes its key and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
+| `source add LINK`, `source add --repository OWNER/REPO --key KEY` | The same for the [signed releases in a GitHub repository](architecture.md#github-releases). A private one also needs `source token` |
+| `source list`, `source show NAME`, `source remove NAME` | `show local` works too. Removing takes its key, its token and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
 | `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later. Only for a build server |
 | `source set NAME --build on\|off [--yes]` | Whether releases of it may be [built on this computer](architecture.md#local-builds), and started after that. Off until somebody says otherwise. `on` says what it means and asks unless `--yes` is given. Without a terminal to ask on it ends with 2 and changes nothing. Also for GitHub and for `local` |
+| `source token NAME [--remove]` | Asks for the [token](architecture.md#github-releases) that reads a private repository, without showing it, or reads it from standard input. Replaces the one before, says what it should be able to do, and warns if it looks like more. It is never an argument, and one that is given as NAME is refused without repeating it. Asks nobody whether it works. `--remove` forgets it here, also one that is left of a source that is gone |
 | `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads and unpacks what `source set --prepare` says, once, as the window [does by itself](architecture.md#states) while it is open. If a server can't be reached or the disk can't be written, it doesn't try what that would stop too. Starts nothing |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
 | `fetch RELEASE [--source]` | Downloads the build for this platform, or with `--source` only the source that the release carries. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
@@ -192,7 +205,7 @@ rampe sync games
 | 6 | `build-failed` | A build command failed or was stopped. Nothing was published, or for `build` and `run --build` nothing was started |
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned, in use or being built, or the window is still open |
-| 9 | `unreachable` | A build server or GitHub didn't answer, broke off or doesn't accept the login. Or a repository isn't found |
+| 9 | `unreachable` | A build server or GitHub didn't answer, broke off or doesn't accept the login or the token. Or a repository isn't found, or its token can't be used |
 | 10 | `timeout` | `runs wait` saw no report or note in time |
 
 ## JSON
@@ -209,8 +222,9 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `server offers` | `{downloads: [download]}` |
 | `server withdraw` | `{name, done}` |
 | `serve` | `{listening}`, then nothing more |
-| `source list` | `{sources: [source]}`, a *source* is `{name, kind, url, repository, keys: [{key, id}], reports, prepare, prepare_new_apps, build}`. `kind` is `build-server`, or `github` with `repository` instead of `url` and also `api`. `build` says whether its releases may be built here. `source show` and `source set` have `local` too, with the `kind` `local` and neither address. `prepare` has an entry per app, such as `{"hello": "newest"}`. Also `unusable: [{name, repository, problem}]`: repositories that count for nothing now |
+| `source list` | `{sources: [source]}`, a *source* is `{name, kind, url, repository, keys: [{key, id}], reports, prepare, prepare_new_apps, build}`. `kind` is `build-server`, or `github` with `repository` instead of `url` and also `api` and `token`. `token` is `null` or `{set, problem}`: when it was set, and `null` or why it isn't sent. Nothing shows the token itself. `build` says whether its releases may be built here. `source show` and `source set` have `local` too, with the `kind` `local` and neither address. `prepare` has an entry per app, such as `{"hello": "newest"}`. Also `unusable: [{name, repository, problem}]`: repositories that count for nothing now |
 | `source show` | A *source* |
+| `source token` | `{source: source, done}`, `done` is `set`, `removed` or `unchanged` |
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null, unfinished}]}`. The exit code is that of the first error. `unfinished` is `null`, or if something is left for a later sync `{why, message}`, with `why` one of `asked-too-often` (also `until`), `too-many`, `out-of-time`, `unsteady` and `missing` (GitHub lists a release and doesn't find its files). That is no error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |

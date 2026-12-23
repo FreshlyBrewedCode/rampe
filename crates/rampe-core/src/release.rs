@@ -114,10 +114,15 @@ impl Unverified {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| Error::refused("the signature can't be read"))?;
         let Some(key) = keys.iter().find(|key| key.id() == file.key) else {
-            return Err(Error::refused(format!(
-                "it is signed with the key {}, which is not trusted for the source `{source}`",
-                file.key.escape_debug()
-            )));
+            // Whoever answers can put anything there, also what it was sent.
+            let is_one = file.key.len() == 32 && file.key.bytes().all(|b| b.is_ascii_hexdigit());
+            return Err(Error::refused(match is_one {
+                true => format!(
+                    "it is signed with the key {}, which is not trusted for the source `{source}`",
+                    file.key
+                ),
+                false => "its signature names no key".into(),
+            }));
         };
         if !key.verifies(&[CONTEXT, &self.record].concat(), &signature) {
             return Err(Error::refused(

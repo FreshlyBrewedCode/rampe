@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -75,6 +75,43 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = File::create(path).at(path)?;
     file.write_all(bytes).at(path)?;
     file.sync_all().at(path)
+}
+
+/// Writes a new file that only this person can read, from its first moment on.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut new = OpenOptions::new();
+    new.write(true).create_new(true).mode(0o600);
+    let mut file = new.open(path).at(path)?;
+    file.write_all(bytes).at(path)?;
+    file.sync_all().at(path)
+}
+
+/// Reads a small file with a secret in it, a `what`. Like ssh, refuses one that other users could
+/// have read.
+pub fn read_private(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+    let mode = fs::metadata(path).at(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        let path = path.display();
+        return Err(Error::refused(format!(
+            "{path} is readable by other users, run `chmod 600 {path}` and consider the {what} leaked if they aren't trusted"
+        )));
+    }
+    read_small(path, limit)
+}
+
+/// Whether there is something at this path. Not knowing is an error and no no: whoever hears no may
+/// remove what belongs to it. `Path::exists` says no for both.
+pub fn is_there(path: &Path) -> Result<bool> {
+    if path.try_exists().at(path)? {
+        return Ok(true);
+    }
+    // A link to a disk that isn't there now is there itself.
+    for link in [Some(path), path.parent()].into_iter().flatten() {
+        if link.is_symlink() {
+            fs::metadata(link).at(link)?;
+        }
+    }
+    Ok(false)
 }
 
 /// Replaces a file so that readers see the old or the new content, never a part.

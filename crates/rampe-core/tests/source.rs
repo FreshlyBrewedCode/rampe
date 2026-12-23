@@ -1553,8 +1553,11 @@ impl FromGitHub {
 
     fn fetch(&self, release: &Release) -> Result<()> {
         let go_on = &mut |_| std::ops::ControlFlow::Continue(());
-        self.store
-            .download_source(&self.linked.online(), &self.known(release), go_on)
+        self.store.download_source(
+            &self.linked.online(&self.store),
+            &self.known(release),
+            go_on,
+        )
     }
 
     fn unpack(&self, release: &Release) -> Result<PathBuf> {
@@ -1584,7 +1587,7 @@ fn source_travels_through_a_repository_on_github() {
     let target = Target::current();
     let go_on = &mut |_| std::ops::ControlFlow::Continue(());
     here.store
-        .download(&here.linked.online(), &known, &target, go_on)
+        .download(&here.linked.online(&here.store), &known, &target, go_on)
         .unwrap();
     assert!(has(PayloadKind::Build) && !has(PayloadKind::Source));
     assert_eq!(here.unpack(&release).unwrap_err().kind, Kind::Unavailable);

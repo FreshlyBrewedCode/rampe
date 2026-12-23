@@ -79,13 +79,13 @@ impl LinkedRepository {
         }
     }
 
-    /// The repository itself, over the network.
-    pub fn online(&self) -> TrustedSource {
-        self.online_with(Patience::default())
+    /// The repository itself, over the network, with the token that this store has for it.
+    pub fn online(&self, store: &Store) -> TrustedSource {
+        self.online_with(store, Patience::default())
     }
 
-    pub fn online_with(&self, patience: Patience) -> TrustedSource {
-        self.through(&Arc::new(GitHub::new(self, patience)))
+    pub fn online_with(&self, store: &Store, patience: Patience) -> TrustedSource {
+        self.through(&Arc::new(GitHub::new(store, self, patience)))
     }
 
     pub(crate) fn through(&self, github: &Arc<GitHub>) -> TrustedSource {
@@ -145,11 +145,11 @@ impl Added {
         }
     }
 
-    /// The source itself, over the network.
-    pub fn online(&self) -> TrustedSource {
+    /// The source itself, over the network. The store has the token of a private repository.
+    pub fn online(&self, store: &Store) -> TrustedSource {
         match self {
             Added::Server(linked) => linked.online(),
-            Added::GitHub(linked) => linked.online(),
+            Added::GitHub(linked) => linked.online(store),
         }
     }
 
@@ -179,17 +179,18 @@ impl Store {
     }
 
     /// Whether there is a file about a repository with this name, whatever is in it.
-    pub(crate) fn has_repository(&self, name: &Id) -> bool {
-        self.repository_path(name).exists()
+    pub(crate) fn has_repository(&self, name: &Id) -> Result<bool> {
+        files::is_there(&self.repository_path(name))
     }
 
     /// The source with this name.
     pub fn added(&self, name: &Id) -> Result<Added> {
         // First, because an older Rampe can have given it the name of a repository.
         match self.source(name) {
-            Err(e) if e.kind == Kind::NotFound && self.has_repository(name) => {
-                Ok(self.read_repository(name)?.into())
-            }
+            Err(e) if e.kind == Kind::NotFound => match self.has_repository(name)? {
+                true => Ok(self.read_repository(name)?.into()),
+                false => Err(e),
+            },
             other => Ok(other?.into()),
         }
     }
@@ -198,7 +199,7 @@ impl Store {
     pub fn online(&self, name: &Id) -> Result<TrustedSource> {
         match name.as_str() {
             Store::LOCAL => self.trusted(name),
-            _ => Ok(self.added(name)?.online()),
+            _ => Ok(self.added(name)?.online(self)),
         }
     }
 
@@ -227,23 +228,23 @@ impl Store {
         let ids = names
             .iter()
             .filter_map(|n| n.strip_suffix(".toml")?.parse::<Id>().ok());
-        let known = ids.map(|name| {
+        let known = ids.map(|name| -> Result<_> {
             let (linked, mut problem) = match self.read_repository(&name) {
                 Ok(linked) => (Some(linked), None),
                 Err(e) => (None, Some(e.message)),
             };
-            if self.has_source(&name) {
+            if self.has_source(&name)? {
                 problem = Some(format!(
                     "a build server has the name `{name}` now, so this counts for nothing. Rename the build server with `rampe source rename {name} NEW_NAME`"
                 ));
             }
-            KnownRepository {
+            Ok(KnownRepository {
                 name,
                 linked,
                 problem,
-            }
+            })
         });
-        Ok(known.collect())
+        known.collect()
     }
 
     fn read_repository(&self, name: &Id) -> Result<LinkedRepository> {
@@ -279,6 +280,7 @@ impl Store {
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.forget_building(&lock, &linked.name)?;
+        self.forget_token(&lock, &linked.name)?;
         let file = RepositoryFile {
             repository: linked.repository.clone(),
             api: linked.api.clone(),
@@ -290,13 +292,13 @@ impl Store {
     /// Forgets the source with this name, its key and its releases. Its runs stay. A build server
     /// goes before a repository whose name it has taken.
     pub fn remove_added(&self, name: &Id) -> Result<()> {
-        if self.has_source(name) || !self.has_repository(name) {
+        if self.has_source(name)? || !self.has_repository(name)? {
             return self.remove_source(name);
         }
         let lock = self.lock()?;
         self.finish_repository_rename(&lock)?;
         // Since the look above.
-        if self.has_source(name) || !self.has_repository(name) {
+        if self.has_source(name)? || !self.has_repository(name)? {
             return Err(crate::linked::gone(name));
         }
         self.forget_source(&lock, name, &self.repository_path(name))
@@ -305,7 +307,7 @@ impl Store {
     /// Gives a source of either kind another name on this computer, see
     /// [`rename_source`](Store::rename_source).
     pub fn rename_added(&self, from: &Id, to: &Id) -> Result<Added> {
-        if self.has_source(from) || !self.has_repository(from) {
+        if self.has_source(from)? || !self.has_repository(from)? {
             return Ok(self.rename_source(from, to)?.into());
         }
         let lock = self.lock()?;
@@ -337,14 +339,16 @@ impl Store {
         let Ok(Rename { from, to }) = serde_json::from_slice(&bytes) else {
             return done();
         };
-        if self.has_repository(&from) {
+        if self.has_repository(&from)? {
             // It keeps its old name. Releases that were moved already are where that server has its
             // own. Its key decides about them, and the next sync brings them back to their place.
-            if self.has_source(&to) {
+            if self.has_source(&to)? {
+                self.return_token(&from, &to)?;
                 return done();
             }
             if let Err(e) = self.move_repository(&from, &to) {
-                if !self.has_source(&from) {
+                self.return_token(&from, &to)?;
+                if !self.has_source(&from)? {
                     self.move_back(&from, &to)?;
                 }
                 done()?;
@@ -353,7 +357,7 @@ impl Store {
         }
         // Also if a build server has the name now: the runs belong to the repository all the same,
         // and each of them says so. One that can't be read has none that could be told.
-        if self.has_repository(&to)
+        if self.has_repository(&to)?
             && let Ok(linked) = self.read_repository(&to)
         {
             self.rename_runs(lock, &from, &linked.into())?;
@@ -362,13 +366,23 @@ impl Store {
     }
 
     fn move_repository(&self, from: &Id, to: &Id) -> Result<()> {
+        // Only a repository has one, so it is this one's also if a build server has a name of it.
+        move_once(&self.token_path(from), &self.token_path(to))?;
         // What lies there now is that of a build server, if one has the old name.
-        if !self.has_source(from) {
+        if !self.has_source(from)? {
             files::remove_empty(&self.releases_of(to));
             move_once(&self.releases_of(from), &self.releases_of(to))?;
             move_once(&self.prepare_path(from), &self.prepare_path(to))?;
             move_once(&self.building_path(from), &self.building_path(to))?;
         }
         move_once(&self.repository_path(from), &self.repository_path(to))
+    }
+
+    /// Takes back that a token was moved, for a repository that keeps its name.
+    fn return_token(&self, from: &Id, to: &Id) -> Result<()> {
+        match self.token_path(from).exists() {
+            true => Ok(()),
+            false => move_once(&self.token_path(to), &self.token_path(from)),
+        }
     }
 }

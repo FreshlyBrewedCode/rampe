@@ -37,6 +37,32 @@
 //!     rampe_core::made::LocalBuild { release, ..unimplemented!() }
 //! }
 //! ```
+//!
+//! A [`token::Token`] gets into no message, no document and no comparison:
+//!
+//! ```compile_fail,E0277
+//! fn show(token: rampe_core::token::Token) -> String {
+//!     format!("{token}")
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn write(token: rampe_core::token::Token) -> serde_json::Value {
+//!     serde_json::json!({"token": token})
+//! }
+//! ```
+//!
+//! ```compile_fail,E0369
+//! fn compare(one: rampe_core::token::Token, other: rampe_core::token::Token) -> bool {
+//!     one == other
+//! }
+//! ```
+//!
+//! ```compile_fail,E0616
+//! fn take(token: rampe_core::token::Token) -> String {
+//!     token.0
+//! }
+//! ```
 
 pub mod ahead;
 pub mod archive;
@@ -65,6 +91,7 @@ pub mod server;
 pub mod source;
 pub mod store;
 pub mod sync;
+pub mod token;
 pub mod worktree;
 
 pub use error::{Error, Kind, Result};
