@@ -8,7 +8,7 @@ use rampe_core::release::Release;
 use rampe_core::report::Effort;
 use rampe_core::run::{self, Limits, Outcome};
 use rampe_core::source::TrustedSource;
-use rampe_core::store::{ReleaseRef, Store};
+use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::{Error, Kind, Result};
 
 use crate::Signals;
@@ -102,7 +102,18 @@ pub fn make(
     // A report that isn't sent now goes with the next run or sync.
     signals.let_go();
     // Also if it couldn't be started: whoever published it needs to hear that.
-    network::send_waiting(store, release.source(), Effort::Waiting)?;
+    let sent = network::send_waiting(store, release.source(), Effort::Waiting);
+    // Whatever came of it, somebody has said that nothing goes on.
+    if stopped() {
+        let what = match store.state(release, &target) {
+            State::BuiltHere => "had ended well when it was stopped, so what it made is here",
+            _ => "was stopped, and nothing of it is left",
+        };
+        let run = result.ok().flatten().map(|record| record.run);
+        let run = run.map_or_else(String::new, |run| format!(" (recorded as run {run})"));
+        return Err(failed(&format!("{what}{run}")));
+    }
+    sent?;
     let Some(record) = result? else {
         return Ok(Built {
             new: true,
@@ -116,7 +127,6 @@ pub fn make(
             new: true,
             run: Some(id.clone()),
         }),
-        _ if stopped() => Err(failed(&format!("was stopped (recorded as run {id})"))),
         Outcome::Exited { code } => Err(failed(&format!("failed with exit status {code}. {see}"))),
         Outcome::Killed { signal } => Err(failed(&format!("was ended by signal {signal}. {see}"))),
         _ => Err(failed(&format!("failed. {see}"))),

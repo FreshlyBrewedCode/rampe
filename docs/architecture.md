@@ -321,9 +321,20 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 **Allowed** is off for every source, also for `local`. It says that Rampe may offer to build and to start what was built, not that it does so by itself.
 
-- `rampe source set NAME --build on` asks, and so does *Allow building…* in the window: *Building runs programs from releases of NAME on this computer, and programs that are on it already, with all your rights. The releases are signed by its key, but what they make is checked by nobody. Each build is still your press.* `--yes` answers it for scripts. Nothing else gives this permission, no flag of `run` or `build` either. `off` takes it back and asks nothing. It works for GitHub and `local` too, and is the only setting that they have.
+- `rampe source set NAME --build on` asks, and so does *Allow building…* in the window, with the same words (`BuildingQuestion::text`). The last paragraph is only there for a build server that gets reports:
+
+  > This lets Rampe build releases of `NAME` on this computer and start what was built. Both run programs from the release, and programs that are on this computer already, with all your rights: they can read, change and send anything that you can.
+  >
+  > Rampe makes sure that this happens only for `NAME`, only with source that is signed with its key, and only when you ask for it or something that acts for you does. It doesn't check what these programs do, and it doesn't hold them back.
+  >
+  > Taking this back stops new builds and starts. It doesn't end what is running, and it doesn't undo what ran.
+  >
+  > If a build fails, what it printed goes back to `NAME`. That often has paths of this computer in it, and can have more.
+
+  `--yes` answers it for scripts. Nothing else gives this permission, no flag of `run` or `build` either. `off` takes it back and asks nothing. It works for GitHub and `local` too, and is the only setting that they have.
 - It is a file `building/<name>.toml` that repeats address or repository and keys, for the same reasons as [`prepare/`](#sources). It is there only while building is allowed. Without it, one for another server or one that can't be read, building isn't allowed. The same goes for a file with a field that this version doesn't know, because that could be what limits it. When somebody takes the permission back, what was built can't be started any more either. It stays, and can be started again when building is allowed again.
 - It is asked for three times, each time with the store locked: before the source is unpacked, before the build starts, and before what was built starts. The last two hold the lock until the process runs, so nobody can take the permission back or give the name to another source in between. What runs already goes on. `rename` takes the file along, `remove` deletes it before anything else.
+- **An older Rampe doesn't know the file.** A source that it renames is not allowed under its new name. One that it removes leaves the file behind, and if the same address or repository gets the same name with the same keys again by an older Rampe, it is allowed without a question. It is the server that somebody agreed to, so that is left as it is. Another address or other keys don't get it, and adding or removing the source with this version deletes it.
 
 **What Play is** in each state. A release with a build for this platform is never built here, so there are never two answers. An expired build stays expired.
 
@@ -340,17 +351,19 @@ As after a download, nothing starts when a build ends in the window. `rampe buil
 
 **It is a type of its own**, `LocalBuild`, made from a `Release`, its verified source and the permission. It can't become a `Build`, because its files are in no signature: the release says who wrote the source, not what a compiler here made of it. `Running` and the record of the run say which of the two was started.
 
-**Where:** `made-here/<id>/tree` in the store. `<id>` is a SHA-256 of the source's hash, the `source` object of the record and the platform. So the same source is built once, and renaming a source doesn't matter.
+**Where:** `made-here/<id>/tree` in the store. `<id>` is a SHA-256 of what identifies the source of the release (its pinned keys and its address or repository, for `local` only this computer's key), the app's id, the commit with its `dirty`, the source's hash, the `source` object of the record and the platform. So releases of one app with the same source are built once, and the name of a source on this computer doesn't matter.
 
-- The source is checked and unpacked there and built in place, because many tools write absolute paths into what they make. `made.json` appears when the build has succeeded. A directory without it that nobody has locked is garbage and is removed. One is also in use while a run in it still counts as running, because a build goes on when its Rampe is killed, and then nobody holds the lock. If that ends, nobody has seen how, so it counts for nothing.
+- **Nothing is started for another app or another source than it was built for**, also if both have the same source to the byte. Several manifests in one repository have that, and a build may look at `RAMPE_APP`. And a permission is for one source: what programs of `lab` have made must not run as something of `local` when `lab` has lost its permission. The id is made again before each build and each start, with the store locked.
+- **An app that writes into its own directory changes it for every release with this id.** Rampe doesn't watch for that. `rampe build --again` starts over.
+- The source is checked and unpacked there and built in place, because many tools write absolute paths into what they make. `made.json` appears when the build has succeeded. A directory without it that nobody has locked is garbage and is removed. It is also in use while a run in it still counts as running, because a build goes on when its Rampe is killed, and then nobody holds the lock. The run says which directory it is in, in a file `made-here` beside its record. When such a build ends, nobody has seen how, so it counts for nothing.
 - A build has all the rights of the person, so it could write `made.json` itself, or anything else in the store. The rules here keep apart what Rampe knows from what it doesn't. They are no wall around a program that somebody has allowed to run.
 - One build of the same source at a time, and none while something runs from it, also not with `--again`: that is `busy`. Several can run at once.
 - Without `source.build` there is nothing to do but unpack. Then there is no run and no log either.
 - The result is the whole directory. An action starts there with its command from `source.run`, then variant and extra arguments as always. A program with a `/` must be an executable file that is really inside and doesn't bring the rights of another user or group along (setuid, setgid), a bare name comes from `PATH`. That is looked at right before each start, because what lies there was made by programs of the release.
 - Every build starts from nothing. Caches outside of it are the business of the app's own tools.
-- It belongs to the releases that it can be made from and goes when their files go. It counts towards the size with them. An older Rampe counts it as other files and leaves it alone, so its cleanup may take older releases sooner than expected. When it has removed the files of the release, the next cleanup of a Rampe that knows better takes this too. A source that an older Rampe renames loses its permission.
+- It belongs to the releases that it can be made from and goes when their files go. It counts towards the size with them. An older Rampe counts it as other files and leaves it alone, so its cleanup may take older releases sooner than expected. When it has removed the files of the release, the next cleanup of a Rampe that knows better takes this too.
 
-**How:** the command runs with the person's own environment and rights, no standard input, in its own process group, and *Stop* ends it like an app. `RAMPE_*` variables are removed, then `RAMPE_APP`, `RAMPE_RELEASE` and, if there is one, `RAMPE_COMMIT` are set. There is no repository in the directory, so git is kept from finding one further up (`GIT_CEILING_DIRECTORIES`, in front of what it said before). Starting what was built gets that too, because a tool may compile only then, and otherwise the same as every run. If the path of the store has a colon in it, that variable can't name it and is left as it is. A program that a Mac opened from the Finder has a `PATH` with only the system's own programs. So the window asks the person's login shell for its `PATH` before a build, waits five seconds at most, and writes into the log which one it used. A build has no time limit, because nobody knows how long a good one takes, but it is never invisible: the window shows its log, and closing the window asks.
+**How:** the command runs with the person's own environment and rights, no standard input, in its own process group, and *Stop* ends it like an app. `RAMPE_*` variables are removed, then `RAMPE_APP` and, if there is one, `RAMPE_COMMIT` are set. A build doesn't hear for which release it is, because others get the same result. A start of it does, as every run. A build counts only if it ended well and nobody has asked to stop it: many tools end well when they are asked to end, with half of the work done. There is no repository in the directory, so git is kept from finding one further up (`GIT_CEILING_DIRECTORIES`, in front of what it said before). Starting what was built gets that too, because a tool may compile only then, and otherwise the same as every run. If the path of the store has a colon in it, that variable can't name it and is left as it is. A program that a Mac opened from the Finder has a `PATH` with only the system's own programs. So the window asks the person's login shell for its `PATH` before a build, waits five seconds at most, and writes into the log which one it used. A build has no time limit, because nobody knows how long a good one takes, but it is never invisible: the window shows its log, and closing the window asks.
 
 **What a press on *Build* means has to be plain**, because a release brings the commands and the computer brings the programs:
 
@@ -360,8 +373,9 @@ As after a download, nothing starts when a build ends in the window. `rampe buil
 
 **A build is recorded as a run**, with its log, its end and the action `build`, and has `made_here: "build"`. Starting what was built has `made_here: "run"`. An ordinary run has no such field.
 
-- **A failed build goes back to the build server** like a run that ended badly, by the same setting, also one whose program isn't there. `--no-report` keeps it here. Nothing goes to GitHub. Whoever published source that can't be built needs to hear it. One that succeeded or was stopped stays here: `runs wait` would take it for somebody who played.
+- **A failed build goes back to the build server** like a run that ended badly, by the same setting, also one whose program isn't there. `--no-report` keeps it here. Nothing goes to GitHub. Whoever published source that can't be built needs to hear it. One that succeeded or was stopped stays here: `runs wait` would take it for somebody who played. `runs send` refuses one that succeeded for the same reason, and sends one that was stopped if somebody asks for that.
 - The first line of the log says that this was built, or ran, on that computer from source. A build server from before this drops the field `made_here` and keeps the log, so it can't be mistaken there. `output_bytes` doesn't count that line.
+- The window says of each run whether it was a build, or started what was built, here or on the computer that sent it. *Built.*
 - The window asks for no note about a build. One can be written.
 
 ## Runs and reports
@@ -446,7 +460,8 @@ made-here/<id>/                     made on this computer from a release's sourc
                                     and `made.json` when it is finished
 unsigned/<name>/                    not built: an unsigned branch with all that is of it
 runs/<run>/                         run.json, output.log, files/, lock. Also received reports.
-                                    `repository` as for a release
+                                    `repository` as for a release, and `made-here` with the id
+                                    of what was built here, if this was in there
 downloads/<name>                    offered besides releases, unsigned, never cleaned up
 changes.log                         what was changed over the network, and what the server removed
                                     by itself

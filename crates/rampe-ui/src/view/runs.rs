@@ -60,7 +60,7 @@ impl Launcher {
 
     fn run_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let run = &self.data.all_runs()[at];
-        let mut second = model::ago(run.started, self.now());
+        let ago = model::ago(run.started, self.now());
         let sending = match (&run.sending, &run.note_sending) {
             (Some(Sending::Unsent), _) => Some("not sent"),
             (Some(Sending::Now), _) | (_, Some(Sending::Now)) => Some("sending"),
@@ -68,14 +68,27 @@ impl Launcher {
             _ if run.is_unsent() => Some("note not sent"),
             _ => None,
         };
-        // There is room for one more thing, so the more urgent one.
-        let more = sending.or(run.variant.as_deref());
-        if let Some(more) = more.or(run.from.as_deref()) {
-            second = format!("{second} · {more}");
-        }
+        // There is room for one more thing, so the more urgent one. What wasn't what was published
+        // says so first.
+        let more = sending.or(run
+            .kind()
+            .is_none()
+            .then_some(run.variant.as_deref())
+            .flatten());
+        let second = match (run.kind(), more.or(run.from.as_deref())) {
+            (Some(kind), Some(more)) => format!("{kind} · {more}"),
+            (Some(kind), None) => format!("{kind} · {ago}"),
+            (None, Some(more)) => format!("{ago} · {more}"),
+            (None, None) => ago,
+        };
+        let label = match run.kind() {
+            Some(kind) => format!("{}, {kind}", run.title),
+            None => run.title.clone(),
+        };
         let id = run.id.clone();
         self.row(
             ("run", at).into(),
+            label.into(),
             (run.title.clone().into(), second.into()),
             parts::mood_icon(run.mood(), cx),
             self.run.as_ref() == Some(&run.id),
@@ -93,6 +106,14 @@ impl Launcher {
         });
         v_flex()
             .child(self.run_header(run, cx))
+            .children(run.about().map(|text| {
+                div()
+                    .id("about-run")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(text)
+                    .test_support()
+                    .child(muted(text, cx))
+            }))
             .children(explain)
             .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)))
             .children(match (&run.from, run.is_running()) {

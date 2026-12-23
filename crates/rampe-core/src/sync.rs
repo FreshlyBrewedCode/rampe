@@ -17,7 +17,7 @@ use crate::release::Release;
 use crate::repositories::{Added, LinkedRepository};
 use crate::server::{BuildServer, Offer};
 use crate::source::{Refused, TrustedSource};
-use crate::store::{ReleaseRef, Store, files_of};
+use crate::store::{ReleaseRef, Store};
 
 /// Asked again at most this often, whatever the server answers.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -342,7 +342,8 @@ pub(crate) fn update_states(
         if !is_there && !all {
             continue;
         }
-        let has_files = || files_of(release.record()).iter().any(|f| store.has_any(f));
+        let files = || store.files_of(&id, release.record());
+        let has_files = || files().iter().any(|f| store.has_any(f));
         let done = if offered == Offered::Nothing && !has_files() {
             store.remove_release(&store.lock_for(added)?, &id)
         } else if store.is_expired_there(&id) == is_there {

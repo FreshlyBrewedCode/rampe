@@ -8,7 +8,7 @@ use jiff::tz::TimeZone;
 use rampe_core::cleanup::{Decision, Detail, LastCleanup, OverLimit, Policy, Reason, Settings};
 use rampe_core::linked::{Linked, Preparation, Preparing};
 use rampe_core::model::{Commit, Id, is_deceptive};
-use rampe_core::run::{Outcome, RunFile};
+use rampe_core::run::{MadeHere, Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
 
 use crate::settings::{Changing, PolicyChange, Saving};
@@ -484,6 +484,9 @@ pub struct Run {
     pub title: String,
     pub action: String,
     pub variant: Option<String>,
+    /// Whether it was a build from source, or a start of what one had made. Neither is what was
+    /// published.
+    pub made_here: Option<MadeHere>,
     pub note: String,
     pub started: Timestamp,
     pub ended: Option<Timestamp>,
@@ -564,6 +567,34 @@ impl Run {
             Outcome::Failed { .. } => "Did not start".into(),
             Outcome::Lost => "Ended unseen".into(),
         }
+    }
+
+    /// What it was, if it was no run of what was published. For a list.
+    pub fn kind(&self) -> Option<&'static str> {
+        Some(match (self.made_here?, &self.from) {
+            (MadeHere::Build, None) => "Build on this computer",
+            (MadeHere::Build, Some(_)) => "Build on another computer",
+            (MadeHere::Run, None) => "From a build here",
+            (MadeHere::Run, Some(_)) => "From a build there",
+        })
+    }
+
+    /// The same in a sentence.
+    pub fn about(&self) -> Option<&'static str> {
+        Some(match (self.made_here?, &self.from) {
+            (MadeHere::Build, None) => {
+                "This is a build of the release from its source, on this computer. It doesn't start the app."
+            }
+            (MadeHere::Build, Some(_)) => {
+                "This is a build of the release from its source, on the computer that sent it. It doesn't start the app."
+            }
+            (MadeHere::Run, None) => {
+                "This started what was built from the source of the release on this computer, not what was published."
+            }
+            (MadeHere::Run, Some(_)) => {
+                "This started what was built from the source of the release on the computer that sent it, not what was published."
+            }
+        })
     }
 
     /// Whether the report or the note still has to get to the build server.
@@ -1113,6 +1144,7 @@ mod tests {
             title: String::new(),
             action: String::new(),
             variant: None,
+            made_here: None,
             note: "Too dark.".into(),
             started: at("2026-12-22T12:00:00Z"),
             ended: None,

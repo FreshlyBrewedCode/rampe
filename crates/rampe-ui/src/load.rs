@@ -9,7 +9,7 @@ use rampe_core::linked::Linked;
 use rampe_core::model::{Id, ReleaseRecord, Target, printable};
 use rampe_core::release::Release as Verified;
 use rampe_core::report::Sending;
-use rampe_core::run::Outcome;
+use rampe_core::run::{MadeHere, Outcome};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
@@ -189,7 +189,13 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
                 (Some(release), Some(_)) => release.title.clone(),
                 _ => record.release.release.to_string(),
             },
-            action: action.map_or_else(|| record.action.to_string(), |a| a.label.clone()),
+            // A release can have an action with the id `build` too.
+            action: match (record.made_here, action) {
+                (Some(MadeHere::Build), _) => "Build from source".to_owned(),
+                (_, Some(action)) => action.label.clone(),
+                (_, None) => record.action.to_string(),
+            },
+            made_here: record.made_here,
             variant: record.variant.as_ref().map(variant),
             note: record.note.unwrap_or_default(),
             started: record.started,

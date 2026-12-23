@@ -108,7 +108,7 @@ impl Pair {
     }
 }
 
-const GOOD: &str = "echo \"building $RAMPE_APP $RAMPE_RELEASE at $RAMPE_COMMIT: $1\"; ";
+const GOOD: &str = "echo \"building $RAMPE_APP at $RAMPE_COMMIT${RAMPE_RELEASE-}: $1\"; ";
 const MAKE: &str = "mkdir -p out/bin; cp app.sh out/bin/app; chmod +x out/bin/app";
 
 fn good() -> String {
@@ -152,7 +152,8 @@ fn somebody_allows_builds_and_starts_a_release() {
     check(2, &args, &output);
     let said = String::from_utf8(output.stderr).unwrap();
     for part in [
-        "Building runs programs from releases of `lab` on this computer, and programs that are on it already, with all your rights. The releases are signed by its key, but what they make is checked by nobody. Each build is still your press.\n",
+        "This lets Rampe build releases of `lab` on this computer and start what was built. ",
+        "If a build fails, what it printed goes back to `lab`. ",
         "http://127.0.0.1:",
         "--yes",
     ] {
@@ -193,7 +194,7 @@ fn somebody_allows_builds_and_starts_a_release() {
     assert!(commands < run && run < building, "{said}");
     let shown = here.json(0, &["releases", "show", &id]);
     let commit = shown["commit"]["id"].as_str().unwrap();
-    let expected = format!("building hello {id} at {commit}: with \"this\"\n");
+    let expected = format!("building hello at {commit}: with \"this\"\n");
     assert!(said.contains(&expected), "{said}");
     assert_eq!(shown["state"], "built-here");
     assert_eq!(here.json(0, &["build", &id])["done"], "unchanged");
@@ -231,6 +232,11 @@ fn somebody_allows_builds_and_starts_a_release() {
     );
     let text = here.text(0, &["runs", "show", build["run"].as_str().unwrap()]);
     assert!(text.contains("this was the build"), "{text}");
+    // It would pass for somebody who tried the app, so it doesn't go there on request either.
+    let sent = here.json(2, &["runs", "send", build["run"].as_str().unwrap()]);
+    assert!(message(&sent).contains("it was a build"), "{sent}");
+    let reason = build["report"]["reason"].as_str().unwrap();
+    assert!(reason.contains("that went well"), "{reason}");
     // Still nothing that was published for this computer.
     here.json(5, &["fetch", &id]);
     assert_eq!(fs::read_dir(here.path("store/builds")).unwrap().count(), 0);
@@ -262,6 +268,18 @@ fn a_failed_build_is_reported_and_starts_nothing() {
     let here = &pair.here;
     pair.allow();
     let id = pair.publish("echo no compiler; exit 9");
+    // What is asked is what holds after it: no reports, no word of them.
+    let args = ["source", "set", "lab", "--build", "off"];
+    pair.here.json(0, &args);
+    let args = ["source", "set", "lab", "--reports", "off", "--build", "on"];
+    let output = here.command(&args).stdin(Stdio::null()).output().unwrap();
+    check(2, &args, &output);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        said.contains("This lets Rampe") && !said.contains("goes back"),
+        "{said}"
+    );
+    pair.allow();
     let error = here.json(6, &["run", "hello", "--build"]);
     assert_eq!(error["error"]["kind"], "build-failed");
     let run = here.json(0, &["runs", "list"])["runs"][0].clone();
@@ -534,4 +552,44 @@ fn what_was_built_here_outlives_the_release_on_its_server() {
     // Not without its source.
     here.json(5, &["build", &built, "--again"]);
     assert_eq!(pair.state(&built), "built-here");
+}
+
+/// A build that ends well when it is asked to end is still one that was stopped.
+#[test]
+fn nothing_starts_after_a_stop() {
+    let pair = Pair::new();
+    let here = &pair.here;
+    pair.allow();
+    let mark = here.path("building").display().to_string();
+    let polite = format!(
+        "{MAKE}; trap 'exit 0' TERM; echo > '{mark}'; n=0; while test $n -lt 600; do n=$((n + 1)); sleep 0.05; done"
+    );
+    // Asks its Rampe to stop, as somebody does in the moment in which it ends.
+    let last = format!("{MAKE}; kill -INT $PPID; echo > '{mark}'");
+    for (script, asks_itself) in [(polite, false), (last, true)] {
+        let id = pair.publish(&script);
+        for args in [
+            &["run", "hello", "--build", "--json"] as &[&str],
+            &["build", &id, "--json"],
+        ] {
+            let mut child = here.command(args).stdout(Stdio::piped()).spawn().unwrap();
+            until("the build has begun", || here.path("building").exists());
+            if !asks_itself {
+                kill("-INT", &child);
+            }
+            let code = child.wait().unwrap().code();
+            let error: Value = serde_json::from_reader(child.stdout.unwrap()).unwrap();
+            assert_eq!(code, Some(6), "{args:?}: {error}");
+            assert!(message(&error).contains("was stopped"), "{error}");
+            fs::remove_file(here.path("building")).unwrap();
+            let run = here.json(0, &["runs", "list"])["runs"][0].clone();
+            assert_eq!(run["outcome"], json!({"status": "exited", "code": 0}));
+            assert_eq!(pair.state(&id), "needs-building");
+            assert!(pair.made().is_empty());
+        }
+    }
+    let runs = here.json(0, &["runs", "list"]);
+    let mut runs = runs["runs"].as_array().unwrap().iter();
+    assert!(runs.all(|run| run["made_here"] == "build"));
+    assert!(pair.reports().is_empty());
 }

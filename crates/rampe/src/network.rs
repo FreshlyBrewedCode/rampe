@@ -281,7 +281,13 @@ fn set(store: &Store, args: Set, json: bool) -> Result<Output> {
         false => Some(build_server(store, name)?),
     };
     let question = match args.build {
-        Some(Switch::On) => Some(store.building_question(name)?),
+        Some(Switch::On) => {
+            let question = store.building_question(name)?;
+            Some(match change.reports {
+                Some(reports) => question.with_reports(reports),
+                None => question,
+            })
+        }
         _ => None,
     };
     if let Some(question) = &question

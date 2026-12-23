@@ -19,6 +19,7 @@ use gpui_kit::{
 use rampe_core::link::Link;
 use rampe_core::linked::Preparing;
 use rampe_core::model::{Id, Target};
+use rampe_core::run::MadeHere;
 use rampe_core::store::ReleaseRef;
 use rampe_ui::app;
 use rampe_ui::model::{Ahead, Intent, Library, Sending, Server, Snapshot, State, Where};
@@ -732,6 +733,62 @@ fn a_report_that_was_not_sent_can_be_sent_again(cx: &mut TestAppContext) {
     );
     screen.click("send");
     assert_eq!(screen.asked(), [Intent::Send(run)]);
+}
+
+/// Whoever reads a list of runs must not take a build for somebody who played.
+#[gpui_kit::test]
+fn a_build_does_not_read_as_a_play(cx: &mut TestAppContext) {
+    let machine = Machine::new();
+    let release = machine.publish("Painted garden");
+    let (mut desk, _) = open_data(&machine, 1);
+    desk.play(&release, "play", None);
+    let ended = |d: &Snapshot| d.all_runs().iter().any(|r| !r.is_running());
+    let mut data = desk.until("ended", ended);
+    let run = data.all_runs()[0].id.clone();
+    let mut screen = Screen::open(cx);
+    screen.show(&data);
+    screen.view(|view, window, cx| view.show_run(run.clone(), window, cx));
+    assert!(!screen.has("about-run"));
+    let plain = screen.label(("run", 0usize));
+    assert!(!plain.to_lowercase().contains("buil"), "{plain}");
+    for (made, from, row, about) in [
+        (
+            MadeHere::Build,
+            None,
+            "Build on this computer",
+            "It doesn't start the app",
+        ),
+        (
+            MadeHere::Build,
+            Some("somebody"),
+            "Build on another computer",
+            "that sent it",
+        ),
+        (
+            MadeHere::Run,
+            None,
+            "From a build here",
+            "not what was published",
+        ),
+        (
+            MadeHere::Run,
+            Some("somebody"),
+            "From a build there",
+            "that sent it",
+        ),
+    ] {
+        let first = &mut data.runs.as_mut().unwrap()[0];
+        first.made_here = Some(made);
+        first.from = from.map(str::to_owned);
+        // Also when there is something urgent to say.
+        for sending in [None, Some(Sending::Unsent)] {
+            data.runs.as_mut().unwrap()[0].sending = sending;
+            screen.show(&data);
+            let label = screen.label(("run", 0usize));
+            assert!(label.contains(row), "{label}");
+        }
+        assert!(screen.label("about-run").contains(about));
+    }
 }
 
 #[gpui_kit::test]

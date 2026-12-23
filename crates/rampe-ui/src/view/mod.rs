@@ -34,6 +34,7 @@ use jiff::Timestamp;
 use rampe_core::link::Link;
 use rampe_core::linked::Linked;
 use rampe_core::model::Id;
+use rampe_core::run::MadeHere;
 use rampe_core::store::ReleaseRef;
 
 use crate::model::{self, Intent, Library, Notice, Release, Run, Snapshot, Where};
@@ -784,7 +785,11 @@ impl Launcher {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        let label = format!("{}{more} · {}", run.title, run.lasted(self.now())?);
+        let what = match run.made_here {
+            Some(MadeHere::Build) => "Building ",
+            _ => "",
+        };
+        let label = format!("{what}{}{more} · {}", run.title, run.lasted(self.now())?);
         let id = run.release.clone();
         let known = self.data.release(&id).is_some();
         let run = run.id.clone();
@@ -838,11 +843,12 @@ impl Launcher {
             .into_any_element()
     }
 
-    /// A line of a list: two lines of text and an icon.
+    /// A line of a list: two lines of text and an icon. `label` is for whoever has it read aloud.
     #[allow(clippy::too_many_arguments)]
     fn row(
         &self,
         id: gpui_kit::ElementId,
+        label: SharedString,
         texts: (SharedString, SharedString),
         icon: AnyElement,
         selected: bool,
@@ -855,7 +861,7 @@ impl Launcher {
         let row = h_flex()
             .id(id)
             .role(Role::ListItem)
-            .aria_label(first.clone())
+            .aria_label(label)
             .aria_selected(selected)
             .test_support()
             .w_full()

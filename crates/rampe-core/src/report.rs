@@ -19,7 +19,7 @@ use crate::cleanup::Policy;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::model::{Id, RelativePath, check_text, shortened};
-use crate::run::{Limits, NOTE_LIMIT, Outcome, RunFile, RunRecord, check_args};
+use crate::run::{Limits, MadeHere, NOTE_LIMIT, Outcome, RunFile, RunRecord, check_args};
 use crate::server::{BuildServer, NoteRequest};
 use crate::store::{ReleaseRef, Store};
 
@@ -246,8 +246,17 @@ impl RunRecord {
             && (self.report.is_waiting() || self.is_sent() && self.note_report.is_waiting())
     }
 
-    /// Why nothing about it can go anywhere, if that is because of where its release is from.
+    /// Why nothing about it can go anywhere, also if somebody asks for that: because of where its
+    /// release is from, or because it was a build that went well.
     pub fn why_it_stays(&self) -> Option<String> {
+        if self.made_here == Some(MadeHere::Build)
+            && self.outcome.is_success()
+            && self.received.is_none()
+        {
+            return Some(
+                "it was a build on this computer, and that went well. There, it would pass for somebody who tried the app".to_owned(),
+            );
+        }
         let repository = self.repository.as_ref()?;
         Some(format!(
             "its release is from GitHub ({repository}), where nobody takes reports. So it stays on this computer"

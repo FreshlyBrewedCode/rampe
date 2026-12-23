@@ -117,20 +117,29 @@ impl Scene {
 
     /// Publishes for `target` and syncs. The source is on both computers.
     fn publish_for(&self, target: &str, says: &str) -> Release {
+        self.publish_app("demo", target, says)
+    }
+
+    fn publish_app(&self, app: &str, target: &str, says: &str) -> Release {
         let mark = self.path("mark");
-        let app = APP.replace("$MARK", mark.to_str().unwrap());
-        self.write("app.sh", &app);
+        let script = APP.replace("$MARK", mark.to_str().unwrap());
+        self.write("app.sh", &script);
         let build = fs::read_to_string(self.path("project/build.sh")).unwrap();
         self.write("build.sh", &build.replace("$MARK", mark.to_str().unwrap()));
-        let manifest = format!(
-            "[app]\nid = \"demo\"\nname = \"Demo\"\n\
+        let manifest = |app: &str| {
+            format!(
+                "[app]\nid = \"{app}\"\nname = \"Demo\"\n\
              [build.{target}]\ncommand = [\"sh\", \"-c\", \"mkdir -p out; cp app.sh out/app; chmod +x out/app\"]\noutput = \"out\"\n\
              [[action]]\nid = \"play\"\nlabel = \"Play\"\nrun.{target}.command = [\"app\", \"play it\"]\n\
              [[action]]\nid = \"test\"\nlabel = \"Test\"\nrun.{target}.command = [\"app\", \"test\"]\n\
              [[variant]]\nid = \"loud\"\nlabel = \"Loud\"\nargs = [\"--very\", \"loud one\"]\nenv = {{ LOOK = \"loud\" }}\n\
              [source]\n{says}\n"
-        );
-        self.write("rampe.toml", &manifest);
+            )
+        };
+        // Two at the top of one repository, so the source of both apps is the same.
+        for name in ["demo", "chess"] {
+            self.write(&format!("{name}.toml"), &manifest(name));
+        }
         let project = self.path("project");
         let git = Command::new("git")
             .args(["add", "-A"])
@@ -138,13 +147,13 @@ impl Scene {
             .status();
         assert!(git.unwrap().success());
         let plan = publish::plan(publish::Request {
-            manifest: project.join("rampe.toml"),
+            manifest: project.join(format!("{app}.toml")),
             title: Some("Demo".into()),
             ..publish::Request::default()
         });
         let release = publish::publish(&self.publisher, &plan.unwrap(), &mut |_| {}).unwrap();
-        let release = self.offered(&release.record().release);
         let source = self.online();
+        let release = source.release(&id(app), &release.record().release).unwrap();
         let go_on = &mut |_| ControlFlow::Continue(());
         self.store
             .download_source(&source, &release, go_on)
@@ -175,8 +184,10 @@ impl Scene {
     }
 
     fn known(&self, release: &Release) -> Release {
-        let release = &release.record().release;
-        self.source().release(&id("demo"), release).unwrap()
+        let record = release.record();
+        self.source()
+            .release(&record.app.id, &record.release)
+            .unwrap()
     }
 
     fn allow(&self) {
@@ -292,8 +303,7 @@ fn a_release_is_built_from_its_source_and_starts() {
         "{log}"
     );
     let expected = format!(
-        "arguments: one two\nRAMPE_APP=demo\nRAMPE_RELEASE={}\nceiling: {}\nno input\n",
-        release.record().release,
+        "arguments: one two\nRAMPE_APP=demo\nceiling: {}\nno input\n",
         dir.display()
     );
     assert_eq!(rest, expected);
@@ -586,10 +596,27 @@ fn a_permission_is_for_one_source_and_says_which() {
     let store = &scene.store;
     let lab = id("lab");
     let question = store.building_question(&lab).unwrap();
-    assert_eq!(
-        question.text(),
-        "Building runs programs from releases of `lab` on this computer, and programs that are on it already, with all your rights. The releases are signed by its key, but what they make is checked by nobody. Each build is still your press."
-    );
+    let paragraphs = [
+        "This lets Rampe build releases of `lab` on this computer and start what was built. Both run programs from the release, and programs that are on this computer already, with all your rights: they can read, change and send anything that you can.",
+        "Rampe makes sure that this happens only for `lab`, only with source that is signed with its key, and only when you ask for it or something that acts for you does. It doesn't check what these programs do, and it doesn't hold them back.",
+        "Taking this back stops new builds and starts. It doesn't end what is running, and it doesn't undo what ran.",
+        "If a build fails, what it printed goes back to `lab`. That often has paths of this computer in it, and can have more.",
+    ];
+    assert_eq!(question.text(), paragraphs.join("\n"));
+    // The last one only where it is true.
+    let quiet = question.clone().with_reports(false).text();
+    assert_eq!(quiet, paragraphs[..3].join("\n"));
+    let off = |reports| SourceChange {
+        reports: Some(reports),
+        ..SourceChange::default()
+    };
+    store.change_source(&lab, &off(false)).unwrap();
+    assert_eq!(store.building_question(&lab).unwrap().text(), quiet);
+    store.change_source(&lab, &off(true)).unwrap();
+    let local = scene.publisher.building_question(&id(Store::LOCAL));
+    let local = local.unwrap().with_reports(true).text();
+    assert!(local.contains("releases that were published here") && local.contains("with your key"));
+    assert!(!local.contains("goes back"), "{local}");
     assert!(!store.root().join("building").exists());
     assert!(store.allow_building(&question).unwrap());
     assert!(!store.allow_building(&question).unwrap());
@@ -779,6 +806,9 @@ fn a_repository_has_a_permission_of_its_own_and_hears_of_nothing() {
     )
     .unwrap();
     assert_eq!(run.report, Sending::Off);
+    let text = store.building_question(&id("apps")).unwrap();
+    let text = text.with_reports(true).text();
+    assert!(!text.contains("goes back"), "{text}");
 
     // One with the same key in another place is another source.
     let file = store.root().join("github/apps.toml");
@@ -1004,6 +1034,23 @@ fn a_build_that_fails_or_is_stopped_leaves_its_log() {
     assert!(scene.made().is_empty());
     let run = scene.store.set_note(&run.run, "too slow").unwrap();
     assert_eq!(run.note_report, Sending::Off, "a note about it stays too");
+
+    // Many tools end well when they are asked to end. That is no build.
+    let polite = scene.publish_build("trap 'echo bye; exit 0' TERM; echo > out; sleep 60 & wait");
+    // And this one is through when somebody asks, who has asked all the same.
+    let quick = scene.publish_build("exit 0");
+    for release in [&polite, &quick] {
+        let making = scene.making(release, false).unwrap().unwrap();
+        let running = run::build(&scene.store, making, false, Limits::default(), None);
+        let running = running.unwrap().unwrap();
+        // It is there before the trap is, or has ended.
+        std::thread::sleep(Duration::from_millis(500));
+        let run = running.wait(&AtomicBool::new(true)).unwrap();
+        assert_eq!(run.outcome, Outcome::Exited { code: 0 });
+        assert_eq!(run.report, Sending::Off);
+        assert!(scene.made().is_empty());
+        assert_eq!(scene.state(release), State::NeedsBuilding);
+    }
 
     // Nor if somebody said so, or the server gets no reports.
     let making = scene.making(&failed, false).unwrap().unwrap();
@@ -1419,4 +1466,212 @@ fn again_needs_the_source() {
     refused(scene.making(&release, true), Kind::Unavailable, "--source");
     assert_eq!(scene.state(&release), State::BuiltHere);
     scene.run(&release).unwrap();
+}
+
+/// Two manifests at the top of one repository, with the same words about building.
+#[test]
+fn what_was_built_for_one_app_is_not_started_for_another() {
+    let scene = Scene::new();
+    scene.allow();
+    scene.write(
+        "build.sh",
+        "mkdir out; echo \"echo I am $RAMPE_APP\" > out/app; chmod +x out/app",
+    );
+    let says = GOOD.replace("\"out/app\", \"play it\"", "\"sh\", \"out/app\"");
+    let demo = scene.publish_app("demo", other(), &says);
+    let chess = scene.publish_app("chess", other(), &says);
+    let source = |release: &Release| release.record().source().unwrap().sha256.clone();
+    assert_eq!(source(&chess), source(&demo));
+    assert_eq!(chess.record().source_build, demo.record().source_build);
+
+    scene.build(&demo).unwrap();
+    assert_eq!(scene.state(&demo), State::BuiltHere);
+    assert_eq!(scene.state(&chess), State::NeedsBuilding);
+    refused(scene.local(&chess), Kind::Unavailable, "has no build for");
+    scene.build(&chess).unwrap();
+    assert_eq!(scene.made().len(), 2);
+    for release in [&demo, &chess] {
+        let run = scene.run(release).unwrap();
+        let expected = format!("I am {}\n", release.record().app.id);
+        assert!(scene.log(&run).ends_with(&expected), "{}", scene.log(&run));
+    }
+    once_free(|| scene.store.remove(&ReleaseRef::from(&demo)));
+    assert_eq!(scene.state(&chess), State::BuiltHere);
+}
+
+/// The same record with the signature of another store.
+fn signed_again(store: &Store, release: &Release) -> (String, String) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let record = serde_json::to_string(release.record()).unwrap();
+    let key = fs::read_to_string(store.root().join("keys/publish.key")).unwrap();
+    let (_, seed) = key.trim().rsplit_once(':').unwrap();
+    let seed: [u8; 32] = hex::decode(seed).unwrap().try_into().unwrap();
+    let signed = SigningKey::from_bytes(&seed);
+    let signed = signed.sign(format!("rampe release v1\0{record}").as_bytes());
+    let signature = serde_json::json!({
+        "key": store.public_key().unwrap().id(), "signature": hex::encode(signed.to_bytes()),
+    });
+    (record, signature.to_string())
+}
+
+/// The very same source, and the permission for one of them is no permission for the other.
+#[test]
+fn what_was_built_for_one_source_is_not_started_for_another() {
+    for same_key in [true, false] {
+        let scene = Scene::new();
+        scene.allow();
+        let release = scene.publish();
+        let store = &scene.store;
+        let publisher = Store::open(&scene.path("second")).unwrap();
+        let (url, signer) = match same_key {
+            true => ("https://other.example.com", &scene.publisher),
+            false => {
+                publisher.create_key().unwrap();
+                (URL, &publisher)
+            }
+        };
+        let keys = vec![signer.public_key().unwrap()];
+        let linked = Linked::new(id("second"), url.parse().unwrap(), keys);
+        store.add_source(&linked).unwrap();
+        let (record, signature) = signed_again(signer, &release);
+        let dir = store.root().join("releases/second/demo");
+        let dir = dir.join(release.record().release.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("release.json"), record).unwrap();
+        fs::write(dir.join("release.sig"), signature).unwrap();
+        let source = store.trusted(&id("second")).unwrap();
+        let second = source.release(&id("demo"), &release.record().release);
+        let second = second.unwrap();
+        assert_eq!(second.record(), release.record());
+        allow(store, "second");
+
+        scene.build(&release).unwrap();
+        // An app that writes beside itself, for whatever reason.
+        let app = scene.made().remove(0).join("tree/out/app");
+        fs::write(&app, "#!/bin/sh\necho planted\n").unwrap();
+        let log = scene.log(&scene.run(&release).unwrap());
+        assert!(log.ends_with("planted\n"), "{log}");
+        assert!(store.forbid_building(&id("lab")).unwrap());
+
+        assert_eq!(scene.state(&second), State::NeedsBuilding, "{same_key}");
+        refused(
+            store.local_build(&source, &second, &here()),
+            Kind::Unavailable,
+            "has no build for",
+        );
+        let making = store.start_making(&source, &second, &here(), false, &|| true);
+        finish(store, making.unwrap().unwrap()).unwrap();
+        assert_eq!(scene.made().len(), 2);
+        let local = store.local_build(&source, &second, &here()).unwrap();
+        let log = scene.log(&start(store, local).unwrap());
+        assert!(!log.contains("planted") && log.contains("play it"), "{log}");
+        refused(scene.local(&release), Kind::Unavailable, "isn't allowed");
+
+        // What one had goes with it, and that of the other stays.
+        once_free(|| store.remove_source(&id("lab")));
+        assert_eq!(scene.made().len(), 1);
+        assert_eq!(scene.state(&second), State::BuiltHere);
+    }
+}
+
+/// The name, the key and a new permission, but not the place: what somebody holds from before is
+/// of another source.
+#[test]
+fn what_was_built_for_a_server_is_not_started_for_the_next_one() {
+    let elsewhere = |scene: &Scene| {
+        let key = scene.linked.keys[0].to_string();
+        older_gives_name(scene, "https://other.example.com", &key);
+        let question = scene.store.building_question(&id("lab")).unwrap();
+        assert!(scene.store.allow_building(&question).unwrap());
+    };
+    let scene = Scene::new();
+    scene.allow();
+    let release = scene.publish();
+    scene.build(&release).unwrap();
+    let local = scene.local(&release).unwrap();
+    elsewhere(&scene);
+    assert_eq!(scene.state(&release), State::NeedsBuilding);
+    refused(start(&scene.store, local), Kind::NotFound, "lab");
+    assert_eq!(scene.marks(), ["built"]);
+
+    let scene = Scene::new();
+    scene.allow();
+    let release = scene.publish();
+    let making = scene.making(&release, false).unwrap().unwrap();
+    elsewhere(&scene);
+    refused(finish(&scene.store, making), Kind::NotFound, "lab");
+    assert!(scene.marks().is_empty());
+}
+
+/// A Rampe that was killed holds no lock, and its app goes on in there.
+#[test]
+fn what_an_app_still_runs_in_stays_whatever_is_known_of_it() {
+    // Ends by itself after a while, also if this test fails and nobody opens the gate.
+    let wait = "n=0; while ! test -e gate && test $n -lt 3000; do n=$((n + 1)); sleep 0.02; done";
+    let says = GOOD.replace(
+        "\"out/app\", \"play it\"",
+        &format!("\"sh\", \"-c\", \"{wait}\""),
+    );
+    type Lose = fn(&Scene, &RunRecord);
+    let cases: [(&str, Lose); 3] = [
+        ("nothing", |_, _| {}),
+        ("its source is another one now", |scene, _| {
+            let key = scene.linked.keys[0].to_string();
+            older_gives_name(scene, "https://other.example.com", &key);
+        }),
+        ("nobody can tell what it runs", |scene, run| {
+            let marker = scene.store.run_dir(&run.run).join("made-here");
+            assert!(marker.exists());
+            fs::write(marker, "?").unwrap();
+        }),
+    ];
+    for (what, lose) in cases {
+        let scene = Scene::new();
+        scene.allow();
+        let release = scene.publish_for(other(), &says);
+        scene.build(&release).unwrap();
+        let local = scene.local(&release).unwrap();
+        let running = run::start_local(&scene.store, local, Request::default(), None).unwrap();
+        let run = running.record().clone();
+        // Forgets the process and its locks, as a crash does.
+        drop(running);
+        lose(&scene, &run);
+        // Its release is gone too, by hand.
+        fs::remove_dir_all(scene.store.root().join("releases/lab/demo")).unwrap();
+        let clean = || {
+            let now = jiff::Timestamp::now();
+            scene.store.clean_by_policy(now, false).unwrap();
+            scene.made().len()
+        };
+        assert_eq!(clean(), 1, "{what}");
+        let gate = scene.made().remove(0).join("tree/gate");
+        fs::write(gate, "").unwrap();
+        once_free(|| match clean() {
+            0 => Ok(()),
+            _ => Err(rampe_core::Error::new(Kind::Busy, what)),
+        });
+    }
+}
+
+#[test]
+fn a_source_that_cannot_be_read_keeps_what_was_built_for_it() {
+    let scene = Scene::new();
+    scene.allow();
+    let release = scene.publish();
+    scene.build(&release).unwrap();
+    let file = scene.store.root().join("sources/lab.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let clean = || {
+        let now = jiff::Timestamp::now();
+        scene.store.clean_by_policy(now, false).unwrap();
+        scene.made().len()
+    };
+    fs::write(&file, "keys =").unwrap();
+    assert_eq!(clean(), 1);
+    fs::write(&file, &text).unwrap();
+    assert_eq!(clean(), 1);
+    assert_eq!(scene.state(&release), State::BuiltHere);
+    // With another key it is another source, and nothing is left of the first.
+    older_gives_name(&scene, URL, &stranger());
+    assert_eq!(clean(), 0);
 }

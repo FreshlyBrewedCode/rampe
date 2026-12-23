@@ -17,9 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::made::{MADE_HERE, made_id};
+use crate::made::MADE_HERE;
 use crate::model::{BlobId, Target, size_text};
-use crate::store::{ReleaseRef, Store, StoreLock, files_of};
+use crate::store::{ReleaseRef, Store, StoreLock};
 
 /// A release stays if it is among the newest or young enough. If the store is still too large
 /// after that, the oldest go until it isn't.
@@ -868,10 +868,10 @@ impl Store {
                 .or_default();
             let rank = *next;
             *next += 1;
-            let made = made_id(&record, &Target::current());
+            let made = self.made_id(&release.source, &record, &Target::current());
             let builds_gone = !record.builds().any(|p| self.has_payload(&p.sha256))
                 && !made.is_some_and(|id| self.made_path(&id).exists());
-            let mut blobs = files_of(&record);
+            let mut blobs = self.files_of(&release, &record);
             referenced.extend(blobs.iter().cloned());
             blobs.retain(|blob| self.has_any(blob));
             releases.push(Item {
@@ -1338,7 +1338,8 @@ impl Store {
         let mut found = BTreeSet::new();
         let blobs = |name: &str| files::names(&self.root().join(Path::new(name)));
         let packed = blobs("blobs")?.into_iter();
-        for name in packed.chain(blobs("builds")?).chain(blobs(MADE_HERE)?) {
+        found.extend(self.stray_made()?);
+        for name in packed.chain(blobs("builds")?) {
             if let Ok(blob) = name.parse()
                 && !referenced.contains(&blob)
             {

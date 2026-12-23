@@ -19,6 +19,7 @@ use jiff::{SignedDuration, Timestamp};
 use rampe_core::cleanup::{LastCleanup, OverLimit};
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::Id;
+use rampe_core::run::MadeHere;
 use rampe_core::store::Store;
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event};
@@ -201,6 +202,19 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     scenes.push(scene("10-run", &seen, on_run(run)));
     let (seen, run) = with_log(&|r| r.outcome().starts_with("Ended"));
     scenes.push(scene("11-run-failed", &seen, on_run(run)));
+    // A build on this computer, and a start of what it made.
+    for (name, made) in [
+        ("62-run-build", MadeHere::Build),
+        ("63-run-built-here", MadeHere::Run),
+    ] {
+        let (seen, run) = with_log(&|r| r.made_here == Some(made));
+        scenes.push(scene(name, &seen, on_run(run)));
+    }
+    scenes.push(scene(
+        "64-release-built-here",
+        &data,
+        on_release(&data, "A clock that was built"),
+    ));
     scenes.push(Scene {
         size: (1080., 1640.),
         ..scene("12-storage", &data, on_section(Section::Storage))

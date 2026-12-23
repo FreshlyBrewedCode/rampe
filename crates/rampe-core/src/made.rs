@@ -1,6 +1,7 @@
 //! What was built on this computer from the source of a release.
 //!
-//! It is in `made-here/<id>/tree`, where the source was unpacked and built. `made.json` beside it
+//! It is in `made-here/<id>/tree`, where the source was unpacked and built. The id says for which
+//! app of which source that was, so nothing is started for another one. `made.json` beside it
 //! appears when that has succeeded. The files in `tree` are what programs of the release made, so
 //! nothing in there decides anything, and what is started from it is looked at right before that.
 //!
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::building::Trust;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::linked::gone;
 use crate::model::{BlobId, BuildCommand, Id, ReleaseRecord, SourceBuild, Target};
 use crate::release::Release;
 use crate::source::TrustedSource;
@@ -114,6 +116,10 @@ impl Making {
         &self.trust
     }
 
+    pub(crate) fn id(&self) -> &BlobId {
+        &self.id
+    }
+
     pub(crate) fn tree(&self) -> PathBuf {
         self.dir.join(TREE)
     }
@@ -167,18 +173,26 @@ fn is_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-/// What this platform makes of a release is the same for every release with the same source and the
-/// same words about building it. `None` if it isn't built here.
-pub(crate) fn made_id(record: &ReleaseRecord, target: &Target) -> Option<BlobId> {
-    let says = serde_json::to_vec(record.buildable(target)?).ok()?;
+/// Where what this platform makes of a release goes. `None` if it isn't built here.
+///
+/// It is the same for releases of one app from one `place` with the same source, commit and words
+/// about building it, and those are all that a build gets to know. A program that writes into its
+/// own directory changes it for all of them, so nothing that another permission is for may share
+/// it: neither another app nor another source, also if every byte of their source is the same.
+fn made_id(place: &str, record: &ReleaseRecord, target: &Target) -> Option<BlobId> {
+    let says = record.buildable(target)?;
+    let source = &record.source()?.sha256;
+    let parts = (
+        place,
+        &record.app.id,
+        &record.commit,
+        source,
+        says,
+        target.as_str(),
+    );
     let mut hash = Sha256::new();
     hash.update(CONTEXT);
-    // The first and the last have no line break in them, and JSON has none without being asked.
-    for part in [record.source()?.sha256.as_str().as_bytes(), &says] {
-        hash.update(part);
-        hash.update(b"\n");
-    }
-    hash.update(target.as_str());
+    hash.update(serde_json::to_vec(&parts).ok()?);
     hex::encode(hash.finalize()).parse().ok()
 }
 
@@ -246,6 +260,36 @@ pub(crate) fn ceiling(tree: &Path) -> Option<OsString> {
 }
 
 impl Store {
+    /// Where what is built here of a release from `source` goes, as the source is now. `None` if it
+    /// isn't built here.
+    pub(crate) fn made_id(
+        &self,
+        source: &Id,
+        record: &ReleaseRecord,
+        target: &Target,
+    ) -> Option<BlobId> {
+        // Most releases are not, and then there is nothing to read.
+        record.buildable(target)?;
+        made_id(&self.place_of(source).ok()?, record, target)
+    }
+
+    /// The same for somebody who is about to build it or start it. Fails if it isn't the one that
+    /// they were `given` before.
+    pub(crate) fn check_made_id(
+        &self,
+        _lock: &StoreLock,
+        release: &Release,
+        target: &Target,
+        given: Option<&BlobId>,
+    ) -> Result<BlobId> {
+        let id = self.made_id(release.source(), release.record(), target);
+        match id {
+            Some(id) if given.is_none_or(|given| *given == id) => Ok(id),
+            Some(_) => Err(gone(release.source())),
+            None => Err(self.no_build(release, target)),
+        }
+    }
+
     pub(crate) fn made_path(&self, id: &BlobId) -> PathBuf {
         self.root().join(MADE_HERE).join(id.as_str())
     }
@@ -286,6 +330,44 @@ impl Store {
         Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
     }
 
+    /// What belongs to no release. Nothing if a release or its source can't be read, because it may
+    /// be of that.
+    pub(crate) fn stray_made(&self) -> Result<BTreeSet<BlobId>> {
+        let target = Target::current();
+        let mut strays = self.made_ids()?;
+        if strays.is_empty() {
+            return Ok(strays);
+        }
+        for release in self.release_refs()? {
+            let Ok(record) = self.unchecked_record(&release) else {
+                return Ok(BTreeSet::new());
+            };
+            if record.buildable(&target).is_none() {
+                continue;
+            }
+            match self.place_of(&release.source) {
+                Ok(place) => {
+                    let id = made_id(&place, &record, &target);
+                    strays.retain(|stray| Some(stray) != id.as_ref());
+                }
+                Err(e) if e.kind == Kind::NotFound => {}
+                Err(_) => return Ok(BTreeSet::new()),
+            }
+        }
+        Ok(strays)
+    }
+
+    /// Removes [these](Store::stray_made), after a source has gone.
+    pub(crate) fn discard_strays(&self, lock: &StoreLock) -> Result<()> {
+        let workspace = self.workspace(lock)?;
+        for id in &self.stray_made()? {
+            if !self.is_made_in_use(lock, id)? {
+                workspace.discard(&self.made_path(id))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Removes what was never finished and nobody is at any more.
     pub(crate) fn sweep_made(&self, lock: &StoreLock, workspace: &Workspace) -> Result<()> {
         for id in self.made_ids()? {
@@ -298,11 +380,7 @@ impl Store {
 
     /// How to build a release here, or why that isn't possible. One with a build for this platform
     /// is never built here, so that there is only one answer to what starting it means.
-    fn how_to_build<'a>(
-        &self,
-        release: &'a Release,
-        target: &Target,
-    ) -> Result<(&'a SourceBuild, BlobId)> {
+    fn how_to_build<'a>(&self, release: &'a Release, target: &Target) -> Result<&'a SourceBuild> {
         let record = release.record();
         let current = Target::current();
         if *target != current {
@@ -315,11 +393,9 @@ impl Store {
                 ReleaseRef::from(release)
             )));
         }
-        match (record.buildable(target), made_id(record, target)) {
-            (Some(says), Some(id)) => Ok((says, id)),
-            // The same words as for somebody who wants to start it.
-            _ => Err(self.no_build(release, target)),
-        }
+        // The same words as for somebody who wants to start it.
+        let says = record.buildable(target);
+        says.ok_or_else(|| self.no_build(release, target))
     }
 
     /// Fails if this release can't be built here or nobody has allowed it. For whoever would have
@@ -331,10 +407,11 @@ impl Store {
         release: &Release,
         target: &Target,
     ) -> Result<bool> {
-        let (_, id) = self.how_to_build(release, target)?;
+        self.how_to_build(release, target)?;
         let trust = Trust::of(source, release)?;
-        self.check_building(&self.lock()?, &trust)?;
-        Ok(self.is_made(&id))
+        let lock = self.lock()?;
+        self.check_building(&lock, &trust)?;
+        Ok(self.is_made(&self.check_made_id(&lock, release, target, None)?))
     }
 
     /// Checks the source of a release and unpacks it to where it is going to be built, if building
@@ -351,14 +428,15 @@ impl Store {
         again: bool,
         go_on: &dyn Fn() -> bool,
     ) -> Result<Option<Making>> {
-        let (_, id) = self.how_to_build(release, target)?;
+        self.how_to_build(release, target)?;
         let trust = Trust::of(source, release)?;
         let name = ReleaseRef::from(release);
-        let dir = self.made_path(&id);
         let payload = source_of(release)?;
         let (making, file) = {
             let lock = self.lock()?;
             self.check_building(&lock, &trust)?;
+            let id = self.check_made_id(&lock, release, target, None)?;
+            let dir = self.made_path(&id);
             if !again && self.is_made(&id) {
                 return Ok(None);
             }
@@ -406,10 +484,11 @@ impl Store {
         release: &Release,
         target: &Target,
     ) -> Result<LocalBuild> {
-        let (_, id) = self.how_to_build(release, target)?;
+        self.how_to_build(release, target)?;
         let trust = Trust::of(source, release)?;
         let lock = self.lock()?;
         self.check_building(&lock, &trust)?;
+        let id = self.check_made_id(&lock, release, target, None)?;
         if !self.is_made(&id) {
             return Err(self.no_build(release, target));
         }
@@ -464,11 +543,13 @@ mod tests {
             payload
         };
         let build = serde_json::json!({"kind": "build", "target": "macos-x86_64"});
-        let record = |id: &str, digit: &str, argument: &str| {
+        let commit =
+            |digit: &str, dirty| serde_json::json!({"id": digit.repeat(40), "dirty": dirty});
+        let record = |app: &str, id: &str, digit: &str, argument: &str, commit| {
             let json = serde_json::json!({
-                "format": 3, "app": {"id": "demo", "name": "Demo"},
+                "format": 3, "app": {"id": app, "name": "Demo"},
                 "release": id, "version": "1", "title": "First", "notes": "",
-                "created": "2026-01-01T00:00:00Z", "commit": null, "variants": [],
+                "created": "2026-01-01T00:00:00Z", "commit": commit, "variants": [],
                 "actions": [{"id": "play", "label": "Play",
                     "run": {"macos-x86_64": {"command": ["run.sh"]}}}],
                 "payloads": [
@@ -481,13 +562,25 @@ mod tests {
         };
         let [linux, mac, built] =
             ["linux-x86_64", "macos-arm64", "macos-x86_64"].map(|name| name.parse().unwrap());
-        let first = made_id(&record("r1", "1", "all"), &linux);
+        let clean = || commit("a", false);
+        let one = record("demo", "r1", "1", "all", clean());
+        let first = made_id("lab", &one, &linux);
         assert!(first.is_some());
-        assert_eq!(first, made_id(&record("r2", "1", "all"), &linux));
-        assert_ne!(first, made_id(&record("r1", "2", "all"), &linux));
-        assert_ne!(first, made_id(&record("r1", "1", "some"), &linux));
-        assert_ne!(first, made_id(&record("r1", "1", "all"), &mac));
-        assert_eq!(made_id(&record("r1", "1", "all"), &built), None);
+        let same = record("demo", "r2", "1", "all", clean());
+        assert_eq!(first, made_id("lab", &same, &linux));
+        for other in [
+            record("chess", "r1", "1", "all", clean()),
+            record("demo", "r1", "2", "all", clean()),
+            record("demo", "r1", "1", "some", clean()),
+            record("demo", "r1", "1", "all", commit("b", false)),
+            record("demo", "r1", "1", "all", commit("a", true)),
+            record("demo", "r1", "1", "all", serde_json::Value::Null),
+        ] {
+            assert_ne!(first, made_id("lab", &other, &linux), "{other:?}");
+        }
+        assert_ne!(first, made_id("elsewhere", &one, &linux));
+        assert_ne!(first, made_id("lab", &one, &mac));
+        assert_eq!(made_id("lab", &one, &built), None);
     }
 
     #[test]

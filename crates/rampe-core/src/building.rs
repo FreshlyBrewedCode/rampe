@@ -2,8 +2,12 @@
 //!
 //! A person allows it for one source at a time, and that is a file `building/<name>.toml`. It is
 //! there only while it is allowed, and says for which address or repository and for which keys. So
-//! a source that gets the name later has no permission from it, also if an older Rampe gave it the
-//! name and doesn't know the file. A file that can't be read allows nothing.
+//! another source that gets the name later has no permission from it, also if an older Rampe gave
+//! it the name and doesn't know the file. A file that can't be read allows nothing.
+//!
+//! It outlasts one thing: an older Rampe leaves it here when it removes the source. If the same
+//! address or repository gets the same name with the same keys again, also from an older Rampe, it
+//! is allowed without a question. When this version removes or adds a source, the file goes.
 
 use std::fs;
 use std::io;
@@ -48,6 +52,8 @@ fn texts(keys: &[PublicKey]) -> Vec<String> {
 pub struct BuildingQuestion {
     source: Id,
     about: BuildingFile,
+    /// Whether what a failed build printed goes back to the source.
+    reports: bool,
 }
 
 impl BuildingQuestion {
@@ -55,16 +61,34 @@ impl BuildingQuestion {
         &self.source
     }
 
-    /// What it means, in full. Whoever asks shows all of it.
+    /// The same if somebody changes in one go whether reports are sent.
+    pub fn with_reports(self, reports: bool) -> Self {
+        let reports = reports && self.about.url.is_some();
+        BuildingQuestion { reports, ..self }
+    }
+
+    /// What it means, in full. Whoever asks shows all of it. Each line is a paragraph.
     pub fn text(&self) -> String {
         let name = &self.source;
-        let (whose, key) = match name.as_str() {
-            Store::LOCAL => ("releases that were published here".to_owned(), "your key"),
-            _ => (format!("releases of `{name}`"), "its key"),
+        let (whose, only, key) = match name.as_str() {
+            Store::LOCAL => (
+                "releases that were published here".to_owned(),
+                "these".to_owned(),
+                "your",
+            ),
+            _ => (format!("releases of `{name}`"), format!("`{name}`"), "its"),
         };
-        format!(
-            "Building runs programs from {whose} on this computer, and programs that are on it already, with all your rights. The releases are signed by {key}, but what they make is checked by nobody. Each build is still your press."
-        )
+        let mut text = format!(
+            "This lets Rampe build {whose} on this computer and start what was built. Both run programs from the release, and programs that are on this computer already, with all your rights: they can read, change and send anything that you can.\n\
+             Rampe makes sure that this happens only for {only}, only with source that is signed with {key} key, and only when you ask for it or something that acts for you does. It doesn't check what these programs do, and it doesn't hold them back.\n\
+             Taking this back stops new builds and starts. It doesn't end what is running, and it doesn't undo what ran."
+        );
+        if self.reports {
+            text += &format!(
+                "\nIf a build fails, what it printed goes back to `{name}`. That often has paths of this computer in it, and can have more."
+            );
+        }
+        text
     }
 }
 
@@ -151,11 +175,27 @@ impl Store {
         )))
     }
 
+    /// What identifies a source, whatever its name is on this computer: its address or repository,
+    /// and its keys. What was published here has only its key. In a form to make a hash of.
+    pub(crate) fn place_of(&self, name: &Id) -> Result<String> {
+        let BuildingFile {
+            url,
+            repository,
+            api,
+            keys,
+        } = self.building_file(name)?;
+        serde_json::to_string(&(url, repository, api, keys))
+            .map_err(|e| Error::new(Kind::Io, format!("can't write what `{name}` is: {e}")))
+    }
+
     /// The question to ask before [`allow_building`](Store::allow_building).
     pub fn building_question(&self, name: &Id) -> Result<BuildingQuestion> {
+        let about = self.building_file(name)?;
+        let reports = about.url.is_some() && self.source(name)?.reports;
         Ok(BuildingQuestion {
             source: name.clone(),
-            about: self.building_file(name)?,
+            about,
+            reports,
         })
     }
 

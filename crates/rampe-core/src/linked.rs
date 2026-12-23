@@ -650,6 +650,8 @@ impl Store {
         for release in &releases {
             self.remove_release(lock, release)?;
         }
+        // Without the file of the source, nobody could tell what that had for its releases.
+        self.discard_strays(lock)?;
         // Whoever adds one with this name again starts anew.
         self.forget_removed(lock, name, &|_, _| false)
     }

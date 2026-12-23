@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
-use crate::made::{LocalBuild, Making, ceiling, made_id, program};
+use crate::made::{LocalBuild, MADE_HERE, Making, ceiling, program};
 use crate::model::{Action, BlobId, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::release::Release;
 use crate::report::{Received, Sending, check_file_path, dropped_path};
@@ -208,7 +208,8 @@ struct Launch<'a> {
     shown: String,
     args: &'a [String],
     dir: &'a Path,
-    made_here: Option<MadeHere>,
+    /// Which of the two it is, and in which directory of `made-here`.
+    made: Option<(MadeHere, &'a BlobId)>,
     /// Whether the report goes back from the start.
     reports: bool,
 }
@@ -276,7 +277,7 @@ pub fn start(
         shown: launch.program.to_string(),
         args: &launch.args,
         dir: &root,
-        made_here: None,
+        made: None,
         reports: !request.keep_report && sends_reports(store, build.release())?,
     };
     let limits = request.limits;
@@ -307,6 +308,7 @@ pub fn start_local(
     // source.
     let lock = store.lock()?;
     store.check_building(&lock, build.trust())?;
+    store.check_made_id(&lock, build.release(), build.target(), Some(build.id()))?;
     if !store.is_made(build.id()) {
         return Err(store.no_build(build.release(), build.target()));
     }
@@ -321,7 +323,7 @@ pub fn start_local(
         shown: command.program().to_owned(),
         args: &command.words()[1..],
         dir: &root,
-        made_here: Some(MadeHere::Run),
+        made: Some((MadeHere::Run, build.id())),
         reports,
     };
     let launched = launch_with(store, lock, what, request, echo)?;
@@ -370,6 +372,7 @@ fn launch_build(
     let reports = !keep_report && sends_reports(store, release)?;
     let lock = store.lock()?;
     store.check_building(&lock, making.trust())?;
+    store.check_made_id(&lock, release, making.target(), Some(making.id()))?;
     let says = release.record().buildable(making.target());
     let says = says.ok_or_else(|| store.no_build(release, making.target()))?;
     let Some(command) = &says.build else {
@@ -385,7 +388,7 @@ fn launch_build(
         shown: command.program().to_owned(),
         args: &command.words()[1..],
         dir: &root,
-        made_here: Some(MadeHere::Build),
+        made: Some((MadeHere::Build, making.id())),
         reports,
     };
     let request = Request {
@@ -404,7 +407,8 @@ fn launch_with(
     request: Request,
     echo: Option<Box<dyn Write + Send>>,
 ) -> Result<Launched> {
-    let is_build = what.made_here == Some(MadeHere::Build);
+    let made_here = what.made.map(|(made, _)| made);
+    let is_build = made_here == Some(MadeHere::Build);
     let started = files::now();
     let sending = |sends| match sends {
         true => Sending::Unsent,
@@ -419,7 +423,7 @@ fn launch_with(
         target: what.target.clone(),
         action: what.action,
         variant: what.variant.map(|v| v.id.clone()),
-        made_here: what.made_here,
+        made_here,
         args: request.args,
         note_written: request.note.as_ref().map(|_| started),
         note_report: sending(sends && request.note.is_some()),
@@ -434,11 +438,11 @@ fn launch_with(
         report: sending(sends),
         received: None,
     };
-    let (dir, lock) = create_run(store, &guard, &record)?;
+    let (dir, lock) = create_run(store, &guard, &record, what.made.map(|(_, id)| id))?;
     let log_path = dir.join("output.log");
     let log = File::create(&log_path).at(&log_path)?;
     let mut log = Log::new(log, request.limits.output);
-    let line = what.made_here.map(|made| first_line(made, &record.release));
+    let line = made_here.map(|made| first_line(made, &record.release));
     let line = line.unwrap_or_default();
     log.write(line.as_bytes());
     let log = Arc::new(Mutex::new(log));
@@ -457,13 +461,14 @@ fn launch_with(
             }
         }
         // There is no repository in what was unpacked, and one further up is about something else.
-        if what.made_here.is_some()
+        if made_here.is_some()
             && let Some(dirs) = ceiling(what.dir)
         {
             command.env("GIT_CEILING_DIRECTORIES", dirs);
         }
         command.envs(what.variant.iter().flat_map(|v| &v.env));
         match is_build {
+            // Not the release: others with the same id get what is built here too.
             true => {
                 let commit = what.release.record().commit.as_ref();
                 command.envs(commit.map(|c| ("RAMPE_COMMIT", &c.id)));
@@ -471,12 +476,12 @@ fn launch_with(
             false => {
                 command
                     .env("RAMPE_RUN_DIR", dir.join("files"))
-                    .env("RAMPE_RUN_ID", record.run.as_str());
+                    .env("RAMPE_RUN_ID", record.run.as_str())
+                    .env("RAMPE_RELEASE", record.release.release.as_str());
             }
         }
         command
             .env("RAMPE_APP", record.release.app.as_str())
-            .env("RAMPE_RELEASE", record.release.release.as_str())
             .envs(what.variant.map(|v| ("RAMPE_VARIANT", v.id.as_str())))
             // Its own group, so that stopping it also stops what it started.
             .process_group(0);
@@ -645,7 +650,12 @@ fn unknown<'a>(what: &str, id: &Id, known: impl Iterator<Item = &'a Id>) -> Erro
 }
 
 /// Makes the run's directory with its lock held before anybody else can see it.
-fn create_run(store: &Store, guard: &StoreLock, record: &RunRecord) -> Result<(PathBuf, File)> {
+fn create_run(
+    store: &Store,
+    guard: &StoreLock,
+    record: &RunRecord,
+    made: Option<&BlobId>,
+) -> Result<(PathBuf, File)> {
     let workspace = store.workspace(guard)?;
     let new = workspace.path("run");
     fs::create_dir_all(new.join("files")).at(&new)?;
@@ -653,6 +663,9 @@ fn create_run(store: &Store, guard: &StoreLock, record: &RunRecord) -> Result<(P
     lock.lock().at(&new)?;
     files::write_synced(&new.join("run.json"), &json(record)?)?;
     write_origin(&new, record.repository.as_ref())?;
+    if let Some(id) = made {
+        files::write_synced(&new.join(MADE_HERE), format!("{id}\n").as_bytes())?;
+    }
     let dir = store.runs_dir().join(record.run.as_str());
     fs::rename(&new, &dir).at(&dir)?;
     files::sync_dir(&store.runs_dir())?;
@@ -728,7 +741,8 @@ impl Running {
         let mut built = Ok(());
         if let Held::Making { making, reports } = self.held {
             // Before anything is written: a disk that is full may be full of this.
-            built = match status.success() {
+            // Many tools end well when they are asked to end, with half of the work done.
+            built = match status.success() && !stopped {
                 true => making.finish(&self.store, Some(&self.record.run)),
                 false => making.discard(&self.store),
             };
@@ -768,7 +782,9 @@ impl Running {
             // Signals are sent only between this check and the next, when the process id can't
             // have been given to another process yet.
             if let Some(status) = self.child.try_wait().map_err(failed)? {
-                return Ok((status, asked.is_some()));
+                // Whoever asked just as it ended has asked too.
+                let stopped = asked.is_some() || stop.load(Ordering::Relaxed);
+                return Ok((status, stopped));
             }
             match asked {
                 None if stop.load(Ordering::Relaxed) => {
@@ -1124,15 +1140,17 @@ impl Store {
     }
 
     /// What was built here and has a process in it, a build or an app. `None` for one of which
-    /// nobody can tell. The launcher may be gone.
+    /// nobody can tell. The launcher may be gone, and the release and its source may have changed,
+    /// so each run says itself which one it is.
     pub(crate) fn live_made(&self) -> Result<BTreeSet<Option<BlobId>>> {
         let mut live = BTreeSet::new();
         for run in self.run_ids()? {
             if self.is_live(&run)? {
-                let run = self.read_run(&run)?;
-                if run.made_here.is_some() {
-                    let record = self.unchecked_record(&run.release).ok();
-                    live.insert(record.and_then(|record| made_id(&record, &run.target)));
+                let path = self.run_dir(&run).join(MADE_HERE);
+                match files::read_small(&path, 100) {
+                    Err(_) if !path.exists() => {}
+                    Err(_) => _ = live.insert(None),
+                    Ok(id) => _ = live.insert(String::from_utf8_lossy(&id).trim().parse().ok()),
                 }
             }
         }

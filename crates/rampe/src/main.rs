@@ -25,7 +25,7 @@ use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
 use rampe_core::run::{RunListing, RunRecord};
 use rampe_core::source::{Listing, TrustedSource};
-use rampe_core::store::{FileState, State, Store};
+use rampe_core::store::{FileState, ReleaseRef, State, Store};
 use rampe_core::{Error, Kind, Result, publish, run};
 use serde_json::json;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -673,6 +673,12 @@ fn run(store: &Store, args: Run, json: bool) -> Result<(Output, u8)> {
     let running = match from_source {
         true => {
             let build = store.local_build(&source, &release, &target)?;
+            // The last look before it starts.
+            if signals.has_stopped() {
+                let name = ReleaseRef::from(&release);
+                let message = format!("{name} was not started, because somebody asked to stop");
+                return Err(Error::new(Kind::BuildFailed, message));
+            }
             run::start_local(store, build, request, echo)
         }
         false => {

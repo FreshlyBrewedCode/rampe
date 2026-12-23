@@ -23,7 +23,6 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
 use crate::keys::{PublicKey, SecretKey};
-use crate::made::made_id;
 use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target, size_text};
 use crate::release::{Release, Unverified};
 use crate::repositories::{origin_of, write_origin};
@@ -632,14 +631,14 @@ impl Store {
         // An unreadable record has no known files. Cleanup finds them.
         let mut files: Vec<BlobId> = self
             .unchecked_record(release)
-            .map(|r| files_of(&r).into_iter().collect())
+            .map(|r| self.files_of(release, &r).into_iter().collect())
             .unwrap_or_default();
         let workspace = self.workspace(lock)?;
         workspace.discard(&dir)?;
         for other in self.release_refs()? {
             match self.unchecked_record(&other) {
                 Ok(record) => {
-                    let needed = files_of(&record);
+                    let needed = self.files_of(&other, &record);
                     files.retain(|file| !needed.contains(file));
                 }
                 // It may use any of them.
@@ -652,7 +651,19 @@ impl Store {
         Ok(())
     }
 
-    /// Removes what is here under one of the names that [`files_of`] has.
+    /// The names of all that a release can have in the store: its payloads, and what was built here
+    /// from its source. The latter goes and counts with the former.
+    pub(crate) fn files_of(
+        &self,
+        release: &ReleaseRef,
+        record: &ReleaseRecord,
+    ) -> BTreeSet<BlobId> {
+        let payloads = record.payloads.iter().map(|p| p.sha256.clone());
+        let made = self.made_id(&release.source, record, &Target::current());
+        payloads.chain(made).collect()
+    }
+
+    /// Removes what is here under one of the names that [`files_of`](Store::files_of) has.
     pub(crate) fn discard_payload(
         &self,
         lock: &StoreLock,
@@ -695,7 +706,8 @@ impl Store {
             None => match record.source() {
                 Some(_) if record.buildable(target).is_some() => {
                     let allowed = self.allows_building(release.source());
-                    let made = made_id(record, target).is_some_and(|id| self.is_made(&id));
+                    let made = self.made_id(release.source(), record, target);
+                    let made = made.is_some_and(|id| self.is_made(&id));
                     match (made, allowed) {
                         (true, true) => State::BuiltHere,
                         (false, _) if self.source_is_gone(release, target) => State::Expired,
@@ -715,7 +727,7 @@ impl Store {
         self.build_path(blob).is_dir() || self.blob_path(blob).is_file()
     }
 
-    /// Whether anything is here under one of the names that [`files_of`] has.
+    /// Whether anything is here under one of the names that [`files_of`](Store::files_of) has.
     pub(crate) fn has_any(&self, blob: &BlobId) -> bool {
         self.has_payload(blob) || self.made_path(blob).exists()
     }
@@ -1318,15 +1330,6 @@ impl Read for Stoppable<'_> {
             false => self.file.read(buffer),
         }
     }
-}
-
-/// The names of all that a release can have in the store: its payloads, and what was built here
-/// from its source. The latter goes and counts with the former.
-pub(crate) fn files_of(record: &ReleaseRecord) -> BTreeSet<BlobId> {
-    let payloads = record.payloads.iter().map(|p| p.sha256.clone());
-    payloads
-        .chain(made_id(record, &Target::current()))
-        .collect()
 }
 
 pub(crate) fn source_of(release: &Release) -> Result<&Payload> {
