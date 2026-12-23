@@ -2018,6 +2018,22 @@ impl Private {
         format!("{}\n{REPOSITORY}\n{TOKEN}\n", self.github.url())
     }
 
+    /// Follows the source without waiting for an hour if it should be there at once: the source
+    /// goes before that, which ends it.
+    fn soon<T>(&self, follows: impl FnOnce() -> T) -> T {
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if is_done.recv_timeout(Duration::from_secs(20)).is_err() {
+                    let _ = self.launcher.store.remove_added(&id("apps"));
+                }
+            });
+            let result = follows();
+            let _ = done.send(());
+            result
+        })
+    }
+
     /// Fails to sync, without a word about the token.
     #[track_caller]
     fn fails(&self) -> String {
@@ -2077,7 +2093,12 @@ fn a_token_is_a_file_that_nobody_else_can_read() {
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     scene.set("another");
+    // Never into a file that is there: somebody could have that open, or it could lead elsewhere.
+    let (open, kept) = (0o666, scene.launcher.store.root().join("kept"));
+    fs::set_permissions(&file, fs::Permissions::from_mode(open)).unwrap();
+    fs::hard_link(&file, &kept).unwrap();
     scene.set(TOKEN);
+    assert!(!fs::read_to_string(&kept).unwrap().contains(TOKEN));
     assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700));
     assert_eq!(fs::read_to_string(&file).unwrap(), scene.text());
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -2147,6 +2168,12 @@ fn a_token_for_something_else_is_not_sent() {
     assert!(scene.fails().contains("it wasn't asked"));
     assert!(scene.github.asked().is_empty());
     fs::remove_file(scene.file("apps")).unwrap();
+    fs::remove_dir(scene.file("")).unwrap();
+    let dir = scene.launcher.store.root().join("tokens");
+    fs::write(&dir, "").unwrap();
+    assert!(scene.fails().contains("it wasn't asked"));
+    assert!(scene.github.asked().is_empty());
+    fs::remove_file(dir).unwrap();
     scene.set(TOKEN);
     scene.download(&one).unwrap();
 
@@ -2201,10 +2228,13 @@ fn a_token_that_does_not_work_is_not_tried_again() {
                     asked
                 });
                 let start = Instant::now();
-                let mut result = follow.next(store);
-                while asks_again && result.is_err() {
-                    result = follow.next(store);
-                }
+                let result = scene.soon(|| {
+                    let mut result = follow.next(store);
+                    while asks_again && result.is_err() {
+                        result = follow.next(store);
+                    }
+                    result
+                });
                 // At once when there is another one.
                 let new = result.unwrap().new.len();
                 assert!(start.elapsed() < Duration::from_secs(5));
@@ -2307,7 +2337,7 @@ fn with_a_token_each_look_is_at_the_whole_list() {
         releases.pop();
     });
     scene.github.asked();
-    follow.next(store).unwrap();
+    scene.soon(|| follow.next(store)).unwrap();
     assert!(store.release_refs().unwrap().is_empty());
     for asked in scene.github.asked() {
         assert!(asked.headers.contains_key("if-none-match"), "{asked:?}");
@@ -2588,6 +2618,48 @@ fn a_rename_that_was_interrupted_loses_no_token() {
             assert_eq!(scene.launcher.titles(name).len(), 2, "{what}");
         }
     }
+}
+
+/// The repository keeps its name if its new one can't be had, and its token too.
+#[test]
+fn a_rename_that_cannot_be_finished_leaves_the_token() {
+    let journal = r#"{"from": "apps", "to": "games"}"#;
+    // Something is where its releases should go.
+    let scene = Private::new();
+    let store = &scene.launcher.store;
+    let root = store.root();
+    scene.give("One");
+    scene.sync().unwrap();
+    fs::create_dir_all(root.join("releases/games")).unwrap();
+    fs::write(root.join("releases/games/mine"), "").unwrap();
+    fs::write(root.join("github/rename.json"), journal).unwrap();
+    let _ = store.remove_token(&id("more"));
+    assert!(!root.join("github/rename.json").exists());
+    assert!(scene.file("apps").exists() && !scene.file("games").exists());
+    scene.sync().unwrap();
+
+    // A build server has the new name, and something of a token is there.
+    fs::remove_file(root.join("releases/games/mine")).unwrap();
+    take_name(&scene);
+    fs::rename(
+        root.join("sources/apps.toml"),
+        root.join("sources/games.toml"),
+    )
+    .unwrap();
+    fs::write(scene.file("games"), "of somebody else").unwrap();
+    fs::write(root.join("github/rename.json"), journal).unwrap();
+    assert!(!store.remove_token(&id("more")).unwrap());
+    assert_eq!(
+        fs::read_to_string(scene.file("apps")).unwrap(),
+        scene.text()
+    );
+    fs::remove_file(root.join("sources/games.toml")).unwrap();
+
+    // Nobody can say which name it has. A cleanup takes nothing for lost then.
+    fs::rename(scene.file("apps"), scene.file("games")).unwrap();
+    fs::create_dir(root.join("github/rename.json")).unwrap();
+    let _ = store.clean_by_policy(Timestamp::now(), false);
+    assert!(scene.file("games").exists());
 }
 
 /// An older Rampe removes and renames a repository and leaves its token.

@@ -106,7 +106,7 @@ pub fn token_use(store: &Store, source: &LinkedRepository) -> String {
     match token.problem {
         None => format!("is read with a token{since}"),
         Some(why) => format!(
-            "has a token{since} that can't be used: {}",
+            "has a token{since}, but it can't be used: {}",
             output::continued(&why)
         ),
     }

@@ -12,9 +12,9 @@
 //! wipe it, and whoever could read this memory can read the file.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -185,9 +185,8 @@ impl Store {
         let lock = self.lock_for(&linked.clone().into())?;
         let path = self.token_path(&linked.name);
         let dir = self.root().join("tokens");
-        let made = DirBuilder::new().recursive(true).mode(0o700).create(&dir);
-        made.at(&dir)?;
-        // It can be here already, from a copy of the store for example.
+        fs::create_dir_all(&dir).at(&dir)?;
+        // Also if it was here already, from a copy of the store for example.
         fs::set_permissions(&dir, Permissions::from_mode(0o700)).at(&dir)?;
         let workspace = self.workspace(&lock)?;
         let new = workspace.path("token");

@@ -142,7 +142,7 @@ rampe sync games                                           # shows whether it wo
 ```
 
 - Make a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for this one repository with the permission *Contents: read-only* and no other. It can then read this repository and what is public, and change nothing.
-- **It is a file in the store that every program of yours can read**, also an app that Rampe starts. So don't use a classic token or that of `gh`: they can write to everything that you can. Rampe warns about those and takes them, because in somebody else's repository a classic one can be the only kind that works.
+- **It is a file in the store that every program of yours can read**, also an app that Rampe starts. So don't use a classic token or that of `gh`: whoever has one that reads a private repository can also write to all of yours. Rampe warns about those and takes them, because in somebody else's repository a classic one can be the only kind that works.
 - A token ends some day, after 30 days if you don't choose. Then `sync` says so, and you set another one. To take one back, delete it on GitHub too: `--remove` only forgets it here.
 - Agents: a token is the person's to give. Never put one into a command, a link or a variable.
 
