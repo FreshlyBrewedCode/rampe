@@ -1,5 +1,5 @@
-//! Does what the window asks for, on threads of its own, and tells it what the store and the
-//! build servers look like now. The window never waits for any of it.
+//! Does what the window asks for, on threads of its own, and tells it what the store, the build
+//! servers and the repositories on GitHub look like now. The window never waits for any of it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
@@ -14,17 +14,18 @@ use jiff::Timestamp;
 use rampe_core::ahead::{Care, Space};
 use rampe_core::changes::Changes;
 use rampe_core::cleanup::{Cleaned, Usage};
+use rampe_core::github;
 use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::login::{self, SearchPath};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Effort;
-use rampe_core::repositories::Added;
+use rampe_core::repositories::{Added, LinkedRepository};
 use rampe_core::run::Running;
 use rampe_core::server::PolicyRequest;
 use rampe_core::source::Refused;
 use rampe_core::store::{self, ReleaseRef, Store};
-use rampe_core::sync::{self, Follow, Synced};
+use rampe_core::sync::{self, Follow, Handle, Synced};
 use rampe_core::{Error, Kind, Result, run};
 
 use crate::load;
@@ -32,6 +33,7 @@ use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
     Step, Where,
 };
+use crate::repository::{self, Standing};
 use crate::settings::{PolicyChange, Saving};
 
 /// How often to look for changes that another process made.
@@ -76,6 +78,8 @@ pub struct Pace {
     /// How often to see whether a cleanup is due.
     pub look: Duration,
     pub care: Care,
+    /// How often a repository is asked. A build server says by itself when something is new.
+    pub github: github::Pace,
 }
 
 impl Default for Pace {
@@ -86,6 +90,7 @@ impl Default for Pace {
             longest_rest: Duration::from_secs(60 * 60),
             look: Duration::from_secs(5),
             care: Care::default(),
+            github: github::Pace::default(),
         }
     }
 }
@@ -139,10 +144,11 @@ struct Live {
     /// What goes to each build server. Gone when there is nothing left.
     outboxes: BTreeMap<Id, Outbox>,
     servers: BTreeMap<Id, Followed>,
+    repositories: BTreeMap<Id, FollowedRepository>,
     /// Changes of cleanup policies from this window.
     policies: BTreeMap<Where, Changing>,
-    /// Changes of build servers and of how they are used, one after the other in the order that
-    /// somebody asked for them. `None` while nobody works on them.
+    /// Changes of sources and of how they are used, one after the other in the order that somebody
+    /// asked for them. `None` while nobody works on them.
     changes: Option<VecDeque<Intent>>,
     /// Somebody wants to know what every build server keeps, also one that is added later.
     measuring: bool,
@@ -322,7 +328,80 @@ impl Followed {
     }
 }
 
+/// A repository while this window follows it.
+struct FollowedRepository {
+    linked: LinkedRepository,
+    gone: Flag,
+    /// Reaches the thread that waits for the time of the next question.
+    handle: Handle,
+    standing: Standing,
+    /// Somebody wants to know now.
+    looking: bool,
+    /// What it offers and what isn't accepted.
+    refused: Vec<Refused>,
+}
+
+impl FollowedRepository {
+    /// Asks at once and doesn't wait for its turn. Before the time that GitHub named nobody can
+    /// have that, so nothing pretends to look.
+    fn look_now(&mut self) {
+        if !matches!(self.standing, Standing::Rests(_)) {
+            self.looking = true;
+            self.handle.look_now();
+        }
+    }
+
+    fn end(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+        self.handle.stop();
+    }
+
+    /// What came of a look.
+    fn learn(&mut self, result: std::result::Result<&Synced, &Error>) {
+        self.looking = false;
+        self.standing = match result {
+            Ok(synced) => Standing::after(synced.unfinished),
+            Err(e) => Standing::failed(e, words(e)),
+        };
+        let Ok(synced) = result else { return };
+        // A look that GitHub broke off says nothing about the ones that it didn't get to.
+        if !matches!(self.standing, Standing::Rests(_)) {
+            self.refused.clear();
+        }
+        let new = |refused: &Refused| {
+            let mut known = self.refused.iter();
+            !known.any(|old| (&old.app, &old.release) == (&refused.app, &refused.release))
+        };
+        let new: Vec<_> = synced.refused.iter().filter(|r| new(r)).cloned().collect();
+        self.refused.extend(new);
+    }
+}
+
 impl Live {
+    /// The same as [`followed`](Live::followed) for a repository.
+    fn followed_repository(&mut self, name: &Id, gone: &Flag) -> Option<&mut FollowedRepository> {
+        let repository = self.repositories.get_mut(name)?;
+        Arc::ptr_eq(&repository.gone, gone).then_some(repository)
+    }
+
+    /// Whether a source that isn't this computer would give its files now.
+    fn answers(&self, source: &Id) -> bool {
+        match (self.servers.get(source), self.repositories.get(source)) {
+            (Some(server), _) => server.answer == Some(Ok(())),
+            (None, Some(repository)) => matches!(repository.standing, Standing::Answered(_)),
+            (None, None) => false,
+        }
+    }
+
+    /// What is prepared of this app, if anybody follows its source.
+    fn preparing_of(&self, release: &ReleaseRef) -> Option<Preparation> {
+        let server = self.servers.get(&release.source);
+        let server = server.map(|server| &server.linked.preparing);
+        let repository = self.repositories.get(&release.source);
+        let repository = repository.map(|repository| &repository.linked.preparing);
+        Some(server.or(repository)?.of(&release.app))
+    }
+
     /// The server that the thread with this flag follows. Another one may have its name by now.
     fn followed(&mut self, name: &Id, gone: &Flag) -> Option<&mut Followed> {
         let server = self.servers.get_mut(name)?;
@@ -362,6 +441,10 @@ fn locked(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
 }
 
 fn words(e: &Error) -> String {
+    // The error's own say what to type into a terminal.
+    if let Some(trouble) = e.token_trouble() {
+        return repository::trouble(trouble).into();
+    }
     model::plain(&model::sentence(&e.message))
 }
 
@@ -468,20 +551,26 @@ impl Work {
             Intent::Download(release) => self.download(release),
             Intent::Build { release, again } => self.build(release, again),
             Intent::ChangePolicy(at, change) => self.change_policy(at, change),
+            Intent::LookNow(name) => self.look_now(&name),
             Intent::AddServer(_)
             | Intent::ForgetServer(_)
             | Intent::RenameServer(..)
+            | Intent::AddRepository(_)
+            | Intent::ForgetRepository(_)
+            | Intent::RenameRepository(..)
+            | Intent::SetToken(..)
+            | Intent::RemoveToken(_)
             | Intent::SetReports(..)
             | Intent::Prepare(..)
             | Intent::PrepareNewApps(..)
             | Intent::AllowBuilding(_)
-            | Intent::ForbidBuilding(_) => self.change_servers(intent),
+            | Intent::ForbidBuilding(_) => self.change_sources(intent),
             other => self.aside(move |work| work.perform(other)),
         }
     }
 
     /// Whoever clicks quickly gets what they clicked last, so these go one after the other.
-    fn change_servers(&self, intent: Intent) {
+    fn change_sources(&self, intent: Intent) {
         {
             let mut live = locked(&self.live);
             if let Some(queue) = &mut live.changes {
@@ -512,6 +601,8 @@ impl Work {
         let is_setting = matches!(
             intent,
             Intent::SetReports(..)
+                | Intent::SetToken(..)
+                | Intent::RemoveToken(_)
                 | Intent::Prepare(..)
                 | Intent::PrepareNewApps(..)
                 | Intent::AllowBuilding(_)
@@ -595,17 +686,29 @@ impl Work {
             Intent::RenameServer(name, new) => {
                 let _hold = self.hold();
                 store.rename_source(&name, &new)?;
-                let stopped = &mut locked(&self.live).ahead.stopped;
-                *stopped = std::mem::take(stopped)
-                    .into_iter()
-                    .map(|mut release| {
-                        if release.source == name {
-                            release.source = new.clone();
-                        }
-                        release
-                    })
-                    .collect();
-                return Ok(Some(format!("{name} is called {new} now.")));
+                return Ok(Some(self.renamed(&name, &new)));
+            }
+            Intent::AddRepository(linked) => {
+                store.add_repository(&linked)?;
+                return Ok(Some(format!("Added {}.", linked.name)));
+            }
+            Intent::ForgetRepository(name) => {
+                let _hold = self.hold();
+                store.remove_repository(&name)?;
+                return Ok(Some(format!("{name} is not trusted any more.")));
+            }
+            Intent::RenameRepository(name, new) => {
+                let _hold = self.hold();
+                store.rename_repository(&name, &new)?;
+                return Ok(Some(self.renamed(&name, &new)));
+            }
+            Intent::SetToken(linked, secret) => {
+                store.set_token(&linked, secret.token())?;
+                self.look_now(&linked.name);
+            }
+            Intent::RemoveToken(name) => {
+                store.remove_token(&name)?;
+                self.look_now(&name);
             }
             Intent::SetReports(name, reports) => {
                 let change = SourceChange {
@@ -650,9 +753,23 @@ impl Work {
             | Intent::StopBuild(_)
             | Intent::Stop(_)
             | Intent::Measure
+            | Intent::LookNow(_)
             | Intent::ShowLog(_) => {}
         }
         Ok(None)
+    }
+
+    /// What this window knows of a source goes on under its new name.
+    fn renamed(&self, name: &Id, new: &Id) -> String {
+        let stopped = &mut locked(&self.live).ahead.stopped;
+        let renamed = std::mem::take(stopped).into_iter().map(|mut release| {
+            if release.source == *name {
+                release.source = new.clone();
+            }
+            release
+        });
+        *stopped = renamed.collect();
+        format!("{name} is called {new} now.")
     }
 
     // Apps
@@ -787,6 +904,7 @@ impl Work {
         self.wake(Wake::Show);
         self.aside(move |work| {
             let result = work.make(&release, again, &stop);
+            work.look_after(&release, &result);
             {
                 let mut live = locked(&work.live);
                 live.preparing.remove(&release);
@@ -961,6 +1079,7 @@ impl Work {
         self.wake(Wake::Show);
         self.aside(move |work| {
             let result = work.fetch(&release, &stop);
+            work.look_after(&release, &result);
             {
                 let mut live = locked(&work.live);
                 live.downloads.remove(&release);
@@ -1029,9 +1148,8 @@ impl Work {
                 if live.ahead.stopped.contains(release) {
                     return true;
                 }
-                let server = live.servers.get(&release.source);
-                // Without its server it can only fail.
-                server.is_none_or(|s| s.answer != Some(Ok(()))) || live.ahead.rests(release)
+                // Without its source it can only fail.
+                !live.answers(&release.source) || live.ahead.rests(release)
             })?;
             Ok((store, target, now, ahead))
         });
@@ -1087,6 +1205,7 @@ impl Work {
                 false => ControlFlow::Continue(()),
             }
         });
+        self.look_after(&id, &result);
         let pace = self.pace;
         self.looked_ahead(|ahead| {
             match &result {
@@ -1275,22 +1394,18 @@ impl Work {
         }
     }
 
-    fn learned(&self, name: &Id, gone: &Flag, synced: Synced, effort: Effort) {
+    fn learned(&self, name: &Id, gone: &Flag, mut synced: Synced, effort: Effort) {
         let measured = {
             let mut live = locked(&self.live);
             let measuring = live.measuring;
             let Some(server) = live.followed(name, gone) else {
                 return;
             };
-            server.refused = synced.refused;
+            server.refused = std::mem::take(&mut synced.refused);
             measuring || server.is_measured()
         };
         self.wake(Wake::Read);
-        match &synced.new[..] {
-            [] => {}
-            [one] => self.tell(format!("New from {name}: “{}”", one.record().title), false),
-            many => self.tell(format!("{} new releases from {name}", many.len()), false),
-        }
+        self.tell_new(name, &synced);
         let name = name.clone();
         self.aside(move |work| {
             work.send_waiting(&name, effort);
@@ -1299,6 +1414,81 @@ impl Work {
             }
         });
     }
+
+    fn tell_new(&self, name: &Id, synced: &Synced) {
+        match &synced.new[..] {
+            [] => {}
+            [one] => self.tell(format!("New from {name}: “{}”", one.record().title), false),
+            many => self.tell(format!("{} new releases from {name}", many.len()), false),
+        }
+    }
+
+    // Repositories on GitHub
+
+    /// The same as [`follow`](Work::follow) for a repository. It takes no reports and says nothing
+    /// about what it keeps, so there is less to do.
+    fn follow_repository(
+        &self,
+        linked: LinkedRepository,
+        mut follow: Follow,
+        gone: &Flag,
+        alive: &Weak<()>,
+    ) {
+        let name = linked.name.clone();
+        let is_over = || gone.load(Ordering::Relaxed) || alive.strong_count() == 0;
+        while !is_over() {
+            let Ok(store) = Store::open(&self.root) else {
+                // The list says what is wrong with it.
+                thread::sleep(LOOK);
+                continue;
+            };
+            let result = follow.next(&store);
+            if is_over() {
+                return;
+            }
+            let is_here = store.still_has_added(&linked.clone().into());
+            let changed = {
+                let mut live = locked(&self.live);
+                let Some(repository) = live.followed_repository(&name, gone) else {
+                    return;
+                };
+                if !is_here {
+                    // Whoever finds it in the store again starts to follow it again.
+                    live.repositories.remove(&name);
+                    drop(live);
+                    return self.wake(Wake::Read);
+                }
+                let before = repository.standing.clone();
+                repository.learn(result.as_ref());
+                before != repository.standing
+            };
+            match result {
+                Ok(synced) => {
+                    self.wake(Wake::Read);
+                    self.tell_new(&name, &synced);
+                }
+                Err(_) if changed => self.wake(Wake::Read),
+                Err(_) => self.wake(Wake::Show),
+            }
+        }
+    }
+
+    fn look_now(&self, name: &Id) {
+        if let Some(repository) = locked(&self.live).repositories.get_mut(name) {
+            repository.look_now();
+        }
+        self.wake(Wake::Show);
+    }
+
+    /// If its files don't come because of the token, the source says so too, and not only an hour
+    /// later.
+    fn look_after<T>(&self, release: &ReleaseRef, result: &Result<T>) {
+        if result.as_ref().is_err_and(|e| e.token_trouble().is_some()) {
+            self.look_now(&release.source);
+        }
+    }
+
+    // What build servers keep and get
 
     /// Asks a build server what it keeps.
     fn measure(&self, name: &Id) {
@@ -1445,8 +1635,12 @@ impl Watch {
                 self.show();
             }
         }
-        for server in locked(&self.work.live).servers.values() {
+        let live = locked(&self.work.live);
+        for server in live.servers.values() {
             server.gone.store(true, Ordering::Relaxed);
+        }
+        for repository in live.repositories.values() {
+            repository.end();
         }
     }
 
@@ -1480,9 +1674,21 @@ impl Watch {
         } else if self
             .log()
             .is_some_and(|log| Some(&log) != self.shown.log.as_ref())
+            || self.has_heard()
         {
             self.show();
         }
+    }
+
+    /// Whether a repository has answered since the window heard of it. Most answers say that
+    /// nothing is new, and nobody else tells of those.
+    fn has_heard(&self) -> bool {
+        let live = locked(&self.work.live);
+        let mut repositories = live.repositories.iter();
+        repositories.any(|(name, followed)| {
+            let shown = self.shown.repository(name);
+            shown.is_some_and(|shown| shown.answered != followed.handle.answered())
+        })
     }
 
     /// Starts what is due without anybody asking. Quietly: neither says anything.
@@ -1506,8 +1712,7 @@ impl Watch {
         }
         // Somebody may have changed their mind.
         if let Some((release, _)) = &live.ahead.now
-            && let Some(server) = live.servers.get(&release.source)
-            && server.linked.preparing.of(&release.app) == Preparation::Nothing
+            && live.preparing_of(release) == Some(Preparation::Nothing)
         {
             live.ahead.give_way();
         }
@@ -1545,6 +1750,7 @@ impl Watch {
         self.seen = Changes::default();
         if !same {
             self.follow(Vec::new());
+            self.follow_repositories(Vec::new());
             self.shown = Snapshot {
                 library,
                 ..Snapshot::default()
@@ -1596,18 +1802,55 @@ impl Watch {
         }
     }
 
+    /// The same for repositories.
+    fn follow_repositories(&self, linked: Vec<LinkedRepository>) {
+        let mut live = locked(&self.work.live);
+        live.repositories.retain(|_, followed| {
+            let mut all = linked.iter();
+            let same = all.find(|new| new.is_same_repository(&followed.linked));
+            match same {
+                // How it is used can change without asking it again.
+                Some(new) => followed.linked = new.clone(),
+                None => followed.end(),
+            }
+            same.is_some()
+        });
+        for linked in linked {
+            if live.repositories.contains_key(&linked.name) {
+                continue;
+            }
+            let follow = Follow::at_pace(linked.clone(), self.work.pace.github);
+            let gone = Flag::default();
+            let followed = FollowedRepository {
+                linked: linked.clone(),
+                gone: gone.clone(),
+                handle: follow.handle().unwrap_or_default(),
+                standing: Standing::Asking,
+                looking: false,
+                refused: Vec::new(),
+            };
+            live.repositories.insert(linked.name.clone(), followed);
+            let alive = self.alive.clone();
+            self.work
+                .aside(move |work| work.follow_repository(linked, follow, &gone, &alive));
+        }
+    }
+
     fn read(&mut self) {
         let Some(store) = &self.store else { return };
-        let linked = match store.sources() {
-            Ok(linked) => linked,
+        let sources = store.sources().and_then(|s| Ok((s, store.repositories()?)));
+        let (linked, known) = match sources {
+            Ok(sources) => sources,
             Err(e) => return self.closed(Err(words(&e))),
         };
+        let counting = known.iter().filter(|known| known.problem.is_none());
+        self.follow_repositories(counting.filter_map(|known| known.linked.clone()).collect());
         self.follow(linked);
         // Whatever changed, there may be something to prepare now. Not at once: more may come, and
         // whoever just ended a game or a download may want something else.
         locked(&self.work.live).ahead.due = Some(Instant::now() + self.work.pace.calm);
-        // Before the releases: when a server is said to have answered, what it has is there too.
-        let (servers, refused) = {
+        // Before the releases: when a source is said to have answered, what it has is there too.
+        let (servers, standings, refused) = {
             let live = locked(&self.work.live);
             let servers = live.servers.values().map(|server| Server {
                 name: server.linked.name.clone(),
@@ -1618,9 +1861,20 @@ impl Watch {
                 reports: server.linked.reports,
                 preparing: server.linked.preparing.clone(),
             });
-            let refused = live.servers.values().flat_map(|s| s.refused.clone());
-            (servers.collect(), refused.collect())
+            let servers: Vec<_> = servers.collect();
+            let repositories = live.repositories.iter();
+            let standings = repositories.map(|(name, r)| (name.clone(), r.standing.clone()));
+            let refused = live.servers.values().map(|s| &s.refused);
+            let refused = refused.chain(live.repositories.values().map(|r| &r.refused));
+            let standings: BTreeMap<_, _> = standings.collect();
+            (servers, standings, refused.flatten().cloned().collect())
         };
+        let repositories = known.into_iter().map(|known| {
+            let taken = servers.iter().any(|server| server.name == known.name);
+            let standing = standings.get(&known.name).cloned();
+            load::repository(store, known, standing, taken)
+        });
+        let repositories = repositories.collect();
         let releases = match load::releases(store, refused) {
             Ok(releases) => releases,
             Err(e) => return self.closed(Err(words(&e))),
@@ -1640,6 +1894,7 @@ impl Watch {
                 .retain(|release, _| !new.contains(&release.source));
         }
         self.shown.servers = servers;
+        self.shown.repositories = repositories;
         self.shown.sources = sources;
         self.shown.runs = load::runs(store, &releases).map_err(|e| words(&e));
         self.shown.library = Library::Open(releases);
@@ -1672,8 +1927,15 @@ impl Watch {
 
     fn show(&mut self) {
         self.shown.log = self.log();
+        let live = locked(&self.work.live);
+        for shown in &mut self.shown.repositories {
+            let followed = live.repositories.get(&shown.name);
+            shown.answered = followed.and_then(|followed| followed.handle.answered());
+            shown.looking = followed.is_some_and(|followed| followed.looking);
+        }
         let mut snapshot = self.shown.clone();
-        add_live(&mut snapshot, &locked(&self.work.live));
+        add_live(&mut snapshot, &live);
+        drop(live);
         let event = Event::Changed(Box::new(snapshot));
         let _ = self.work.events.try_send(event);
     }
@@ -1781,9 +2043,10 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
 }
 
 fn add_ahead(release: &mut model::Release, live: &Live) {
-    let server = live.servers.get(&release.id.source);
-    let what = server.map(|s| s.linked.preparing.of(&release.id.app));
-    if matches!(what, None | Some(Preparation::Nothing)) {
+    if matches!(
+        live.preparing_of(&release.id),
+        None | Some(Preparation::Nothing)
+    ) {
         return;
     }
     let ahead = &live.ahead;

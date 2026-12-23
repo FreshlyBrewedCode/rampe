@@ -57,6 +57,16 @@ pub enum TokenType {
 }
 
 impl TokenType {
+    /// The first characters are enough to tell.
+    pub fn of(text: &str) -> Self {
+        match () {
+            () if text.starts_with("github_pat_") => TokenType::FineGrained,
+            () if text.starts_with("ghp_") => TokenType::Classic,
+            () if text.starts_with("gho_") => TokenType::App,
+            () => TokenType::Unknown,
+        }
+    }
+
     /// Why somebody should think again about one like that. Nothing if it is as it should be.
     pub fn warning(self) -> Option<&'static str> {
         match self {
@@ -139,13 +149,7 @@ impl Token {
     }
 
     pub fn is_of(&self) -> TokenType {
-        let starts = |prefix| self.0.starts_with(prefix);
-        match () {
-            () if starts("github_pat_") => TokenType::FineGrained,
-            () if starts("ghp_") => TokenType::Classic,
-            () if starts("gho_") => TokenType::App,
-            () => TokenType::Unknown,
-        }
+        TokenType::of(&self.0)
     }
 
     /// For a question to the API that the token is for. The client hides such a header where it shows

@@ -1034,7 +1034,7 @@ impl Follow {
     fn wait_until_due(&mut self, store: &Store) -> Result<()> {
         let added = self.linked.clone().into();
         loop {
-            if !store.still_has_added(&added) {
+            if self.handle.is_stopped() || !store.still_has_added(&added) {
                 return Err(gone(&self.linked.name));
             }
             let token = store.token_mark(&self.linked.name);
@@ -1126,9 +1126,15 @@ impl Follow {
         let first = self.pace.missing_rest;
         let refused = &mut self.refused;
         let source = &online.source;
+        let handle = &self.handle;
         let mut denied = None;
         let mut kept = keep_new(store, &added, names.into_iter(), |app, release| {
             if why_rests(&end).is_some() || denied.is_some() {
+                return Ok(None);
+            }
+            // Nobody wants the others any more, and each is two questions.
+            if handle.is_stopped() {
+                denied = Some(gone(added.name()));
                 return Ok(None);
             }
             if Instant::now() > deadline {

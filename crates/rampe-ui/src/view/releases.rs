@@ -31,6 +31,7 @@ use super::{Launcher, Section, is_selected};
 use crate::model::{
     self, Action, Activity, Details, Intent, Library, Release, Run, State, Step, Where,
 };
+use crate::repository::{Repository, Standing};
 
 /// A line of the list: an app, or one of its releases.
 pub enum Row {
@@ -187,7 +188,8 @@ impl Launcher {
 
     /// Where else releases come from, whether that works at the moment, and which Rampe this is.
     fn footer(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.data.servers.is_empty() && self.version.is_empty() {
+        let repositories = &self.data.repositories;
+        if self.data.servers.is_empty() && repositories.is_empty() && self.version.is_empty() {
             return None;
         }
         let theme = cx.theme();
@@ -217,7 +219,10 @@ impl Launcher {
                         .child(word),
                 )
         });
-        let lines: Vec<_> = lines.collect();
+        let mut lines: Vec<_> = lines.map(IntoElement::into_any_element).collect();
+        let repositories = repositories.iter().enumerate();
+        lines.extend(repositories.map(|(at, r)| self.repository_line(at, r, cx)));
+        let theme = cx.theme();
         Some(
             v_flex()
                 .w_full()
@@ -242,6 +247,51 @@ impl Launcher {
                     )
                 }),
         )
+    }
+
+    /// If somebody has to do something about it, a click leads to where that can be done.
+    fn repository_line(
+        &self,
+        at: usize,
+        repository: &Repository,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let word = repository.word();
+        let color = match &repository.standing {
+            Standing::Asking | Standing::Rests(_) => theme.muted_foreground,
+            Standing::Answered(_) => theme.primary,
+            _ => theme.warning,
+        };
+        let why = repository.explain(self.now());
+        let needs_somebody = repository.needs_somebody();
+        h_flex()
+            .id(("repository", at))
+            .aria_label(format!("{} {word}", repository.name))
+            .test_support()
+            .gap_2()
+            .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+            .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+            .child(div().truncate().child(repository.name.to_string()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .child(word),
+            )
+            .map(|line| match needs_somebody {
+                false => line.role(gpui_kit::Role::Status),
+                true => line
+                    .role(gpui_kit::Role::Button)
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme.primary))
+                    .child(div().flex_1())
+                    .child(Icon::new(IconName::ChevronRight).size_3())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go(Section::Settings, window, cx);
+                    })),
+            })
+            .into_any_element()
     }
 
     fn release_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -342,13 +392,7 @@ impl Launcher {
                             .child(name.to_owned()),
                     )
                     .child(count.to_string())
-                    .children(source.map(|source| {
-                        h_flex()
-                            .gap_1()
-                            .flex_none()
-                            .child(Icon::new(Lucide::Server).size_3())
-                            .child(source)
-                    }))
+                    .children(source.map(|source| div().flex_none().child(source)))
                     .child(div().flex_1())
                     .child(Icon::new(chevron).size_3())
                     .on_click(cx.listener(move |this, _, _, cx| {

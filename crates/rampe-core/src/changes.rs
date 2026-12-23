@@ -32,6 +32,8 @@ impl Store {
             ("prepare", 1),
             ("building", 1),
             ("github", 1),
+            // Who sets one replaces the file.
+            ("tokens", 0),
             ("blobs", 0),
             ("builds", 0),
             // What is built appears beside the directory that it is in.

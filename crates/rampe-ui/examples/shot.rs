@@ -16,16 +16,21 @@ use gpui_kit::{
     test::TestWindowExt,
 };
 use jiff::{SignedDuration, Timestamp};
+use rampe_core::TokenTrouble;
 use rampe_core::cleanup::{LastCleanup, OverLimit};
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::Id;
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::MadeHere;
 use rampe_core::store::Store;
+use rampe_core::token::{Advice, TokenState};
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event, Pace};
 use rampe_ui::model::{
-    Activity, Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Step, Where,
+    Activity, Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, SourceKind, State,
+    Step, Where,
 };
+use rampe_ui::repository::{Repository, Standing};
 use rampe_ui::settings::{Changing, Saving};
 use rampe_ui::view::{Launcher, Section};
 use rampe_ui::{app, assets::Assets};
@@ -467,6 +472,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     ));
 
     scenes.extend(settings(&data, &away, key));
+    scenes.extend(repositories(root, &data, key));
     scenes.extend(building(root, &engine, &events));
 
     // Paths and ports of this computer have no place in a picture.
@@ -812,6 +818,182 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             ..scene("55-storage-outdated", &outdated, |_, _| {}, (1080., 1700.))
         },
     ]
+}
+
+/// Repositories on GitHub in every state. Said here, because the pictures ask nobody.
+fn repositories(root: &Path, data: &Snapshot, key: &str) -> Vec<Scene> {
+    const WIDE: (f32, f32) = (1080., 1500.);
+    let store = Store::open(root).expect("open the store");
+    let place = root.display().to_string();
+    let now = Timestamp::now();
+    let repository = |name: &str, repository: &str, standing| {
+        let linked = LinkedRepository::new(
+            name.parse().expect("a name"),
+            repository.parse().expect("a repository"),
+            vec![key.parse().expect("a key")],
+        );
+        let mut advice = Advice::new(&store, &linked);
+        // Paths of this computer have no place in a picture.
+        advice.kept = advice.kept.replace(&place, "/home/demo/.local/share/rampe");
+        Repository {
+            name: linked.name.clone(),
+            linked: Some(linked),
+            standing,
+            looking: false,
+            answered: Some(now - SignedDuration::from_mins(3)),
+            token: None,
+            advice: Some(advice),
+        }
+    };
+    // What the build server has, as if it were in a repository.
+    let mut usual = data.clone();
+    usual.servers.clear();
+    usual.storage.truncate(1);
+    let apps: Id = "apps".parse().expect("a name");
+    let lab: Id = "lab".parse().expect("a name");
+    if let Library::Open(releases) = &mut usual.library {
+        for release in releases.iter_mut().filter(|r| r.id.source == lab) {
+            release.id.source = apps.clone();
+        }
+    }
+    for run in usual.runs.iter_mut().flatten() {
+        if run.release.source == lab {
+            run.release.source = apps.clone();
+            (run.sending, run.note_sending, run.reports) = (None, None, false);
+        }
+    }
+    for source in usual.sources.iter_mut().filter(|s| s.name == lab) {
+        source.name = apps.clone();
+        source.kind = SourceKind::Repository("example/apps".into());
+    }
+    let answered = Standing::Answered(None);
+    usual.repositories = vec![repository("apps", "example/apps", answered.clone())];
+    let with = |standing: Standing, token: bool| {
+        let mut data = usual.clone();
+        let apps = &mut data.repositories[0];
+        apps.standing = standing;
+        apps.token = token.then(|| TokenState {
+            set: Some(now - SignedDuration::from_hours(24 * 5)),
+            problem: None,
+        });
+        data
+    };
+    let private = with(answered.clone(), true);
+    let missing = with(Standing::Token(TokenTrouble::Missing), false);
+    let refused = with(Standing::Token(TokenTrouble::Refused), true);
+    let rests = Standing::Rests(now + SignedDuration::from_mins(24));
+    let mut looking = with(answered.clone(), false);
+    looking.repositories[0].looking = true;
+
+    // Beside a build server, and each with something else.
+    let mut several = data.clone();
+    several.storage.truncate(1);
+    let failed = "GitHub, example/games: it didn't answer in time.";
+    let unreadable = "/home/demo/.local/share/rampe/github/old.toml: it names no key.";
+    let mut broken = repository(
+        "old",
+        "example/old",
+        Standing::Unreadable(unreadable.into()),
+    );
+    broken.linked = None;
+    several.repositories = vec![
+        repository("apps", "example/apps", rests.clone()),
+        repository("games", "example/games", Standing::Failed(failed.into())),
+        repository("lab", "example/lab", Standing::NameTaken),
+        broken,
+    ];
+    let mut questions = usual.sources.clone();
+    questions.retain(|s| s.name == apps);
+    if let Some(mut games) = questions.first().cloned() {
+        games.name = "games".parse().expect("a name");
+        questions.push(games);
+    }
+    several.sources.splice(0..0, questions);
+
+    let empty = |data: &Snapshot| Snapshot {
+        library: Library::Open(Vec::new()),
+        ..data.clone()
+    };
+    let scene = |name, data: &Snapshot, press: Press, size| Scene {
+        name,
+        data: data.clone(),
+        look: on_section(Section::Settings),
+        press,
+        size,
+    };
+    let field: Press = |window, cx| window.click("set-token-apps", cx);
+    // Ends in nothing that a real one has.
+    let classic: Press = |window, cx| {
+        window.click("set-token-apps", cx);
+        window.render_frame(cx);
+        window.input("ghp_EXAMPLE_EXAMPLE_EXAMPLE_EXAMPLE", cx);
+    };
+    let lines: Press = |window, cx| {
+        window.click("set-token-apps", cx);
+        window.render_frame(cx);
+        window.input("two words", cx);
+        window.press("enter", cx);
+    };
+    let link = format!("rampe://source?repository=example/apps&key={key}&name=apps");
+    let trust = move |data: &Snapshot, name| {
+        let link = link.clone();
+        Scene {
+            look: Box::new(move |view, window, cx| {
+                view.go(Section::Settings, window, cx);
+                view.open(link.parse().expect("a link"), window, cx);
+            }),
+            ..scene(name, data, |_, _| {}, SIZE)
+        }
+    };
+    let mut nobody = usual.clone();
+    nobody.repositories.clear();
+    let mut other = usual.clone();
+    if let Some(linked) = &mut other.repositories[0].linked {
+        let another = format!("ed25519:{}", "5a".repeat(32));
+        linked.keys = another.parse().into_iter().collect();
+    }
+    let mut releases = vec![
+        ("89-release-repository", &private, SIZE),
+        ("90-release-token", &refused, SIZE),
+    ]
+    .into_iter()
+    .map(|(name, data, size)| Scene {
+        look: on_release(data, "Swallows"),
+        ..scene(name, data, |_, _| {}, size)
+    })
+    .collect::<Vec<_>>();
+    let nothing = empty(&missing);
+    releases.push(Scene {
+        look: on_section(Section::Releases),
+        ..scene("91-no-releases-token", &nothing, |_, _| {}, SIZE)
+    });
+    let mut scenes = vec![
+        scene("79-repository", &usual, |_, _| {}, WIDE),
+        scene("80-repository-narrow", &private, |_, _| {}, (860., 1600.)),
+        scene("81-repository-private", &missing, |_, _| {}, SIZE),
+        scene("82-token", &missing, field, (1080., 940.)),
+        scene("83-token-narrow", &missing, field, (860., 940.)),
+        scene("84-token-classic", &refused, classic, (1080., 940.)),
+        scene("85-token-refused-here", &missing, lines, (1080., 940.)),
+        scene("86-repository-looking", &looking, |_, _| {}, SIZE),
+        scene("87-repositories", &several, |_, _| {}, (1080., 2300.)),
+        trust(&nobody, "88-trust-repository"),
+        trust(&other, "92-trust-another-key"),
+        scene(
+            "93-remove-repository",
+            &private,
+            |window, cx| window.click("forget-apps", cx),
+            SIZE,
+        ),
+        scene(
+            "94-remove-token",
+            &private,
+            |window, cx| window.click("remove-token-apps", cx),
+            SIZE,
+        ),
+    ];
+    scenes.append(&mut releases);
+    scenes
 }
 
 /// All scenes come from one engine, which has started more than somebody would who sees them. Only

@@ -3,6 +3,8 @@
 #[path = "window/building.rs"]
 mod building;
 mod common;
+#[path = "window/repositories.rs"]
+mod repositories;
 #[path = "window/settings.rs"]
 mod settings;
 
@@ -526,22 +528,6 @@ fn a_link_to_a_new_release_waits_for_its_server(cx: &mut TestAppContext) {
     let data = desk.until("synced", |d| state(d, &release).is_some());
     screen.show(&data);
     assert_eq!(screen.selected(), Some(release));
-}
-
-/// The window can't add releases on GitHub yet. A link to them asks for nothing and does nothing.
-#[gpui_kit::test]
-fn a_link_to_github_trusts_nobody(cx: &mut TestAppContext) {
-    let machine = Machine::new();
-    let (_desk, data) = open_data(&machine, 0);
-    let key = machine.store.public_key().unwrap();
-    let link: Link = format!("rampe://source?repository=owner/apps&key={key}&name=apps")
-        .parse()
-        .unwrap();
-    let mut screen = Screen::open(cx);
-    screen.show(&data);
-    screen.view(|view, window, cx| view.open(link, window, cx));
-    assert!(!screen.has("trust"));
-    assert_eq!(screen.asked(), []);
 }
 
 #[gpui_kit::test]

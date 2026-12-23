@@ -11,15 +11,17 @@ use rampe_core::model::{
 };
 use rampe_core::release::Release as Verified;
 use rampe_core::report::Sending;
-use rampe_core::repositories::Added;
+use rampe_core::repositories::{Added, KnownRepository};
 use rampe_core::run::{MadeHere, Outcome};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
+use rampe_core::token::Advice;
 
 use crate::model::{
     self, Action, Building, BuiltOn, Choice, Cleanup, Details, Item, Kept, Release, Run, Source,
     SourceKind, State, Where,
 };
+use crate::repository::{Repository, Standing};
 use crate::settings::Changing;
 
 /// All releases, newest first, with the refused ones among them. `offered` are those that build
@@ -98,6 +100,34 @@ pub fn sources(store: &Store, releases: &[Release]) -> Result<Vec<Source>> {
         }
     }
     Ok(sources)
+}
+
+/// A repository as the store has it. `standing` is what came of asking it, and `taken` whether a
+/// build server has its name.
+pub fn repository(
+    store: &Store,
+    known: KnownRepository,
+    standing: Option<Standing>,
+    taken: bool,
+) -> Repository {
+    let standing = match (taken, &known.linked) {
+        (true, _) => Standing::NameTaken,
+        (false, Some(_)) => standing.unwrap_or(Standing::Asking),
+        (false, None) => {
+            let reason = known.problem.unwrap_or_default();
+            Standing::Unreadable(model::plain(&model::sentence(&reason)))
+        }
+    };
+    let linked = known.linked.as_ref();
+    Repository {
+        token: linked.and_then(|linked| store.token_state(linked)),
+        advice: linked.map(|linked| Advice::new(store, linked)),
+        name: known.name,
+        linked: known.linked,
+        standing,
+        looking: false,
+        answered: None,
+    }
 }
 
 /// The commands for building it here, each argument by itself.

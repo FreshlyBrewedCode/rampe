@@ -19,7 +19,7 @@ use crate::repositories::origin_of;
 use crate::store::{ReleaseRef, Store};
 
 /// Fetches bytes. Implementations check nothing, everything they return is checked by the caller.
-pub trait Source {
+pub trait Source: Send {
     /// The app and release ids on offer.
     fn releases(&self) -> Result<Vec<(Id, Id)>>;
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified>;

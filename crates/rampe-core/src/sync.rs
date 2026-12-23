@@ -71,6 +71,7 @@ pub struct Handle(Arc<(Mutex<Beside>, Condvar)>);
 #[derive(Debug, Default)]
 struct Beside {
     wants_look: bool,
+    stopped: bool,
     answered: Option<Timestamp>,
 }
 
@@ -86,6 +87,16 @@ impl Handle {
         self.0.1.notify_all();
     }
 
+    /// Nobody follows the source any more: the `next` that waits fails instead of asking again.
+    pub fn stop(&self) {
+        self.beside().stopped = true;
+        self.0.1.notify_all();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.beside().stopped
+    }
+
     /// When the source last answered, also if it had nothing new and `next` goes on waiting.
     pub fn answered(&self) -> Option<Timestamp> {
         self.beside().answered
@@ -99,9 +110,9 @@ impl Handle {
         std::mem::take(&mut self.beside().wants_look)
     }
 
-    /// Sleeps, but no longer than until somebody wants a look.
+    /// Sleeps, but no longer than until somebody wants a look or none any more.
     pub(crate) fn wait(&self, time: Duration) {
-        let waits = |beside: &mut Beside| !beside.wants_look;
+        let waits = |beside: &mut Beside| !beside.wants_look && !beside.stopped;
         let _ = self.0.1.wait_timeout_while(self.beside(), time, waits);
     }
 }

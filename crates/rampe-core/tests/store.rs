@@ -13,9 +13,11 @@ use rampe_core::keys::PublicKey;
 use rampe_core::linked::{Linked, Preparation, Preparing, SourceChange};
 use rampe_core::model::{Id, Payload, Target};
 use rampe_core::release::{Release, Unverified};
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::{self, Outcome};
 use rampe_core::source::{Directory, Source, TrustedSource};
 use rampe_core::store::{FileState, ReleaseRef, State, Store};
+use rampe_core::token::Token;
 use rampe_core::{Kind, Result, publish};
 
 const APP: &str = r#"#!/bin/sh
@@ -1632,6 +1634,18 @@ fn every_change_to_the_store_shows() {
     let linked = Linked::new(id("lab"), url, vec![store.public_key().unwrap()]);
     store.add_source(&linked).unwrap();
     changed("a source");
+    let repository = "owner/apps".parse().unwrap();
+    let keys = vec![store.public_key().unwrap()];
+    let linked = LinkedRepository::new(id("apps"), repository, keys);
+    store.add_repository(&linked).unwrap();
+    changed("a repository");
+    for what in ["a token", "another token"] {
+        let token = Token::read(&b"github_pat_TEST"[..]).unwrap();
+        store.set_token(&linked, &token).unwrap();
+        changed(what);
+    }
+    store.remove_token(&id("apps")).unwrap();
+    changed("no token");
     store.clean(&STRICT, tomorrow(), false).unwrap();
     changed("cleaned");
     store.remove(&name).unwrap();

@@ -7,6 +7,8 @@
 mod alone;
 #[path = "../../../rampe-server/tests/common/front.rs"]
 pub mod front;
+#[path = "../../../rampe-core/tests/common/github.rs"]
+pub mod github;
 
 use std::fs;
 use std::io::Write;
@@ -16,10 +18,14 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use ed25519_dalek::{Signer, SigningKey};
+use rampe_core::ahead::{Care, Margin};
+use rampe_core::github::tag;
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
 use rampe_core::publish;
 use rampe_core::release::Release;
+use rampe_core::repositories::LinkedRepository;
+use rampe_core::server::Patience;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event, Pace};
@@ -224,6 +230,78 @@ impl Machine {
         let keys = vec![self.store.public_key().unwrap()];
         Linked::new(id(name), url.parse().unwrap(), keys)
     }
+}
+
+/// A computer that puts what it publishes into a repository on a small GitHub.
+pub struct Apps {
+    pub github: github::GitHub,
+    pub publisher: Machine,
+}
+
+impl Apps {
+    pub fn new() -> Self {
+        Apps {
+            github: github::GitHub::start(),
+            publisher: Machine::new(),
+        }
+    }
+
+    /// How a launcher knows it, under this name.
+    pub fn linked(&self, name: &str) -> LinkedRepository {
+        LinkedRepository {
+            api: self.github.url().parse().unwrap(),
+            ..LinkedRepository::new(
+                id(name),
+                github::REPOSITORY.parse().unwrap(),
+                vec![self.publisher.store.public_key().unwrap()],
+            )
+        }
+    }
+
+    /// Publishes a release there, and says what a launcher that calls it `apps` calls that.
+    pub fn give(&self, title: &str) -> ReleaseRef {
+        let machine = &self.publisher;
+        let name = machine.publish(title);
+        let source = machine.store.trusted(&name.source).unwrap();
+        let release = source.release(&name.app, &name.release).unwrap();
+        let dir = machine.dir.path().join(name.release.as_str());
+        machine.store.export(&release, &dir).unwrap();
+        self.github
+            .publish_dir(&tag(&name.app, &name.release), &dir);
+        there("apps", &name)
+    }
+}
+
+/// Asks a repository so often, and no server for longer than a test has.
+pub fn asking_every(every: Duration) -> Pace {
+    let github = rampe_core::github::Pace {
+        patience: Patience {
+            answer: Duration::from_secs(2),
+            silence: Duration::from_secs(2),
+            download: Duration::from_secs(5),
+        },
+        every,
+        rest: Duration::from_millis(20),
+        ..Pace::default().github
+    };
+    Pace {
+        calm: Duration::from_millis(50),
+        care: Care {
+            // The disk that runs these tests may be as full as it likes.
+            margin: Margin {
+                bytes: 0,
+                percent: 0,
+            },
+            ..Care::default()
+        },
+        github,
+        ..Pace::default()
+    }
+}
+
+/// As the window does it. What a test expects before that comes at once.
+pub fn patiently() -> Pace {
+    asking_every(Duration::from_secs(5 * 60))
 }
 
 /// A platform that this computer isn't.

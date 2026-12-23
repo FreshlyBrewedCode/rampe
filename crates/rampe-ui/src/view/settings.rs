@@ -1,4 +1,5 @@
-//! What a person can decide: build servers, what is downloaded before anybody asks, and cleanup.
+//! What a person can decide: where releases come from, what is downloaded before anybody asks, and
+//! cleanup.
 //! Everything is saved as soon as it is changed, so there is no button for that.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,12 +8,14 @@ use std::time::Duration;
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Role, SharedString, Subscription,
     Task, TestSupportExt, Window,
+    assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
         h_flex,
         input::{Input, InputEvent, InputState},
+        link::Link as WebLink,
         radio::{Radio, RadioGroup},
         switch::Switch,
         v_flex,
@@ -24,10 +27,13 @@ use gpui_kit::{
 use rampe_core::link::Link;
 use rampe_core::linked::Preparation;
 use rampe_core::model::Id;
+use rampe_core::repositories::LinkedRepository;
+use rampe_core::token::Advice;
 
 use super::parts::{self, fact, mono, muted, named, part};
 use super::{Launcher, Section};
 use crate::model::{self, Intent, Kept, Library, Notice, Place, Server, Source, SourceKind, Where};
+use crate::repository::{self, Repository, Secret, Standing};
 use crate::settings::{self, App as KnownApp, Changing, Number, PolicyChange, Saving};
 
 /// A number is saved when nobody has typed for this long. Enter and leaving the field don't wait.
@@ -48,6 +54,7 @@ pub(super) struct Form {
     renaming: Option<Id>,
     /// A rename that was asked for, until the data has it.
     renamed: Option<(Id, Id)>,
+    token: Option<TokenField>,
     fields: BTreeMap<(Where, Number), Field>,
     /// Switches that were pressed, until the data has it.
     automatic: BTreeMap<Where, bool>,
@@ -59,6 +66,18 @@ pub(super) struct Form {
     left: BTreeSet<Where>,
     save_later: Task<()>,
     _subscriptions: [Subscription; 2],
+}
+
+/// Where somebody types or pastes a token. It exists only while it is open, and nothing of what is
+/// in it is anywhere else in the window.
+struct TokenField {
+    linked: LinkedRepository,
+    input: Entity<InputState>,
+    /// Why somebody should think again about this one.
+    warning: Option<String>,
+    /// Why it is no token. Never repeats it.
+    problem: Option<String>,
+    _events: Subscription,
 }
 
 struct Field {
@@ -102,6 +121,7 @@ impl Form {
             name_problem: None,
             renaming: None,
             renamed: None,
+            token: None,
             fields: BTreeMap::new(),
             automatic: BTreeMap::new(),
             automatic_failed: BTreeMap::new(),
@@ -114,7 +134,8 @@ impl Form {
 
     pub(super) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         let numbers = self.fields.values().map(|field| &field.input);
-        let mut inputs = numbers.chain([&self.link, &self.name]);
+        let token = self.token.iter().map(|field| &field.input);
+        let mut inputs = numbers.chain(token).chain([&self.link, &self.name]);
         inputs.any(|input| input.focus_handle(cx).is_focused(window))
     }
 
@@ -144,8 +165,22 @@ impl Launcher {
     /// After new data: takes over what isn't being changed right now.
     pub(super) fn sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let renaming = self.form.renaming.as_ref();
-        if renaming.is_some_and(|name| self.data.server(name).is_none()) {
+        if renaming.is_some_and(|name| !self.data.is_taken(name)) {
             self.form.renaming = None;
+        }
+        // It is for this repository and for no other that has its name now.
+        let is_same = |field: &TokenField| {
+            let known = self.data.repository(&field.linked.name);
+            let linked = known.filter(|r| r.counts()).and_then(|r| r.linked.as_ref());
+            linked.is_some_and(|linked| linked.is_same_repository(&field.linked))
+        };
+        if self
+            .form
+            .token
+            .as_ref()
+            .is_some_and(|field| !is_same(field))
+        {
+            self.close_token(window, cx);
         }
         if self.section != Section::Settings {
             return;
@@ -228,8 +263,9 @@ impl Launcher {
     }
 
     /// Whoever leaves the page is done with everything on it. Valid numbers count, others don't.
-    pub(super) fn leave_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle(cx);
+        self.close_token(window, cx);
         let asked = self.form.fields.iter().filter(|(_, f)| f.asked.is_some());
         let asked = asked.map(|((at, _), _)| at.clone());
         self.form.left = asked.chain(self.form.automatic.keys().cloned()).collect();
@@ -304,11 +340,10 @@ impl Launcher {
             return;
         }
         self.form.link_problem = match text.parse::<Link>() {
-            Ok(link @ Link::Source { .. }) => {
+            Ok(link @ (Link::Source { .. } | Link::Repository { .. })) => {
                 self.open(link, window, cx);
                 None
             }
-            Ok(Link::Repository { .. }) => Some(model::NO_REPOSITORIES.into()),
             Ok(Link::Release { .. }) => Some(
                 "This link leads to a release. The one that “rampe server invite” prints starts with rampe://source."
                     .into(),
@@ -339,13 +374,16 @@ impl Launcher {
             return;
         };
         let text = self.form.name.read(cx).value();
-        match settings::new_name(&text, &old, &self.data.servers) {
+        match settings::new_name(&text, &old, &self.data) {
             Err(problem) => self.form.name_problem = Some(problem),
             Ok(new) => {
                 self.stop_renaming(window, cx);
                 if new != old {
                     self.form.renamed = Some((old.clone(), new.clone()));
-                    self.ask(Intent::RenameServer(old, new));
+                    self.ask(match self.data.server(&old) {
+                        Some(_) => Intent::RenameServer(old, new),
+                        None => Intent::RenameRepository(old, new),
+                    });
                 }
             }
         }
@@ -358,9 +396,92 @@ impl Launcher {
         cx.notify();
     }
 
-    /// What was selected and folded of a build server stays so under its new name.
+    fn open_token(
+        &mut self,
+        linked: LinkedRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_token(window, cx);
+        // Masked, it is drawn as dots, it can't be copied out again, and no input method, screen
+        // reader or spell checker gets it. That it is a password isn't said to the system:
+        // there that is an offer to remember it.
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste the token")
+        });
+        let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    // Not more of it than that takes.
+                    let start = input.read(cx).text().chars().take(repository::TOKEN_START);
+                    let warning = repository::token_warning(&start.collect::<String>());
+                    if let Some(field) = &mut this.form.token {
+                        (field.warning, field.problem) = (warning, None);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.set_token(window, cx),
+                _ => {}
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.form.token = Some(TokenField {
+            linked,
+            input,
+            warning: None,
+            problem: None,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Also empties the field: something in the library may hold on to it for a while.
+    fn close_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.form.token.take() else {
+            return;
+        };
+        if field.input.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
+        field
+            .input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// The only way that a token takes out of the field.
+    fn set_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = &mut self.form.token else {
+            return;
+        };
+        match Secret::read(&field.input.read(cx).value()) {
+            Err(problem) => field.problem = Some(problem),
+            Ok(secret) => {
+                let linked = Box::new(field.linked.clone());
+                self.close_token(window, cx);
+                self.ask(Intent::SetToken(linked, secret));
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_token(&mut self, name: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let send = self.send.clone();
+        parts::confirm(
+            format!("Remove the token of {name}?"),
+            "Without it GitHub shows nothing of a private repository. What is on this computer stays. The token itself goes on working until it expires or you delete it on GitHub.".into(),
+            "Remove",
+            move |_, _| send(Intent::RemoveToken(name.clone())),
+            window,
+            cx,
+        );
+    }
+
+    /// What was selected and folded of a source stays so under its new name.
     pub(super) fn follow_rename(&mut self) {
-        let there = |name: &Id| self.data.server(name).is_some();
+        let there = |name: &Id| self.data.is_taken(name);
         let Some((old, new)) = self
             .form
             .renamed
@@ -386,7 +507,7 @@ impl Launcher {
             .collect();
     }
 
-    /// Asks before a build server goes, with what it takes along.
+    /// Asks before a build server or a repository goes, with what it takes along.
     pub(super) fn forget(&mut self, name: Id, window: &mut Window, cx: &mut Context<Self>) {
         let releases = self.data.releases().iter();
         let releases: Vec<_> = releases.filter(|r| r.server() == Some(&name)).collect();
@@ -405,11 +526,22 @@ impl Launcher {
         }
         let sizes = releases.iter().map(|r| self.data.bytes_here(&r.id));
         let size: u64 = sizes.sum();
+        // A build server goes before a repository whose name it has taken.
+        let repository = match self.data.server(&name) {
+            Some(_) => None,
+            None => self.data.repository(&name),
+        };
+        let has_token = repository.is_some_and(|r| r.token.is_some());
+        let key = match has_token {
+            true => "its key, its token",
+            false => "its key",
+        };
         let goes = match (releases.len(), size) {
-            (0, _) => "its key".to_owned(),
-            (n, 0) => format!("its key and its {}", model::count(n, "release")),
+            (0, _) if has_token => "its key and its token".to_owned(),
+            (0, _) => key.to_owned(),
+            (n, 0) => format!("{key} and its {}", model::count(n, "release")),
             (n, size) => format!(
-                "its key and its {}, with files of up to {}",
+                "{key} and its {}, with files of up to {}",
                 model::count(n, "release"),
                 model::bytes(size)
             ),
@@ -420,14 +552,32 @@ impl Launcher {
             1 => " Your run stays, with its log and note.".into(),
             n => format!(" Your {n} runs stay, with logs and notes."),
         };
+        let (what, there, done) = match repository {
+            Some(_) => (
+                "repository",
+                "on GitHub",
+                Intent::ForgetRepository(name.clone()),
+            ),
+            None => (
+                "build server",
+                "on the server",
+                Intent::ForgetServer(name.clone()),
+            ),
+        };
+        let there = match has_token {
+            true => {
+                "on GitHub, and the token goes on working there until it expires or you delete it"
+            }
+            false => there,
+        };
         let send = self.send.clone();
         parts::confirm(
-            format!("Remove the build server {name}?"),
+            format!("Remove the {what} {name}?"),
             format!(
-                "This removes {goes} from this computer, and nothing from {name} is trusted any more.{stays} Nothing changes on the server. To add it again you need its link."
+                "This removes {goes} from this computer, and nothing from {name} is trusted any more.{stays} Nothing changes {there}. To add the {what} again you need its link."
             ),
             "Remove",
-            move |_, _| send(Intent::ForgetServer(name.clone())),
+            move |_, _| send(done.clone()),
             window,
             cx,
         );
@@ -476,22 +626,21 @@ fn new_field(
 impl Launcher {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut groups = vec![part("Build servers", self.servers(cx))];
-        if !self.data.servers.is_empty() {
-            groups.push(part("Apps", self.apps(cx)));
-        }
-        let others = self.data.sources.iter();
-        let others: Vec<_> = others.filter(|s| s.kind != SourceKind::Server).collect();
+        let repositories = self.data.repositories.iter();
+        let mut others: Vec<_> = repositories.map(|r| self.repository(r, cx)).collect();
+        let here = self
+            .data
+            .sources
+            .iter()
+            .find(|s| s.kind == SourceKind::Here);
+        others.extend(here.map(|source| self.published_here(source, cx)));
         if !others.is_empty() {
-            let others = others.into_iter().map(|s| self.other_source(s, cx));
-            let others: Vec<_> = others.collect();
-            let about = "What can be decided here about releases that are from no build server.";
-            groups.push(part(
-                "Other sources",
-                v_flex()
-                    .w_full()
-                    .child(muted(about, cx).text_size(px(13.)))
-                    .children(others),
-            ));
+            let others = others.into_iter().enumerate();
+            let others = others.map(|(at, other)| other.when(at > 0, |this| this.pt_5()));
+            groups.push(part("Other sources", v_flex().w_full().children(others)));
+        }
+        if !self.data.followed().is_empty() {
+            groups.push(part("Apps", self.apps(cx)));
         }
         for place in &self.data.storage {
             let heading = match &place.at {
@@ -514,98 +663,51 @@ impl Launcher {
         let (heading, about) = match servers.is_empty() {
             true => (
                 "There is no build server here yet",
-                "A build server is another computer that publishes releases. “rampe server invite” prints a link there. Paste it here to get its releases.",
+                "A build server is another computer that publishes releases. “rampe server invite” prints a link there. Paste it here to get its releases. A link to releases on GitHub goes here too.",
             ),
             false => (
                 "Add another one",
-                "“rampe server invite” prints the link on that computer.",
+                "“rampe server invite” prints the link on that computer. A link to releases on GitHub goes here too.",
             ),
         };
         let empty = self.form.link.read(cx).value().trim().is_empty();
-        let add =
-            v_flex()
-                .w_full()
-                .when(!servers.is_empty(), |this| this.pt_5())
-                .gap_3()
-                .child(described(heading, about, cx))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(div().id("link").test_support().flex_1().min_w_0().child(
-                            Input::new(&self.form.link).aria_label("Link of a build server"),
-                        ))
-                        .child(
-                            Button::new("add")
-                                .outline()
-                                .label("Add…")
-                                .disabled(empty)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.follow_pasted(window, cx);
-                                })),
+        let add = v_flex()
+            .w_full()
+            .when(!servers.is_empty(), |this| this.pt_5())
+            .gap_3()
+            .child(described(heading, about, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div().id("link").test_support().flex_1().min_w_0().child(
+                            Input::new(&self.form.link)
+                                .aria_label("Link of a build server or a repository"),
                         ),
-                )
-                .children(
-                    self.form
-                        .link_problem
-                        .clone()
-                        .map(|p| wrong("link-problem", p, cx)),
-                );
+                    )
+                    .child(
+                        Button::new("add")
+                            .outline()
+                            .label("Add…")
+                            .disabled(empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.follow_pasted(window, cx);
+                            })),
+                    ),
+            )
+            .children(
+                self.form
+                    .link_problem
+                    .clone()
+                    .map(|p| wrong("link-problem", p, cx)),
+            );
         v_flex().w_full().children(servers).child(add)
     }
 
     fn server(&self, server: &Server, cx: &mut Context<Self>) -> Div {
         let at = Where::Server(server.name.clone());
         let name = server.name.clone();
-        let head = match self.form.renaming.as_ref() == Some(&name) {
-            true => self.name_field(cx),
-            false => {
-                let (rename, forget) = (name.clone(), name.clone());
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(name.to_string()),
-                    )
-                    .child(
-                        Button::new(named(&at, "rename"))
-                            .ghost()
-                            .small()
-                            .label("Rename")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_renaming(rename.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(named(&at, "forget"))
-                            .ghost()
-                            .small()
-                            .label("Remove…")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.forget(forget.clone(), window, cx);
-                            })),
-                    )
-            }
-        };
-        let copied = |what: &str, text: &str, cx: &App| {
-            h_flex()
-                .gap_1()
-                .child(mono(text.to_owned(), cx).min_w_0())
-                .child(
-                    Clipboard::new(named(&at, what))
-                        .xsmall()
-                        .tooltip("Copy")
-                        .value(text.to_owned()),
-                )
-        };
-        let keys = server.keys.iter().enumerate();
-        let keys = keys.map(|(n, key)| fact("Key", copied(&format!("copy-key-{n}"), key, cx), cx));
-        let keys: Vec<_> = keys.collect();
         let reach = settings::reach(server, self.now());
         let icon = match &server.answer {
             None => parts::busy(cx),
@@ -633,47 +735,271 @@ impl Launcher {
         v_flex()
             .w_full()
             .gap_2()
-            .child(head)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_none().pt(px(3.)).child(icon))
-                    .child(
-                        muted(settings::unbroken(&reach), cx)
-                            .id(named(&at, "reach"))
-                            .role(Role::Status)
-                            .aria_label(reach)
-                            .test_support()
-                            .flex_1()
-                            .min_w_0(),
-                    ),
-            )
+            .child(self.head(&name, true, cx))
+            .child(standing(named(&at, "reach"), icon, reach, cx))
             .child(
                 v_flex()
                     .w_full()
                     .pt_1()
                     .gap_1()
-                    .child(fact("Address", copied("copy-address", &server.url, cx), cx))
-                    .children(keys),
+                    .child(copied(&at, "address", "Address", &server.url, cx))
+                    .children(keys(&at, &server.keys, cx)),
             )
             .child(reports)
             .children(self.data.source(&server.name).map(|s| self.building(s, cx)))
     }
 
-    /// Something that releases come from and that has no other setting.
-    fn other_source(&self, source: &Source, cx: &mut Context<Self>) -> Div {
-        let (name, repository) = match &source.kind {
-            SourceKind::Repository(repository) => (source.name.to_string(), Some(repository)),
-            _ => ("Published on this computer".to_owned(), None),
+    /// The name of a source, and what to press for another one or for none.
+    fn head(&self, name: &Id, can_rename: bool, cx: &mut Context<Self>) -> Div {
+        if self.form.renaming.as_ref() == Some(name) {
+            return self.name_field(cx);
+        }
+        let at = Where::Server(name.clone());
+        let (rename, forget) = (name.clone(), name.clone());
+        h_flex()
+            .w_full()
+            .gap_1()
+            .child(source_name(name.to_string()))
+            .when(can_rename, |this| {
+                this.child(
+                    Button::new(named(&at, "rename"))
+                        .ghost()
+                        .small()
+                        .label("Rename")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_renaming(rename.clone(), window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new(named(&at, "forget"))
+                    .ghost()
+                    .small()
+                    .label("Remove…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.forget(forget.clone(), window, cx);
+                    })),
+            )
+    }
+
+    // Other sources
+
+    fn repository(&self, repository: &Repository, cx: &mut Context<Self>) -> Div {
+        let at = Where::Server(repository.name.clone());
+        let theme = cx.theme();
+        let icon = match &repository.standing {
+            _ if repository.looking => parts::busy(cx),
+            Standing::Asking => parts::busy(cx),
+            Standing::Answered(_) => {
+                parts::icon(IconName::CircleCheck, theme.primary).into_any_element()
+            }
+            Standing::Rests(_) => {
+                parts::icon(Lucide::Clock, theme.muted_foreground).into_any_element()
+            }
+            _ => parts::icon(IconName::TriangleAlert, theme.warning).into_any_element(),
         };
+        let explain = repository.explain(self.now());
+        let is_taken = repository.standing == Standing::NameTaken;
+        let status = standing(named(&at, "repository"), icon, explain, cx);
+        // Before the time that GitHub named nobody gets an answer.
+        let looks = repository.looking
+            || matches!(repository.standing, Standing::Asking | Standing::Rests(_));
+        let wanted = repository.name.clone();
+        let status = status.when(repository.counts(), |this| {
+            this.child(
+                Button::new(named(&at, "look-now"))
+                    .ml_2()
+                    .outline()
+                    .small()
+                    .label("Look now")
+                    .disabled(looks)
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.ask(Intent::LookNow(wanted.clone()));
+                    })),
+            )
+        });
+        let facts = repository.linked.as_ref().map(|linked| {
+            let ids: Vec<_> = linked.keys.iter().map(|key| key.id()).collect();
+            let place = linked.repository.as_str();
+            v_flex()
+                .w_full()
+                .pt_1()
+                .gap_1()
+                .child(copied(&at, "repository", "On GitHub", place, cx))
+                .children(keys(&at, &ids, cx))
+        });
+        let head = match is_taken {
+            // What is pressed for that name is about the build server.
+            true => h_flex()
+                .w_full()
+                .child(source_name(repository.name.to_string())),
+            false => self.head(&repository.name, repository.linked.is_some(), cx),
+        };
+        let about = v_flex()
+            .w_full()
+            .gap_2()
+            .child(head)
+            .child(status)
+            .children(facts);
+        let linked = repository.linked.as_ref().filter(|_| repository.counts());
+        let Some(linked) = linked else {
+            return about;
+        };
+        let building = self.data.source(&repository.name);
+        let reports = "How it ended, the log and your note stay on this computer. A repository has no place for them.";
+        about
+            .child(self.token(repository, linked, cx))
+            .child(row("Reports of runs", reports, div(), cx))
+            .children(building.map(|source| self.building(source, cx)))
+    }
+
+    /// Whether there is a token, and the field for one while somebody gives it.
+    fn token(
+        &self,
+        repository: &Repository,
+        linked: &LinkedRepository,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let at = Where::Server(repository.name.clone());
+        let title = "Token for a private repository";
+        let state = repository.about_token(self.now());
+        let field = self.form.token.as_ref();
+        if let Some(field) = field.filter(|field| field.linked.is_same_repository(linked)) {
+            let advice = repository.advice.as_ref();
+            return self.token_field(field, title, advice, cx);
+        }
+        let has_one = repository.token.is_some();
+        let (linked, name) = (linked.clone(), repository.name.clone());
+        let buttons = h_flex()
+            .gap_1()
+            .child(
+                Button::new(named(&at, "set-token"))
+                    .outline()
+                    .small()
+                    .label(match has_one {
+                        true => "Replace…",
+                        false => "Set…",
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_token(linked.clone(), window, cx);
+                    })),
+            )
+            .when(has_one, |this| {
+                this.child(
+                    Button::new(named(&at, "remove-token"))
+                        .ghost()
+                        .small()
+                        .label("Remove…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.remove_token(name.clone(), window, cx);
+                        })),
+                )
+            });
+        setting(cx)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(title)
+                    .child(said(named(&at, "token-state"), state, cx)),
+            )
+            .child(div().flex_none().pt(px(1.)).child(buttons))
+    }
+
+    fn token_field(
+        &self,
+        field: &TokenField,
+        title: &'static str,
+        advice: Option<&Advice>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let this = cx.weak_entity();
+        let empty = field.input.read(cx).text().len() == 0;
+        let paste = Input::new(&field.input)
+            .aria_label(title)
+            // A field of one line makes spaces of several, and leaves out tabs without a word. So
+            // what isn't a token is refused before it gets there.
+            .on_paste(move |clipboard, _, cx| {
+                let text = clipboard.text().unwrap_or_default();
+                let problem = Secret::read(&text).err();
+                let is_bad = problem.is_some();
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(field) = &mut this.form.token {
+                        field.problem = problem;
+                    }
+                    cx.notify();
+                });
+                is_bad
+            });
+        let about = |text: &str, cx: &App| muted(text.to_owned(), cx).text_size(px(13.));
+        let page = advice.and_then(|advice| advice.page.clone());
+        let note = match (&field.problem, &field.warning) {
+            (Some(problem), _) => Some(wrong("token-problem", problem.clone(), cx)),
+            (None, Some(warning)) => Some(said("token-warning", warning.clone(), cx)),
+            (None, None) => None,
+        };
+        let page = page.map(|page| {
+            div().text_size(px(13.)).child(
+                WebLink::new("token-page")
+                    .href(page)
+                    .child("Make one on GitHub"),
+            )
+        });
         v_flex()
             .w_full()
-            .pt_4()
+            .gap_3()
+            .py_4()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(title)
+                    .children(advice.map(|advice| about(advice.which, cx)))
+                    .children(page),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("token")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(paste),
+                    )
+                    .child(
+                        Button::new("save-token")
+                            .outline()
+                            .label("Set")
+                            .disabled(empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_token(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cancel-token")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_token(window, cx)),
+                            ),
+                    ),
+            )
+            .children(note)
+            .children(advice.map(|advice| about(&advice.kept, cx)))
+    }
+
+    /// What was published on this computer. There is only one thing to decide about it.
+    fn published_here(&self, source: &Source, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
             .gap_1()
-            .child(div().font_weight(FontWeight::MEDIUM).child(name))
-            .children(repository.map(|r| fact("On GitHub", mono(r.clone(), cx), cx)))
+            .child(source_name("Published on this computer"))
             .child(self.building(source, cx))
     }
 
@@ -739,14 +1065,15 @@ impl Launcher {
     // Apps
 
     fn apps(&self, cx: &mut Context<Self>) -> Div {
-        let several = self.data.servers.len() > 1;
+        let sources = self.data.followed();
+        let several = sources.len() > 1;
         let about = "Rampe can download releases before you ask for them, so that you can play without waiting. It does that only while this window is open and nothing is running, and never starts one by itself.\n“rampe sync --prepare” does it once without the window.";
         let mut page = v_flex().w_full().child(muted(about, cx));
-        for server in &self.data.servers {
-            let at = Where::Server(server.name.clone());
-            let apps = settings::apps(server, self.data.releases());
+        for (source, preparing) in sources {
+            let at = Where::Server(source.clone());
+            let apps = settings::apps(source, preparing, self.data.releases());
             let later = match several {
-                true => format!("Apps that {} gets later", server.name),
+                true => format!("Apps that {source} gets later"),
                 false => "Apps that appear later".into(),
             };
             let about = match apps.is_empty() {
@@ -754,22 +1081,16 @@ impl Launcher {
                 false => "What they start with. It changes nothing for those above.",
             };
             for app in apps {
-                page = page.child(self.app(server, &at, app, several, cx));
+                page = page.child(self.app(source, &at, app, several, cx));
             }
-            let name = server.name.clone();
+            let name = source.clone();
             let id = named(&at, "prepare-new");
             page = page.child(row(
                 later.clone(),
                 about,
-                choice(
-                    id,
-                    later,
-                    server.preparing.new_apps,
-                    cx,
-                    move |this, what| {
-                        this.ask(Intent::PrepareNewApps(name.clone(), what));
-                    },
-                ),
+                choice(id, later, preparing.new_apps, cx, move |this, what| {
+                    this.ask(Intent::PrepareNewApps(name.clone(), what));
+                }),
                 cx,
             ));
         }
@@ -778,17 +1099,17 @@ impl Launcher {
 
     fn app(
         &self,
-        server: &Server,
+        source: &Id,
         at: &Where,
         app: KnownApp,
         several: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let title = match several {
-            true => format!("{} from {}", app.name, server.name),
+            true => format!("{} from {source}", app.name),
             false => app.name.clone(),
         };
-        let (name, id) = (server.name.clone(), app.id.clone());
+        let (name, id) = (source.clone(), app.id.clone());
         let control = choice(
             named(at, &format!("prepare-{}", app.id)),
             title.clone(),
@@ -1037,13 +1358,57 @@ fn described(title: impl Into<SharedString>, about: impl AsRef<str>, cx: &App) -
         .child(muted(settings::unbroken(about.as_ref()), cx).text_size(px(13.)))
 }
 
-/// A setting: what it is, what it does, and what to press for it.
-fn row(
-    title: impl Into<SharedString>,
-    about: impl AsRef<str>,
-    control: impl IntoElement,
-    cx: &App,
-) -> Div {
+/// How a source calls itself here, above what is known of it.
+fn source_name(name: impl Into<SharedString>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .font_weight(FontWeight::MEDIUM)
+        .child(name.into())
+}
+
+/// Whether a source answers, in words that say what is wrong if it doesn't.
+fn standing(id: SharedString, icon: AnyElement, text: String, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .child(div().flex_none().pt(px(3.)).child(icon))
+        .child(
+            muted(settings::unbroken(&text), cx)
+                .id(id)
+                .role(Role::Status)
+                .aria_label(text)
+                .test_support()
+                .flex_1()
+                .min_w_0(),
+        )
+}
+
+/// A fact about a source that somebody may want to have elsewhere.
+fn copied(at: &Where, id: &str, what: &'static str, text: &str, cx: &App) -> Div {
+    let value = h_flex()
+        .gap_1()
+        .child(mono(text.to_owned(), cx).min_w_0())
+        .child(
+            Clipboard::new(named(at, &format!("copy-{id}")))
+                .xsmall()
+                .tooltip("Copy")
+                .value(text.to_owned()),
+        );
+    fact(what, value, cx)
+}
+
+/// The fingerprints of its keys.
+fn keys(at: &Where, keys: &[String], cx: &App) -> Vec<Div> {
+    let keys = keys.iter().enumerate();
+    keys.map(|(n, key)| copied(at, &format!("key-{n}"), "Key", key, cx))
+        .collect()
+}
+
+/// The frame of a setting.
+fn setting(cx: &App) -> Div {
     h_flex()
         .w_full()
         .items_start()
@@ -1051,6 +1416,16 @@ fn row(
         .py_4()
         .border_b_1()
         .border_color(cx.theme().border)
+}
+
+/// A setting: what it is, what it does, and what to press for it.
+fn row(
+    title: impl Into<SharedString>,
+    about: impl AsRef<str>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    setting(cx)
         .child(described(title, about, cx).flex_1().min_w_0())
         .child(div().flex_none().pt(px(1.)).child(control))
 }

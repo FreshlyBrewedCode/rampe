@@ -201,21 +201,30 @@ impl GitHub {
     /// many had it.
     #[track_caller]
     pub fn check_token(&self, token: &str) -> usize {
+        self.check_tokens([token])[0]
+    }
+
+    /// The same if there was more than one.
+    #[track_caller]
+    pub fn check_tokens<const N: usize>(&self, tokens: [&str; N]) -> [usize; N] {
         let ever = self.state.lock().unwrap().ever.clone();
-        let mut had_it = 0;
+        let mut had_it = [0; N];
         for asked in ever {
-            let expected = format!("authorization: Bearer {token}");
             let is_login = |line: &&str| {
                 let line = line.to_ascii_lowercase();
                 line.contains("authorization") || line.contains("cookie")
             };
             let (logins, rest): (Vec<&str>, Vec<&str>) = asked.raw.lines().partition(is_login);
-            assert!(!has_secret(rest.join("\n").as_bytes(), token), "{asked:?}");
+            let rest = rest.join("\n");
+            let mut secrets = tokens.iter();
+            let is_clean = !secrets.any(|token| has_secret(rest.as_bytes(), token));
+            assert!(is_clean, "{asked:?}");
             match logins[..] {
                 [] => {}
                 [login] if !asked.to_storage => {
-                    assert_eq!(login, expected, "{asked:?}");
-                    had_it += 1;
+                    let mut known = tokens.iter();
+                    let known = known.position(|t| login == format!("authorization: Bearer {t}"));
+                    had_it[known.unwrap_or_else(|| panic!("{asked:?}"))] += 1;
                 }
                 _ => panic!("{asked:?}"),
             }

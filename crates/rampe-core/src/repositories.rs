@@ -322,9 +322,14 @@ impl Store {
         if self.has_source(name)? || !self.has_repository(name)? {
             return self.remove_source(name);
         }
+        self.remove_repository(name)
+    }
+
+    /// The same for a repository only. Whoever asked about that means no build server that has
+    /// taken its name since.
+    pub fn remove_repository(&self, name: &Id) -> Result<()> {
         let lock = self.lock()?;
         self.finish_repository_rename(&lock)?;
-        // Since the look above.
         if self.has_source(name)? || !self.has_repository(name)? {
             return Err(crate::linked::gone(name));
         }
@@ -337,6 +342,11 @@ impl Store {
         if self.has_source(from)? || !self.has_repository(from)? {
             return Ok(self.rename_source(from, to)?.into());
         }
+        self.rename_repository(from, to)
+    }
+
+    /// The same for a repository only, see [`remove_repository`](Store::remove_repository).
+    pub fn rename_repository(&self, from: &Id, to: &Id) -> Result<Added> {
         let lock = self.lock()?;
         self.finish_renames(&lock)?;
         let Added::GitHub(_) = self.added(from)? else {

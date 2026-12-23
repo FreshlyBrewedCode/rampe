@@ -1250,6 +1250,17 @@ fn a_build_server_with_the_name_makes_the_repository_count_for_nothing() {
     assert_eq!(scene.sync().unwrap_err().kind, Kind::NotFound);
     assert_eq!(store.release_refs().unwrap().len(), 1);
 
+    // Whoever means the repository doesn't get the build server.
+    for error in [
+        store.remove_repository(&id("apps")).unwrap_err(),
+        store
+            .rename_repository(&id("apps"), &id("games"))
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind, Kind::NotFound);
+    }
+    assert!(store.source(&id("apps")).is_ok());
+
     // Another name for the build server frees it, and the key decides whose each release is.
     store.rename_added(&id("apps"), &id("lab")).unwrap();
     assert!(store.repositories().unwrap()[0].problem.is_none());
@@ -2926,6 +2937,31 @@ fn nobody_asks_before_the_time_that_github_named() {
     // The list, the tag's two files, and nothing for the press.
     let lists = scene.github.asked().into_iter();
     assert_eq!(lists.filter(|a| a.path.contains("page=1")).count(), 1);
+}
+
+/// A window that closes stops this, and a thread that goes on for a moment asks nothing more.
+#[test]
+fn nobody_asks_after_it_was_stopped() {
+    let scene = Private(Scene::new());
+    scene.give("One");
+    let every = Duration::from_millis(400);
+    let mut follow = Follow::at_pace(scene.linked.clone(), Pace { every, ..pace() });
+    follow.next(&scene.launcher.store).unwrap();
+    scene.github.asked();
+    let handle = follow.handle().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            handle.stop();
+        });
+        let start = std::time::Instant::now();
+        assert!(follow.next(&scene.launcher.store).is_err());
+        assert!(start.elapsed() < every);
+    });
+    std::thread::sleep(every);
+    follow.handle().unwrap().look_now();
+    assert!(follow.next(&scene.launcher.store).is_err());
+    assert!(scene.github.asked().is_empty());
 }
 
 /// What a person can do about it is told by the kind and not by the words.
