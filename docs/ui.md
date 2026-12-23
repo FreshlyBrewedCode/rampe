@@ -16,20 +16,22 @@ nix develop -c scripts/demo-store /tmp/x target/debug/rampe          # fills an 
 | --- | --- |
 | `model.rs` | What there is to show, as plain data and words (`Snapshot`), and what a person can ask for (`Intent`). Knows neither GPUI nor files |
 | `settings.rs` | The same for the Settings page: its words, and which numbers and names it accepts |
+| `repository.rs` | The same for a repository on GitHub: how it stands, in words, and what is said about its token |
 | `load.rs` | Makes the model from a store |
-| `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers, and sends a new `Snapshot` when something changed. Knows no GPUI either |
+| `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers and repositories, and sends a new `Snapshot` when something changed. Knows no GPUI either |
 | `view/` | Draws a `Snapshot` and sends `Intent`s. Holds only what belongs to looking: selection, search, typed notes and when to save them |
 | `app.rs` | One instance, menus, links, appearance, closing |
 
 The window never waits for the engine. A release becomes something to start only through core's chain from `TrustedSource` to `Running`, and only the engine does that.
 
-**Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away.
+**Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away. A thread per repository asks GitHub [as often as it should be asked](architecture.md#github-releases), every five minutes, and not at all once the window is closed.
 
 **State of the window** (lock, socket, `ui.log`) is in `~/.local/state/rampe`, on a Mac in `~/Library/Application Support/dev.rampe.Rampe`, never in the store. `ui.log` says which version started and which links arrived.
 
 ## Behaviour worth knowing
 
-- **Links start nothing.** `rampe://release?…` selects a release, and waits for its build server if it isn't here yet. `rampe://source?…` shows address and fingerprint and asks. For one that leads to [GitHub releases](architecture.md#github-releases) it only says that `rampe source add` takes it: the window can't add or list those yet or take a token for a private one, but what they have is in the library and starts like everything else. Enter only closes that question, because it can come up while somebody types. On a Mac the app registers for links. On Linux nothing is installed, `rampe 'rampe://…'` does the same.
+- **Links start nothing.** `rampe://release?…` selects a release, and waits for its source if it isn't here yet. `rampe://source?…` shows the address of a build server or the name of a repository, and the fingerprint, and asks. Enter only closes that question, because it can come up while somebody types. On a Mac the app registers for links. On Linux nothing is installed, `rampe 'rampe://…'` does the same.
+- **A repository on GitHub** has a line below the list of releases while something about it is worth knowing. If its token is missing or refused, a click there leads to Settings. That it rests because GitHub wants that is no error and is said without colour.
 - **A refused release** shows its id and the reason, and nothing it says about itself.
 - **Variants belong to actions.** Only those for the action are shown, and its default is picked. If one is required and none is the default, Play waits for a pick. Buttons with the same variants share one choice, others have their own below. "Default" is offered only where an action also runs without a variant. Hidden actions are not shown.
 - **The revision** of the app, if the release has one, comes first. After it, each with its word, come the version if it says more than the commit, and the packaging commit if there is one.
@@ -50,7 +52,9 @@ The window never waits for the engine. A release becomes something to start only
 Cmd-4 or Cmd-comma, on Linux Ctrl. Each group says in a sentence what a setting does and what Off means.
 
 - **Build servers.** Name, address, fingerprint of the key, and whether it answers. A link from `rampe server invite` can be pasted here. That asks the same question as a link from outside. *Rename* changes only what this computer calls it. *Remove…* says what goes and what stays, and wants pinned releases to be unpinned first. A switch says whether reports and notes go there, and another one whether its releases [may be built here](architecture.md#local-builds). Switching that on asks first, switching it off doesn't.
-- **Other sources** are repositories on GitHub and what was published on this computer. Building is all that can be decided about them here.
+- **Other sources** are repositories on GitHub and what was published on this computer. For the latter, building is all that can be decided.
+- **A repository** has its name, `OWNER/REPO`, the fingerprint of its key, and how it stands: when GitHub last answered, until when it rests, what is wrong with its token, or that a build server has its name. Its link goes into the same field as that of a build server. *Look now* asks at once, *Rename*, *Remove…*, building and what is downloaded before anybody asks are as for a build server. There is no switch for reports: a line says that they stay on this computer.
+- **The token** of a repository is a line below that. It says whether there is one and since when, and never shows it. *Set…* opens a field that shows dots, with what kind of token to make and that every program that this person starts can read the file. A classic token gets a warning as soon as its beginning is there, and is taken all the same. It counts at once, also while the repository rests because of the one before. If it can't be saved, a message says so and it has to be pasted again, because the window doesn't keep it.
 - **Apps.** What is downloaded before anybody asks: nothing, the newest, or all, with real sizes. The page says that this happens only while the window is open and nothing is running, and that `rampe sync --prepare` does it once without the window. New apps start with what the last row says, *Nothing* at first.
 - **Cleanup**, once for this computer and once for each build server. A server that [doesn't allow changes](server.md) shows its numbers and says so, and so does one that is too old. Below is what a cleanup would remove now under the numbers that are saved. If the store stays over its limit, it says by how much and what keeps it there. If nothing can go because of a record that can't be read, it says that and what to do. Storage says the same and lists such a release first.
 - **This launcher.** Version, where the store is, and the links it opens.
@@ -64,7 +68,7 @@ On a computer without a store the page is there too. It is the way to the first 
 All of them are in `scripts/check` and need no display.
 
 - `src/model.rs` tests words and decisions.
-- `tests/engine.rs` and `tests/building.rs` run the engine on temporary stores and against a real build server on loopback.
+- `tests/engine.rs` and `tests/building.rs` run the engine on temporary stores and against a real build server on loopback. `tests/repositories.rs` does it with the GitHub on loopback that core's tests have, which writes down every question: the token may only be in those to its API.
 - `tests/window.rs` clicks and types in the real window on GPUI's test platform. Elements are found by the ids they are drawn with (`.test_support()`).
 
 ## Pictures
