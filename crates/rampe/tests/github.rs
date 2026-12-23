@@ -744,10 +744,11 @@ fn a_token_that_is_typed_is_not_shown() {
     there.text(0, &["key", "create"]);
     add(&here, &there, &GitHub::start());
     let file = here.path("store/tokens/apps");
-    for (typed, code) in [
-        (format!("{TOKEN}\x03"), 2),
-        ("\r".to_owned(), 2),
-        (format!("{TOKEN}\r"), 0),
+    for (typed, code, words) in [
+        // The end of the line is for whoever doesn't stop at Ctrl-C.
+        (format!("{TOKEN}\x03\r"), 2, "stopped, nothing was changed"),
+        ("\r".to_owned(), 2, "there is nothing in it"),
+        (format!("{TOKEN}\r"), 0, "is set"),
     ] {
         let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&person).unwrap();
@@ -783,6 +784,7 @@ fn a_token_that_is_typed_is_not_shown() {
         }
         let said = String::from_utf8(said).unwrap();
         assert!(said.contains("Contents: read-only"), "{said}");
+        assert!(said.contains(words), "{said}");
         assert!(!said.contains(TOKEN) && !said.contains("^C"), "{said}");
         assert_eq!(file.exists(), code == 0, "{said}");
     }

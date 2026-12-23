@@ -2266,7 +2266,7 @@ fn a_token_that_ends_in_between_is_no_fault_of_a_release() {
             let is_file = !asked.to_storage && asked.path.contains("/assets/");
             is_file.then(|| Answer::new(status))
         });
-        let error = follow.next(store).unwrap_err();
+        let error = scene.soon(|| follow.next(store)).unwrap_err();
         assert!(error.is_about_token(), "{error}");
         assert_eq!(scene.github.asked().len(), 2);
         // The same if it is the file of the token that changes meanwhile.
@@ -2279,13 +2279,13 @@ fn a_token_that_ends_in_between_is_no_fault_of_a_release() {
             })
         });
         scene.set(TOKEN);
-        let error = follow.next(store).unwrap_err();
+        let error = scene.soon(|| follow.next(store)).unwrap_err();
         assert!(!error.message.contains("refused"), "{error}");
         assert_eq!(scene.github.asked().len(), 2);
 
         scene.github.be_honest();
         scene.set(TOKEN);
-        let synced = follow.next(store).unwrap();
+        let synced = scene.soon(|| follow.next(store)).unwrap();
         assert_eq!((synced.new.len(), synced.refused.len()), (4, 0));
     }
 }
