@@ -20,9 +20,11 @@ use serde::{Deserialize, Serialize};
 use crate::archive;
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::github::Repository;
 use crate::keys::{PublicKey, SecretKey};
 use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target, size_text};
 use crate::release::{Release, Unverified};
+use crate::repositories::{origin_of, write_origin};
 use crate::source::{TrustedSource, read_signed};
 
 /// The layout this version reads and writes.
@@ -253,6 +255,7 @@ impl Store {
         // On a full disk that can fail, and making room must still work. Whoever depends on it
         // asks for it again.
         let _ = self.finish_rename(&lock);
+        let _ = self.finish_repository_rename(&lock);
         Ok(lock)
     }
 
@@ -432,7 +435,7 @@ impl Store {
         for (blob, file) in blobs {
             self.add_blob(lock, blob, file)?;
         }
-        self.add_record(lock, workspace, release, signed)
+        self.add_record(lock, workspace, release, signed, None)
     }
 
     fn add_blob(&self, _lock: &StoreLock, blob: &BlobId, file: &Path) -> Result<()> {
@@ -442,10 +445,11 @@ impl Store {
         files::sync_dir(&self.root.join("blobs"))
     }
 
-    /// Keeps the record of a verified release from a build server. Its files stay there.
+    /// Keeps the record of a verified release that its source offers now. Its files stay there.
     pub(crate) fn keep_record(&self, lock: &StoreLock, release: &Release) -> Result<()> {
         let workspace = self.workspace(lock)?;
-        self.add_record(lock, &workspace, &release.into(), release.signed())
+        let origin = release.repository();
+        self.add_record(lock, &workspace, &release.into(), release.signed(), origin)
     }
 
     fn add_record(
@@ -454,11 +458,16 @@ impl Store {
         workspace: &Workspace,
         release: &ReleaseRef,
         signed: &Unverified,
+        origin: Option<&Repository>,
     ) -> Result<()> {
         let dir = self.release_dir(release);
         if dir.exists() {
             if read_signed(&dir)? == *signed {
-                return Ok(());
+                // Another source with this name and key can have offered it before.
+                return match origin_of(&dir).is_ok_and(|before| before.as_ref() == origin) {
+                    true => Ok(()),
+                    false => write_origin(&dir, origin),
+                };
             }
             return Err(Error::refused(format!(
                 "there is another release with the id {release}, and a release never changes. To take the new one, remove the old one with `rampe releases remove {release}`"
@@ -468,6 +477,7 @@ impl Store {
         fs::create_dir(&new).at(&new)?;
         files::write_synced(&new.join("release.json"), &signed.record)?;
         files::write_synced(&new.join("release.sig"), &signed.signature)?;
+        write_origin(&new, origin)?;
         files::sync_dir(&new)?;
         let parent = dir.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).at(parent)?;
@@ -539,10 +549,32 @@ impl Store {
     pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
         let lock = self.lock()?;
         self.remove_release(&lock, release)?;
-        match self.has_source(&release.source) {
+        match self.has_source(&release.source) || self.has_repository(&release.source) {
             true => files::write_synced(&self.removed_path(release), b""),
             false => Ok(()),
         }
+    }
+
+    /// Removes the files of a release from this computer and keeps it on offer, as if its source had
+    /// been asked at once whether it still has it. For one that can't be asked that often.
+    pub fn remove_files(&self, release: &ReleaseRef) -> Result<()> {
+        if !(self.has_source(&release.source) || self.has_repository(&release.source)) {
+            return self.remove(release);
+        }
+        let source = self.trusted(&release.source)?;
+        let known = source.release(&release.app, &release.release).ok();
+        let lock = self.lock()?;
+        let expired = self.is_expired_there(release);
+        self.remove_release(&lock, release)?;
+        files::write_synced(&self.removed_path(release), b"")?;
+        // The name can belong to another source since that was read.
+        if let Some(known) = known
+            && self.check_trusted(&source).is_ok()
+        {
+            self.keep_record(&lock, &known)?;
+            self.set_expired_there(&lock, release, expired)?;
+        }
+        Ok(())
     }
 
     /// Beside the directory of the release. It has no name of a release itself.
@@ -796,7 +828,7 @@ impl Store {
     /// long as the returned lock exists. Notes whether it is `wanted` by somebody or only prepared.
     fn lease(&self, source: &TrustedSource, release: &Release, wanted: bool) -> Result<Lease> {
         let name = ReleaseRef::from(release);
-        if source.id() != release.source() {
+        if source.id() != release.source() || source.repository() != release.repository() {
             let message = format!("{name} is not from the source `{}`", source.id());
             return Err(Error::invalid(message));
         }
@@ -804,9 +836,10 @@ impl Store {
         self.finish_rename(&lock)?;
         // It may have been removed or renamed since somebody read it. Its release would come back
         // under the old name, where no key counts for it or that of another server.
-        self.check_trusted(source.id(), source.keys())?;
+        self.check_trusted(source)?;
         let workspace = self.workspace(&lock)?;
-        self.add_record(&lock, &workspace, &name, release.signed())?;
+        let origin = release.repository();
+        self.add_record(&lock, &workspace, &name, release.signed(), origin)?;
         let path = self.release_dir(&name).join("lease");
         let prepared = self.release_dir(&name).join("prepared");
         if wanted {
@@ -1162,12 +1195,14 @@ fn complete(
     file.set_len(start).at(path)?;
     file.seek(SeekFrom::Start(start)).at(path)?;
     if start < size {
-        let mut from = source.blob(payload, start).map_err(|e| match e.kind {
-            Kind::NotFound => Error::unavailable(format!(
-                "the files of {name} have expired. Publish it again, and pin what should stay"
-            )),
-            _ => refused(e),
-        })?;
+        let mut from = source
+            .blob(name, payload, start)
+            .map_err(|e| match e.kind {
+                Kind::NotFound => Error::unavailable(format!(
+                    "the files of {name} have expired. Publish it again, and pin what should stay"
+                )),
+                _ => refused(e),
+            })?;
         let mut have = start;
         let mut buffer = vec![0; 64 * 1024];
         loop {

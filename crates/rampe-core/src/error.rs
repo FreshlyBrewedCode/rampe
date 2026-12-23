@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::Path;
 
+use jiff::Timestamp;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What went wrong, coarse enough to act on. The CLI maps each kind to an exit code.
@@ -66,6 +68,8 @@ pub struct Error {
     /// A build server is there and only this one request went wrong in it. So this says nothing
     /// about the next request.
     pub(crate) answered: bool,
+    /// GitHub was asked too often, and wants to be left alone until then.
+    pub(crate) rests_until: Option<Timestamp>,
 }
 
 impl Error {
@@ -75,6 +79,7 @@ impl Error {
             kind,
             message,
             answered: false,
+            rests_until: None,
         }
     }
 

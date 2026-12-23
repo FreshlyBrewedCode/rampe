@@ -18,6 +18,7 @@ use rampe_core::linked::{Linked, Preparation, SourceChange};
 use rampe_core::model::{Id, Target};
 use rampe_core::release::Release;
 use rampe_core::report::Effort;
+use rampe_core::repositories::Added;
 use rampe_core::server::PolicyRequest;
 use rampe_core::source::Refused;
 use rampe_core::store::{ReleaseRef, Store};
@@ -482,10 +483,17 @@ impl Work {
             }
             Intent::Remove(Where::Here, release) => {
                 let _hold = self.hold();
-                store.remove(&release)?;
-                if let Some(name) = model::server_of(&release) {
-                    // Its server still offers it. Offline it comes back with the next answer.
-                    let _ = sync::sync(&store, &store.source(name)?);
+                match model::server_of(&release).map(|name| store.added(name)) {
+                    // What it offers is known, and each question counts for the hour.
+                    Some(Ok(Added::GitHub(_))) => store.remove_files(&release)?,
+                    source => {
+                        store.remove(&release)?;
+                        // It still offers it, or has removed it too. Offline it comes back with
+                        // the next answer.
+                        if let Some(source) = source {
+                            let _ = sync::sync(&store, &source?);
+                        }
+                    }
                 }
                 return Ok(Some("Removed from this computer.".into()));
             }
@@ -735,7 +743,7 @@ impl Work {
                 true,
             );
         }
-        let source = store.source(&id.source)?.online();
+        let source = store.added(&id.source)?.online();
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
             if told.is_none_or(|at| at.elapsed() >= PROGRESS) {

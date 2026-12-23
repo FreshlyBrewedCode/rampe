@@ -246,6 +246,14 @@ impl RunRecord {
             && (self.report.is_waiting() || self.is_sent() && self.note_report.is_waiting())
     }
 
+    /// Why nothing about it can go anywhere, if that is because of where its release is from.
+    pub fn why_it_stays(&self) -> Option<String> {
+        let repository = self.repository.as_ref()?;
+        Some(format!(
+            "its release is from GitHub ({repository}), where nobody takes reports. So it stays on this computer"
+        ))
+    }
+
     fn is_sent(&self) -> bool {
         matches!(self.report, Sending::Sent { .. })
     }
@@ -531,6 +539,8 @@ impl Store {
         record.release = release.clone();
         record.report = Sending::Off;
         record.note_report = Sending::Off;
+        // It is one of a release that was published here, whatever the sender says.
+        record.repository = None;
         record.received = Some(Received {
             at: files::now(),
             login,
@@ -637,6 +647,9 @@ impl Store {
 
     /// Whether something about this run may go to its build server without somebody asking for it.
     pub fn wants_reports(&self, run: &RunRecord) -> bool {
+        if run.repository.is_some() {
+            return false;
+        }
         match self.source(&run.release.source) {
             Ok(linked) => linked.reports,
             // One that can't be read is for the attempt to complain about.
@@ -678,6 +691,15 @@ impl Store {
         if record.received.is_some() || record.release.source.as_str() == Store::LOCAL {
             return Err(Error::invalid(format!(
                 "{run} is a run of a release that was published here, so there is nowhere to send it"
+            )));
+        }
+        if let Some(why) = record.why_it_stays() {
+            return Err(Error::invalid(format!("{run} can't be sent: {why}")));
+        }
+        let source = &record.release.source;
+        if !self.has_source(source) && self.has_repository(source) {
+            return Err(Error::invalid(format!(
+                "{run} can't be sent: `{source}` is a repository on GitHub, where nobody takes reports"
             )));
         }
         let asked = effort == Effort::Asked;

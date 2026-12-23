@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Gives a release that `rampe releases export` wrote to GitHub, as the release `rampe/<app>/<release>`.
+#
+#   rampe releases export RELEASE DIR
+#   scripts/publish-github DIR --repo OWNER/REPO
+#
+# It is a draft until all files are there, so nobody sees half of it. Uses the login of `gh`, which
+# has to be allowed to write to that repository. Everybody who can read the repository can read
+# the files, also the source if it is among them.
+#
+# --dry-run checks the directory and asks and changes nothing.
+set -euo pipefail
+unset GH_REPO GH_HOST CDPATH
+export GH_PROMPT_DISABLED=1
+
+fail() { echo "error: $*" >&2; exit 1; }
+
+dir='' repo='' dry=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --repo) [ "${2:-}" ] || fail "--repo needs a value"; repo=$2; shift ;;
+    --dry-run) dry=yes ;;
+    -*) fail "unknown argument $1, see the top of this script" ;;
+    *) [ -z "$dir" ] || fail "one directory at a time"; [ "$1" ] || fail "the directory has no name"; dir=$1 ;;
+  esac
+  shift
+done
+[ "$dir" ] || fail "which directory? See the top of this script"
+[ "$repo" ] || fail "--repo OWNER/REPO says where to"
+[[ $repo =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9._-]+$ ]] || fail "$repo is not OWNER/REPO"
+# With the host, or `gh` would take the one of its settings.
+place=github.com/$repo
+[ -d "$dir" ] || fail "$dir is not a directory"
+dir=$(cd -- "$dir" && pwd)
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Exactly what the record says and nothing else, because all of it becomes public. The signature is
+# checked by every launcher, which has the key.
+cat >"$work/check.py" <<'PY'
+import hashlib, json, os, re, stat, sys
+dir, work = sys.argv[1:]
+def fail(text): sys.exit(f"error: {dir} is not what `rampe releases export` writes: {text}")
+def unexpected(kind, error, trace):
+    sys.__excepthook__(kind, error, trace)
+    print(f"error: {'a file could not be read or written' if issubclass(kind, OSError) else 'this script failed'}, which says nothing about whether {dir} is good", file=sys.stderr)
+sys.excepthook = unexpected
+def small(name, limit):
+    if name not in os.listdir(dir): fail(f"it has no {name}")
+    if not stat.S_ISREG(os.lstat(os.path.join(dir, name)).st_mode): fail(f"{name} is not a plain file")
+    with open(os.path.join(dir, name), "rb") as file: data = file.read(limit + 1)
+    if len(data) > limit: fail(f"{name} is too large")
+    try: return json.loads(data)
+    except (ValueError, RecursionError) as error: fail(f"{name} can't be read: {error}")
+def sha256(path):
+    sum = hashlib.sha256()
+    with open(path, "rb") as file:
+        while True:
+            part = file.read(1 << 20)
+            if not part: return sum.hexdigest()
+            sum.update(part)
+record, signature = small("release.json", 4_000_000), small("release.sig", 4_000_000)
+# Only what looks into those two, so that a mistake elsewhere isn't taken for one of theirs.
+try:
+    if not signature["key"] or not signature["signature"]: fail("it isn't signed")
+    app, release, title, notes = record["app"]["id"], record["release"], record["title"], record["notes"]
+    if record["format"] not in (1, 2): fail(f"its record has the format {record['format']}, which this script doesn't know")
+    for id in (app, release):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", id): fail(f"{id!r} is no id")
+    files = {}
+    for payload in record["payloads"]:
+        if not re.fullmatch(r"[0-9a-f]{64}", payload["sha256"]): fail(f"{payload['sha256']!r} is no SHA-256")
+        files[payload["sha256"]] = payload["size"]
+    has_source = any(payload["kind"] == "source" for payload in record["payloads"])
+    for text in (title, notes): text.encode()
+except (KeyError, TypeError, AttributeError) as error:
+    fail(f"its record or signature lacks something: {error!r}")
+except UnicodeError as error:
+    fail(f"its title or notes are no text: {error}")
+if has_source:
+    print("warning: the source of the app is among the files, and everybody who can read the repository can read it", file=sys.stderr)
+if not files: fail("it has no files")
+for name in sorted(os.listdir(dir)):
+    if name not in files and name not in ("release.json", "release.sig"): fail(f"{name!r} doesn't belong to it")
+for name, size in files.items():
+    path = os.path.join(dir, name)
+    if not os.path.lexists(path): fail(f"the file {name} is missing")
+    if not stat.S_ISREG(os.lstat(path).st_mode): fail(f"{name} is not a plain file")
+    if os.path.getsize(path) != size: fail(f"{name} has another size than the record says")
+    # https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases
+    if size >= 2 * 1024**3: sys.exit(f"error: {name} is too large for GitHub, which takes files under 2 GiB")
+    if sha256(path) != name: fail(f"{name} has another content than the record says")
+def write(name, text):
+    with open(os.path.join(work, name), "w", encoding="utf-8") as file: file.write(text)
+write("tag", f"rampe/{app}/{release}")
+write("title", title.replace("\n", " "))
+write("notes", notes)
+names = ["release.json", "release.sig", *files]
+write("files", "".join(f"./{name}\n" for name in names))
+write("expected", "".join(f"{name} {os.path.getsize(os.path.join(dir, name))}\n" for name in sorted(names)))
+PY
+python3 -I "$work/check.py" "$dir" "$work"
+tag=$(cat "$work/tag")
+files=()
+while IFS= read -r file; do files+=("$file"); done <"$work/files"
+if [ "$dry" ]; then
+  echo "Would publish $tag to $repo, ${#files[@]} files"
+  exit
+fi
+
+type -P gh >/dev/null || fail "there is no command gh"
+if gh release view "$tag" --repo "$place" --json isDraft --jq .isDraft >"$work/there" 2>"$work/why"; then
+  [ "$(cat "$work/there")" != true ] ||
+    fail "$repo has a draft with the tag $tag already. If it is from an attempt that failed, remove it with: gh release delete $tag --repo $place"
+  fail "$repo has the release $tag already"
+elif ! grep -qi "not found" "$work/why"; then
+  cat "$work/why" >&2
+  fail "gh couldn't look into $repo"
+fi
+
+left() {
+  fail "$* What is there is a draft that nobody else sees. Remove it with: gh release delete $tag --repo $place"
+}
+# From inside, so that no name of a directory means anything to gh.
+cd -- "$dir"
+gh release create "$tag" "${files[@]}" --repo "$place" --draft "--title=$(cat "$work/title")" \
+  --notes-file "$work/notes" --latest=false >/dev/null || left "GitHub didn't take all of it."
+gh release view "$tag" --repo "$place" --json isDraft,assets \
+  --jq '"\(.isDraft)", (.assets | sort_by(.name)[] | "\(.name) \(.size)")' >"$work/got" || left "It can't be looked at."
+{ echo true; cat "$work/expected"; } | cmp -s - "$work/got" || left "GitHub has other files than were sent."
+gh release edit "$tag" --repo "$place" --draft=false --latest=false >/dev/null || left "It couldn't be published."
+echo "Published $tag to $repo, ${#files[@]} files"

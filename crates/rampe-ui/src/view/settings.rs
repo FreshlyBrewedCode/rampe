@@ -308,6 +308,7 @@ impl Launcher {
                 self.open(link, window, cx);
                 None
             }
+            Ok(Link::Repository { .. }) => Some(model::NO_REPOSITORIES.into()),
             Ok(Link::Release { .. }) => Some(
                 "This link leads to a release. The one that “rampe server invite” prints starts with rampe://source."
                     .into(),

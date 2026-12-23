@@ -173,7 +173,7 @@ play = ["tools/islands", "solo"]
 
 ## Sources
 
-*The local directory and build servers are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. [GitHub releases](#github-releases) become a further implementation. A git branch doesn't, because it has nothing to verify.
+*The local directory, build servers and signed releases in public GitHub repositories are built.* A `Source` lists release ids and fetches a record with its signature, or a payload by hash. It checks nothing. `TrustedSource` pairs it with an id and the keys pinned for that source, and is the only way to a verified release. The source `local` is what was published into the store on this machine, trusted through its own key. [GitHub releases](#github-releases) are a further implementation. A git branch won't be one, because it has nothing to verify.
 
 A build server is added with its address and key and gets a name on this computer, in `sources/<name>.toml`. The name also names the directory of its releases, so a key never counts for anything but its own source. Removing a source removes its releases and keeps its runs.
 
@@ -199,11 +199,11 @@ The same file says whether reports go there. What is [prepared](#launcher) of it
 
 ### GitHub releases
 
-*Not built.* A GitHub repository can be a place for signed releases, as a build server is: the key is pinned when it is added, and GitHub is trusted with nothing. Such a source is as good as a build server, and its releases go the same way from `TrustedSource` to `Running`.
+*Built for public repositories and the command. Not built: the token, and adding one in the window.* The window shows, downloads and starts what such a source has, and says of a link to one that `rampe source add` takes it. A GitHub repository can be a place for signed releases, as a build server is: the key is pinned when it is added, and GitHub is trusted with nothing. Such a source is as good as a build server, and its releases go the same way from `TrustedSource` to `Running`.
 
-**A Rampe release there** is one GitHub release with the tag `rampe/<app>/<release>` and the assets `release.json`, `release.sig` and one file per payload, named by its SHA-256. Names, texts and dates that GitHub shows count for nothing. A GitHub release with another tag is left out without a word. One with this tag that doesn't hold is refused with the reason, like everywhere.
+**A Rampe release there** is one GitHub release with the tag `rampe/<app>/<release>` and the assets `release.json`, `release.sig` and one file per payload, named by its SHA-256. Names, texts and dates that GitHub shows count for nothing. A GitHub release with another tag is left out without a word. One with this tag that doesn't hold is refused with the reason, like everywhere. That is also one with a file name twice or with more files than a record can name, and two with the same tag.
 
-- **Rampe uploads nothing.** `rampe releases export RELEASE DIR` writes these files into a new directory, and `scripts/publish-github` gives them to `gh`: as a draft first, which is published when all files are there, so that nobody sees half a release. Rampe then needs no code and no token that can write. A CI job can do the same.
+- **Rampe uploads nothing.** `rampe releases export RELEASE DIR` writes these files into a new directory, and `scripts/publish-github` gives them to `gh`: as a draft first, which is published when all files are there, so that nobody sees half a release. Rampe then needs no code and no token that can write. A CI job can do the same. The script gives away only a directory that is exactly such an export, and nothing under a tag that is there already, also as a draft.
 - **That is not publishing over the network.** What the concept puts off is a route by which another computer adds something to a store. Here the release is made and signed on the build machine as always, and a finished copy is laid somewhere else.
 - **Whoever can read the repository can read all of it**, also a source payload with changes that were never pushed. `export` says so if there is one.
 - **Without a key it can't be added**, and a repository that has no such release yet says so. Releases that somebody made without Rampe never appear. They have no manifest, their files have any form, and nothing says how to start them. A browser is better at downloading those. Whoever can add a `rampe.toml` can also publish with Rampe.
@@ -211,25 +211,30 @@ The same file says whether reports go there. What is [prepared](#launcher) of it
 **Reading** is GitHub's REST API over the same client, with the same limits.
 
 - The address is `https://api.github.com`, from the source's file, so that tests can bring their own server on loopback. Plain `http` is accepted only there, as for a build server. GitHub Enterprise has a path in its address and is not supported yet.
-- Of an answer only tags, the numbers of assets, their names and sizes are used, and addresses are made from those. An address in an answer is never followed, with one exception: a file is handed out by a redirect to GitHub's storage. Rampe reads it, asks there once with a client that has no token, accepts only `https`, and follows nothing further. The client's own way to follow redirects stays off, although it drops the header too: this must not depend on a default.
-- **A sync ends** after ten minutes, 1000 GitHub releases (ten pages, newest first) or when GitHub says that it was asked too often. What it has by then is kept. **A list that wasn't read to its end says nothing about what is missing**: then nothing counts as expired or gone.
-- A new release costs two requests, and GitHub allows 60 an hour without a token. The newest come first, the rest with a later sync. With a token there are thousands.
-- There is no waiting for changes. While the window is open it asks every five minutes, with the mark of the last answer, and at once with *Look now* or `rampe sync`. After too many questions it rests until the time that GitHub names, at most an hour, and says until when. That is no error.
-- A payload that isn't among the assets is `expired`. A repository that was moved answers with a redirect. That isn't followed, and Rampe says that it has to be added again.
+- Of an answer only tags, the numbers of assets, their names and sizes are used, and addresses are made from those. An address in an answer is never followed, with one exception: a file is handed out by a redirect to GitHub's storage. Rampe reads it, asks there once with a client that has no token, accepts only `https`, and follows nothing further. An address in numbers, in any way of writing, and `localhost` are refused, except for a test whose GitHub is on loopback. A name that resolves to this computer or its network stays possible: whatever answers there needs a certificate for that name, and its files still have to be the signed ones. The client's own way to follow redirects stays off, although it drops the header too: this must not depend on a default.
+- **A sync ends** after ten minutes, 1000 GitHub releases (ten pages) or when GitHub says that it was asked too often. What it has by then is kept. **A list that wasn't read to its end says nothing about what is missing**: then nothing counts as expired or gone. A list that changed while it was read counts as such: one tag on two pages means that something moved, and another can have slipped through. This is a state that `sync` tells, and no error.
+- A new release costs two requests, and GitHub allows 60 an hour without a token, for everybody behind one address together. The newest come first, the rest with a later sync. GitHub doesn't promise an order for its list, so Rampe reads the list first and goes by the ids, which start with the time. One that was refused isn't fetched again while its files are the same, as long as the same process follows the source. With a token there are thousands.
+- **One release that can't be got doesn't keep the others away.** The rest is asked for, and the error comes at the end. After three errors in a row it is not about the releases, and the look ends. If the list names a release whose files GitHub doesn't find, `sync` says so and that isn't finished: the list won't mention it again, so later looks ask for it until it is there or gone from the list. Each time costs a question of the 60, so such a release rests for a minute, then twice as long each time, up to an hour, or until its files in the list are others. Only the process that follows knows this: a `rampe sync` asks for all of them at once.
+- There is no waiting for changes. `rampe watch` asks every five minutes, with the mark of the last answer, and `rampe sync` at once. *Not built:* the window doing the same while it is open, with *Look now* for at once. After too many questions it rests until the time that GitHub names, at least a minute and at most an hour, and says until when. That is no error. Each time in a row it rests at least twice as long as before, as GitHub asks. This is known only to the process that follows: the next `rampe sync` asks once and hears it again.
+- **"Nothing changed" is not free without a token**: GitHub doesn't count such an answer only if the question had one. So while the first page is as before, only that is asked for, 12 times an hour, and the whole list once an hour. What was removed from a later page shows up to an hour late.
+- A payload that isn't among the assets is `expired`. Removing a release from this computer in the window asks nothing: its record stays on offer as it was. A repository that was moved answers with a redirect. That isn't followed, and Rampe says that it has to be added again.
+- **A repository that isn't there and a private one look the same** without a token: GitHub answers 404 for both. Rampe says so, and marks nothing as gone.
+- If a release isn't found by its tag, the list is asked. GitHub doesn't say how a tag with a slash has to be written in an address, and the list doesn't depend on that.
 
-**The token** for a private repository:
+**The token** for a private repository, *not built*:
 
 - It is one file per source, `tokens/<name>`, mode 0600 in a directory with 0700, refused if others can read it, like the publishing key. Not the Mac's keychain: the app is signed ad hoc, so each new version is another program to it, and a person would be asked again after every update. The file is as safe as the account, and that is said where it is asked for.
 - It is typed into a hidden prompt or a field that never shows it again, or read from standard input (`rampe source token NAME`). It is never an argument, never taken from the environment, and never handed to an app or a build. It goes with its source.
 - It is sent only to the address that the source's file names, which the token's file repeats. In code it is a type that can't be printed or serialized, so no log, error or report can have it.
 - It needs a fine-grained token for this one repository with *Contents: read-only*, and nothing else. For a classic token, which can write to everything, Rampe warns. An app that Rampe starts could read the file, so the less it can do the better.
 
-**Reports stay here.** The source has nowhere to send them, and an issue or a comment would be a third party (principle 5). They don't go to a build server with the same key either: a person has to be able to tell from the source where a report goes. If such a server has the same release, the window says so.
+**Reports stay here.** The source has nowhere to send them, and an issue or a comment would be a third party (principle 5). They don't go to a build server with the same key either: a person has to be able to tell from the source where a report goes. So each run of such a release has its `repository` in `run.json`, and nothing about it is sent, also not when a build server has the name of the source later. An older Rampe that changes the note of such a run drops that field. So the same is in a file `repository` beside it, which an older Rampe leaves alone, and every way to send looks there too. One that can't be read stops the sending. A run whose source is a repository now isn't sent either, whoever had the name before. If such a server has the same release, the window will say so.
 
 **It is stored** as `github/<name>.toml` with `repository`, `api` and `keys`, never in `sources/`.
 
-- An older Rampe doesn't look there. Its releases are in `releases/<name>/` like others, and since that version knows no key for the name, it shows them as refused. It can neither start them nor break on them.
+- An older Rampe doesn't look there. Its releases are in `releases/<name>/` like others, and since that version knows no key for the name, it shows them as refused. It can neither start them nor break on them. *Tried with an older build.*
 - An older Rampe can give the name to a build server, because it sees no source. Then the build server has it, and the GitHub source counts for nothing until the name is free, and `source list` says so. No release changes its key by this: each is checked against the key of the source that has the name.
+- **The key doesn't say which kind of source a release came from.** One computer that serves its releases and exports them signs both with the same key. So a release from a repository has a file `repository` beside its record, which an older Rampe leaves alone. If the source that has the name now isn't the one that this names, in either direction, the release is refused, with a reason that names both. It isn't handed over by itself, because then its reports would go to a server that never offered it. Once the source that has the name offers the same signed record, the release is from there, and the file is changed. Until then `releases remove` takes it away. An older Rampe doesn't know this rule: on a store where a build server with the same key took the name, it goes on counting these releases as that server's, and sends it the reports of runs that it starts itself.
 - One of these files that can't be read switches off its own source and nothing else. That one bad file stops the whole store is a mistake of `sources/` that isn't repeated.
 - Names are unique among all kinds. `prepare/` and `building/` repeat repository and keys as they do for a build server. Renaming works the same way too, but notes its steps in `github/rename.json`: an older Rampe finds nothing to do for a `rename.json` about a source that it doesn't see, and removes it half done.
 
@@ -253,7 +258,7 @@ A branch that people should play without tools is better built on the build mach
 
 *Built.* `rampe://source?url=…&key=…&name=…` adds a build server, `rampe://release?key=<fingerprint>&app=…&release=…` shows a release. The fingerprint says which source is meant, because every launcher names its sources itself. A link with an unknown, missing or repeated part is refused. No link starts anything or trusts anybody: a person presses Play, and a person confirms a build server.
 
-*Not built:* `rampe://source?repository=OWNER/REPO&key=…&name=…` for signed GitHub releases, printed by `rampe key invite --repository OWNER/REPO`. A launcher from before it says that it doesn't know `repository` and asks for an update. There is no link for an unsigned branch and none that carries a token. If two sources have the same key, a release link means the one that has the release, a build server first.
+`rampe://source?repository=OWNER/REPO&key=…&name=…` adds signed GitHub releases and is printed by `rampe key invite --repository OWNER/REPO`. One with both `url` and `repository` is refused. A launcher from before it says that it doesn't know `repository` and asks for an update. There is no link for an unsigned branch and none that carries a token. *Not built:* if two sources have the same key, a release link means the one that has the release, a build server first.
 
 ## Build server
 
@@ -397,7 +402,8 @@ sources/<source>.toml               a build server: its address and pinned keys,
                                     gets reports
 prepare/<source>.toml               only while something is prepared of its apps: what, and for
                                     which address and keys
-github/<source>.toml                not built: signed releases on GitHub: repository and keys
+github/<source>.toml                signed releases on GitHub: repository, address and keys
+github/rename.json                  only while one of these gets another name
 tokens/<source>                     not built: what reads a private repository
 building/<source>.toml              not built: only while building is allowed for it
 rename.json                         only while a source gets another name
@@ -405,7 +411,8 @@ keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
                                     `lease` (its time says when somebody last fetched or ran it),
                                     `expired` (the server lost the files) and `prepared`
-                                    (got unasked, and not fetched or run since)
+                                    (got unasked, and not fetched or run since). Also
+                                    `repository`, if it came from one on GitHub: which one
 releases/<source>/<app>/<release>.removed
                                     somebody removed it here, so it isn't downloaded unasked
 blobs/<sha256>                      payloads as published or downloaded
@@ -413,7 +420,8 @@ partial/<sha256>                    downloads that aren't complete
 builds/<sha256>/                    the same, unpacked
 made-here/<id>/                     not built: made on this computer from a release's source
 unsigned/<name>/                    not built: an unsigned branch with all that is of it
-runs/<run>/                         run.json, output.log, files/, lock. Also received reports
+runs/<run>/                         run.json, output.log, files/, lock. Also received reports.
+                                    `repository` as for a release
 downloads/<name>                    offered besides releases, unsigned, never cleaned up
 changes.log                         what was changed over the network, and what the server removed
                                     by itself

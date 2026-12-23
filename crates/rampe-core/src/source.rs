@@ -5,15 +5,17 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::github::Repository;
 use crate::keys::PublicKey;
 use crate::model::{BlobId, Id, Payload};
 use crate::release::{RECORD_LIMIT, Release, SIGNATURE_LIMIT, Unverified};
+use crate::repositories::origin_of;
 use crate::store::{ReleaseRef, Store};
 
 /// Fetches bytes. Implementations check nothing, everything they return is checked by the caller.
@@ -21,9 +23,9 @@ pub trait Source {
     /// The app and release ids on offer.
     fn releases(&self) -> Result<Vec<(Id, Id)>>;
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified>;
-    /// The bytes of a payload file from the position `from` on. The error kind `NotFound` means
-    /// that the source no longer has it.
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>>;
+    /// The bytes of a payload file of this release from the position `from` on. The error kind
+    /// `NotFound` means that the source no longer has it.
+    fn blob(&self, app: &Id, release: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>>;
 }
 
 /// What a store on this machine has from one source: what was published into it, or what was
@@ -31,12 +33,45 @@ pub trait Source {
 pub struct Directory {
     root: PathBuf,
     source: Id,
+    /// If only what came from the source as it is now counts: the repository that it is, or
+    /// nothing for a build server.
+    origin: Option<Option<Repository>>,
 }
 
 impl Directory {
     pub fn new(store_root: impl Into<PathBuf>, source: Id) -> Self {
         let root = store_root.into();
-        Directory { root, source }
+        Directory {
+            root,
+            source,
+            origin: None,
+        }
+    }
+
+    /// Refuses what came from another kind of source with the same name. Its key can be the same.
+    pub(crate) fn only_from(self, repository: Option<Repository>) -> Self {
+        let origin = Some(repository);
+        Directory { origin, ..self }
+    }
+
+    fn check_origin(&self, dir: &Path) -> Result<()> {
+        let Some(now) = &self.origin else {
+            return Ok(());
+        };
+        let before = origin_of(dir)?;
+        if before == *now {
+            return Ok(());
+        }
+        let words = |what: &Option<Repository>| match what {
+            Some(repository) => format!("the repository {repository} on GitHub"),
+            None => "a build server".to_owned(),
+        };
+        Err(Error::refused(format!(
+            "it came from {}, and `{}` is {} now. It counts again when that has it too",
+            words(&before),
+            self.source,
+            words(now)
+        )))
     }
 
     fn records(&self) -> PathBuf {
@@ -80,7 +115,8 @@ impl Source for Directory {
 
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
         let dir = self.records().join(app.as_str()).join(release.as_str());
-        read_signed(&dir).map_err(|e| {
+        let read = self.check_origin(&dir).and_then(|()| read_signed(&dir));
+        read.map_err(|e| {
             if dir.is_dir() {
                 return e;
             }
@@ -90,7 +126,7 @@ impl Source for Directory {
         })
     }
 
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+    fn blob(&self, _: &Id, _: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
         let mut file = self.file(&payload.sha256)?;
         file.seek(SeekFrom::Start(from)).at(&self.root)?;
         Ok(Box::new(file))
@@ -98,7 +134,7 @@ impl Source for Directory {
 }
 
 /// Reads the two files of a release directory.
-pub(crate) fn read_signed(dir: &std::path::Path) -> Result<Unverified> {
+pub(crate) fn read_signed(dir: &Path) -> Result<Unverified> {
     Ok(Unverified {
         record: files::read_small(&dir.join("release.json"), RECORD_LIMIT)?,
         signature: files::read_small(&dir.join("release.sig"), SIGNATURE_LIMIT)?,
@@ -144,13 +180,25 @@ impl Listing {
 pub struct TrustedSource {
     id: Id,
     keys: Vec<PublicKey>,
+    /// If it is one on GitHub.
+    repository: Option<Repository>,
     source: Box<dyn Source>,
 }
 
 impl TrustedSource {
     pub fn new(id: Id, keys: Vec<PublicKey>, source: impl Source + 'static) -> Self {
-        let source = Box::new(source);
-        TrustedSource { id, keys, source }
+        TrustedSource {
+            id,
+            keys,
+            repository: None,
+            source: Box::new(source),
+        }
+    }
+
+    /// The same for what is or was in this repository on GitHub. Its releases say so.
+    pub(crate) fn in_repository(self, repository: Repository) -> Self {
+        let repository = Some(repository);
+        TrustedSource { repository, ..self }
     }
 
     /// What was published on this machine, trusted through this machine's own key.
@@ -173,10 +221,15 @@ impl TrustedSource {
         &self.keys
     }
 
+    pub(crate) fn repository(&self) -> Option<&Repository> {
+        self.repository.as_ref()
+    }
+
     /// Without the name in the error, for callers that say it themselves.
     pub(crate) fn verified(&self, app: &Id, release: &Id) -> Result<Release> {
         let signed = self.source.signed_record(app, release)?;
-        signed.verify(&self.id, &self.keys, app, release)
+        let release = signed.verify(&self.id, &self.keys, app, release)?;
+        Ok(release.in_repository(self.repository.clone()))
     }
 
     pub fn release(&self, app: &Id, release: &Id) -> Result<Release> {
@@ -206,8 +259,13 @@ impl TrustedSource {
         Ok(listing)
     }
 
-    pub(crate) fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
-        self.source.blob(payload, from)
+    pub(crate) fn blob(
+        &self,
+        name: &ReleaseRef,
+        payload: &Payload,
+        from: u64,
+    ) -> Result<Box<dyn Read>> {
+        self.source.blob(&name.app, &name.release, payload, from)
     }
 }
 

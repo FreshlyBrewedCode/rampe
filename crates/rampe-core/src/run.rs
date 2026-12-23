@@ -20,9 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::linked::Linked;
+use crate::github::Repository;
 use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
+use crate::repositories::{Added, origin_of, write_origin};
 use crate::store::{Build, ReleaseRef, Store, StoreLock};
 
 /// How long an app may take to end after it was asked to, before it is killed.
@@ -83,6 +84,10 @@ pub struct RunRecord {
     /// The fingerprint of the key that signed the release.
     #[serde(default)]
     pub key: Option<String>,
+    /// The GitHub repository that the release came from, if it did. Nothing about such a run goes
+    /// anywhere, also not to a build server with the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Repository>,
     pub target: Target,
     pub action: Id,
     pub variant: Option<Id>,
@@ -184,7 +189,9 @@ pub fn start(
     }
 
     let started = files::now();
-    let sends = sends_reports(store, build.release().source())? && !request.keep_report;
+    let sends = !request.keep_report
+        && build.release().repository().is_none()
+        && sends_reports(store, build.release().source())?;
     let sending = |sends| match sends {
         true => Sending::Unsent,
         false => Sending::Off,
@@ -193,6 +200,7 @@ pub fn start(
         run: files::timed_id(started)?,
         release: ReleaseRef::from(build.release()),
         key: Some(build.release().key().id()),
+        repository: build.release().repository().cloned(),
         target: build.target().clone(),
         action: action.id.clone(),
         variant: variant.map(|v| v.id.clone()),
@@ -381,6 +389,7 @@ fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
     let lock = files::lock_file(&new.join("lock"))?;
     lock.lock().at(&new)?;
     files::write_synced(&new.join("run.json"), &json(record)?)?;
+    write_origin(&new, record.repository.as_ref())?;
     let dir = store.runs_dir().join(record.run.as_str());
     fs::rename(&new, &dir).at(&dir)?;
     files::sync_dir(&store.runs_dir())?;
@@ -792,8 +801,13 @@ impl Store {
         let read = || -> Result<RunRecord> {
             let path = dir.join("run.json");
             let bytes = fs::read(&path).at(&path)?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))
+            let mut record: RunRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))?;
+            // An older Rampe that changed the note has dropped it.
+            if record.repository.is_none() && record.received.is_none() {
+                record.repository = origin_of(&dir)?;
+            }
+            Ok(record)
         };
         let mut record = read()?;
         if record.outcome == Outcome::Running && !files::is_locked(&dir.join("lock"))? {
@@ -836,7 +850,7 @@ impl Store {
 
     /// Runs of releases from `now`, which was called `before`, get its new name. Those with another
     /// key are from another server that once had the old one, and keep it.
-    pub(crate) fn rename_runs(&self, lock: &StoreLock, before: &Id, now: &Linked) -> Result<()> {
+    pub(crate) fn rename_runs(&self, lock: &StoreLock, before: &Id, now: &Added) -> Result<()> {
         for run in self.run_ids()? {
             if self.is_received(&run) {
                 continue;
@@ -847,9 +861,18 @@ impl Store {
             let Some(mut record) = record.filter(|r| r.release.source == *before) else {
                 continue;
             };
-            let is_its_key = |key: &String| now.keys.iter().any(|k| k.id() == *key);
-            if record.key.as_ref().is_none_or(is_its_key) {
-                record.release.source = now.name.clone();
+            if record.repository.is_none() {
+                let Ok(origin) = origin_of(&self.run_dir(&run)) else {
+                    continue;
+                };
+                record.repository = origin;
+            }
+            let is_its_key = |key: &String| now.keys().iter().any(|k| k.id() == *key);
+            // A build server and a repository can have the same key.
+            if record.key.as_ref().is_none_or(is_its_key)
+                && record.repository.as_ref() == now.repository()
+            {
+                record.release.source = now.name().clone();
                 self.write_run(lock, &record)?;
             }
         }

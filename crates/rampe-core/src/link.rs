@@ -1,4 +1,4 @@
-//! Addresses: where a build server is, and the `rampe://` links that lead into the launcher.
+//! Addresses: where a server is, and the `rampe://` links that lead into the launcher.
 //!
 //! A link never starts anything. The most it can do is ask a person something.
 
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 
 use crate::error::{Error, Result};
+use crate::github::Repository;
 use crate::keys::PublicKey;
 use crate::model::Id;
 
@@ -23,6 +24,11 @@ pub struct ServerUrl(String);
 impl ServerUrl {
     /// No host name is longer, see RFC 1035.
     pub const LONGEST_HOST: usize = 253;
+
+    /// Where GitHub answers programs.
+    pub fn github() -> Self {
+        ServerUrl("https://api.github.com".into())
+    }
 
     pub fn as_str(&self) -> &str {
         &self.0
@@ -54,7 +60,7 @@ impl ServerUrl {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
     host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
 }
@@ -135,6 +141,13 @@ pub enum Link {
         key: PublicKey,
         name: Id,
     },
+    /// `rampe://source?repository=OWNER/REPO&key=…&name=…` invites to trust the signed releases in
+    /// a GitHub repository.
+    Repository {
+        repository: Repository,
+        key: PublicKey,
+        name: Id,
+    },
     /// `rampe://release?key=…&app=…&release=…` shows a release. The key's fingerprint says which
     /// source it is from, because every launcher names its sources itself.
     Release { key: String, app: Id, release: Id },
@@ -166,12 +179,28 @@ impl fmt::Display for Link {
                 let (url, key) = (encode(url.as_str()), encode(&key.to_string()));
                 write!(f, "rampe://source?url={url}&key={key}&name={name}")
             }
+            Link::Repository {
+                repository,
+                key,
+                name,
+            } => {
+                let (repository, key) = (encode(repository.as_str()), encode(&key.to_string()));
+                write!(
+                    f,
+                    "rampe://source?repository={repository}&key={key}&name={name}"
+                )
+            }
             Link::Release { key, app, release } => {
                 let key = encode(key);
                 write!(f, "rampe://release?key={key}&app={app}&release={release}")
             }
         }
     }
+}
+
+fn has_part(query: &str, name: &str) -> bool {
+    let mut names = query.split('&').map(|pair| pair.split('=').next());
+    names.any(|part| part == Some(name))
 }
 
 /// The values of exactly the parameters `names`, each given once.
@@ -215,6 +244,19 @@ impl FromStr for Link {
         let (what, query) = rest.split_once('?').ok_or_else(unknown)?;
         // Some systems add a slash after the host when they pass a link on.
         match what.strip_suffix('/').unwrap_or(what) {
+            "source" if has_part(query, "repository") => {
+                if has_part(query, "url") {
+                    return Err(Error::invalid(
+                        "the link names a build server and a GitHub repository, and can only mean one",
+                    ));
+                }
+                let [repository, key, name] = parameters(query, ["repository", "key", "name"])?;
+                Ok(Link::Repository {
+                    repository: repository.parse()?,
+                    key: key.parse()?,
+                    name: name.parse()?,
+                })
+            }
             "source" => {
                 let [url, key, name] = parameters(query, ["url", "key", "name"])?;
                 Ok(Link::Source {
@@ -334,7 +376,12 @@ mod tests {
             app: "demo".parse().unwrap(),
             release: "r1".parse().unwrap(),
         };
-        for link in [source, release] {
+        let repository = Link::Repository {
+            repository: "Some-One/games.v2".parse().unwrap(),
+            key: key.clone(),
+            name: "games".parse().unwrap(),
+        };
+        for link in [source, repository, release] {
             let text = link.to_string();
             assert_eq!(text.parse::<Link>().unwrap(), link, "{text}");
             let slash = text.replacen('?', "/?", 1);
@@ -362,6 +409,48 @@ mod tests {
             "rampe://release?key=abc&app=demo&release=r1".into(),
         ] {
             assert!(bad.parse::<Link>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn odd_links_to_a_repository_are_refused() {
+        let key = SecretKey::generate().unwrap().public();
+        let good = format!("rampe://source?repository=someone/games&key={key}&name=games");
+        good.parse::<Link>().unwrap();
+        good.replace("someone/games", "someone%2Fgames")
+            .parse::<Link>()
+            .unwrap();
+        for (bad, says) in [
+            (good.replace("&name=games", ""), "lacks `name`"),
+            (good.replace("repository=someone/games&", ""), "lacks `url`"),
+            (good.replace(&format!("&key={key}"), ""), "lacks `key`"),
+            (format!("{good}&repository=someone/else"), "twice"),
+            (format!("{good}&name=other"), "twice"),
+            (
+                format!("{good}&url=https://build.example.com"),
+                "only mean one",
+            ),
+            (format!("{good}&token=secret"), "unknown part `token`"),
+            (
+                format!("{good}&api=https://example.com"),
+                "unknown part `api`",
+            ),
+            (good.replace("someone/games", "someone"), "OWNER/REPO"),
+            (good.replace("someone/games", ""), "OWNER/REPO"),
+            (
+                good.replace("someone/games", "someone/../games"),
+                "OWNER/REPO",
+            ),
+            (
+                good.replace("someone/games", "someone/%2e%2e"),
+                "OWNER/REPO",
+            ),
+            (good.replace("name=games", "name=Games"), "not a valid id"),
+            (good.replace("ed25519:", "ed25519:00"), "not a public key"),
+            (good.replace("source?", "release?"), "unknown part"),
+        ] {
+            let error = bad.parse::<Link>().unwrap_err();
+            assert!(error.message.contains(says), "{bad}: {error}");
         }
     }
 

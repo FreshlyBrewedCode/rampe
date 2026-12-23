@@ -1,4 +1,5 @@
-//! The build servers that this store knows, and the keys pinned for them.
+//! The build servers that this store knows, and the keys pinned for them. The GitHub repositories
+//! are in [`repositories`](crate::repositories).
 //!
 //! Each is a file `sources/<name>.toml`. The name is chosen on this computer and also names the
 //! directory with the source's releases, so a key only ever counts for its own source.
@@ -20,6 +21,7 @@ use crate::files;
 use crate::keys::PublicKey;
 use crate::link::ServerUrl;
 use crate::model::Id;
+use crate::repositories::{Added, REPOSITORY_RENAME};
 use crate::server::BuildServer;
 use crate::source::{Directory, TrustedSource};
 use crate::store::{Store, StoreLock};
@@ -138,22 +140,22 @@ struct PrepareFile {
 
 /// `rename.json` in the store, from the first step of a rename to the last.
 #[derive(Serialize, Deserialize)]
-struct Rename {
-    from: Id,
-    to: Id,
+pub(crate) struct Rename {
+    pub from: Id,
+    pub to: Id,
 }
 
 const RENAME: &str = "rename.json";
 
 /// More than any file about a source needs.
-const LARGEST_FILE: u64 = 64 * 1024;
+pub(crate) const LARGEST_FILE: u64 = 64 * 1024;
 
 fn yes() -> bool {
     true
 }
 
 /// Moves a file or directory, unless that was done before. Never onto something else.
-fn move_once(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_once(from: &Path, to: &Path) -> Result<()> {
     let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
     match (is_there(from), is_there(to)) {
         (true, true) => Err(in_the_way(to)),
@@ -171,7 +173,7 @@ pub(crate) fn gone(name: &Id) -> Error {
     ))
 }
 
-fn in_the_way(path: &Path) -> Error {
+pub(crate) fn in_the_way(path: &Path) -> Error {
     Error::invalid(format!(
         "{} is in the way. Move it away, or choose another name",
         path.display()
@@ -215,22 +217,22 @@ impl Store {
         self.root().join("sources").join(format!("{name}.toml"))
     }
 
-    fn prepare_path(&self, name: &Id) -> PathBuf {
+    pub(crate) fn prepare_path(&self, name: &Id) -> PathBuf {
         self.root().join("prepare").join(format!("{name}.toml"))
     }
 
-    fn releases_of(&self, name: &Id) -> PathBuf {
+    pub(crate) fn releases_of(&self, name: &Id) -> PathBuf {
         self.root().join("releases").join(name.as_str())
     }
 
     /// The store lock, for something that is only right while this source is what it was when it
     /// was read. Between a question to a server and its answer another one can get its name.
-    pub(crate) fn lock_for(&self, linked: &Linked) -> Result<StoreLock> {
+    pub(crate) fn lock_for(&self, source: &Added) -> Result<StoreLock> {
         let lock = self.lock()?;
         self.finish_rename(&lock)?;
-        let name = &linked.name;
-        match self.source(name) {
-            Ok(now) if now.is_same_server(linked) => Ok(lock),
+        let name = source.name();
+        match self.added(name) {
+            Ok(now) if now.is_same(source) => Ok(lock),
             Err(e) if e.kind != Kind::NotFound => Err(e),
             _ => Err(gone(name)),
         }
@@ -245,13 +247,16 @@ impl Store {
         }
     }
 
-    /// Fails if a release with one of these keys isn't trusted under this name any more.
-    pub(crate) fn check_trusted(&self, name: &Id, keys: &[PublicKey]) -> Result<()> {
+    /// Fails if this source isn't trusted under its name any more, or another one is now.
+    pub(crate) fn check_trusted(&self, source: &TrustedSource) -> Result<()> {
+        let name = source.id();
         if name.as_str() == Store::LOCAL {
             return Ok(());
         }
-        match self.source(name) {
-            Ok(now) if now.keys == keys => Ok(()),
+        match self.added(name) {
+            Ok(now) if now.keys() == source.keys() && now.repository() == source.repository() => {
+                Ok(())
+            }
             Err(e) if e.kind != Kind::NotFound => Err(e),
             _ => Err(gone(name)),
         }
@@ -260,7 +265,7 @@ impl Store {
     /// Trusts a build server from now on.
     pub fn add_source(&self, linked: &Linked) -> Result<()> {
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
+        self.finish_renames(&lock)?;
         self.check_free(&linked.name)?;
         let dir = self.root().join("sources");
         fs::create_dir_all(&dir).at(&dir)?;
@@ -269,14 +274,21 @@ impl Store {
         self.write_source(&lock, linked)
     }
 
+    /// Both kinds, for whoever gives a source a name. Until a rename is finished it isn't sure
+    /// which names are free.
+    pub(crate) fn finish_renames(&self, lock: &StoreLock) -> Result<()> {
+        self.finish_rename(lock)?;
+        self.finish_repository_rename(lock)
+    }
+
     /// Whether a source can get this name.
-    fn check_free(&self, name: &Id) -> Result<()> {
+    pub(crate) fn check_free(&self, name: &Id) -> Result<()> {
         if name.as_str() == Store::LOCAL {
             return Err(Error::invalid(format!(
                 "`{name}` is what was published on this computer, choose another name"
             )));
         }
-        if self.has_source(name) {
+        if self.has_source(name) || self.has_repository(name) {
             return Err(Error::invalid(format!(
                 "there is a source `{name}` already. Choose another name, or remove it with `rampe source remove {name}`"
             )));
@@ -317,7 +329,12 @@ impl Store {
         self.write_toml(lock, &path, &file)
     }
 
-    fn write_toml(&self, lock: &StoreLock, path: &Path, file: &impl Serialize) -> Result<()> {
+    pub(crate) fn write_toml(
+        &self,
+        lock: &StoreLock,
+        path: &Path,
+        file: &impl Serialize,
+    ) -> Result<()> {
         let text = toml::to_string(file)
             .map_err(|e| Error::invalid(format!("can't write {}: {e}", path.display())))?;
         self.replace(lock, path, text.as_bytes())
@@ -393,9 +410,34 @@ impl Store {
     /// store after a crash does the rest.
     pub fn rename_source(&self, from: &Id, to: &Id) -> Result<Linked> {
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
+        self.finish_renames(&lock)?;
         self.source(from)?;
         self.check_free(to)?;
+        self.check_movable(&lock, from, to)?;
+        self.note_rename(&lock, RENAME, from, to)?;
+        self.finish_rename(&lock)?;
+        self.source(to)
+    }
+
+    /// Writes down that a rename begins, in this file.
+    pub(crate) fn note_rename(
+        &self,
+        lock: &StoreLock,
+        file: &str,
+        from: &Id,
+        to: &Id,
+    ) -> Result<()> {
+        let rename = Rename {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        let bytes = serde_json::to_vec(&rename)
+            .map_err(|e| Error::invalid(format!("can't write {file}: {e}")))?;
+        self.replace(lock, &self.root().join(file), &bytes)
+    }
+
+    /// Whether the releases of `from` can go where those of `to` belong, which is no source.
+    pub(crate) fn check_movable(&self, lock: &StoreLock, from: &Id, to: &Id) -> Result<()> {
         let refs = self.release_refs()?;
         // Of a source that was removed while something crashed. No key counts for these now, and
         // the one of this source must not start to.
@@ -404,11 +446,11 @@ impl Store {
                 "there are still releases of an earlier source `{to}`. Choose another name, or remove them with `rampe releases remove`"
             )));
         }
-        self.clear_name(&lock, to)?;
+        self.clear_name(lock, to)?;
         let mut live = self.live_releases()?;
         live.retain(|r| r.source == *from);
         for release in refs.into_iter().filter(|r| r.source == *from) {
-            if self.is_leased(&lock, &release)? {
+            if self.is_leased(lock, &release)? {
                 live.insert(release);
             }
         }
@@ -417,19 +459,12 @@ impl Store {
                 "`{from}` can't be renamed now, {release} is running or being fetched"
             )));
         }
-        let rename = Rename {
-            from: from.clone(),
-            to: to.clone(),
-        };
-        let bytes = serde_json::to_vec(&rename)
-            .map_err(|e| Error::invalid(format!("can't write {RENAME}: {e}")))?;
-        self.replace(&lock, &self.root().join(RENAME), &bytes)?;
-        self.finish_rename(&lock)?;
-        self.source(to)
+        Ok(())
     }
 
     pub(crate) fn is_renaming(&self) -> bool {
-        self.root().join(RENAME).exists()
+        let journals = [RENAME, REPOSITORY_RENAME];
+        journals.iter().any(|name| self.root().join(name).exists())
     }
 
     /// Removes what is nobody's from where a source with this name will have its things, and fails
@@ -477,7 +512,7 @@ impl Store {
             return Err(e);
         }
         match self.source(&to) {
-            Ok(linked) => self.rename_runs(lock, &from, &linked)?,
+            Ok(linked) => self.rename_runs(lock, &from, &linked.into())?,
             // Somebody removed it by hand.
             Err(e) if e.kind == Kind::NotFound => {}
             Err(e) => return Err(e),
@@ -497,7 +532,7 @@ impl Store {
     }
 
     /// Takes back what was moved. What is still in its place wasn't.
-    fn move_back(&self, from: &Id, to: &Id) -> Result<()> {
+    pub(crate) fn move_back(&self, from: &Id, to: &Id) -> Result<()> {
         for path in [Self::releases_of, Self::prepare_path] {
             let (old, new) = (path(self, from), path(self, to));
             if !old.exists() {
@@ -582,23 +617,28 @@ impl Store {
         let lock = self.lock()?;
         self.finish_rename(&lock)?;
         self.source(name)?;
+        self.forget_source(&lock, name, &self.source_path(name))
+    }
+
+    /// Removes the file of a source and all that was here because of it, except for its runs.
+    pub(crate) fn forget_source(&self, lock: &StoreLock, name: &Id, file: &Path) -> Result<()> {
         let mut releases = self.release_refs()?;
         releases.retain(|r| r.source == *name);
         for release in &releases {
-            self.check_removable(&lock, release)?;
+            self.check_removable(lock, release)?;
         }
-        for path in [self.source_path(name), self.prepare_path(name)] {
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&path),
+        for path in [file, &self.prepare_path(name)] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(path),
                 _ => {}
             }
         }
         // Under the same lock, or they could be those of another server that got the name.
         for release in &releases {
-            self.remove_release(&lock, release)?;
+            self.remove_release(lock, release)?;
         }
         // Whoever adds one with this name again starts anew.
-        self.forget_removed(&lock, name, &|_, _| false)
+        self.forget_removed(lock, name, &|_, _| false)
     }
 
     /// What this store has from a source, without any network. A source that isn't known any more
@@ -607,13 +647,23 @@ impl Store {
         if name.as_str() == Store::LOCAL {
             return TrustedSource::local(self);
         }
-        let keys = match self.source(name) {
-            Ok(linked) => linked.keys,
-            Err(e) if e.kind == Kind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
         let directory = Directory::new(self.root(), name.clone());
-        Ok(TrustedSource::new(name.clone(), keys, directory))
+        match self.added(name) {
+            Ok(added) => {
+                let repository = added.repository().cloned();
+                let directory = directory.only_from(repository.clone());
+                let source = TrustedSource::new(name.clone(), added.keys().into(), directory);
+                Ok(match repository {
+                    Some(repository) => source.in_repository(repository),
+                    None => source,
+                })
+            }
+            // A file about a repository that can't be read is no reason to stop anything else.
+            Err(e) if e.kind == Kind::NotFound || !self.has_source(name) => {
+                Ok(TrustedSource::new(name.clone(), Vec::new(), directory))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// [`trusted`](Store::trusted) for everything that has releases here.

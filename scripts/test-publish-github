@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Tests scripts/publish-github: `test-publish-github RAMPE`. Everything is temporary. `gh` is a
+# stand-in, GitHub is never asked.
+set -euo pipefail
+rampe=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+cd "$(dirname "$0")/.."
+script=$PWD/scripts/publish-github
+top=$(mktemp -d)
+trap 'rm -rf "$top"' EXIT
+export HOME=$top/home GH=$top/github
+unset XDG_DATA_HOME RAMPE_STORE GH_TOKEN GITHUB_TOKEN
+mkdir "$HOME" "$top/bin" "$GH"
+# It must never decide where something goes.
+export GH_REPO=somebody/else GH_HOST=attacker.example
+
+store() { "$rampe" --store "$top/store" "$@"; }
+mkdir -p "$top/project/out"
+echo hello >"$top/project/out/app"; chmod +x "$top/project/out/app"
+cat >"$top/project/rampe.toml" <<'TOML'
+[app]
+id = "demo"
+name = "Demo"
+[build.linux-x86_64]
+output = "out"
+[build.macos-arm64]
+output = "out"
+[[action]]
+id = "play"
+label = "Play"
+run.linux-x86_64.command = ["app"]
+run.macos-arm64.command = ["app"]
+TOML
+store key create >/dev/null
+store publish --manifest "$top/project/rampe.toml" "--title=--draft=false \"\$(id)\"" "--notes=- one
+- two" --version 1 >/dev/null 2>"$top/output" || { cat "$top/output" >&2; exit 1; }
+release=$(store --json releases list | python3 -c 'import json, sys; print(json.load(sys.stdin)["releases"][0]["release"])')
+tag=rampe/demo/$release
+good="$top/-an export#1"
+store releases export "$release" "$good" >/dev/null
+
+# Keeps what it gets, and fails where a test says so.
+cat >"$top/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import json, os, shutil, sys
+home, args = os.environ["GH"], sys.argv[1:]
+with open(f"{home}/log", "a") as file: file.write(json.dumps(args) + "\n")
+def broken(what): return os.path.exists(f"{home}/fail-{what}")
+def stop(text): sys.exit(text)
+for name in ("GH_REPO", "GH_HOST"):
+    if name in os.environ: stop(f"{name} is set")
+what, tag, rest = args[1], args[2], args[3:]
+if args[0] != "release" or rest[rest.index("--repo") + 1] != "github.com/owner/apps": stop(f"unexpected: {args}")
+path = f"{home}/release.json"
+there = json.load(open(path)) if os.path.exists(path) else None
+if what == "view":
+    if broken("network"): stop("error connecting to api.github.com")
+    if not there or there["tag"] != tag: stop("release not found")
+    print("true" if there["draft"] else "false")
+    if "isDraft,assets" in rest:
+        for name in sorted(os.listdir(f"{home}/files")): print(name, os.path.getsize(f"{home}/files/{name}"))
+elif what == "create":
+    files = [a for a in rest if a.startswith("./")]
+    title = next(a for a in rest if a.startswith("--title="))[8:]
+    if "--draft" not in rest or "--latest=false" not in rest: stop("not a draft")
+    if any("#" in name for name in files): stop("a label")
+    notes = open(rest[rest.index("--notes-file") + 1]).read()
+    json.dump({"tag": tag, "draft": True, "title": title, "notes": notes}, open(path, "w"))
+    os.makedirs(f"{home}/files")
+    for name in files[:1] if broken("upload") or broken("quietly") else files: shutil.copy(name, f"{home}/files/")
+    if broken("upload"): stop("HTTP 502")
+elif what == "edit":
+    if "--draft=false" not in rest or "--latest=false" not in rest: stop(f"unexpected: {args}")
+    if broken("edit"): stop("HTTP 502")
+    json.dump({**there, "draft": False}, open(path, "w"))
+else: stop(f"unexpected: {args}")
+PY
+chmod +x "$top/bin/gh"
+# As old as the one of macOS, and it fails where a test says so.
+cat >"$top/bin/python3" <<SH
+#!/bin/sh
+[ "\$1" = -I ] || exec "$(type -P python3)" "\$@"
+shift
+exec "$(type -P python3)" -I -c '
+import hashlib, os, runpy, sys
+hashlib.__dict__.pop("file_digest", None)
+def broken(*_): raise TypeError("broken")
+if os.path.exists(os.environ["GH"] + "/fail-hash"): hashlib.sha256 = broken
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "\$@"
+SH
+chmod +x "$top/bin/python3"
+
+fresh() { rm -rf "$GH"; mkdir "$GH"; }
+publish() { PATH=$top/bin:$PATH "$script" "$@" >"$top/output" 2>&1; }
+wrong() { echo "FAIL $what: $*" >&2; cat "$top/output" >&2; exit 1; }
+refused() { # what it says, arguments. GitHub hears nothing of it.
+  local text=$1; shift
+  fresh
+  ! publish "$@" || wrong "wasn't refused"
+  grep -qF -- "$text" "$top/output" || wrong "doesn't say: $text"
+  [ ! -e "$GH/log" ] || wrong "asked GitHub"
+  echo "ok $what"
+}
+state() { python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(json.dumps([r["tag"], r["draft"], r["title"], r["notes"]]))' "$GH/release.json"; }
+
+what="needs a repository"; refused "--repo OWNER/REPO" "$good"
+what="takes only a plain repository"; refused "is not OWNER/REPO" "$good" --repo "owner/apps/x"
+what="needs a directory"; refused "is not a directory" "$top/nothing" --repo owner/apps
+what="takes no unknown argument"; refused "unknown argument" "$good" --repo owner/apps --clobber
+
+bad() { # what is wrong, what it says, a change to a copy in $x
+  what="refuses a directory with $1"
+  x=$top/x; rm -rf "$x"; cp -r "$good" "$x"
+  (cd "$x"; eval "$3")
+  refused "$2" "$x" --repo owner/apps
+}
+blob=$(cd "$good" && ls | grep -v release | head -1)
+bad "nothing in it" "it has no release.json" 'rm *'
+bad "something else in it" "'id_ed25519' doesn't belong to it" 'echo secret >id_ed25519'
+bad "something hidden in it" "'.env' doesn't belong to it" 'echo secret >.env'
+bad "a directory in it" "'more' doesn't belong to it" 'mkdir more'
+bad "a missing file" "is missing" 'rm "$blob"'
+bad "a missing signature" "it has no release.sig" 'rm release.sig'
+bad "a changed file" "another content" 'printf X | dd of="$blob" conv=notrunc status=none'
+bad "a longer file" "another size" 'echo X >>"$blob"'
+bad "a link in it" "is not a plain file" 'mv "$blob" "$top/elsewhere"; ln -s "$top/elsewhere" "$blob"'
+bad "a record that is a link" "is not a plain file" 'mv release.json "$top/elsewhere"; ln -s "$top/elsewhere" release.json'
+bad "a record that isn't one" "can't be read" 'echo "?" >release.json'
+bad "a record without an app" "lacks something" 'echo "{}" >release.json'
+bad "an app that is no id" "is no id" 'sed -i.old "s/\"id\":\"demo\"/\"id\":\"..\/x\"/;s/\"id\": \"demo\"/\"id\": \"..\/x\"/" release.json; rm release.json.old'
+
+what="doesn't call a directory bad because of its own mistake"
+fresh; : >"$GH/fail-hash"
+! publish "$good" --repo owner/apps || wrong "went on"
+grep -qF "says nothing about whether" "$top/output" || wrong "doesn't say so"
+! grep -qF "is not what" "$top/output" || wrong "says it is bad"
+[ ! -e "$GH/log" ] || wrong "asked GitHub"
+echo "ok $what"
+
+what="a dry run asks nobody"
+fresh
+publish "$good" --repo owner/apps --dry-run || wrong "failed"
+grep -qF "Would publish $tag to owner/apps" "$top/output" || wrong "doesn't say what"
+[ ! -e "$GH/log" ] || wrong "asked GitHub"
+echo "ok $what"
+
+what="publishes all of it, as a draft first"
+fresh
+publish "$good" --repo owner/apps || wrong "failed"
+[ "$(state)" = "[\"$tag\", false, \"--draft=false \\\"\$(id)\\\"\", \"- one\\n- two\"]" ] || wrong "$(state)"
+diff -r "$good" "$GH/files" || wrong "other files"
+[ "$(cut -d'"' -f4 "$GH/log" | tr '\n' ' ')" = "view create view edit " ] || wrong "$(cat "$GH/log")"
+echo "ok $what"
+
+what="publishes nothing twice"
+cp "$GH/release.json" "$top/before"
+! publish "$good" --repo owner/apps || wrong "wasn't refused"
+grep -qF "has the release $tag already" "$top/output" || wrong "doesn't say so"
+cmp -s "$top/before" "$GH/release.json" || wrong "changed it"
+echo "ok $what"
+
+for how in "upload:GitHub didn't take all" "quietly:other files than were sent" "edit:couldn't be published"; do
+  what="leaves a draft and says so (${how%%:*})"
+  fresh; : >"$GH/fail-${how%%:*}"
+  ! publish "$good" --repo owner/apps || wrong "says it worked"
+  grep -qF "${how#*:}" "$top/output" || wrong "doesn't say why"
+  grep -qF "gh release delete $tag --repo github.com/owner/apps" "$top/output" || wrong "doesn't say how to remove it"
+  [[ $(state) == "[\"$tag\", true, "* ]] || wrong "$(state)"
+  ! publish "$good" --repo owner/apps || wrong "went on with a draft"
+  grep -qF "has a draft with the tag" "$top/output" || wrong "doesn't say that there is a draft"
+  echo "ok $what"
+done
+
+what="stops if GitHub can't be asked"
+fresh; : >"$GH/fail-network"
+! publish "$good" --repo owner/apps || wrong "went on"
+grep -qF "couldn't look into owner/apps" "$top/output" || wrong "doesn't say so"
+[ ! -e "$GH/release.json" ] || wrong "created something"
+echo "ok $what"

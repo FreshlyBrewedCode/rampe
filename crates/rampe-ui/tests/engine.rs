@@ -1,6 +1,8 @@
 //! The engine and the view model on temporary stores, without a window.
 
 mod common;
+#[path = "../../rampe-core/tests/common/github.rs"]
+mod github;
 
 use std::fs;
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use rampe_core::ahead::{Care, Margin};
 use rampe_core::cleanup::Settings;
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{Id, Target};
+use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::Outcome;
 use rampe_core::store::{ReleaseRef, Store};
 use rampe_ui::engine::Pace;
@@ -690,6 +693,61 @@ fn with_runs(count: usize) -> (Machine, Machine, Linked, Vec<Id>) {
     });
     let runs = runs.collect();
     (here, lab, linked, runs)
+}
+
+/// The window can't add or show such a source yet. What it has is there like everything else.
+#[test]
+fn releases_from_github_are_there_and_start() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = github::GitHub::start();
+    let give = |title| {
+        let name = there.publish(title);
+        let source = there.store.trusted(&name.source).unwrap();
+        let release = source.release(&name.app, &name.release).unwrap();
+        let dir = there.dir.path().join(name.release.as_str());
+        there.store.export(&release, &dir).unwrap();
+        github.publish_dir(&rampe_core::github::tag(&name.app, &name.release), &dir);
+        common::there("apps", &name)
+    };
+    let release = give("Painted garden");
+    let linked = LinkedRepository {
+        api: github.url().parse().unwrap(),
+        ..LinkedRepository::new(
+            id("apps"),
+            github::REPOSITORY.parse().unwrap(),
+            vec![there.store.public_key().unwrap()],
+        )
+    };
+    here.store.add_repository(&linked).unwrap();
+    rampe_core::sync::sync(&here.store, &linked).unwrap();
+
+    let mut desk = Desk::at(here.root());
+    let data = desk.until("the release", |d| d.release(&release).is_some());
+    assert_eq!(state(&data, &release), Some(State::Available));
+    assert!(data.servers.is_empty());
+    assert_eq!(data.storage.len(), 1);
+    desk.engine.send(Intent::Download(release.clone()));
+    desk.until("ready", |d| state(d, &release) == Some(State::Ready));
+    desk.play(&release, "play", None);
+    let data = desk.until("ended", |d| d.all_runs().iter().any(|r| !r.is_running()));
+    let run = &data.all_runs()[0];
+    assert!(run.sending.is_none() && !run.reports);
+    // Its files go, and it is still on offer.
+    github.asked();
+    let remove = Intent::Remove(Where::Here, release.clone());
+    desk.engine.send(remove);
+    desk.until("available again", |d| {
+        state(d, &release) == Some(State::Available)
+    });
+    // GitHub counts each question. The window itself asks only for the list.
+    let asked = github.asked();
+    let is_for_files = |path: &str| path.contains("/assets/") || path.contains("/tags/");
+    assert!(!asked.iter().any(|a| is_for_files(&a.path)), "{asked:?}");
+
+    // One that can't be read is no reason to show nothing.
+    fs::write(here.root().join("github/broken.toml"), "?").unwrap();
+    here.publish("Mine");
+    desk.until("both", |d| d.releases().len() == 2);
 }
 
 fn address(linked: &Linked) -> std::net::SocketAddr {

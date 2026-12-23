@@ -9,6 +9,7 @@ if cargo tree --locked --prefix none -p rampe -e normal,build | grep -E '^(gpui|
 fi
 cargo clippy --workspace --all-targets --features rampe/ui,rampe-ui/shot --locked -- -D warnings
 cargo test --workspace --locked
-# What Rampe's own release does. `cargo test` has built the command.
+# What the scripts for releases do. `cargo test` has built the command.
 scripts/test-install
 scripts/test-publish-self "${CARGO_TARGET_DIR:-target}/debug/rampe"
+scripts/test-publish-github "${CARGO_TARGET_DIR:-target}/debug/rampe"

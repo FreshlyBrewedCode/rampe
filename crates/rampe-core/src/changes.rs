@@ -30,6 +30,7 @@ impl Store {
             ("keys", 0),
             ("sources", 1),
             ("prepare", 1),
+            ("github", 1),
             ("blobs", 0),
             ("builds", 0),
             ("runs", 1),

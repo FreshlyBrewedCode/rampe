@@ -1,6 +1,7 @@
-//! Learning what a build server has, now and as it changes.
+//! Learning what a source has, now and as it changes: a build server here, a repository on GitHub
+//! in [`github`](crate::github).
 //!
-//! Only verified records are kept. The files stay on the server until somebody wants them.
+//! Only verified records are kept. The files stay at the source until somebody wants them.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -9,9 +10,11 @@ use jiff::Timestamp;
 
 use crate::error::{Error, Kind, Result};
 use crate::files;
+use crate::github::{self, Pace, Unfinished};
 use crate::linked::{Linked, gone};
-use crate::model::{Id, Target};
+use crate::model::{BlobId, Id, Target};
 use crate::release::Release;
+use crate::repositories::{Added, LinkedRepository};
 use crate::server::{BuildServer, Offer};
 use crate::source::{Refused, TrustedSource};
 use crate::store::{ReleaseRef, Store};
@@ -51,15 +54,66 @@ pub struct Synced {
     /// Verified and not known here before.
     pub new: Vec<Release>,
     pub refused: Vec<Refused>,
+    /// Why this isn't all of it, although nothing failed. Only GitHub has that.
+    pub unfinished: Option<Unfinished>,
 }
 
-/// Asks a build server once and keeps what is new.
-pub fn sync(store: &Store, linked: &Linked) -> Result<Synced> {
-    Follow::new(linked.clone()).next(store)
+/// Asks a source once and keeps what is new.
+pub fn sync<S: Clone + Into<Added>>(store: &Store, source: &S) -> Result<Synced> {
+    Follow::new(source.clone()).next(store)
 }
 
-/// Follows a build server. The first [`next`](Follow::next) answers at once.
-pub struct Follow {
+/// Follows a source. The first [`next`](Follow::next) answers at once.
+pub struct Follow(Followed);
+
+enum Followed {
+    Server(Box<FollowServer>),
+    GitHub(Box<github::Follow>),
+}
+
+impl Follow {
+    pub fn new(source: impl Into<Added>) -> Self {
+        match source.into() {
+            Added::Server(linked) => Self::with_bounds(linked, Bounds::default()),
+            Added::GitHub(linked) => Self::at_pace(linked, Pace::default()),
+        }
+    }
+
+    pub fn with_bounds(linked: Linked, bounds: Bounds) -> Self {
+        Follow(Followed::Server(Box::new(FollowServer::new(
+            linked, bounds,
+        ))))
+    }
+
+    pub fn at_pace(linked: LinkedRepository, pace: Pace) -> Self {
+        Follow(Followed::GitHub(Box::new(github::Follow::new(
+            linked, pace,
+        ))))
+    }
+
+    /// When the source last answered, also if it had nothing new to say.
+    pub fn answered(&self) -> Option<Timestamp> {
+        match &self.0 {
+            Followed::Server(server) => server.answered,
+            Followed::GitHub(github) => github.answered(),
+        }
+    }
+
+    /// Waits until the source has something else than the last time, and keeps what is new. After
+    /// an error it can be called again at once: it leaves a source that fails alone for a while,
+    /// and says when it is back, also if that has nothing new.
+    ///
+    /// Fails for good once the source was removed or has another name, see
+    /// [`Store::still_has_added`]. Nothing is kept under a name that belongs to another source now.
+    pub fn next(&mut self, store: &Store) -> Result<Synced> {
+        match &mut self.0 {
+            Followed::Server(server) => server.next(store),
+            Followed::GitHub(github) => github.next(store),
+        }
+    }
+}
+
+struct FollowServer {
     linked: Linked,
     server: BuildServer,
     source: TrustedSource,
@@ -73,13 +127,9 @@ pub struct Follow {
     bounds: Bounds,
 }
 
-impl Follow {
-    pub fn new(linked: Linked) -> Self {
-        Self::with_bounds(linked, Bounds::default())
-    }
-
-    pub fn with_bounds(linked: Linked, bounds: Bounds) -> Self {
-        Follow {
+impl FollowServer {
+    fn new(linked: Linked, bounds: Bounds) -> Self {
+        FollowServer {
             server: linked.server(),
             source: linked.online(),
             linked,
@@ -92,22 +142,7 @@ impl Follow {
         }
     }
 
-    pub fn source(&self) -> &Linked {
-        &self.linked
-    }
-
-    /// When the server last answered, also if it had nothing new to say.
-    pub fn answered(&self) -> Option<Timestamp> {
-        self.answered
-    }
-
-    /// Waits until the server has something else than the last time, and keeps what is new. After
-    /// an error it can be called again at once: it leaves a server that fails alone for a while,
-    /// and says when it is back, also if that has nothing new.
-    ///
-    /// Fails for good once the source was removed or has another name, see
-    /// [`Store::still_has`]. Nothing is kept under a name that belongs to another server now.
-    pub fn next(&mut self, store: &Store) -> Result<Synced> {
+    fn next(&mut self, store: &Store) -> Result<Synced> {
         std::thread::sleep(std::mem::take(&mut self.due));
         let start = Instant::now();
         let held = self.token.is_some();
@@ -153,48 +188,124 @@ impl Follow {
     }
 
     fn keep(&self, store: &Store, offer: &Offer) -> Result<Synced> {
-        let mut known = store.trusted(&self.linked.name)?.releases()?.releases;
-        let have: BTreeSet<(Id, Id)> = known.iter().map(name).collect();
-        let mut synced = Synced::default();
+        let added = self.linked.clone().into();
+        let names = offer.releases.iter();
+        let names = names.map(|r| (r.app.clone(), r.release.clone()));
         let start = Instant::now();
-        let mut asked = 0;
-        for offered in &offer.releases {
-            let (app, release) = (offered.app.clone(), offered.release.clone());
-            if have.contains(&(app.clone(), release.clone())) {
-                continue;
-            }
+        let (mut asked, mut learned) = (0, 0);
+        let mut more = false;
+        let kept = keep_new(store, &added, names.clone(), |app, release| {
             if asked == self.bounds.releases || start.elapsed() > self.bounds.time {
-                return Err(Error::unreachable(format!(
-                    "{}: it offers more than can be read at once. {} releases are new here, sync again for the rest",
-                    self.linked.url,
-                    synced.new.len()
-                )));
+                more = true;
+                return Ok(None);
             }
             asked += 1;
-            let kept = match self.source.verified(&app, &release) {
-                Ok(release) => {
-                    let lock = store.lock_for(&self.linked)?;
-                    store.keep_record(&lock, &release).map(|()| release)
-                }
-                Err(e) => Err(e),
-            };
-            match kept {
-                Ok(release) => synced.new.push(release),
-                // Removed since the names were read.
-                Err(e) if e.kind == Kind::NotFound => {}
-                Err(e) if e.kind == Kind::Refused => synced.refused.push(Refused {
-                    source: self.linked.name.clone(),
-                    app,
-                    release,
-                    reason: e.message,
-                }),
-                Err(e) => return Err(e),
+            let release = self.source.verified(app, release)?;
+            learned += 1;
+            Ok(Some(release))
+        })?;
+        let offered: BTreeSet<_> = names.collect();
+        let files: BTreeSet<_> = offer.payloads.iter().collect();
+        update_states(store, &added, &kept.known, true, |name, blob| {
+            match (offered.contains(name), blob) {
+                (false, _) => Offered::Nothing,
+                (true, Some(blob)) if !files.contains(blob) => Offered::Record,
+                (true, _) => Offered::Files,
             }
+        })?;
+        let synced = kept.done()?;
+        if more {
+            return Err(Error::unreachable(format!(
+                "{}: it offers more than can be read at once. {learned} releases are new here, sync again for the rest",
+                self.linked.url,
+            )));
         }
-        known.extend(synced.new.iter().cloned());
-        update_states(store, &self.linked, offer, &known)?;
         Ok(synced)
     }
+}
+
+pub(crate) struct Kept {
+    /// All releases of this source that are here now.
+    pub known: Vec<Release>,
+    pub synced: Synced,
+    /// The first error with one of them. The others were asked for all the same.
+    failed: Option<Error>,
+}
+
+impl Kept {
+    /// What was learned, or the error that kept it from being all.
+    pub(crate) fn done(self) -> Result<Synced> {
+        let new = self.synced.new.len();
+        match self.failed {
+            None => Ok(self.synced),
+            Some(e) if new == 0 => Err(e),
+            Some(e) => Err(Error {
+                message: format!("{}. Others were learned all the same: {new}", e.message),
+                ..e
+            }),
+        }
+    }
+}
+
+/// So many errors in a row are about the source and not about its releases.
+const MOST_FAILURES: usize = 3;
+
+/// Keeps the verified releases among these that aren't here yet. `ask` gets one, or nothing if it
+/// has to wait for another time. One that can't be got doesn't keep the others from being learned.
+pub(crate) fn keep_new(
+    store: &Store,
+    added: &Added,
+    names: impl Iterator<Item = (Id, Id)>,
+    mut ask: impl FnMut(&Id, &Id) -> Result<Option<Release>>,
+) -> Result<Kept> {
+    let mut known = store.trusted(added.name())?.releases()?.releases;
+    let have: BTreeSet<(Id, Id)> = known.iter().map(name).collect();
+    let mut synced = Synced::default();
+    let mut failed = None;
+    let mut failures = 0;
+    for (app, release) in names {
+        if have.contains(&(app.clone(), release.clone())) {
+            continue;
+        }
+        let asked = ask(&app, &release);
+        failures = match &asked {
+            Err(e) if !matches!(e.kind, Kind::NotFound | Kind::Refused) => failures + 1,
+            _ => 0,
+        };
+        let kept = match asked {
+            Ok(None) => continue,
+            Err(e) if failures > 0 => {
+                failed.get_or_insert(e);
+                if failures == MOST_FAILURES {
+                    break;
+                }
+                continue;
+            }
+            Ok(Some(release)) => {
+                let lock = store.lock_for(added)?;
+                store.keep_record(&lock, &release).map(|()| release)
+            }
+            Err(e) => Err(e),
+        };
+        match kept {
+            Ok(release) => synced.new.push(release),
+            // Removed since the names were read.
+            Err(e) if e.kind == Kind::NotFound => {}
+            Err(e) if e.kind == Kind::Refused => synced.refused.push(Refused {
+                source: added.name().clone(),
+                app,
+                release,
+                reason: e.message,
+            }),
+            Err(e) => return Err(e),
+        }
+    }
+    known.extend(synced.new.iter().cloned());
+    Ok(Kept {
+        known,
+        synced,
+        failed,
+    })
 }
 
 fn name(release: &Release) -> (Id, Id) {
@@ -202,27 +313,41 @@ fn name(release: &Release) -> (Id, Id) {
     (record.app.id.clone(), record.release.clone())
 }
 
-/// Notes which files the server has lost, and forgets releases that are neither there nor here.
-fn update_states(store: &Store, linked: &Linked, offer: &Offer, known: &[Release]) -> Result<()> {
-    // Also if there is nothing to do: what was read may be of another server already.
-    store.lock_for(linked)?;
-    let offered = offer
-        .releases
-        .iter()
-        .map(|r| (r.app.clone(), r.release.clone()));
-    let offered: BTreeSet<_> = offered.collect();
-    let files: BTreeSet<_> = offer.payloads.iter().collect();
+/// What a source has of a release.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offered {
+    Nothing,
+    Record,
+    Files,
+}
+
+/// Notes which files the source has lost, and forgets releases that are neither there nor here.
+/// `offered` also gets the file for this platform, if the release has one.
+///
+/// Unless `all` of the source was looked at, nothing counts as lost.
+pub(crate) fn update_states(
+    store: &Store,
+    added: &Added,
+    known: &[Release],
+    all: bool,
+    offered: impl Fn(&(Id, Id), Option<&BlobId>) -> Offered,
+) -> Result<()> {
+    // Also if there is nothing to do: what was read may be of another source already.
+    store.lock_for(added)?;
     for release in known {
         let id = ReleaseRef::from(release);
         let payloads = &release.record().payloads;
-        let is_offered = offered.contains(&name(release));
         let build = release.record().build(&Target::current());
-        let is_there = is_offered && build.is_none_or(|p| files.contains(&p.sha256));
+        let offered = offered(&name(release), build.map(|p| &p.sha256));
+        let is_there = offered == Offered::Files;
+        if !is_there && !all {
+            continue;
+        }
         let has_files = || payloads.iter().any(|p| store.has_payload(&p.sha256));
-        let done = if !is_offered && !has_files() {
-            store.remove_release(&store.lock_for(linked)?, &id)
+        let done = if offered == Offered::Nothing && !has_files() {
+            store.remove_release(&store.lock_for(added)?, &id)
         } else if store.is_expired_there(&id) == is_there {
-            store.set_expired_there(&store.lock_for(linked)?, &id, !is_there)
+            store.set_expired_there(&store.lock_for(added)?, &id, !is_there)
         } else {
             continue;
         };
@@ -232,7 +357,10 @@ fn update_states(store: &Store, linked: &Linked, offer: &Offer, known: &[Release
             other => other?,
         }
     }
-    store.forget_removed(&store.lock_for(linked)?, &linked.name, &|app, release| {
-        offered.contains(&(app.clone(), release.clone()))
+    if !all {
+        return Ok(());
+    }
+    store.forget_removed(&store.lock_for(added)?, added.name(), &|app, release| {
+        offered(&(app.clone(), release.clone()), None) != Offered::Nothing
     })
 }
