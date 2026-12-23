@@ -17,7 +17,8 @@ use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{BlobId, RelativePath, is_deceptive};
+use crate::model::{BlobId, PlainPath, RelativePath, is_deceptive};
+use crate::worktree::LeftOut;
 
 /// Builds are packed once and downloaded many times, so a bit slower than zstd's default.
 const LEVEL: i32 = 9;
@@ -272,18 +273,26 @@ pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()>
     unpack_with(archive, unpacked_size, into, &mut |_, _| Ok(()))
 }
 
-/// The same for source, in which git must not find a repository. Goes on for as long as `go_on`
-/// says so.
+/// The same for source, in which git must not find a repository and nothing may be that was
+/// `left_out`. Goes on for as long as `go_on` says so.
 pub(crate) fn unpack_source(
     archive: impl Read,
     unpacked_size: u64,
     into: &Path,
+    left_out: &[PlainPath],
     go_on: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut repositories = Repositories::default();
+    let left_out = LeftOut::new(left_out);
     unpack_with(archive, unpacked_size, into, &mut |path, is_dir| {
         if !go_on() {
             return Err(Error::unreachable("unpacking was stopped"));
+        }
+        if left_out.has(path) {
+            return Err(Error::refused(format!(
+                "it has {}, and its record says that this was left out",
+                shown(path)
+            )));
         }
         match repositories.found(path, is_dir) {
             Some(at) => Err(Error::refused(format!(
@@ -455,6 +464,11 @@ fn is_dot_git(name: &str) -> bool {
     })
 }
 
+/// Whether git would take a directory with this name for a repository, on any system.
+pub(crate) fn is_repository_name(name: &str) -> bool {
+    is_dot_git(&as_git_reads(name))
+}
+
 /// A name in an error, in quotes if it could pass for something else than one name.
 pub(crate) fn shown(path: &Path) -> String {
     match path.to_str() {
@@ -549,7 +563,7 @@ mod tests {
         fn unpack_source(self) -> Result<Vec<String>> {
             let tar = self.0.into_inner().unwrap();
             let (packed, size) = (zstd::encode_all(&tar[..], 1).unwrap(), tar.len() as u64);
-            unpack_beside(|into| super::unpack_source(&packed[..], size, into, &|| true))
+            unpack_beside(|into| super::unpack_source(&packed[..], size, into, &[], &|| true))
         }
     }
 

@@ -285,7 +285,7 @@ impl Launcher {
             is_selected(release, self.release.as_ref()),
             !matches!(
                 release.state,
-                State::Ready | State::Available | State::Downloading { .. } | State::NeedsBuilding
+                State::Ready | State::Available | State::Downloading { .. }
             ),
             move |this, window, cx| this.show_release(id.clone(), window, cx),
             cx,

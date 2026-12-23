@@ -65,7 +65,10 @@ pub enum State {
     Available,
     /// There was a build for this platform, but cleanup removed it where it was published.
     Expired,
-    /// There is no build for it. The release may carry its source, but doesn't say how to build it.
+    /// There is no build for it, but source and how to build that here. Nobody can allow it yet.
+    BuildingNotAllowed,
+    /// There is no build for it. The release may carry its source, but doesn't say how to build it
+    /// here.
     NotForThisPlatform,
 }
 
@@ -667,11 +670,23 @@ impl Store {
     // Getting ready to run
 
     pub fn state(&self, release: &Release, target: &Target) -> State {
-        match release.record().build(target) {
-            None => State::NotForThisPlatform,
+        let record = release.record();
+        let is_lost = || match release.source().as_str() {
+            Self::LOCAL => true,
+            _ => self.is_expired_there(&release.into()),
+        };
+        match record.build(target) {
+            None => match record.source() {
+                Some(source) if record.buildable(target).is_some() => {
+                    match self.has_file(&source.sha256) || !is_lost() {
+                        true => State::BuildingNotAllowed,
+                        false => State::Expired,
+                    }
+                }
+                _ => State::NotForThisPlatform,
+            },
             Some(p) if self.has_payload(&p.sha256) => State::Ready,
-            Some(_) if release.source().as_str() == Self::LOCAL => State::Expired,
-            Some(_) if self.is_expired_there(&release.into()) => State::Expired,
+            Some(_) if is_lost() => State::Expired,
             Some(_) => State::Available,
         }
     }
@@ -771,8 +786,11 @@ impl Store {
         archive::check_blob(&mut file, &payload.sha256, payload.size).map_err(refused)?;
         let work = place.work()?;
         let new = work.dir.join("source");
+        let says = release.record().source_build.as_ref();
+        let left_out = says.map_or(&[][..], |says| &says.left_out);
         let mut file = Watched { file, go_on };
-        let unpacked = archive::unpack_source(&mut file, payload.unpacked_size, &new, go_on);
+        let unpacked =
+            archive::unpack_source(&mut file, payload.unpacked_size, &new, left_out, go_on);
         if !go_on() {
             let message = format!("unpacking {name} was stopped, and nothing of it is left");
             return Err(Error::unreachable(message));
@@ -1150,10 +1168,8 @@ fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
     record.build(target).ok_or_else(|| {
         let name = ReleaseRef::from(release);
         let targets: Vec<_> = record.targets().map(Target::as_str).collect();
-        let source = match record.source() {
-            Some(_) => format!(". {}", has_source(&name)),
-            None => String::new(),
-        };
+        let source = about_source(release, target);
+        let source = source.map_or_else(String::new, |line| format!(". {line}"));
         Error::unavailable(format!(
             "{name} has no build for {target}, only for {}{source}",
             targets.join(", ")
@@ -1161,11 +1177,39 @@ fn build_for<'a>(release: &'a Release, target: &Target) -> Result<&'a Payload> {
     })
 }
 
-/// What somebody can have who has no build of a release that carries its source, in a line.
-pub fn has_source(release: &ReleaseRef) -> String {
-    format!(
-        "It carries its source: `rampe fetch {release} --source` gets that, and `rampe releases unpack {release} DIR` puts it into a new directory"
-    )
+/// For somebody who has no build of a release for this platform but could have its source: whether
+/// that can be built here, what that needs, and how to get it. In a line.
+pub fn about_source(release: &Release, target: &Target) -> Option<String> {
+    let record = release.record();
+    record.source()?;
+    let says = record.source_build.as_ref().filter(|s| !s.run.is_empty());
+    let targets = says.and_then(|s| s.targets.as_ref());
+    let what = match (says, record.buildable(target)) {
+        (_, Some(says)) => {
+            let needs = says.needs.as_ref();
+            let needs = needs.map_or_else(String::new, |n| {
+                format!(" Building it needs: {}.", n.trim_end_matches('.'))
+            });
+            format!(
+                "It carries its source and would have to be built on this computer, which this Rampe can't do yet.{needs} To look at the source"
+            )
+        }
+        (Some(_), None) => {
+            let targets = targets.into_iter().flatten().map(Target::as_str);
+            let targets: Vec<_> = targets.collect();
+            format!(
+                "It carries its source, which can be built only on {}. To look at it",
+                targets.join(", ")
+            )
+        }
+        (None, None) => {
+            "It carries its source and doesn't say how to build it. To look at it".to_owned()
+        }
+    };
+    let name = ReleaseRef::from(release);
+    Some(format!(
+        "{what}: `rampe fetch {name} --source` gets it, and `rampe releases unpack {name} DIR` puts it into a new directory"
+    ))
 }
 
 fn source_of(release: &Release) -> Result<&Payload> {

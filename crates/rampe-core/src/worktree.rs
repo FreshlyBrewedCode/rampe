@@ -21,7 +21,7 @@ use rustix::io::Errno;
 use crate::archive::{self, Packed, Packer, Repositories, shown};
 use crate::error::{At, Error, Result};
 use crate::git;
-use crate::model::size_text;
+use crate::model::{PlainPath, size_text};
 
 /// How much source a release can carry. Every release costs this on the server, and agents publish
 /// many.
@@ -79,32 +79,97 @@ impl Look {
 #[derive(Clone, Debug)]
 pub struct SourceTree {
     root: PathBuf,
+    /// Where `root` is in its repository. Nothing at the top.
+    dir: Option<PlainPath>,
+    exclude: Exclude,
     entries: BTreeMap<PathBuf, Entry>,
     dirs: BTreeSet<PathBuf>,
 }
 
-impl SourceTree {
-    /// Lists the source in `dir`, which must be the top of a git working tree.
-    pub fn list(dir: &Path) -> Result<Self> {
-        Self::list_within(dir, &Limits::default())
+/// What the publisher keeps out of the source: files, and directories with all that is in them.
+#[derive(Clone, Debug)]
+struct Exclude(BTreeSet<PathBuf>);
+
+impl Exclude {
+    /// The path by which something is left out. Names are compared as git has them.
+    fn covering(&self, path: &Path) -> Option<&PathBuf> {
+        path.ancestors().find_map(|above| self.0.get(above))
     }
 
-    pub fn list_within(dir: &Path, limits: &Limits) -> Result<Self> {
+    /// Takes what is left out of these lists. A path that is in none of them is refused: it would
+    /// be a slip of the pen, and what it was meant to keep out would be published.
+    fn apply(&self, lists: [&mut Vec<PathBuf>; 4]) -> Result<()> {
+        let mut unused: BTreeSet<&PathBuf> = self.0.iter().collect();
+        for list in lists {
+            list.retain(|path| match self.covering(path) {
+                Some(by) => {
+                    unused.remove(by);
+                    false
+                }
+                None => true,
+            });
+        }
+        none_of(
+            unused,
+            "`exclude` in [source] names what git doesn't know here, so it would keep nothing out",
+            "Correct it, also in upper and lower case, or remove it. What git ignores stays out anyway",
+        )
+    }
+}
+
+/// The same for whoever has only the record. Names count as equal if a Mac takes them for equal,
+/// because the files that were left out and the others have to fit on one disk there.
+pub(crate) struct LeftOut(BTreeSet<Vec<String>>);
+
+impl LeftOut {
+    pub fn new(paths: &[PlainPath]) -> Self {
+        LeftOut(paths.iter().map(|p| Self::names(p.as_path())).collect())
+    }
+
+    fn names(path: &Path) -> Vec<String> {
+        let names = path.iter().map(OsStr::to_string_lossy);
+        names.map(|name| as_a_mac_reads(&name)).collect()
+    }
+
+    pub fn has(&self, path: &Path) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let names = Self::names(path);
+        (1..=names.len()).any(|count| self.0.contains(&names[..count]))
+    }
+}
+
+impl SourceTree {
+    /// Lists the source in `dir`, which must be in a git working tree, without what is excluded.
+    pub fn list(dir: &Path, exclude: &[PlainPath]) -> Result<Self> {
+        Self::list_within(dir, exclude, &Limits::default())
+    }
+
+    pub fn list_within(dir: &Path, exclude: &[PlainPath], limits: &Limits) -> Result<Self> {
         let git::Files {
-            tracked,
-            unknown,
-            submodules,
-            unwatched,
+            dir: place,
+            mut tracked,
+            mut unknown,
+            mut submodules,
+            mut unwatched,
         } = git::files(dir)?;
+        let place = match place.as_os_str().is_empty() {
+            true => None,
+            false => Some(place_in_repository(&place)?),
+        };
+        let left_out = LeftOut::new(exclude);
+        let exclude = Exclude(exclude.iter().map(|p| p.as_path().to_owned()).collect());
+        exclude.apply([&mut tracked, &mut unknown, &mut submodules, &mut unwatched])?;
         none_of(
             &submodules,
             "git submodules can't go into a release yet, because git knows only their commits here and not their files",
-            "Publish without source with --no-source",
+            "List them under `exclude` in [source], or publish without source with --no-source",
         )?;
         none_of(
             &unwatched,
             "git was told not to look at these files, by a sparse checkout or by `git update-index`. So nobody would hear that they are missing or changed",
-            "Use `git sparse-checkout disable`, or `git update-index --no-skip-worktree --no-assume-unchanged FILE`",
+            "Use `git sparse-checkout disable`, or `git update-index --no-skip-worktree --no-assume-unchanged FILE`, or list them under `exclude` in [source]",
         )?;
         none_of(
             &unknown,
@@ -120,6 +185,8 @@ impl SourceTree {
 
         let mut tree = SourceTree {
             root: dir.to_owned(),
+            dir: place,
+            exclude,
             entries: BTreeMap::new(),
             dirs: BTreeSet::from([PathBuf::new()]),
         };
@@ -133,15 +200,19 @@ impl SourceTree {
             }
         }
         if tree.entries.is_empty() {
+            let besides = match tree.exclude.0.is_empty() {
+                true => "",
+                false => " besides those that `exclude` leaves out",
+            };
             return Err(Error::invalid(format!(
-                "there is no source to publish, git tracks no file in {}",
+                "there is no source to publish, git tracks no file in {}{besides}",
                 dir.display()
             )));
         }
         none_of(
             &tree.repositories(),
             "git would take these for repositories of their own, and whoever uses git in the unpacked source would run what their configuration says",
-            "Take them out of git, or publish without source with --no-source",
+            "Take them out of git, list them under `exclude` in [source], or publish without source with --no-source",
         )?;
         tree.check_size(limits)?;
         let same = tree.same_on_a_mac();
@@ -151,6 +222,12 @@ impl SourceTree {
                 some_of(&same)
             )));
         }
+        let both = tree.entries.keys().filter(|path| left_out.has(path));
+        none_of(
+            both,
+            "most Macs see no difference between these names and one that `exclude` leaves out, such as upper and lower case, so there it could not be said what was left out",
+            "Rename them or leave them out too",
+        )?;
         let bad: Vec<_> = tree
             .entries
             .iter()
@@ -166,6 +243,11 @@ impl SourceTree {
                 some_of(&bad)
             ))),
         }
+    }
+
+    /// Where the source is in its repository. Nothing if that is the top.
+    pub fn dir(&self) -> Option<&PlainPath> {
+        self.dir.as_ref()
     }
 
     /// How many files and links there are.
@@ -225,7 +307,7 @@ impl SourceTree {
             return Ok(());
         };
         Err(Error::invalid(format!(
-            "the source has {what}. The largest directories are {}. Take out of git what isn't needed, or publish without source with --no-source",
+            "the source has {what}. The largest directories are {}. List what isn't needed under `exclude` in [source], or publish without source with --no-source",
             largest.join(", ")
         )))
     }
@@ -278,7 +360,10 @@ impl SourceTree {
         let leads = |what: &str| format!("{} leads to {}, {what}", shown(link), shown(target));
         archive::check_link(link, target)
             .map_err(|_| leads("outside of the manifest's directory"))?;
-        let missing = || leads("which is not among the files that git tracks");
+        let missing = |at: &Path| match self.exclude.covering(at) {
+            Some(_) => leads("which `exclude` leaves out"),
+            None => leads("which is not among the files that git tracks"),
+        };
         // Only a directory can have this at its end, and `components` leaves it out.
         let bytes = target.as_os_str().as_bytes();
         let wants_dir = bytes.ends_with(b"/") || bytes.ends_with(b"/.");
@@ -287,7 +372,7 @@ impl SourceTree {
         let mut links = 0;
         while let Some(part) = parts.pop() {
             if !self.dirs.contains(&at) {
-                return Err(missing());
+                return Err(missing(&at));
             }
             match part {
                 Component::CurDir => {}
@@ -305,7 +390,7 @@ impl SourceTree {
                         }
                         Some(Entry::File(_)) => {}
                         None if self.dirs.contains(&at) => {}
-                        None => return Err(missing()),
+                        None => return Err(missing(&at)),
                     }
                 }
                 Component::ParentDir if at.pop() => {}
@@ -313,7 +398,7 @@ impl SourceTree {
             }
         }
         match wants_dir && !self.dirs.contains(&at) {
-            true => Err(missing()),
+            true => Err(missing(&at)),
             false => Ok(()),
         }
     }
@@ -462,6 +547,15 @@ fn as_a_mac_reads(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect();
     nfd.normalize(&folded).into_owned()
+}
+
+fn place_in_repository(place: &Path) -> Result<PlainPath> {
+    let place = place.to_str().and_then(|place| place.parse().ok());
+    place.ok_or_else(|| {
+        Error::invalid(
+            "the name of the manifest's directory in its repository can't go into a release: it is too long, no Unicode text, or has characters that change how text is shown. Rename it, or publish without source with --no-source",
+        )
+    })
 }
 
 fn none_of<'a>(

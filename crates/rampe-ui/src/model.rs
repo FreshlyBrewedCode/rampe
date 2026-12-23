@@ -226,6 +226,16 @@ pub struct Details {
     pub targets: Vec<String>,
     /// Bytes of the source, if the release carries it.
     pub source: Option<u64>,
+    /// Where that can be built, if the release says how.
+    pub built_on: Option<BuiltOn>,
+    /// What building needs, in the words of the publisher.
+    pub needs: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltOn {
+    Everything,
+    Only(Vec<String>),
 }
 
 /// What this computer can do with a release.
@@ -239,8 +249,8 @@ pub enum State {
         size: u64,
         stopping: bool,
     },
-    /// There is only source for this platform. Comes with local builds.
-    NeedsBuilding,
+    /// There is only source for this platform, and how to build it. Nobody can allow that yet.
+    BuildingNotAllowed,
     Expired,
     OtherPlatform,
     Refused {
@@ -254,7 +264,7 @@ impl State {
             State::Ready => "Ready",
             State::Available => "Not downloaded",
             State::Downloading { .. } => "Downloading",
-            State::NeedsBuilding => "Needs building",
+            State::BuildingNotAllowed => "Needs building",
             State::Expired => "Expired",
             State::OtherPlatform => "Not for this computer",
             State::Refused { .. } => "Refused",
@@ -340,7 +350,16 @@ impl Release {
                 0 => format!("Asking {} for the files.", self.id.source),
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
-            (State::NeedsBuilding, _) => "There is only source for this computer.".into(),
+            (State::BuildingNotAllowed, _) => {
+                let needs = self.details.as_ref().and_then(|d| d.needs.as_ref());
+                let needs = needs.map_or_else(String::new, |n| {
+                    format!(" Building it needs: {}.", n.trim_end_matches('.'))
+                });
+                format!(
+                    "There is only source for this computer. It would have to be built here, and this Rampe can't do that yet.{needs} {}",
+                    self.how_to_get_source()
+                )
+            }
             (State::Expired, _) if self.server().is_some() => format!(
                 "{} doesn't have its files any more. To get them back, it has to be published again.",
                 self.id.source
@@ -352,16 +371,30 @@ impl Release {
                 let targets = self.details.iter().flat_map(|d| &d.targets);
                 let names: Vec<_> = targets.map(|t| platform(t)).collect();
                 let made_for = format!("Made for {} only.", names.join(" and "));
-                match self.details.as_ref().and_then(|d| d.source) {
-                    Some(_) => format!(
-                        "{made_for} It carries its source, and “rampe releases show {}” says how to get that.",
-                        self.id.release
-                    ),
-                    None => made_for,
-                }
+                let Some(details) = self.details.as_ref().filter(|d| d.source.is_some()) else {
+                    return made_for;
+                };
+                let source = match &details.built_on {
+                    Some(BuiltOn::Only(targets)) => {
+                        let names: Vec<_> = targets.iter().map(|t| platform(t)).collect();
+                        format!(
+                            "It carries its source, which can be built only on {}.",
+                            names.join(" and ")
+                        )
+                    }
+                    // For everything, so this one has a build here or is in another state.
+                    Some(BuiltOn::Everything) => "It carries its source.".to_owned(),
+                    None => "It carries its source and doesn't say how to build it.".to_owned(),
+                };
+                format!("{made_for} {source} {}", self.how_to_get_source())
             }
             (State::Refused { reason }, _) => sentence(reason),
         }
+    }
+
+    fn how_to_get_source(&self) -> String {
+        let release = &self.id.release;
+        format!("“rampe releases show {release}” says how to get the source.")
     }
 
     /// The state in a few words for the list, if it got here or gets here by itself.
@@ -1017,6 +1050,8 @@ mod tests {
                 variants: Vec::new(),
                 targets: Vec::new(),
                 source: None,
+                built_on: None,
+                needs: None,
             };
             let parts = super::origin(&details).into_iter();
             let parts = parts.map(|(word, text)| match word {

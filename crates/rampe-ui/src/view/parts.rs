@@ -196,7 +196,7 @@ pub fn state_icon(state: &State, cx: &App) -> AnyElement {
         State::Ready => icon(IconName::CircleCheck, theme.primary),
         State::Available => icon(Lucide::Download, quiet),
         State::Downloading { .. } => return busy(cx),
-        State::NeedsBuilding => icon(Lucide::Hammer, quiet),
+        State::BuildingNotAllowed => icon(Lucide::Hammer, quiet),
         State::Expired => icon(Lucide::Archive, quiet),
         State::OtherPlatform => icon(Lucide::MonitorOff, quiet),
         State::Refused { .. } => icon(Lucide::ShieldX, theme.danger),

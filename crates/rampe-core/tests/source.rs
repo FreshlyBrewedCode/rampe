@@ -150,6 +150,13 @@ impl Project {
         blob(&self.store, kind, release)
     }
 
+    /// Writes `[source]` with these lines into the manifest, for this platform.
+    fn source(&self, lines: &str) {
+        let text = manifest(Target::current().as_str(), &format!("[source]\n{lines}\n"));
+        self.write("rampe.toml", &text);
+        self.git(&["add", "rampe.toml"]);
+    }
+
     /// Stops before anything is built or stored.
     #[track_caller]
     fn refused(&self, parts: &[&str]) -> String {
@@ -174,6 +181,11 @@ fn blob(store: &Store, kind: PayloadKind, release: &Release) -> PathBuf {
 
 fn id(text: &str) -> Id {
     text.parse().unwrap()
+}
+
+/// The object `source` of a record.
+fn says(release: &Release) -> serde_json::Value {
+    serde_json::to_value(&release.record().source_build).unwrap()
 }
 
 /// The names below a directory, sorted, directories with a `/`.
@@ -416,7 +428,7 @@ fn what_git_only_half_knows_is_refused_by_name() {
 }
 
 #[test]
-fn source_needs_git_and_the_top_of_a_repository() {
+fn source_needs_git_and_says_where_it_is_in_the_repository() {
     let project = Project::new();
     fs::rename(project.path(".git"), project.dir.path().join("away")).unwrap();
     project.refused(&["the files that git tracks", "finds none"]);
@@ -424,37 +436,50 @@ fn source_needs_git_and_the_top_of_a_repository() {
 
     // One app of several, with its own directory.
     let below = Project::new();
-    fs::create_dir(below.path("games")).unwrap();
-    for name in ["rampe.toml", "app", "build.sh"] {
-        fs::rename(below.path(name), below.path("games").join(name)).unwrap();
+    let at_top = below.publish();
+    fs::create_dir_all(below.path("games/one")).unwrap();
+    for name in ["rampe.toml", "app", "build.sh", ".gitignore"] {
+        fs::rename(below.path(name), below.path("games/one").join(name)).unwrap();
     }
+    below.write("README", "about all of them");
+    below.write("games/two/app", "another one");
     below.commit();
-    let request = |no_source| publish::Request {
-        manifest: below.path("games/rampe.toml"),
-        no_source,
-        ..publish::Request::default()
+    // What lies beside it is not its business, also if git doesn't know it.
+    below.write("games/two/forgotten", "");
+    let plan = |no_source| {
+        publish::plan(publish::Request {
+            manifest: below.path("games/one/rampe.toml"),
+            no_source,
+            ..publish::Request::default()
+        })
     };
-    let error = publish::plan(request(false)).unwrap_err();
-    for part in ["games/", "from the top", "format 3", "--no-source"] {
-        assert!(error.message.contains(part), "{part}: {error}");
-    }
-    publish::plan(request(true)).unwrap();
-
-    let here = Target::current();
-    project.write(
-        "rampe.toml",
-        &manifest(here.as_str(), "[source]\nexclude = [\"art\"]\n"),
+    let release = below.try_publish(&plan(false).unwrap()).unwrap();
+    fs::remove_file(below.path("games/one/left-by-build")).unwrap();
+    let record = release.record();
+    assert_eq!(record.format, 3);
+    let says = record.source_build.as_ref().unwrap();
+    let json = serde_json::to_value(says).unwrap();
+    assert_eq!(json, serde_json::json!({"dir": "games/one"}));
+    // And the files are the same as if it were alone.
+    assert_eq!(record.source(), at_top.record().source());
+    let without = below.try_publish(&plan(true).unwrap()).unwrap();
+    assert_eq!(without.record().format, 1);
+    fs::remove_file(below.path("games/one/left-by-build")).unwrap();
+    // A link to something that is in the repository and not in the source.
+    below.link("games/one/shared", "../two/app");
+    below.commit();
+    let error = plan(false).unwrap_err();
+    assert!(
+        error.message.contains("outside of the manifest's"),
+        "{error}"
     );
-    project.commit();
-    project.refused(&["`exclude`", "format 3", "--no-source"]);
+
     // A working tree of its own is as good as the first one.
-    project.write("rampe.toml", &manifest(here.as_str(), "[source]\n"));
-    project.commit();
     let tree = project.dir.path().join("tree");
     project.git(&["worktree", "add", "--quiet", tree.to_str().unwrap()]);
     let (one, two) = (
-        SourceTree::list(&project.path("")).unwrap(),
-        SourceTree::list(&tree).unwrap(),
+        SourceTree::list(&project.path(""), &[]).unwrap(),
+        SourceTree::list(&tree, &[]).unwrap(),
     );
     assert_eq!((one.count(), one.bytes()), (two.count(), two.bytes()));
 }
@@ -592,7 +617,8 @@ fn too_much_source_names_where_it_is() {
         project.write(&format!("tiles/{number}"), "");
     }
     project.commit();
-    let list = |bytes, files| SourceTree::list_within(&project.path(""), &Limits { bytes, files });
+    let list =
+        |bytes, files| SourceTree::list_within(&project.path(""), &[], &Limits { bytes, files });
     list(10_000, 1000).unwrap();
     let error = list(6000, 1000).unwrap_err();
     for part in [
@@ -980,6 +1006,16 @@ fn forge(project: &Project, release: &Release, archive: &[u8]) -> Release {
 }
 
 fn forge_sized(project: &Project, release: &Release, archive: &[u8], unpacked: usize) -> Release {
+    forge_with(project, release, archive, unpacked, |_| {})
+}
+
+fn forge_with(
+    project: &Project,
+    release: &Release,
+    archive: &[u8],
+    unpacked: usize,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Release {
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     let sha256 = hex::encode(Sha256::digest(archive));
@@ -989,6 +1025,7 @@ fn forge_sized(project: &Project, release: &Release, archive: &[u8], unpacked: u
     record["payloads"][1] = serde_json::json!({
         "kind": "source", "sha256": sha256, "size": archive.len(), "unpacked_size": unpacked,
     });
+    change(&mut record);
     let record = record.to_string();
     let key = fs::read_to_string(store.join("keys/publish.key")).unwrap();
     let (_, seed) = key.trim().rsplit_once(':').unwrap();
@@ -1682,4 +1719,456 @@ fn source_from_github_is_refused_like_that_from_a_build_server() {
         let left = tree_top(here.dir.path());
         assert!(!left.iter().any(|n| n.contains("unpacking")), "{left:?}");
     }
+}
+
+#[test]
+fn what_is_excluded_stays_out_and_the_release_says_so() {
+    let project = Project::new();
+    let plain = project.publish();
+    assert_eq!(
+        (plain.record().format, says(&plain)),
+        (1, serde_json::Value::Null)
+    );
+    project.write("art/raw/one.png", "1");
+    project.write("art/raw/deep/two.png", "2");
+    project.write("art/rawer.png", "stays");
+    project.write("art/small.png", "stays");
+    project.write("notes.txt", "mine");
+    project.write("notes.txt.md", "stays");
+    project.link("shared", "../elsewhere");
+    project.commit();
+    project.source("exclude = [\"shared\", \"notes.txt\", \"art/raw/\"]");
+    project.commit();
+    let release = project.publish();
+    let record = release.record();
+    assert_eq!(record.format, 3);
+    let expected = serde_json::json!({"left_out": ["art/raw", "notes.txt", "shared"]});
+    assert_eq!(says(&release), expected);
+    let to = project.dir.path().join("copy");
+    let made = project
+        .store
+        .unpack_source(&project.local(), &release, &to, &|| true);
+    made.unwrap();
+    let names = [
+        ".gitignore",
+        "app",
+        "art/",
+        "art/rawer.png",
+        "art/small.png",
+        "build.sh",
+        "notes.txt.md",
+        "rampe.toml",
+    ];
+    assert_eq!(tree(&to), names);
+
+    // Whoever puts it on top of the commit again, and leaves alone what was left out, has the same
+    // as was there.
+    fs::rename(project.path(".git"), to.join(".git")).unwrap();
+    let paths = expected["left_out"].as_array().unwrap().iter();
+    let paths: Vec<_> = paths.map(|p| p.as_str().unwrap()).collect();
+    git(&to, &[&["checkout", "--quiet", "--"], &paths[..]].concat());
+    git(&to, &["diff", "--exit-code", "HEAD"]);
+}
+
+#[test]
+fn an_exclude_that_keeps_nothing_out_is_refused() {
+    let project = Project::new();
+    project.write("art/raw/one.png", "1");
+    project.write("ignored", "");
+    project.commit();
+    for (exclude, named) in [
+        (r#""art/rwa""#, ": art/rwa. "),
+        (r#""art/raw", "art/raw/two.png""#, "in `art/raw` already"),
+        (r#""art/raw", "Art/raw""#, ": Art/raw. "),
+        (r#""art/ra""#, ": art/ra. "),
+        (r#""art/*""#, ": art/*. "),
+        (r#""ignored""#, ": ignored. "),
+        (r#""b", "a", "art""#, ": a, b. "),
+        (r#""app/below""#, ": app/below. "),
+    ] {
+        project.source(&format!("exclude = [{exclude}]"));
+        let error = project.plan().unwrap_err();
+        assert_eq!(error.kind, Kind::Invalid);
+        assert!(error.message.contains(named), "{exclude}: {error}");
+    }
+    // All of it.
+    project.source(r#"exclude = ["art", "app", "build.sh", "rampe.toml", ".gitignore"]"#);
+    project.refused(&["no source to publish", "besides those that `exclude`"]);
+}
+
+/// Everything that stops publishing is let through where `exclude` covers it, and only there.
+#[test]
+fn what_is_excluded_stops_nothing() {
+    let project = Project::new();
+    let head = output(&project.path(""), &["rev-parse", "HEAD"], b"");
+    let module = format!(
+        "160000,{},x/engine",
+        String::from_utf8(head).unwrap().trim()
+    );
+    project.write("sparse/one.png", "");
+    project.write("x/assumed", "");
+    project.commit();
+    project.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/sparse/"]);
+    project.git(&["update-index", "--add", "--cacheinfo", &module]);
+    project.git(&["update-index", "--assume-unchanged", "x/assumed"]);
+    project.write("x/forgotten", "");
+    let expected = "exclude = [\"sparse\", \"x\"]";
+    project.source(expected);
+    let release = project.publish();
+    fs::remove_dir_all(project.path("out")).unwrap();
+    assert_eq!(
+        says(&release)["left_out"],
+        serde_json::json!(["sparse", "x"])
+    );
+    for (exclude, stops) in [
+        (r#""x""#, ["told not to look", ": sparse/one.png. "]),
+        (
+            r#""sparse", "x/assumed", "x/forgotten""#,
+            ["submodules", ": x/engine. "],
+        ),
+        (
+            r#""sparse", "x/engine", "x/forgotten""#,
+            ["told not to look", ": x/assumed. "],
+        ),
+        (
+            r#""sparse", "x/engine", "x/assumed""#,
+            ["neither tracked", ": x/forgotten. "],
+        ),
+    ] {
+        project.source(&format!("exclude = [{exclude}]"));
+        project.refused(&stops);
+    }
+
+    let project = Project::new();
+    for file in [
+        "t/bare/HEAD",
+        "t/bare/refs/k",
+        "t/other/g/.g\u{200c}it/config",
+        "t/a\nb",
+        "t/x",
+        "t/X",
+    ] {
+        project.write(file, "");
+    }
+    project.commit();
+    project.source(r#"exclude = ["t"]"#);
+    project.publish();
+    fs::remove_dir_all(project.path("out")).unwrap();
+    let rest = r#""t/other/g", "t/x""#;
+    project.source(&format!("exclude = [\"t/bare\", {rest}]"));
+    project.refused(&["can't go into a release", r#""t/a\nb""#]);
+    project.git(&["rm", "--quiet", "--cached", "t/a\nb"]);
+    fs::remove_file(project.path("t/a\nb")).unwrap();
+    // One part of the repository is enough for git to find none.
+    project.source(r#"exclude = ["t/bare/HEAD", "t/other/g/.g\u200Cit", "t/x", "t/X"]"#);
+    project.publish();
+    fs::remove_dir_all(project.path("out")).unwrap();
+    project.source(r#"exclude = ["t/bare", "t/x", "t/X"]"#);
+    project.refused(&["repositories of their own", "g\\u{200c}it"]);
+    project.source(r#"exclude = ["t/other", "t/x", "t/X"]"#);
+    project.refused(&["repositories of their own", ": t/bare. "]);
+    // A Mac can't tell what is there from what was left out.
+    project.source(&format!("exclude = [\"t/bare\", {rest}]"));
+    if tree(&project.path("t")).contains(&"x".to_owned()) {
+        project.refused(&["most Macs", ": t/X. "]);
+        // Nor what is below a directory.
+        project.write("raw/one", "");
+        project.write("Raw/two", "");
+        project.commit();
+        project.source(r#"exclude = ["raw", "t"]"#);
+        project.refused(&["most Macs", ": Raw/two. "]);
+    }
+}
+
+#[test]
+fn a_link_to_something_that_is_left_out_is_refused() {
+    let project = Project::new();
+    project.write("art/raw/one.png", "");
+    project.link("one", "art/raw/one.png");
+    project.link("art/up", "raw");
+    project.commit();
+    project.source("exclude = [\"art/raw\"]");
+    project.refused(&[
+        "art/up leads to raw, which `exclude` leaves out",
+        "one leads to art/raw/one.png, which `exclude` leaves out",
+    ]);
+    project.source("exclude = [\"art/raw\", \"one\", \"art/up\"]");
+    project.publish();
+}
+
+#[test]
+fn a_release_says_how_to_build_its_source() {
+    let project = Project::new();
+    let whole = "needs = \"a shell\"\ntargets = [\"macos-arm64\", \"linux-x86_64\"]\n\
+         build = [\"sh\", \"build.sh\"]\nrun.play = [\"out/app\", \"\", \"two words\"]";
+    project.source(whole);
+    let release = project.publish();
+    assert_eq!(release.record().format, 3);
+    let expected = serde_json::json!({
+        "targets": ["linux-x86_64", "macos-arm64"], "needs": "a shell",
+        "build": ["sh", "build.sh"], "run": {"play": ["out/app", "", "two words"]},
+    });
+    assert_eq!(says(&release), expected);
+    project.source("needs = \"a shell\"");
+    assert_eq!(
+        says(&project.publish()),
+        serde_json::json!({"needs": "a shell"})
+    );
+    // Without the source there is nothing to say about it.
+    project.source(whole);
+    let plan = project.plan_with(|r| r.no_source = true).unwrap();
+    let plain = project.try_publish(&plan).unwrap();
+    assert_eq!(
+        (plain.record().format, says(&plain)),
+        (1, serde_json::Value::Null)
+    );
+}
+
+#[test]
+fn publishing_for_some_platforms_says_only_what_is_left() {
+    let project = Project::new();
+    let (here, other) = (Target::current(), other_target());
+    let action = |id: &str, target: &str, more: &str| {
+        format!(
+            "[[action]]\nid = \"{id}\"\nlabel = \"{id}\"\n{more}\nrun.{target}.command = [\"app\"]\n"
+        )
+    };
+    let both = |play: &str| {
+        let more = [
+            format!("[build.{other}]\noutput = \"out\"\n"),
+            action("tour", other, ""),
+            action("test", here.as_str(), "hidden = true"),
+            format!(
+                "[source]\nneeds = \"a shell\"\nbuild = [\"make\"]\nrun.tour = [\"t\"]\nrun.test = [\"t\"]\n{play}\n"
+            ),
+        ];
+        project.write("rampe.toml", &manifest(here.as_str(), &more.concat()));
+        project.commit();
+        let plan = project
+            .plan_with(|r| r.targets = vec![here.clone()])
+            .unwrap();
+        (
+            plan.unpublished.clone(),
+            project.try_publish(&plan).unwrap(),
+        )
+    };
+    let (lost, release) = both("run.play = [\"p\"]");
+    assert!(lost.is_empty());
+    let expected = serde_json::json!({
+        "needs": "a shell", "build": ["make"], "run": {"play": ["p"], "test": ["t"]},
+    });
+    assert_eq!(says(&release), expected);
+    // Nobody could press anything after such a build.
+    let (lost, release) = both("");
+    assert_eq!(lost, ["build", "run"]);
+    assert_eq!(says(&release), serde_json::json!({"needs": "a shell"}));
+}
+
+/// Git takes a directory with such a name for a repository on another system.
+#[test]
+fn a_manifest_in_what_could_be_a_repository_is_refused() {
+    for (dir, expected) in [
+        ("git~1/app", "for a repository"),
+        ("a/.g\u{200c}it", "for a repository"),
+        ("a\u{202e}b", "can't go into a release"),
+        ("a\nb", "can't go into a release"),
+    ] {
+        let project = Project::new();
+        let text = fs::read_to_string(project.path("rampe.toml")).unwrap();
+        project.write(&format!("{dir}/rampe.toml"), &text);
+        // Or git itself would refuse it.
+        project.git(&["config", "core.protectNTFS", "false"]);
+        project.commit();
+        let request = |no_source| publish::Request {
+            manifest: project.path(dir).join("rampe.toml"),
+            no_source,
+            ..publish::Request::default()
+        };
+        let error = publish::plan(request(false)).unwrap_err();
+        assert_eq!(error.kind, Kind::Invalid);
+        assert!(error.message.contains(expected), "{dir:?}: {error}");
+        publish::plan(request(true)).unwrap();
+    }
+}
+
+/// A working copy will leave alone what the record says was left out, so it must not be there.
+#[test]
+fn source_that_has_what_was_left_out_is_not_unpacked() {
+    let project = Project::new();
+    project.source("needs = \"a shell\"");
+    let release = project.publish();
+    for (left_out, refused) in [
+        ("art/raw/one", true),
+        ("art/raw", true),
+        ("art", true),
+        ("Art/RAW", true),
+        ("art/ra", false),
+        ("art/raw/one/two", false),
+        ("raw", false),
+    ] {
+        let mut tar = tar::Builder::new(Vec::new());
+        add(&mut tar, tar::EntryType::Directory, "art", "");
+        add(&mut tar, tar::EntryType::Directory, "art/raw", "");
+        add(&mut tar, tar::EntryType::Regular, "art/raw/one", "");
+        let archive = zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+        let unpacked = zstd::decode_all(&archive[..]).unwrap().len();
+        let forged = forge_with(&project, &release, &archive, unpacked, |record| {
+            record["source"] = serde_json::json!({"left_out": [left_out]});
+        });
+        let to = project.dir.path().join("copy");
+        let made = project
+            .store
+            .unpack_source(&project.local(), &forged, &to, &|| true);
+        if refused {
+            let error = made.unwrap_err();
+            assert_eq!(error.kind, Kind::Refused, "{error}");
+            assert!(error.message.contains("was left out"), "{error}");
+            assert!(!to.exists());
+        } else {
+            made.unwrap();
+            fs::remove_dir_all(&to).unwrap();
+        }
+    }
+}
+
+/// What there is to say about a release that this computer has only the source of.
+#[test]
+fn needing_a_build_is_a_state_that_starts_nothing() {
+    let here = Target::current();
+    let run = "build = [\"make\"]\nneeds = \"a compiler.\"\nrun.play = [\"p\"]";
+    let publish = |lines: &str| {
+        let project = Project::for_others();
+        let text = manifest(other_target(), &format!("[source]\n{lines}\n"));
+        project.write("rampe.toml", &text);
+        project.commit();
+        let release = project.publish();
+        (project, release)
+    };
+    let not_here = format!("targets = [\"{}\"]\n{run}", other_target());
+    for (lines, expected, line) in [
+        (
+            "needs = \"a compiler\"",
+            State::NotForThisPlatform,
+            "doesn't say how",
+        ),
+        (&not_here, State::NotForThisPlatform, "can be built only on"),
+        (
+            run,
+            State::BuildingNotAllowed,
+            "Building it needs: a compiler.",
+        ),
+        (
+            &format!("targets = [\"{here}\"]\n{run}"),
+            State::BuildingNotAllowed,
+            "can't do yet",
+        ),
+    ] {
+        let (project, release) = publish(lines);
+        assert_eq!(project.store.state(&release, &here), expected, "{lines}");
+        let (store, source) = launcher(&project);
+        sync(&project, &store);
+        want_all(&store);
+        let release = source.releases().unwrap().releases.remove(0);
+        assert_eq!(store.state(&release, &here), expected);
+        let go_on = &mut |_| std::ops::ControlFlow::Continue(());
+        let refused = |result: Result<()>| {
+            let error: Error = result.unwrap_err();
+            assert_eq!(error.kind, Kind::Unavailable);
+            for part in ["has no build for", "carries its source", line] {
+                assert!(error.message.contains(part), "{part}: {error}");
+            }
+            assert!(!error.message.contains(".."), "{error}");
+        };
+        // Also with the source here.
+        for _ in 0..2 {
+            refused(store.download(&source, &release, &here, go_on));
+            refused(store.prepare(&source, &release, &here).map(|_| ()));
+            let ahead = store.look_ahead(&here, &careless(), jiff::Timestamp::now(), &|_| false);
+            let ahead = ahead.unwrap();
+            assert!(ahead.next.is_none() && ahead.wanted.is_empty());
+            store.download_source(&source, &release, go_on).unwrap();
+            assert_eq!(store.state(&release, &here), expected);
+            assert!(!store.is_unpacked(&release, &here));
+        }
+    }
+    // With a build it is as ever, and when the source is gone there is nothing to build from.
+    let project = Project::new();
+    project.source(run);
+    let release = project.publish();
+    assert_eq!(project.store.state(&release, &here), State::Ready);
+    assert!(release.record().buildable(&here).is_none());
+    let (project, release) = publish(run);
+    assert!(release.record().buildable(&here).is_some());
+    fs::remove_file(project.blob(PayloadKind::Source, &release)).unwrap();
+    assert_eq!(project.store.state(&release, &here), State::Expired);
+}
+
+/// A project with everything that format 2 can say and with `[source]` alone. `tests/format-2` has
+/// its manifest and the record, signature and key of the last Rampe from before format 3.
+fn project_before_format_3() -> Project {
+    let project = Project::new();
+    for old in ["app", "build.sh"] {
+        fs::remove_file(project.path(old)).unwrap();
+    }
+    project.write(".gitignore", "dist/\n");
+    project.write("rampe.toml", include_str!("format-2/rampe.toml"));
+    project.write("tools/islands", "#!/bin/sh\necho islands\n");
+    project.write("dist/sunward", "#!/bin/sh\necho \"$@\"\n");
+    for program in ["tools/islands", "dist/sunward"] {
+        let executable = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(project.path(program), executable).unwrap();
+    }
+    project.write("art/caf\u{e9}.txt", "warm\n");
+    project.link("latest", "art//caf\u{e9}.txt");
+    project.commit();
+    project
+}
+
+#[test]
+fn a_release_that_needs_nothing_new_is_written_as_before() {
+    const BEFORE: &str = include_str!("format-2/release.json");
+    let project = project_before_format_3();
+    let before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
+    let text = |name: &str| before[name].as_str().unwrap().to_owned();
+    let mut plan = project
+        .plan_with(|r| {
+            r.title = Some(text("title"));
+            r.notes = text("notes");
+            r.version = Some(text("version"));
+            r.revision = Some(text("revision"));
+        })
+        .unwrap();
+    assert!(!plan.commit.as_ref().unwrap().dirty);
+    plan.commit = serde_json::from_value(before["commit"].clone()).unwrap();
+    let release = project.try_publish(&plan).unwrap();
+    let record = release.record();
+    let path = format!("releases/local/sunward/{}/release.json", record.release);
+    let written = fs::read_to_string(project.store.root().join(path)).unwrap();
+    // Only its name and time are its own. The hashes of the payloads are in there too.
+    let written = written
+        .replace(record.release.as_str(), &text("release"))
+        .replace(&record.created.to_string(), &text("created"));
+    assert_eq!(written, BEFORE);
+    assert!(BEFORE.contains("\"kind\": \"source\""));
+}
+
+#[test]
+fn a_release_from_before_format_3_is_still_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    Store::open(&root).unwrap();
+    let release = root.join("releases/lab/sunward/20261223-030655-09ba20");
+    fs::create_dir_all(&release).unwrap();
+    fs::write(
+        release.join("release.json"),
+        include_str!("format-2/release.json"),
+    )
+    .unwrap();
+    let signature = include_bytes!("format-2/release.sig");
+    fs::write(release.join("release.sig"), signature).unwrap();
+    let key = include_str!("format-2/publish.pub").trim().parse().unwrap();
+    let source = TrustedSource::new(id("lab"), vec![key], Directory::new(&root, id("lab")));
+    let listing = source.releases().unwrap();
+    assert!(listing.refused.is_empty(), "{:?}", listing.refused);
+    assert_eq!(listing.releases[0].record().format, 2);
 }

@@ -23,6 +23,7 @@ use rampe_ui::model::{
     Ahead, Intent, Kept, Library, Place, Release, Sending, Snapshot, State, Where,
 };
 use rampe_ui::settings::{Changing, PolicyChange, Saving};
+use serde_json::{Value, json};
 
 fn kept<'a>(data: &'a Snapshot, at: &Where) -> Option<&'a Kept> {
     let place = data.storage.iter().find(|p: &&Place| p.at == *at)?;
@@ -117,6 +118,94 @@ fn source_alone_does_not_start_even_when_asked() {
     assert!(problem.text.contains("carries its source"), "{problem:?}");
     assert_eq!(state(&data, &other), Some(State::OtherPlatform));
     assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_release_that_needs_building_says_so_and_does_not_start() {
+    let machine = Machine::new();
+    let (here, foreign) = (Target::current(), foreign());
+    let run = "needs = \"Godot 4.5\"\nrun.play = [\"tools/play\"]\n";
+    let needs = machine.publish_source_that_says("Needs building", foreign, run);
+    let only_there = format!("targets = [\"{foreign}\"]\n{run}");
+    let elsewhere = machine.publish_source_that_says("Built elsewhere", foreign, &only_there);
+    let built = machine.publish_source_that_says("Built", here.as_str(), run);
+    let mut desk = Desk::at(machine.root());
+    let data = desk.until("three", |d| d.releases().len() == 3);
+    assert_eq!(state(&data, &built), Some(State::Ready));
+    assert_eq!(state(&data, &elsewhere), Some(State::OtherPlatform));
+    let text = data.release(&elsewhere).unwrap().explain();
+    assert!(text.contains("can be built only on"), "{text}");
+    assert_eq!(state(&data, &needs), Some(State::BuildingNotAllowed));
+    let release = data.release(&needs).unwrap();
+    assert!(!release.can_start());
+    let text = release.explain();
+    for part in [
+        "only source for this computer",
+        "can't do that yet",
+        "needs: Godot 4.5.",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    desk.play(&needs, "play", None);
+    let data = desk.until("the reason", |d| {
+        d.release(&needs).is_some_and(|r| r.problem.is_some())
+    });
+    let problem = data.release(&needs).unwrap().problem.clone().unwrap();
+    assert!(problem.text.contains("can't do yet"), "{problem:?}");
+    assert_eq!(state(&data, &needs), Some(State::BuildingNotAllowed));
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
+fn what_a_record_says_wrongly_of_its_source_is_refused() {
+    type Change = fn(&mut Value);
+    let cases: [(Change, &str); 6] = [
+        (|_| (), ""),
+        (|r| r["format"] = json!(2), "came with format 3"),
+        (|r| r["source"]["dir"] = json!("../x"), "relative path"),
+        (
+            |r| r["source"]["left_out"] = json!(["b", "a"]),
+            "not in order",
+        ),
+        (
+            |r| r["source"]["run"] = json!({"fly": ["sh"]}),
+            "not an action",
+        ),
+        (|r| r["source"]["surprise"] = json!(1), "unknown field"),
+    ];
+    let machine = Machine::new();
+    let says = "needs = \"a shell\"\nrun.play = [\"tools/play\"]\n";
+    let changed = cases.map(|(change, reason)| {
+        let title = format!("Changed: {reason}");
+        let release = machine.publish_source_that_says(&title, foreign(), says);
+        machine.sign_changed(&release, change);
+        (release, reason)
+    });
+    let mut desk = Desk::at(machine.root());
+    let data = desk.until("all", |d| d.releases().len() == changed.len());
+    for (release, reason) in &changed {
+        match state(&data, release).unwrap() {
+            // Signing it again alone does no harm.
+            State::BuildingNotAllowed => assert_eq!(*reason, ""),
+            State::Refused { reason: why } => {
+                assert!(
+                    !reason.is_empty() && why.contains(reason),
+                    "{reason}: {why}"
+                );
+                let shown = data.release(release).unwrap();
+                assert!(!shown.can_start() && shown.details.is_none());
+            }
+            other => panic!("{reason}: {other:?}"),
+        }
+    }
+}
+
+fn foreign() -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    }
 }
 
 #[test]

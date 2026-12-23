@@ -14,7 +14,7 @@ use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
 use crate::model::{
-    self, Action, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where,
+    self, Action, BuiltOn, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where,
 };
 use crate::settings::Changing;
 
@@ -92,6 +92,11 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
         default_variant: a.default_variant.clone(),
         requires_variant: a.requires_variant,
     };
+    let says = record.source_build.as_ref();
+    let built_on = |s: &rampe_core::model::SourceBuild| match &s.targets {
+        Some(targets) => BuiltOn::Only(targets.iter().map(Target::to_string).collect()),
+        None => BuiltOn::Everything,
+    };
     Release {
         app: record.app.name.clone(),
         title: record.title.clone(),
@@ -99,6 +104,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::Ready => State::Ready,
             store::State::Available => State::Available,
             store::State::Expired => State::Expired,
+            store::State::BuildingNotAllowed => State::BuildingNotAllowed,
             store::State::NotForThisPlatform => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
@@ -119,6 +125,8 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             variants: variants(None),
             targets: record.targets().map(Target::to_string).collect(),
             source: record.source().map(|p| p.size),
+            built_on: says.filter(|s| !s.run.is_empty()).map(built_on),
+            needs: says.and_then(|s| s.needs.clone()),
         }),
         activity: None,
         ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))

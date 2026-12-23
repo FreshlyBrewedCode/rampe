@@ -1,0 +1,38 @@
+[app]
+id = "sunward"
+name = "Sunward Court"
+
+[build.linux-x86_64]
+output = "dist"
+[build.macos-arm64]
+output = "dist"
+
+[[action]]
+id = "play"
+label = "Play"
+default_variant = "garden"
+[action.run.linux-x86_64]
+command = ["sunward", "--fullscreen"]
+[action.run.macos-arm64]
+command = ["sunward"]
+
+[[action]]
+id = "bench"
+label = "Benchmark"
+requires_variant = true
+hidden = true
+[action.run.macos-arm64]
+command = ["sunward", "bench"]
+
+[[variant]]
+id = "garden"
+label = "Painted garden"
+args = ["look=garden", ""]
+env = { LOOK_QUALITY = "high", LOOK = "garden" }
+
+[[variant]]
+id = "long"
+label = "Ten minutes"
+actions = ["bench"]
+
+[source]

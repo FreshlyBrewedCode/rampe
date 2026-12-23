@@ -155,6 +155,8 @@ fn without_filters(dir: &Path) -> Option<Vec<OsString>> {
 /// What git knows about the files of a directory. Names are as git has them, whatever is in them.
 #[derive(Debug, Default)]
 pub(crate) struct Files {
+    /// Where the directory is in its repository, empty at the top. The others start there.
+    pub dir: PathBuf,
     pub tracked: Vec<PathBuf>,
     /// Neither tracked nor ignored. A repository in the repository is one name with a `/`.
     pub unknown: Vec<PathBuf>,
@@ -163,7 +165,7 @@ pub(crate) struct Files {
     pub unwatched: Vec<PathBuf>,
 }
 
-/// All files of the working tree whose top is `dir`.
+/// All files in `dir` and below it, which is in a working tree.
 pub(crate) fn files(dir: &Path) -> Result<Files> {
     let run = |args: &[&str]| -> Result<Vec<u8>> {
         let output = command(dir).args(args).output();
@@ -183,7 +185,7 @@ pub(crate) fn files(dir: &Path) -> Result<Files> {
         }
     };
     let place = run(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])?;
-    let below = match place.strip_prefix(b"true\n") {
+    let mut below = match place.strip_prefix(b"true\n") {
         Some(below) => below.strip_suffix(b"\n").unwrap_or(below),
         None => {
             return Err(Error::invalid(format!(
@@ -192,16 +194,12 @@ pub(crate) fn files(dir: &Path) -> Result<Files> {
             )));
         }
     };
-    if !below.is_empty() {
-        let below = Path::new(OsStr::from_bytes(below));
-        return Err(Error::invalid(format!(
-            "the manifest is in {} of its repository, and [source] can only be published from the top of one so far: the release can't say yet where in the repository its files belong. That comes with record format 3. Until then move the manifest to the top, or publish without source with --no-source",
-            below.display()
-        )));
-    }
+    below = below.strip_suffix(b"/").unwrap_or(below);
     // One question, so that the answers are about the same moment.
     let args = ["ls-files", "-z", "-v", "--stage", "--cached", "--others"];
-    parse(&run(&[&args[..], &["--exclude-standard"]].concat())?)
+    let mut files = parse(&run(&[&args[..], &["--exclude-standard"]].concat())?)?;
+    files.dir = PathBuf::from(OsStr::from_bytes(below));
+    Ok(files)
 }
 
 /// Reads entries such as `? new.txt` and `H 100644 <id> 0<tab>src/main.rs`, each ended by a zero.

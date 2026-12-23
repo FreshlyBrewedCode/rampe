@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
+use ed25519_dalek::{Signer, SigningKey};
 use rampe_core::linked::Linked;
 use rampe_core::model::{Id, Target};
 use rampe_core::publish;
@@ -22,6 +23,7 @@ use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event, Pace};
 use rampe_ui::model::{Intent, Notice, Snapshot, State};
+use serde_json::{Value, json};
 
 pub fn id(text: &str) -> Id {
     text.parse().unwrap()
@@ -118,6 +120,11 @@ impl Machine {
 
     /// One that carries its source too.
     pub fn publish_with_source(&self, title: &str, target: &str) -> ReleaseRef {
+        self.publish_source_that_says(title, target, "")
+    }
+
+    /// The same with these lines in `[source]`.
+    pub fn publish_source_that_says(&self, title: &str, target: &str, more: &str) -> ReleaseRef {
         let project = self.dir.path().join("project");
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".gitignore"), "out/\n").unwrap();
@@ -129,9 +136,31 @@ impl Machine {
                 .status();
             assert!(git.unwrap().success());
         }
-        let parts = action("play", "Play", "") + "[source]\n";
+        let parts = action("play", "Play", "") + "[source]\n" + more;
         let release = self.publish_parts(title, target, title.as_bytes(), &parts, None);
         ReleaseRef::from(&release)
+    }
+
+    /// Changes the record and signs it again with the right key, as another program could.
+    pub fn sign_changed(&self, release: &ReleaseRef, change: impl FnOnce(&mut Value)) {
+        let root = self.root();
+        let releases = root.join("releases").join(release.source.as_str());
+        let dir = releases
+            .join(release.app.as_str())
+            .join(release.release.as_str());
+        let path = dir.join("release.json");
+        let mut record = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        change(&mut record);
+        let record = record.to_string();
+        let key = fs::read_to_string(root.join("keys/publish.key")).unwrap();
+        let (_, seed) = key.trim().rsplit_once(':').unwrap();
+        let seed: [u8; 32] = hex::decode(seed).unwrap().try_into().unwrap();
+        let key = SigningKey::from_bytes(&seed);
+        let signed = key.sign(format!("rampe release v1\0{record}").as_bytes());
+        let id = self.store.public_key().unwrap().id();
+        let signature = json!({"key": id, "signature": hex::encode(signed.to_bytes())});
+        fs::write(dir.join("release.sig"), signature.to_string()).unwrap();
+        fs::write(path, record).unwrap();
     }
 
     /// Changes a record after it was signed.

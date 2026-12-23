@@ -1,14 +1,14 @@
 //! `rampe.toml`: how to build and run an app. Only the publisher reads it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::error::{At, Error, Result};
 use crate::model::{
-    Action, App, BuildCommand, Id, RelativePath, Target, Variant, check_actions, check_choices,
-    check_line, check_variants, is_deceptive,
+    Action, App, BuildCommand, Id, PlainPath, RelativePath, SourceBuild, Target, Variant,
+    check_actions, check_choices, check_line, check_variants,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -35,15 +35,14 @@ pub struct Build {
 }
 
 /// `[source]`: every release carries its source too. The rest says what is left out of it, and how
-/// a launcher may build the app itself. That is checked and not published yet, because the record
-/// has no place for it before format 3.
+/// a launcher may build the app itself.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Source {
     /// Files or directories that stay out.
     pub exclude: Vec<RelativePath>,
     /// Where it can be built. Everywhere if not given.
-    pub targets: Option<Vec<Target>>,
+    pub targets: Option<BTreeSet<Target>>,
     /// What building needs, in a line for people.
     pub needs: Option<String>,
     pub build: Option<BuildCommand>,
@@ -51,51 +50,43 @@ pub struct Source {
 }
 
 impl Source {
-    fn check(&self, actions: &[Action]) -> Result<()> {
-        for id in self.run.keys() {
-            if !actions.iter().any(|a| a.id == *id) {
-                return Err(Error::invalid(format!(
-                    "[source.run] names `{id}`, which is not an action"
-                )));
-            }
-        }
-        let for_people = |id: &Id| actions.iter().any(|a| a.id == *id && !a.hidden);
-        if !self.run.is_empty() && !self.run.keys().any(for_people) {
-            return Err(Error::invalid(
-                "all actions in [source.run] are hidden, one must be for people",
-            ));
-        }
-        if self.run.is_empty() && (self.build.is_some() || self.targets.is_some()) {
-            return Err(Error::invalid(
-                "[source] says how or where to build it, but without [source.run] nothing could be started after that",
-            ));
-        }
-        if self.targets.as_ref().is_some_and(Vec::is_empty) {
-            return Err(Error::invalid(
-                "`targets` in [source] is empty, leave it out if it can be built everywhere",
-            ));
-        }
-        if let Some(needs) = &self.needs {
-            check_line("`needs` in [source]", needs, 200)?;
-            if needs.chars().any(is_deceptive) {
-                return Err(Error::invalid(
-                    "`needs` in [source] has characters that change how text is shown",
-                ));
-            }
-        }
-        Ok(())
+    /// What `exclude` says, in the one order and spelling that a release has.
+    pub fn left_out(&self) -> Result<Vec<PlainPath>> {
+        let paths: Result<Vec<PlainPath>> = self.exclude.iter().map(|p| p.try_into()).collect();
+        let mut paths = paths.map_err(|e| Error::invalid(format!("`exclude` in [source]: {e}")))?;
+        paths.sort();
+        Ok(paths)
     }
 
-    /// What it says that a release can't say yet.
-    pub fn unpublished(&self) -> Vec<&'static str> {
-        let known = [
-            (self.targets.is_some(), "targets"),
-            (self.needs.is_some(), "needs"),
-            (self.build.is_some(), "build"),
-            (!self.run.is_empty(), "run"),
+    /// All of it as a release says it. Where the manifest is in its repository isn't known here.
+    fn says(&self) -> Result<SourceBuild> {
+        Ok(SourceBuild {
+            dir: None,
+            left_out: self.left_out()?,
+            targets: self.targets.clone(),
+            needs: self.needs.clone(),
+            build: self.build.clone(),
+            run: self.run.clone(),
+        })
+    }
+
+    /// What a release with only these actions says about its source, and the names of what it can't
+    /// say then: how to build it is of no use if nothing could be started after that.
+    pub(crate) fn says_for(&self, actions: &[Action]) -> Result<(SourceBuild, Vec<&'static str>)> {
+        let mut says = self.says()?;
+        says.run.retain(|id, _| actions.iter().any(|a| a.id == *id));
+        let for_people = |a: &&Action| !a.hidden && says.run.contains_key(&a.id);
+        if self.run.is_empty() || actions.iter().any(|a| for_people(&a)) {
+            return Ok((says, Vec::new()));
+        }
+        let lost = [
+            (says.targets.take().is_some(), "targets"),
+            (says.build.take().is_some(), "build"),
+            (true, "run"),
         ];
-        let known = known.into_iter().filter(|(is_there, _)| *is_there);
-        known.map(|(_, name)| name).collect()
+        says.run.clear();
+        let lost = lost.into_iter().filter(|(was_there, _)| *was_there);
+        Ok((says, lost.map(|(_, name)| name).collect()))
     }
 }
 
@@ -145,9 +136,10 @@ impl Manifest {
                 )));
             }
         }
-        self.source
-            .as_ref()
-            .map_or(Ok(()), |source| source.check(&self.actions))
+        match &self.source {
+            Some(source) => source.says()?.check(&self.actions),
+            None => Ok(()),
+        }
     }
 }
 
@@ -192,9 +184,15 @@ play = ["tools/islands", "solo"]
         let (source, _) = rest.split_once("```").unwrap();
         let (start, _) = example.split_once("[source] ").unwrap();
         let manifest = Manifest::parse(&format!("{start}[source] {source}")).unwrap();
-        let source = manifest.source.unwrap();
-        assert_eq!(source.exclude[0].as_str(), "art/raw");
-        assert_eq!(source.unpublished(), ["targets", "needs", "build", "run"]);
+        let source = manifest.source.as_ref().unwrap();
+        let (says, lost) = source.says_for(&manifest.actions).unwrap();
+        assert!(lost.is_empty());
+        // It is what the record next to it in the docs says.
+        let (_, rest) = docs.split_once("```json\n\"source\": ").unwrap();
+        let (record, _) = rest.split_once("```").unwrap();
+        let mut record: SourceBuild = serde_json::from_str(record).unwrap();
+        assert_eq!(record.dir.take().unwrap().as_str(), "games/sunward");
+        assert_eq!(says, record);
     }
 
     #[test]
@@ -202,10 +200,17 @@ play = ["tools/islands", "solo"]
         let (start, _) = GOOD.split_once("[source]").unwrap();
         let start = start.replacen("[[variant]]", "[[action]]\nid = \"bench\"\nlabel = \"Bench\"\nhidden = true\nrun.macos-arm64.command = [\"b\"]\n\n[[variant]]", 1);
         let parse = |source: &str| Manifest::parse(&format!("{start}[source]\n{source}"));
-        assert!(parse("").unwrap().source.unwrap().unpublished().is_empty());
+        let empty = parse("").unwrap().source.unwrap().says().unwrap();
+        assert!(empty.is_empty());
         let run = "run.play = [\"tools/solo\"]";
         parse(run).unwrap();
         parse("exclude = [\"art/raw\"]\nneeds = \"Godot 4.5\"").unwrap();
+        // The order and the spelling in the manifest don't matter.
+        let says = |source: &str| parse(source).unwrap().source.unwrap().says().unwrap();
+        let one =
+            "exclude = [\"b/c/\", \"a-b\", \"a\"]\ntargets = [\"macos-arm64\", \"linux-x86_64\"]\n";
+        let other = "exclude = [\"a\", \"b//c\", \"a-b\"]\ntargets = [\"linux-x86_64\", \"macos-arm64\", \"linux-x86_64\"]\n";
+        assert_eq!(says(&format!("{one}{run}")), says(&format!("{other}{run}")));
         for (source, expected) in [
             ("build = [\"make\"]", "without [source.run]"),
             ("targets = [\"linux-x86_64\"]", "without [source.run]"),
@@ -216,9 +221,26 @@ play = ["tools/islands", "solo"]
             ("exclude = [\"../x\"]", "relative path"),
             ("exclude = [\"/x\"]", "relative path"),
             ("exclude = \"art\"", "sequence"),
+            ("exclude = [\"art\", \"b\", \"art/\"]", "twice"),
+            // Between the two by its bytes.
+            (
+                "exclude = [\"art\", \"art-x\", \"art//raw\"]",
+                "in `art` already",
+            ),
+            ("exclude = [\"a\\u202eb\"]", "how text is shown"),
             ("needs = \"\"", "is empty"),
             ("needs = \"a\\nb\"", "single line"),
             ("needs = \"a\\u202eb\"", "how text is shown"),
+            ("needs = \"a\\u200db\"", "can't be seen"),
+            ("run.play = [\"/bin/sh\"]", "relative path"),
+            ("run.play = [\"./solo\"]", "relative path"),
+            ("run.play = [\"../solo\"]", "relative path"),
+            ("run.play = [\"tools/../../solo\"]", "relative path"),
+            ("run.play = [\"tools/solo/\"]", "relative path"),
+            ("run.play = [\"tools//solo\"]", "relative path"),
+            ("run.play = [\"\"]", "relative path"),
+            ("run.play = []", "at least a program"),
+            ("run.play = \"tools/solo\"", "shell string"),
             ("dir = \"x\"", "unknown field"),
         ] {
             let error = parse(source).unwrap_err();
