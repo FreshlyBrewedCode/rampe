@@ -43,4 +43,6 @@ Items 1 to 5 are built and reviewed, and the build server runs them. They wait f
 
 **What works without it, since 2026-12-22:** an app can bring its own editor action. The first one is a game's workshop: its release carries a script that copies the project to a folder of the person's own, opens the editor on it and waits, and puts the changed files into the run's report when the editor closes. Rampe has no part in it beyond starting an action and sending a report. What it can't do is what this wave is for: Rampe knowing the working copy, changes as a branch, and opening a build server's work in progress.
 
+**Proposed, not decided:** [ADR 0002](adr/0002-working-copies.md). The copy comes from a signed source payload in the release, Rampe says what changed, and a command on the build machine makes the branch. It waits for the user.
+
 Open a release in its editor on a separate copy and send changes back as a branch, through git and GitHub: the user asked for "Open in Godot" as a secondary action, also for a build server's work in progress, "then handing changes back". Rampe stays ignorant of Godot: the app's manifest declares the editor action and what it needs. Rampe replaces itself when a newer release of it is there. Retire the earlier game launcher once this covers its daily use.
