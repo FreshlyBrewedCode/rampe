@@ -229,7 +229,7 @@ pub(crate) struct Kept {
     pub known: Vec<Release>,
     pub synced: Synced,
     /// The first error with one of them. The others were asked for all the same.
-    failed: Option<Error>,
+    pub failed: Option<Error>,
 }
 
 impl Kept {

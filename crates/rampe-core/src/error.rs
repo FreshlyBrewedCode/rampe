@@ -70,6 +70,17 @@ pub struct Error {
     pub(crate) answered: bool,
     /// GitHub was asked too often, and wants to be left alone until then.
     pub(crate) rests_until: Option<Timestamp>,
+    /// GitHub doesn't let this token in, or it can't be sent at all.
+    pub(crate) login: Option<Login>,
+}
+
+/// What asking again can change about a login that didn't work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Login {
+    /// Nothing, until there is another token.
+    Wrong,
+    /// Somebody may let the token in later. GitHub doesn't say which it is.
+    NotAllowed,
 }
 
 impl Error {
@@ -80,7 +91,14 @@ impl Error {
             message,
             answered: false,
             rests_until: None,
+            login: None,
         }
+    }
+
+    /// Whether it is about the token for a private repository. Then the source isn't asked again
+    /// for a long time, but at once when it gets another token.
+    pub fn is_about_token(&self) -> bool {
+        self.login.is_some()
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

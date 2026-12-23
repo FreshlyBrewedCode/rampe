@@ -6,9 +6,14 @@
 //! address that is taken from an answer is where a file is handed out. It is asked once, by a
 //! client that knows no token.
 //!
+//! The [`token`](crate::token) of a private repository is used in one place, [`GitHub::ask`], which
+//! asks the API and nothing else. It is read from its file for each question, so one that somebody
+//! changes or takes back counts at once, and none is kept in here.
+//!
 //! What GitHub promises is in <https://docs.github.com/en/rest/releases/releases>,
-//! <https://docs.github.com/en/rest/releases/assets> and
-//! <https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>.
+//! <https://docs.github.com/en/rest/releases/assets>,
+//! <https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api> and
+//! <https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api>.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderMap, Response, StatusCode, Uri, header};
 use ureq::{Agent, Body};
 
-use crate::error::{Error, Kind, Result};
+use crate::error::{Error, Kind, Login, Result};
 use crate::files;
 use crate::link::{ServerUrl, is_loopback};
 use crate::linked::gone;
@@ -33,6 +38,7 @@ use crate::server::{Patience, payload_body, read_answer};
 use crate::source::{Source, TrustedSource};
 use crate::store::Store;
 use crate::sync::{Offered, Synced, keep_new, update_states};
+use crate::token::Mark;
 
 /// The version of the API that this was written for. GitHub keeps one for at least two years after
 /// the next.
@@ -136,6 +142,10 @@ fn named_by(tag: &str) -> Option<(Id, Id)> {
 struct Entry {
     tag_name: String,
     assets: Vec<Asset>,
+    /// Not published yet, so its files may not be complete. Only somebody who can write to the
+    /// repository gets these.
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -167,7 +177,10 @@ impl Files {
                 "it has {count} files on GitHub, and a release has at most {MOST_FILES}"
             ))
         } else if let Some(asset) = twice {
-            let name = asset.name.escape_debug();
+            // Not if it could be anything: a server can put into it what it was sent.
+            let is_ours = [RECORD, SIGNATURE].contains(&asset.name.as_str())
+                || asset.name.parse::<BlobId>().is_ok();
+            let name = if is_ours { &asset.name } else { "…" };
             Some(format!("it has two files with the name `{name}` on GitHub"))
         } else {
             missing.map(|name| format!("it has no file `{name}` on GitHub"))
@@ -255,8 +268,9 @@ fn storage_address(location: Option<&str>, api: &ServerUrl) -> std::result::Resu
 
 /// GitHub as seen for one repository.
 pub struct GitHub {
-    api: ServerUrl,
-    repository: Repository,
+    linked: LinkedRepository,
+    /// Has the token.
+    store: Store,
     patience: Patience,
     agent: Agent,
     /// Asks for files where GitHub keeps them. Another client, so that whatever the first one
@@ -279,10 +293,10 @@ struct Page {
 }
 
 impl GitHub {
-    pub(crate) fn new(linked: &LinkedRepository, patience: Patience) -> Self {
+    pub(crate) fn new(store: &Store, linked: &LinkedRepository, patience: Patience) -> Self {
         GitHub {
-            api: linked.api.clone(),
-            repository: linked.repository.clone(),
+            linked: linked.clone(),
+            store: store.clone(),
             patience,
             agent: patience.agent(),
             storage: patience.agent(),
@@ -292,9 +306,9 @@ impl GitHub {
     }
 
     fn place(&self) -> String {
-        match self.api == ServerUrl::github() {
-            true => format!("GitHub, {}", self.repository),
-            false => format!("{}, {}", self.api, self.repository),
+        match self.linked.api == ServerUrl::github() {
+            true => format!("GitHub, {}", self.linked.repository),
+            false => format!("{}, {}", self.linked.api, self.linked.repository),
         }
     }
 
@@ -302,21 +316,53 @@ impl GitHub {
         Error::unreachable(format!("{}: {why}", self.place()))
     }
 
-    fn not_there(&self) -> Error {
-        self.failed(
-            "not found, or private: tokens come with the next version. Look whether the name is right and a browser shows it without a login",
-        )
+    /// GitHub says the same about a repository that isn't there and one that it won't show.
+    fn not_there(&self, has_token: bool) -> Error {
+        let name = &self.linked.name;
+        match has_token {
+            false => self.failed(format!(
+                "not found, or private. Look whether the name is right. A private one needs a token, `rampe source token {name}` asks for it"
+            )),
+            true => Error {
+                login: Some(Login::NotAllowed),
+                ..self.failed(format!(
+                    "not found, or the token isn't allowed to read it. Look whether the name is right, and whether the token is for this repository, with the permission Contents: read-only. `rampe source token {name}` sets another one"
+                ))
+            },
+        }
+    }
+
+    fn wrong_token(&self) -> Error {
+        let name = &self.linked.name;
+        Error {
+            login: Some(Login::Wrong),
+            ..self.failed(format!(
+                "it doesn't accept the token. That is wrong, has expired or was taken back. `rampe source token {name}` sets a new one"
+            ))
+        }
     }
 
     /// Asks for something below the repository. Returns only an answer that has it, says that it
     /// is `NOT_MODIFIED`, or leads to a file.
     fn ask(&self, path: &str, question: &Question<'_>) -> Result<Response<Body>> {
-        let url = format!("{}/repos/{}/{path}", self.api, self.repository);
+        let url = format!(
+            "{}/repos/{}/{path}",
+            self.linked.api, self.linked.repository
+        );
+        // Before anything is sent. One that can't be used is no reason to ask without it.
+        let token = self.store.token_for(&self.linked).map_err(|e| Error {
+            login: e.login,
+            ..self.failed(format!("it wasn't asked: {e}"))
+        })?;
+        let has_token = token.is_some();
         let mut request = self
             .agent
             .get(url)
             .header(header::ACCEPT, question.accept)
             .header("x-github-api-version", API_VERSION);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, token.header()?);
+        }
         if let Some(mark) = question.mark {
             request = request.header(header::IF_NONE_MATCH, mark);
         }
@@ -344,8 +390,9 @@ impl GitHub {
                 Err(Error::not_found(format!("{} doesn't have it", self.place())))
             }
             StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-                Err(self.said_no(&mut response))
+                Err(self.said_no(&mut response, has_token))
             }
+            StatusCode::UNAUTHORIZED if has_token => Err(self.wrong_token()),
             StatusCode::GONE => Err(self.failed("it answered 410 Gone. If that stays, update Rampe")),
             status => Err(self.failed(format!("it answered {status}"))),
         }
@@ -354,7 +401,7 @@ impl GitHub {
     /// GitHub says with the same numbers that it was asked too often and that something isn't
     /// allowed. Its documentation tells them apart by these headers, and by its words where they
     /// are missing.
-    fn said_no(&self, response: &mut Response<Body>) -> Error {
+    fn said_no(&self, response: &mut Response<Body>, has_token: bool) -> Error {
         #[derive(Deserialize)]
         struct Reason {
             message: String,
@@ -369,14 +416,27 @@ impl GitHub {
                 .ok()
                 .and_then(|body| serde_json::from_slice::<Reason>(&body).ok())
                 .is_some_and(|reason| reason.message.to_lowercase().contains("rate limit"));
+        if !too_often && has_token {
+            let name = &self.linked.name;
+            return Error {
+                login: Some(Login::NotAllowed),
+                ..self.failed(format!(
+                    "it answered {status}, so the token isn't allowed to read this repository. It needs the permission Contents: read-only for it, and an organization may have to approve the token. `rampe source token {name}` sets another one"
+                ))
+            };
+        }
         if !too_often {
             return self.failed(format!("it answered {status}"));
         }
+        let who = match has_token {
+            true => "by the account of the token",
+            false => "from this network",
+        };
         let until = rests_until(&headers, files::now(), self.least_rest);
         Error {
             rests_until: Some(until),
             ..self.failed(format!(
-                "it was asked too often from this network and wants no question before {}",
+                "it was asked too often {who} and wants no question before {}",
                 until.strftime("%Y-%m-%d %H:%M:%S UTC")
             ))
         }
@@ -384,8 +444,13 @@ impl GitHub {
 
     fn json<T: serde::de::DeserializeOwned>(&self, response: &mut Response<Body>) -> Result<T> {
         let bytes = read_answer(&self.place(), response, PAGE_LIMIT)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| self.failed(format!("its answer can't be read: {e}")))
+        // The error's own words can have a part of the answer in them.
+        serde_json::from_slice(&bytes).map_err(|e| {
+            let (line, column) = (e.line(), e.column());
+            self.failed(format!(
+                "its answer can't be read, from line {line}, column {column} on"
+            ))
+        })
     }
 
     /// One page of the list, or nothing if it is still the one with this mark.
@@ -395,8 +460,9 @@ impl GitHub {
             mark,
             ..Question::json(&self.patience)
         };
+        let has_token = self.store.token_mark(&self.linked.name).is_some();
         let mut response = self.ask(&path, &question).map_err(|e| match e.kind {
-            Kind::NotFound => self.not_there(),
+            Kind::NotFound => self.not_there(has_token),
             _ => e,
         })?;
         if response.status() == StatusCode::NOT_MODIFIED {
@@ -407,15 +473,17 @@ impl GitHub {
         let mark = text(header::ETAG).filter(|mark| mark.len() <= 200);
         // Only whether there is a next page. Its address isn't used.
         let next = text(header::LINK).is_some_and(|links| links.contains("rel=\"next\""));
-        let entries: Vec<Entry> = self.json(&mut response)?;
+        let mut entries: Vec<Entry> = self.json(&mut response)?;
         if entries.len() > PER_PAGE {
             return Err(self.failed("it answers with more than was asked for"));
         }
+        let is_full = entries.len() == PER_PAGE;
+        entries.retain(|entry| !entry.draft);
         Ok(Some(Page {
             mark,
             // A page can have fewer than asked for and not be the last. A full one without a next
             // is the last, or something between here and GitHub has removed that header.
-            more: next || entries.len() == PER_PAGE,
+            more: next || is_full,
             tags: entries.iter().map(|e| e.tag_name.clone()).collect(),
             ours: entries
                 .into_iter()
@@ -476,7 +544,7 @@ impl GitHub {
         }
         let location = response.headers().get(header::LOCATION);
         let location = location.and_then(|value| value.to_str().ok());
-        let address = storage_address(location, &self.api)
+        let address = storage_address(location, &self.linked.api)
             .map_err(|why| self.failed(format!("it sends the question for a file {why}")))?;
         let mut request = self.storage.get(address);
         if from > 0 {
@@ -603,7 +671,7 @@ impl fmt::Display for Unfinished {
         match self {
             Unfinished::AskedTooOften { until } => write!(
                 f,
-                "GitHub was asked too often from this network. It rests until {}, the rest comes after that",
+                "GitHub was asked too often, from this network or by the account of the token. It rests until {}, the rest comes after that",
                 until.strftime("%Y-%m-%d %H:%M:%S UTC")
             ),
             Unfinished::TooMany => write!(
@@ -760,7 +828,9 @@ const LONGEST_LOOK: Duration = Duration::from_secs(600);
 const LEAST_REST: Duration = Duration::from_secs(60);
 
 /// How often GitHub is asked, and how much one look may take. Without a token it answers 60
-/// questions an hour for everybody behind one address, and a new release takes two.
+/// questions an hour for everybody behind one address, and a new release takes two. With a token
+/// there are thousands for its account. Then it doesn't count either if nothing changed, so each
+/// look is at all of the list.
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     pub patience: Patience,
@@ -768,10 +838,13 @@ pub struct Pace {
     pub time: Duration,
     /// Between two looks.
     pub every: Duration,
-    /// Between two looks at all of the list, also if its beginning is as before.
+    /// Between two looks at all of the list without a token, if its beginning is as before.
     pub all: Duration,
     /// After an error. Doubles with each one, up to `every`.
     pub rest: Duration,
+    /// After GitHub said that the token isn't allowed to read the repository, or that it isn't
+    /// there. Its documentation asks for a long one.
+    pub login_rest: Duration,
     /// After GitHub was asked too often, at least. Doubles each time in a row, up to an hour.
     pub least_rest: Duration,
     /// How long a release rests that is in the list and has no files. Doubles each time, up to an
@@ -787,6 +860,7 @@ impl Default for Pace {
             every: Duration::from_secs(5 * 60),
             all: Duration::from_secs(60 * 60),
             rest: Duration::from_secs(10),
+            login_rest: Duration::from_secs(60 * 60),
             least_rest: LEAST_REST,
             missing_rest: Duration::from_secs(60),
         }
@@ -836,12 +910,17 @@ impl Missing {
 /// Follows a repository, see [`sync::Follow`](crate::sync::Follow).
 pub(crate) struct Follow {
     linked: LinkedRepository,
-    github: Arc<GitHub>,
-    source: TrustedSource,
+    /// From the first question on.
+    online: Option<Online>,
     listing: Listing,
     pace: Pace,
     /// When the next question is due.
     due: Instant,
+    /// Which token the last question was asked with. Another one is a reason to ask at once.
+    asked_with: Option<Mark>,
+    /// GitHub doesn't accept that token, and never will. After a few more such questions it would
+    /// refuse good ones of the same person for a while too.
+    is_wrong: bool,
     /// When all of the list was read last.
     all_read: Option<Instant>,
     /// Whether the last look left something for the next one.
@@ -858,19 +937,21 @@ pub(crate) struct Follow {
     answered: Option<Timestamp>,
 }
 
+struct Online {
+    github: Arc<GitHub>,
+    source: TrustedSource,
+}
+
 impl Follow {
     pub(crate) fn new(linked: LinkedRepository, pace: Pace) -> Self {
-        let github = Arc::new(GitHub {
-            least_rest: pace.least_rest,
-            ..GitHub::new(&linked, pace.patience)
-        });
         Follow {
-            source: linked.through(&github),
-            github,
             linked,
+            online: None,
             listing: Listing::default(),
             pace,
             due: Instant::now(),
+            asked_with: None,
+            is_wrong: false,
             all_read: None,
             left: false,
             rest: pace.rest,
@@ -888,33 +969,66 @@ impl Follow {
     /// Also returns when GitHub was asked too often: [`Synced::unfinished`] says until when it
     /// rests, and the next call waits for that.
     pub(crate) fn next(&mut self, store: &Store) -> Result<Synced> {
-        let result = self.wait(store);
-        if result.is_err() {
-            self.due = Instant::now() + self.rest;
-            self.rest = (self.rest * 2).min(self.pace.every);
-        } else {
-            self.rest = self.pace.rest;
+        self.wait_until_due(store)?;
+        let online = self.online.take().unwrap_or_else(|| {
+            let github = Arc::new(GitHub {
+                least_rest: self.pace.least_rest,
+                ..GitHub::new(store, &self.linked, self.pace.patience)
+            });
+            Online {
+                source: self.linked.through(&github),
+                github,
+            }
+        });
+        let result = self.look(store, &online);
+        self.online = Some(online);
+        match &result {
+            Ok(_) => self.rest = self.pace.rest,
+            Err(e) => {
+                let rest = match e.login {
+                    // Somebody has to change something, here or on GitHub.
+                    Some(_) => self.pace.login_rest,
+                    None => self.rest,
+                };
+                self.is_wrong = e.login == Some(Login::Wrong);
+                self.due = Instant::now() + rest;
+                self.rest = (self.rest * 2).min(self.pace.every);
+            }
         }
         result
     }
 
-    fn wait(&mut self, store: &Store) -> Result<Synced> {
+    /// Waits for the time of the next question, or for another token than the last one had.
+    fn wait_until_due(&mut self, store: &Store) -> Result<()> {
         let added = self.linked.clone().into();
         loop {
-            loop {
-                if !store.still_has_added(&added) {
-                    return Err(gone(&self.linked.name));
-                }
-                let left = self.due.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                // Not all at once: whoever removes the source ends this.
-                std::thread::sleep(left.min(Duration::from_secs(1)));
+            if !store.still_has_added(&added) {
+                return Err(gone(&self.linked.name));
             }
+            let token = store.token_mark(&self.linked.name);
+            let left = self.due.saturating_duration_since(Instant::now());
+            if token != self.asked_with || left.is_zero() && !self.is_wrong {
+                self.asked_with = token;
+                self.is_wrong = false;
+                return Ok(());
+            }
+            // Not all at once: whoever removes the source ends this.
+            let second = Duration::from_secs(1);
+            let step = if self.is_wrong {
+                second
+            } else {
+                left.min(second)
+            };
+            std::thread::sleep(step);
+        }
+    }
+
+    fn look(&mut self, store: &Store, online: &Online) -> Result<Synced> {
+        loop {
             let deadline = Instant::now() + self.pace.time;
-            let all = self.all_read.is_none_or(|at| at.elapsed() >= self.pace.all);
-            let look = self.listing.read(&self.github, deadline, all)?;
+            let all = self.asked_with.is_some()
+                || self.all_read.is_none_or(|at| at.elapsed() >= self.pace.all);
+            let look = self.listing.read(&online.github, deadline, all)?;
             if (all || look.changed) && look.end.is_settled() {
                 self.all_read = Some(Instant::now());
             }
@@ -924,11 +1038,12 @@ impl Follow {
             self.due = Instant::now() + self.pace.every;
             if !look.changed && !self.left {
                 self.refusals = 0;
+                self.wait_until_due(store)?;
                 continue;
             }
             // Also if that fails half way.
             self.left = true;
-            let mut synced = self.keep(store, look.end, deadline)?;
+            let mut synced = self.keep(store, online, look.end, deadline)?;
             self.left = matches!(
                 synced.unfinished,
                 Some(
@@ -951,17 +1066,20 @@ impl Follow {
         }
     }
 
-    fn keep(&mut self, store: &Store, end: End, deadline: Instant) -> Result<Synced> {
+    fn keep(
+        &mut self,
+        store: &Store,
+        online: &Online,
+        end: End,
+        deadline: Instant,
+    ) -> Result<Synced> {
         let added = self.linked.clone().into();
         let there = self.listing.releases();
         self.refused.retain(|name, (assets, _)| {
             there.get(name).is_some_and(|files| files.assets == *assets)
         });
-        *self
-            .github
-            .listed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = there.clone();
+        let listed = online.github.listed.lock();
+        *listed.unwrap_or_else(PoisonError::into_inner) = there.clone();
         // The documentation names no order for the list. An id starts with its time.
         let names = there.keys().cloned();
         let mut names: Vec<_> = names.collect();
@@ -972,9 +1090,10 @@ impl Follow {
         let missing = &mut self.missing;
         let first = self.pace.missing_rest;
         let refused = &mut self.refused;
-        let source = &self.source;
-        let kept = keep_new(store, &added, names.into_iter(), |app, release| {
-            if why_rests(&end).is_some() {
+        let source = &online.source;
+        let mut denied = None;
+        let mut kept = keep_new(store, &added, names.into_iter(), |app, release| {
+            if why_rests(&end).is_some() || denied.is_some() {
                 return Ok(None);
             }
             if Instant::now() > deadline {
@@ -990,6 +1109,11 @@ impl Follow {
                 return Ok(None);
             }
             match source.verified(app, release) {
+                // It is the same for all others.
+                Err(e) if e.login.is_some() => {
+                    denied = Some(e);
+                    Ok(None)
+                }
                 Err(e) if e.rests_until.is_some() => {
                     let until = e.rests_until.unwrap_or_else(files::now);
                     end = End::Stopped(Unfinished::AskedTooOften { until });
@@ -1011,6 +1135,7 @@ impl Follow {
                 other => other.map(Some),
             }
         })?;
+        kept.failed = denied.or(kept.failed);
         // Only the whole list says what isn't in it.
         update_states(
             store,

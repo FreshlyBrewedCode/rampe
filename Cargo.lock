@@ -5841,6 +5841,7 @@ dependencies = [
  "rampe-core",
  "rampe-server",
  "rampe-ui",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

@@ -79,13 +79,13 @@ impl LinkedRepository {
         }
     }
 
-    /// The repository itself, over the network.
-    pub fn online(&self) -> TrustedSource {
-        self.online_with(Patience::default())
+    /// The repository itself, over the network, with the token that this store has for it.
+    pub fn online(&self, store: &Store) -> TrustedSource {
+        self.online_with(store, Patience::default())
     }
 
-    pub fn online_with(&self, patience: Patience) -> TrustedSource {
-        self.through(&Arc::new(GitHub::new(self, patience)))
+    pub fn online_with(&self, store: &Store, patience: Patience) -> TrustedSource {
+        self.through(&Arc::new(GitHub::new(store, self, patience)))
     }
 
     pub(crate) fn through(&self, github: &Arc<GitHub>) -> TrustedSource {
@@ -145,11 +145,11 @@ impl Added {
         }
     }
 
-    /// The source itself, over the network.
-    pub fn online(&self) -> TrustedSource {
+    /// The source itself, over the network. The store has the token of a private repository.
+    pub fn online(&self, store: &Store) -> TrustedSource {
         match self {
             Added::Server(linked) => linked.online(),
-            Added::GitHub(linked) => linked.online(),
+            Added::GitHub(linked) => linked.online(store),
         }
     }
 
@@ -198,7 +198,7 @@ impl Store {
     pub fn online(&self, name: &Id) -> Result<TrustedSource> {
         match name.as_str() {
             Store::LOCAL => self.trusted(name),
-            _ => Ok(self.added(name)?.online()),
+            _ => Ok(self.added(name)?.online(self)),
         }
     }
 
@@ -279,6 +279,7 @@ impl Store {
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.forget_building(&lock, &linked.name)?;
+        self.forget_token(&lock, &linked.name)?;
         let file = RepositoryFile {
             repository: linked.repository.clone(),
             api: linked.api.clone(),
@@ -341,9 +342,11 @@ impl Store {
             // It keeps its old name. Releases that were moved already are where that server has its
             // own. Its key decides about them, and the next sync brings them back to their place.
             if self.has_source(&to) {
+                self.return_token(&from, &to)?;
                 return done();
             }
             if let Err(e) = self.move_repository(&from, &to) {
+                self.return_token(&from, &to)?;
                 if !self.has_source(&from) {
                     self.move_back(&from, &to)?;
                 }
@@ -362,6 +365,8 @@ impl Store {
     }
 
     fn move_repository(&self, from: &Id, to: &Id) -> Result<()> {
+        // Only a repository has one, so it is this one's also if a build server has a name of it.
+        move_once(&self.token_path(from), &self.token_path(to))?;
         // What lies there now is that of a build server, if one has the old name.
         if !self.has_source(from) {
             files::remove_empty(&self.releases_of(to));
@@ -370,5 +375,13 @@ impl Store {
             move_once(&self.building_path(from), &self.building_path(to))?;
         }
         move_once(&self.repository_path(from), &self.repository_path(to))
+    }
+
+    /// Takes back that a token was moved, for a repository that keeps its name.
+    fn return_token(&self, from: &Id, to: &Id) -> Result<()> {
+        match self.token_path(from).exists() {
+            true => Ok(()),
+            false => move_once(&self.token_path(to), &self.token_path(from)),
+        }
     }
 }

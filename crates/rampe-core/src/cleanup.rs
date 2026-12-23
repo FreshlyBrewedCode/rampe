@@ -1223,6 +1223,8 @@ impl Store {
             self.sweep(&lock)?;
             self.settle_lost_runs(&lock)?;
             self.sweep_made(&lock, &self.workspace(&lock)?)?;
+            // That is no reason to make no room.
+            let _ = self.forget_lost_tokens(&lock);
         }
 
         let mut survey = self.survey(now)?;

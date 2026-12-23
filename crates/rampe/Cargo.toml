@@ -18,6 +18,7 @@ jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 rampe-core = { path = "../rampe-core" }
 rampe-server = { path = "../rampe-server" }
 rampe-ui = { path = "../rampe-ui", optional = true }
+rustix = { version = "1.1.7", features = ["termios"] }
 serde = "1.0.230"
 serde_json = "1.0.157"
 signal-hook = "=0.4.6"
@@ -25,4 +26,5 @@ signal-hook = "=0.4.6"
 [dev-dependencies]
 ed25519-dalek = "3.0.0"
 hex = "=0.4.3"
+rustix = { version = "1.1.7", features = ["pty", "termios"] }
 tempfile = "3.27.0"

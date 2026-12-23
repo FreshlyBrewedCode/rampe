@@ -1,20 +1,20 @@
 //! Ed25519 keys. The publisher owns a secret key, a source is trusted through its public key.
 
 use std::fmt;
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::error::{At, Error, Result};
+use crate::error::{Error, Result};
 use crate::files;
 
 const PUBLIC: &str = "ed25519:";
 const SECRET: &str = "rampe-secret-key:ed25519:";
+
+/// More than a key file has.
+const LARGEST_FILE: u64 = 4096;
 
 /// The public half, written `ed25519:<64 hex digits>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,17 +72,11 @@ impl SecretKey {
         self.0.sign(message).to_bytes()
     }
 
-    /// Reads a key file. Like ssh, refuses one that other users could have read.
+    /// Reads a key file. Refuses one that other users could have read.
     pub fn read(path: &Path) -> Result<Self> {
-        let mode = fs::metadata(path).at(path)?.permissions().mode();
-        if mode & 0o077 != 0 {
-            let path = path.display();
-            return Err(Error::refused(format!(
-                "{path} is readable by other users, run `chmod 600 {path}` and consider the key leaked if they aren't trusted"
-            )));
-        }
-        let text = fs::read_to_string(path).at(path)?;
-        text.trim()
+        let text = files::read_private(path, LARGEST_FILE, "key")?;
+        String::from_utf8_lossy(&text)
+            .trim()
             .strip_prefix(SECRET)
             .and_then(|digits| <[u8; 32]>::try_from(hex::decode(digits).ok()?).ok())
             .map(|seed| SecretKey(SigningKey::from_bytes(&seed)))
@@ -90,19 +84,16 @@ impl SecretKey {
     }
 
     pub(crate) fn write(&self, path: &Path) -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .at(path)?;
-        writeln!(file, "{SECRET}{}", hex::encode(self.0.as_bytes())).at(path)?;
-        file.sync_all().at(path)
+        let text = format!("{SECRET}{}\n", hex::encode(self.0.as_bytes()));
+        files::write_private(path, text.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]

@@ -6,6 +6,7 @@ mod downloads;
 mod github;
 mod network;
 mod output;
+mod token;
 mod version;
 #[cfg(feature = "ui")]
 mod window;

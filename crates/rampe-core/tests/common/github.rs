@@ -22,6 +22,8 @@ pub struct Asked {
     pub path: String,
     /// With names in lower case.
     pub headers: BTreeMap<String, String>,
+    /// All of it, as it arrived.
+    pub raw: String,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +112,10 @@ struct State {
     releases: Vec<Listed>,
     next: u64,
     asked: Vec<Asked>,
+    /// The same since the start, for whoever has to know about all of it.
+    ever: Vec<Asked>,
+    /// Shows the repository only to whoever has this token.
+    private: Option<String>,
     lie: Option<Lie>,
 }
 
@@ -185,6 +191,31 @@ impl GitHub {
         self.state.lock().unwrap().lie = None;
     }
 
+    /// The repository is private from now on, and this is the token that reads it.
+    pub fn hide(&self, token: &str) {
+        self.state.lock().unwrap().private = Some(token.to_owned());
+    }
+
+    /// Looks at every question since the start. The token may only be in the header of one to the
+    /// API that is made for it. Returns how many had it.
+    #[track_caller]
+    pub fn check_token(&self, token: &str) -> usize {
+        let ever = self.state.lock().unwrap().ever.clone();
+        let mut had_it = 0;
+        for asked in ever {
+            let expected = format!("Bearer {token}");
+            let is_its = asked.headers.get("authorization") == Some(&expected);
+            let count = asked.raw.matches(token).count();
+            assert_eq!(count, usize::from(is_its), "{asked:?}");
+            if asked.to_storage {
+                let raw = asked.raw.to_ascii_lowercase();
+                assert!(!raw.contains("authorization") && !raw.contains("cookie"));
+            }
+            had_it += count;
+        }
+        had_it
+    }
+
     /// What was asked since the last time.
     pub fn asked(&self) -> Vec<Asked> {
         std::mem::take(&mut self.state.lock().unwrap().asked)
@@ -197,6 +228,7 @@ impl GitHub {
         let lie = {
             let mut state = self.state.lock().unwrap();
             state.asked.push(asked.clone());
+            state.ever.push(asked.clone());
             state.lie.clone()
         };
         let answer = lie.and_then(|lie| lie(&asked));
@@ -227,6 +259,14 @@ impl GitHub {
                     .body(&asset.bytes[from..])
                     .header("Content-Range", format!("bytes {from}-{}/{size}", size - 1)),
             };
+        }
+        let login = asked.headers.get("authorization");
+        match (&state.private, login) {
+            (Some(token), Some(login)) if *login != format!("Bearer {token}") => {
+                return Answer::new(401).body(r#"{"message": "Bad credentials"}"#);
+            }
+            (Some(_), None) => return nothing,
+            _ => {}
         }
         let prefix = format!("/repos/{REPOSITORY}/releases");
         let Some(rest) = asked.path.strip_prefix(&prefix) else {
@@ -268,10 +308,10 @@ fn sum(text: &str) -> u64 {
 }
 
 fn read(stream: &TcpStream, to_storage: bool) -> Option<Asked> {
-    let mut lines = BufReader::new(stream).lines().map_while(Result::ok);
-    let path = lines.next()?.split(' ').nth(1)?.to_owned();
-    let headers = lines.take_while(|line| !line.is_empty());
-    let headers = headers.filter_map(|line| {
+    let lines = BufReader::new(stream).lines().map_while(Result::ok);
+    let lines: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+    let path = lines.first()?.split(' ').nth(1)?.to_owned();
+    let headers = lines.iter().skip(1).filter_map(|line| {
         let (name, value) = line.split_once(": ")?;
         Some((name.to_ascii_lowercase(), value.to_owned()))
     });
@@ -279,6 +319,7 @@ fn read(stream: &TcpStream, to_storage: bool) -> Option<Asked> {
         to_storage,
         path,
         headers: headers.collect(),
+        raw: lines.join("\n"),
     })
 }
 

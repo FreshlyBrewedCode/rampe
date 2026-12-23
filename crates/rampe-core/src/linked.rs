@@ -279,6 +279,7 @@ impl Store {
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.forget_building(&lock, &linked.name)?;
+        self.forget_token(&lock, &linked.name)?;
         self.write_preparing(&lock, linked)?;
         self.write_source(&lock, linked)
     }
@@ -487,8 +488,9 @@ impl Store {
         if let Some(path) = files::first_in(&releases) {
             return Err(in_the_way(&path));
         }
-        // What was allowed and prepared of a source that is gone.
+        // What was allowed and prepared of a source that is gone, and what read it.
         self.forget_building(lock, name)?;
+        self.forget_token(lock, name)?;
         let path = self.prepare_path(name);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
@@ -640,6 +642,10 @@ impl Store {
         }
         // First, so that nothing is allowed for whoever has the name after a crash.
         self.forget_building(lock, name)?;
+        // A repository that a build server has hidden is there again after this, with its token.
+        if !(self.has_source(name) && self.has_repository(name)) {
+            self.forget_token(lock, name)?;
+        }
         for path in [file, &self.prepare_path(name)] {
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(path),

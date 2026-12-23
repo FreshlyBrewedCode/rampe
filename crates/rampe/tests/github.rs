@@ -6,7 +6,8 @@ mod common;
 mod fake;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use common::{Machine, until};
@@ -295,7 +296,7 @@ fn asking_too_often_is_said_and_fails_nothing() {
     let failed = here.json(9, &["sync"]);
     let error = failed["sources"][0]["error"]["message"].as_str().unwrap();
     assert!(
-        error.contains("not found, or private: tokens come with the next version"),
+        error.contains("not found, or private") && error.contains("rampe source token apps"),
         "{error}"
     );
 }
@@ -582,4 +583,302 @@ fn what_a_release_says_about_its_source_travels_and_is_checked() {
             fs::write(path, bytes).unwrap();
         }
     }
+}
+
+// Private repositories
+
+const TOKEN: &str = "github_pat_TEST_b51c7e0d";
+
+/// Runs a command with this on its standard input. Returns its code and all that it printed.
+fn with_input(machine: &Machine, args: &[&str], input: &str) -> (i32, String) {
+    let mut command = machine.command(args);
+    let pipes = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = pipes.stderr(Stdio::piped()).spawn().unwrap();
+    // It may have ended without reading.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    let said = [output.stdout, output.stderr].concat();
+    let said = String::from_utf8(said).unwrap();
+    (output.status.code().unwrap(), said)
+}
+
+#[test]
+fn a_token_is_given_seen_and_taken_away() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    github.hide(TOKEN);
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    give(&there, &github, &release);
+    add(&here, &there, &github);
+    assert_eq!(
+        here.json(0, &["source", "show", "apps"])["token"],
+        Value::Null
+    );
+    assert!(
+        here.text(0, &["source", "show", "apps"])
+            .contains("has to be public")
+    );
+    // What is in the environment is nobody's word that Rampe may have it.
+    let mut sync = here.command(&["sync"]);
+    for name in ["GITHUB_TOKEN", "GH_TOKEN", "RAMPE_TOKEN"] {
+        sync.env(name, TOKEN);
+    }
+    assert_eq!(sync.output().unwrap().status.code(), Some(9));
+    assert_eq!(github.check_token(TOKEN), 0);
+
+    let set = ["source", "token", "apps"];
+    let (code, said) = with_input(&here, &set, &format!("{TOKEN}\n"));
+    assert_eq!(code, 0, "{said}");
+    let file = here.path("store/tokens/apps");
+    for words in [
+        "Contents: read-only",
+        "fine-grained",
+        "this one repository",
+        "Every program that you start can",
+        "rampe sync apps",
+        file.to_str().unwrap(),
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(!said.contains("warning") && !said.contains(TOKEN), "{said}");
+    let sources = here.json(0, &["source", "list"])["sources"].clone();
+    let shown = here.json(0, &["source", "show", "apps"]);
+    assert_eq!(sources[0], shown);
+    assert!(shown["token"]["set"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(shown["token"]["problem"], Value::Null);
+    assert_eq!(shown["token"].as_object().unwrap().len(), 2);
+    for args in [&["source", "list"][..], &["source", "show", "apps"]] {
+        let text = here.text(0, args);
+        assert!(text.contains("is read with a token, set 20"), "{text}");
+    }
+    let synced = here.json(0, &["sync"]);
+    assert_eq!(synced["sources"][0]["new"][0]["release"], *release);
+
+    // A wrong one is said, and how to set another.
+    let (code, _) = with_input(&here, &set, "github_pat_wrong");
+    assert_eq!(code, 0);
+    let error = here.json(9, &["sync"])["sources"][0]["error"].clone();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("doesn't accept the token"), "{message}");
+    assert!(message.contains("rampe source token apps"), "{message}");
+
+    // What isn't sent is said where the source is shown.
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    fs::set_permissions(&file, mode).unwrap();
+    let problem = here.json(0, &["source", "show", "apps"])["token"]["problem"].clone();
+    assert!(problem.as_str().unwrap().contains("chmod 600"));
+    assert!(here.text(0, &["source", "list"]).contains("can't be used"));
+
+    let removed = here.json(0, &["source", "token", "apps", "--remove"]);
+    assert_eq!(
+        (&removed["done"], &removed["source"]["token"]),
+        (&json!("removed"), &Value::Null)
+    );
+    assert!(!file.exists());
+    let again = here.json(0, &["source", "token", "apps", "--remove"]);
+    assert_eq!(again["done"], "unchanged");
+}
+
+#[test]
+fn a_token_that_can_do_more_is_warned_about() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &GitHub::start());
+    let set = ["source", "token", "apps", "--json"];
+    for (token, words) in [
+        ("ghp_abcdef", "classic token"),
+        ("gho_abcdef", "an app that you logged in with"),
+        ("ghs_abcdef", "doesn't begin like"),
+        ("abcdef", "doesn't begin like"),
+    ] {
+        let (code, said) = with_input(&here, &set, token);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("warning: ") && said.contains(words), "{said}");
+        assert!(!said.contains(token) && said.contains("\"done\": \"set\""));
+    }
+}
+
+#[test]
+fn a_token_that_is_given_in_another_way_is_not_taken_or_repeated() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &GitHub::start());
+    let key = there.json(0, &["key", "show"])["key"].clone();
+    let server = ["source", "add", "--url", "http://127.0.0.1:9", "--name"];
+    let key = ["lab", "--yes", "--key", key.as_str().unwrap()];
+    here.json(0, &[&server[..], &key].concat());
+    let flag = format!("--token={TOKEN}");
+    let cases = [
+        (&["apps", TOKEN][..], 2, "is never an argument"),
+        (&["apps", "--remove", TOKEN], 2, "is never an argument"),
+        (&["apps", &flag], 2, "--token"),
+        (&["apps", "--token", TOKEN], 2, "--token"),
+        (&["lab"], 2, "is a build server"),
+        (&["lab", "--remove"], 0, "had no token"),
+        (&["nobody"], 3, "no source `nobody`"),
+        (&["nobody", "--remove"], 3, "no source `nobody`"),
+        (&["local"], 3, "no source `local`"),
+    ];
+    for (args, code, words) in cases {
+        let args = [&["source", "token"], args].concat();
+        let (ended, said) = with_input(&here, &args, TOKEN);
+        assert_eq!(ended, code, "{args:?}: {said}");
+        assert!(said.contains(words) && !said.contains(TOKEN), "{said}");
+    }
+    for bad in ["", "\n", &format!("{TOKEN} {TOKEN}"), &TOKEN.repeat(500)] {
+        let (code, said) = with_input(&here, &["source", "token", "apps"], bad);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("no token") && !said.contains(TOKEN));
+    }
+    let tokens = here.path("store/tokens");
+    assert!(!tokens.exists() || fs::read_dir(tokens).unwrap().count() == 0);
+}
+
+/// On a terminal it is asked for, and what is typed isn't shown. The terminal is as before then.
+#[test]
+fn a_token_that_is_typed_is_not_shown() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::tcgetattr;
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &GitHub::start());
+    let file = here.path("store/tokens/apps");
+    for (typed, code) in [
+        (format!("{TOKEN}\x03"), 2),
+        ("\r".to_owned(), 2),
+        (format!("{TOKEN}\r"), 0),
+    ] {
+        let person = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&person).unwrap();
+        unlockpt(&person).unwrap();
+        let name = ptsname(&person, Vec::new()).unwrap();
+        let mut open = fs::OpenOptions::new();
+        let open = open.read(true).write(true);
+        let terminal = open.open(name.to_str().unwrap()).unwrap();
+        let before = tcgetattr(&terminal).unwrap().local_modes;
+        let end = |file: &fs::File| Stdio::from(file.try_clone().unwrap());
+        let mut child = here
+            .command(&["source", "token", "apps"])
+            .stdin(end(&terminal))
+            .stdout(end(&terminal))
+            .stderr(end(&terminal))
+            .spawn()
+            .unwrap();
+        let mut person = fs::File::from(person);
+        let mut said = Vec::new();
+        let mut byte = [0];
+        while !said.ends_with(b"paste it: ") {
+            person.read_exact(&mut byte).unwrap();
+            said.push(byte[0]);
+        }
+        person.write_all(typed.as_bytes()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        assert_eq!(tcgetattr(&terminal).unwrap().local_modes, before);
+        // Its end, so that all of the rest can be read.
+        (&terminal).write_all(b"\x07").unwrap();
+        while byte != *b"\x07" {
+            person.read_exact(&mut byte).unwrap();
+            said.push(byte[0]);
+        }
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("Contents: read-only"), "{said}");
+        assert!(!said.contains(TOKEN) && !said.contains("^C"), "{said}");
+        assert_eq!(file.exists(), code == 0, "{said}");
+    }
+    let text = fs::read_to_string(file).unwrap();
+    assert!(text.ends_with(&format!("\n{TOKEN}\n")));
+}
+
+/// Everything under this directory, but not where links lead.
+fn all_files(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        match entry.file_type().unwrap() {
+            kind if kind.is_dir() => all_files(&entry.path(), found),
+            kind if kind.is_file() => found.push(entry.path()),
+            _ => {}
+        }
+    }
+}
+
+/// Everything that somebody does with a private repository. After that the token is in one file,
+/// and went to one address.
+#[test]
+fn a_token_is_in_its_file_and_nowhere_else() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    github.hide(TOKEN);
+    there.text(0, &["key", "create"]);
+    // The app and the build say all that they were given.
+    let tells = "#!/bin/sh\necho \"$0 $*\"; env; cat; env > \"${RAMPE_RUN_DIR-.}/environment\"\n";
+    fs::write(there.path("project/app.sh"), tells).unwrap();
+    let ready = there.publish();
+    give(&there, &github, &ready);
+    let manifest = there.path("project/rampe.toml");
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace(&common::target(), foreign)).unwrap();
+    let build = fs::read_to_string(there.path("project/build.sh")).unwrap();
+    fs::write(there.path("project/build.sh"), format!("env; cat; {build}")).unwrap();
+    there.add_source("[source]\nbuild = [\"sh\", \"build.sh\"]\nrun.play = [\"out/bin/app\"]");
+    let source = there.publish();
+    give(&there, &github, &source);
+    add(&here, &there, &github);
+
+    let mut all = String::new();
+    let mut run = |code: i32, args: &[&str]| {
+        for json in [&["--json"][..], &[]] {
+            // The app's arguments are the last ones.
+            let (ended, said) = with_input(&here, &[json, args].concat(), "");
+            assert_eq!(ended, code, "{args:?}: {said}");
+            all += &said;
+        }
+    };
+    run(9, &["sync"]);
+    let (_, said) = with_input(&here, &["source", "token", "apps"], TOKEN);
+    run(0, &["sync"]);
+    run(0, &["releases", "show", &ready]);
+    for status in [401, 403, 404, 429, 500] {
+        github.lie(move |_| Some(Answer::new(status).body(TOKEN)));
+        run(if status == 429 { 0 } else { 9 }, &["sync", "--prepare"]);
+        run(9, &["fetch", &ready]);
+    }
+    github.be_honest();
+    run(0, &["fetch", &ready]);
+    run(0, &["run", "hello", &ready, "--note", "fine"]);
+    run(0, &["run", "hello", &ready, "--no-report"]);
+    run(0, &["source", "set", "apps", "--build", "on", "--yes"]);
+    run(0, &["run", "hello", &source, "--build"]);
+    run(0, &["build", &source, "--again"]);
+    run(0, &["source", "list"]);
+    run(0, &["source", "show", "apps"]);
+    run(0, &["runs", "list"]);
+    run(0, &["runs", "send"]);
+    run(0, &["storage", "show"]);
+    run(0, &["storage", "clean"]);
+    let rename = ["source", "rename", "apps", "games"];
+    let (_, renamed) = with_input(&here, &rename, "");
+    all += &(said + &renamed);
+    assert!(all.contains("RAMPE_RUN_ID=") && all.contains("RAMPE_APP="));
+    assert!(!all.contains(TOKEN));
+    assert!(github.check_token(TOKEN) > 5);
+
+    let mut files = Vec::new();
+    all_files(&here.path("store"), &mut files);
+    assert!(files.iter().any(|path| path.ends_with("environment")));
+    let has_it = |path: &&PathBuf| {
+        let bytes = fs::read(path).unwrap();
+        let mut parts = bytes.windows(TOKEN.len());
+        parts.any(|part| part == TOKEN.as_bytes())
+    };
+    let with_it: Vec<_> = files.iter().filter(has_it).collect();
+    assert_eq!(with_it, [&here.path("store/tokens/games")]);
+    here.json(0, &["source", "remove", "games"]);
+    let mut files = Vec::new();
+    all_files(&here.path("store"), &mut files);
+    assert!(!files.iter().any(|path| has_it(&path)));
 }
