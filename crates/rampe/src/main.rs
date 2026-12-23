@@ -2,6 +2,7 @@
 //! the commands, the JSON and the exit codes.
 
 mod downloads;
+mod github;
 mod network;
 mod output;
 mod version;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rampe_core::cleanup::{Policy, Settings};
+use rampe_core::github::Repository;
 use rampe_core::model::{Id, Target, size_text};
 use rampe_core::release::Release;
 use rampe_core::report::{Effort, Wanted};
@@ -50,13 +52,13 @@ enum Command {
     Key(Key),
     /// Build an app from its manifest and add it as a signed release.
     Publish(Publish),
-    /// What was published here or synced from build servers.
+    /// What was published here or synced from other places.
     #[command(subcommand)]
     Releases(Releases),
-    /// The build servers that this computer trusts.
+    /// The build servers and GitHub repositories whose releases this computer trusts.
     #[command(subcommand)]
     Source(network::Source),
-    /// Ask build servers what they have and keep the verified records.
+    /// Ask the sources what they have and keep the verified records.
     Sync {
         /// Default: all sources.
         source: Option<Id>,
@@ -65,7 +67,7 @@ enum Command {
         #[arg(long)]
         prepare: bool,
     },
-    /// Print releases as they appear on build servers, until interrupted.
+    /// Print releases as they appear at the sources, until interrupted.
     Watch {
         /// Default: all sources.
         source: Option<Id>,
@@ -106,6 +108,15 @@ enum Key {
     Create,
     /// Show the public key and its fingerprint.
     Show,
+    /// Print the link that makes a launcher trust what this machine signed and somebody put into
+    /// a GitHub repository.
+    Invite {
+        #[arg(long, value_name = "OWNER/REPO")]
+        repository: Repository,
+        /// What to suggest as its name. Default: that of the repository.
+        #[arg(long)]
+        name: Option<Id>,
+    },
 }
 
 #[derive(Args)]
@@ -157,6 +168,9 @@ enum Releases {
     Unpin(Named),
     /// Remove a release and its record. Its runs stay.
     Remove(Named),
+    /// Write the signed record and all files of a release into a new directory, for a release on
+    /// GitHub. All of them must be on this computer.
+    Export { release: String, dir: PathBuf },
 }
 
 #[derive(Args)]
@@ -373,6 +387,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Quit { .. } => unreachable!("done above"),
         Command::Key(Key::Create) => output::key(&store.create_key()?),
         Command::Key(Key::Show) => output::key(&store.public_key()?),
+        Command::Key(Key::Invite { repository, name }) => github::invite(&store, repository, name)?,
         Command::Publish(args) => publish(&store, args)?,
         Command::Releases(command) => return releases(&store, command),
         Command::Source(command) => network::source(&store, command, cli.json)?,
@@ -555,6 +570,7 @@ fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
             }
             output::done(&found, "removed", named.on_server)
         }
+        Releases::Export { release, dir } => github::export(store, &release, &dir)?,
     };
     Ok((output, 0))
 }

@@ -299,6 +299,10 @@ impl Launcher {
                 let linked = Linked::new(name, url, vec![key]);
                 return self.offer_server(linked, window, cx);
             }
+            Link::Repository { .. } => {
+                let text = model::NO_REPOSITORIES.into();
+                return self.tell(Notice { text, bad: true }, window, cx);
+            }
             Link::Release { key, app, release } => (key, app, release),
         };
         let mut servers = self.data.servers.iter();

@@ -484,8 +484,8 @@ impl Work {
                 let _hold = self.hold();
                 store.remove(&release)?;
                 if let Some(name) = model::server_of(&release) {
-                    // Its server still offers it. Offline it comes back with the next answer.
-                    let _ = sync::sync(&store, &store.source(name)?);
+                    // Its source still offers it. Offline it comes back with the next answer.
+                    let _ = sync::sync(&store, &store.added(name)?);
                 }
                 return Ok(Some("Removed from this computer.".into()));
             }
@@ -735,7 +735,7 @@ impl Work {
                 true,
             );
         }
-        let source = store.source(&id.source)?.online();
+        let source = store.added(&id.source)?.online();
         let mut told: Option<Instant> = None;
         store.download(&source, &release, &target, &mut |have| {
             if told.is_none_or(|at| at.elapsed() >= PROGRESS) {

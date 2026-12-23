@@ -253,6 +253,7 @@ impl Store {
         // On a full disk that can fail, and making room must still work. Whoever depends on it
         // asks for it again.
         let _ = self.finish_rename(&lock);
+        let _ = self.finish_repository_rename(&lock);
         Ok(lock)
     }
 
@@ -539,7 +540,7 @@ impl Store {
     pub fn remove(&self, release: &ReleaseRef) -> Result<()> {
         let lock = self.lock()?;
         self.remove_release(&lock, release)?;
-        match self.has_source(&release.source) {
+        match self.has_source(&release.source) || self.has_repository(&release.source) {
             true => files::write_synced(&self.removed_path(release), b""),
             false => Ok(()),
         }
@@ -796,7 +797,7 @@ impl Store {
     /// long as the returned lock exists. Notes whether it is `wanted` by somebody or only prepared.
     fn lease(&self, source: &TrustedSource, release: &Release, wanted: bool) -> Result<Lease> {
         let name = ReleaseRef::from(release);
-        if source.id() != release.source() {
+        if source.id() != release.source() || source.repository() != release.repository() {
             let message = format!("{name} is not from the source `{}`", source.id());
             return Err(Error::invalid(message));
         }
@@ -804,7 +805,7 @@ impl Store {
         self.finish_rename(&lock)?;
         // It may have been removed or renamed since somebody read it. Its release would come back
         // under the old name, where no key counts for it or that of another server.
-        self.check_trusted(source.id(), source.keys())?;
+        self.check_trusted(source)?;
         let workspace = self.workspace(&lock)?;
         self.add_record(&lock, &workspace, &name, release.signed())?;
         let path = self.release_dir(&name).join("lease");
@@ -1162,12 +1163,14 @@ fn complete(
     file.set_len(start).at(path)?;
     file.seek(SeekFrom::Start(start)).at(path)?;
     if start < size {
-        let mut from = source.blob(payload, start).map_err(|e| match e.kind {
-            Kind::NotFound => Error::unavailable(format!(
-                "the files of {name} have expired. Publish it again, and pin what should stay"
-            )),
-            _ => refused(e),
-        })?;
+        let mut from = source
+            .blob(name, payload, start)
+            .map_err(|e| match e.kind {
+                Kind::NotFound => Error::unavailable(format!(
+                    "the files of {name} have expired. Publish it again, and pin what should stay"
+                )),
+                _ => refused(e),
+            })?;
         let mut have = start;
         let mut buffer = vec![0; 64 * 1024];
         loop {

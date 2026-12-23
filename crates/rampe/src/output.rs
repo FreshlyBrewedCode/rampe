@@ -9,6 +9,7 @@ use std::path::Path;
 
 use rampe_core::Error;
 use rampe_core::cleanup::{Cleaned, LastCleanup, Settings, Usage, explain_blocked};
+use rampe_core::github::Repository;
 use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::{Linked, Preparation};
@@ -19,6 +20,7 @@ use rampe_core::model::{
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
 use rampe_core::report::Sending;
+use rampe_core::repositories::{Added, KnownRepository};
 use rampe_core::run::{Outcome, RunListing, RunRecord};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{FileState, ReleaseRef, State, Store, has_source};
@@ -26,6 +28,7 @@ use rampe_core::sync::Synced;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::github;
 use crate::network::Prepared;
 
 #[derive(Debug)]
@@ -260,6 +263,7 @@ pub fn release_json(store: &Store, release: &Release) -> Value {
         release.record(),
         json!({
             "source": release.source(),
+            "repository": release.repository(),
             "key": release.key().id(),
             "state": store.state(release, &Target::current()),
             "pinned": store.is_pinned(&release.into()),
@@ -355,35 +359,55 @@ pub fn release_line(store: &Store, release: &Release) -> String {
 }
 
 /// What `sync` found per source, or why it found nothing.
-pub fn synced(store: &Store, results: &[(Linked, Result<Synced, Error>)]) -> Output {
+pub fn synced(store: &Store, results: &[(Added, Result<Synced, Error>)]) -> Output {
     let mut text = String::new();
     let mut json = Vec::new();
     for (source, result) in results {
-        let name = &source.name;
+        let name = source.name();
         let (new, refused, error) = match result {
             Ok(synced) => (&synced.new[..], &synced.refused[..], None),
             Err(e) => (&[][..], &[][..], Some(e)),
         };
+        let unfinished = result.as_ref().ok().and_then(|s| s.unfinished.as_ref());
+        let has_none = refused.is_empty()
+            && unfinished.is_none()
+            && store.apps_of(name).is_ok_and(|apps| apps.is_empty());
         text.push_str(&match (error, new.len()) {
             (Some(e), _) => format!("`{name}` failed: {}\n", continued(&e.message)),
-            (None, 0) => format!("nothing new from `{name}`\n"),
+            (None, 0) => match source.repository() {
+                Some(repository) if has_none => {
+                    format!("nothing from `{name}`, {repository} has no Rampe release yet\n")
+                }
+                _ => format!("nothing new from `{name}`\n"),
+            },
             (None, count) => format!("{count} new from `{name}`\n"),
         });
         text.extend(new.iter().map(|r| format!("  {}", release_line(store, r))));
         text.extend(refused.iter().map(|r| format!("  {}", refused_line(r))));
+        text.extend(unfinished.map(|why| format!("  {why}\n")));
         let new: Vec<_> = new.iter().map(|r| release_json(store, r)).collect();
         let error = error.map(|e| json!({"kind": e.kind.name(), "message": e.message}));
-        json.push(json!({"source": name, "new": new, "refused": refused, "error": error}));
+        let unfinished = unfinished.map(|why| with(why, json!({"message": why.to_string()})));
+        json.push(json!({
+            "source": name, "new": new, "refused": refused, "error": error,
+            "unfinished": unfinished,
+        }));
     }
     Output::new(json!({"sources": json}), text)
 }
 
-fn source_json(store: &Store, source: &Linked) -> Result<Value, Error> {
+fn source_json(store: &Store, source: &Added) -> Result<Value, Error> {
+    let source = match source {
+        Added::Server(linked) => linked,
+        Added::GitHub(linked) => return Ok(github::source_json(linked)),
+    };
     let key = |k: &PublicKey| json!({"key": k.to_string(), "id": k.id()});
     let keys: Vec<_> = source.keys.iter().map(key).collect();
     Ok(json!({
         "name": source.name,
+        "kind": "build-server",
         "url": source.url,
+        "repository": null,
         "keys": keys,
         "reports": source.reports,
         "prepare": prepared(store, source)?,
@@ -400,7 +424,12 @@ fn prepared(store: &Store, source: &Linked) -> Result<BTreeMap<Id, Preparation>,
 }
 
 /// How a source is used, in lines below its name.
-fn source_use(store: &Store, source: &Linked) -> Result<String, Error> {
+fn source_use(store: &Store, source: &Added) -> Result<String, Error> {
+    let Added::Server(source) = source else {
+        return Ok(
+            "  runs of its releases stay on this computer, nobody takes reports there\n".to_owned(),
+        );
+    };
     let reports = match source.reports {
         true => "reports and notes go there",
         false => "gets no reports and no notes",
@@ -416,19 +445,27 @@ fn source_use(store: &Store, source: &Linked) -> Result<String, Error> {
     Ok(text)
 }
 
-pub fn sources(store: &Store, sources: &[Linked]) -> Result<Output, Error> {
+pub fn sources(
+    store: &Store,
+    sources: &[Added],
+    unusable: &[KnownRepository],
+) -> Result<Output, Error> {
     let mut rows = vec![row(["NAME", "ADDRESS", "KEY", "REPORTS"])];
     for source in sources {
-        let keys: Vec<_> = source.keys.iter().map(PublicKey::id).collect();
+        let keys: Vec<_> = source.keys().iter().map(PublicKey::id).collect();
+        let reports = matches!(source, Added::Server(linked) if linked.reports);
         rows.push(row([
-            source.name.as_str(),
-            source.url.as_str(),
+            source.name().as_str(),
+            &place(source),
             &keys.join(", "),
-            if source.reports { "yes" } else { "no" },
+            if reports { "yes" } else { "no" },
         ]));
     }
     let mut prepares = String::new();
     for source in sources {
+        let Added::Server(source) = source else {
+            continue;
+        };
         for (app, what) in prepared(store, source)? {
             if what != Preparation::Nothing {
                 prepares.push_str(&format!("prepares {what} of {}/{app}\n", source.name));
@@ -439,24 +476,48 @@ pub fn sources(store: &Store, sources: &[Linked]) -> Result<Output, Error> {
         true => "no sources yet. On the build machine, `rampe server invite` prints a link for `rampe source add`\n".to_owned(),
         false => table(rows) + &prepares,
     };
+    github::warn(unusable);
     let json = sources.iter().map(|source| source_json(store, source));
     let json: Vec<_> = json.collect::<Result<_, _>>()?;
-    Ok(Output::new(json!({"sources": json}), text))
+    let unusable = github::unusable_json(unusable);
+    Ok(Output::new(
+        json!({"sources": json, "unusable": unusable}),
+        text,
+    ))
+}
+
+/// Where a source is.
+fn place(source: &Added) -> String {
+    match source {
+        Added::Server(linked) => linked.url.to_string(),
+        Added::GitHub(linked) => github::place(linked),
+    }
+}
+
+pub fn source(store: &Store, source: &Added) -> Result<Output, Error> {
+    let text = source_details(source) + &source_use(store, source)?;
+    Ok(Output::new(source_json(store, source)?, text))
+}
+
+/// What is said about removing a source whose file can't be read.
+pub fn source_gone(name: &Id) -> Output {
+    let text = format!("removed the source `{name}`, which couldn't be read\n");
+    Output::new(json!({"source": {"name": name}, "done": "removed"}), text)
 }
 
 /// What somebody is about to trust.
-pub fn source_details(source: &Linked) -> String {
-    let keys: Vec<_> = source.keys.iter().map(PublicKey::id).collect();
+pub fn source_details(source: &Added) -> String {
+    let keys: Vec<_> = source.keys().iter().map(PublicKey::id).collect();
     table(vec![
-        row(["  name", source.name.as_str()]),
-        row(["  address", source.url.as_str()]),
+        row(["  name", source.name().as_str()]),
+        row(["  address", &place(source)]),
         row(["  fingerprint", &keys.join(", ")]),
     ])
 }
 
-pub fn source_done(store: &Store, source: &Linked, what: &str) -> Result<Output, Error> {
+pub fn source_done(store: &Store, source: &Added, what: &str) -> Result<Output, Error> {
     let json = json!({"source": source_json(store, source)?, "done": what});
-    let name = &source.name;
+    let name = source.name();
     let text = match what {
         "renamed" => {
             format!("the source is called `{name}` now, and so are its releases and runs\n")
@@ -603,6 +664,8 @@ pub fn release(store: &Store, release: &Release) -> Output {
         row(["created", &time(record.created)]),
     ];
     rows.extend(record.revision.as_ref().map(|r| row(["revision", r])));
+    let repository = release.repository().map(Repository::as_str);
+    rows.extend(repository.map(|r| row(["on GitHub", r])));
     rows.extend(record.source().map(|source| {
         let place = match store.has_file(&source.sha256) {
             true => format!("is here, `rampe releases unpack {name} DIR`"),
@@ -708,11 +771,17 @@ pub fn verified(results: &[Verified]) -> Output {
 
 fn run_json(store: &Store, run: &RunRecord) -> Value {
     let dir = store.run_dir(&run.run);
+    let state = |sending: &Sending| match (sending, run.why_it_stays()) {
+        (Sending::Off, Some(why)) => with(sending, json!({"reason": why})),
+        _ => to_json(sending),
+    };
     with(
         run,
         json!({
             // Also when there are none, and the record leaves them out.
             "args": run.args,
+            "report": state(&run.report),
+            "note_report": state(&run.note_report),
             "log": dir.join("output.log"),
             "files_dir": dir.join("files"),
         }),
@@ -745,7 +814,12 @@ fn origin(run: &RunRecord) -> String {
 fn sending(run: &RunRecord, what: &Sending) -> String {
     let source = &run.release.source;
     match what {
-        Sending::Off => "stays here".to_owned(),
+        Sending::Off => match &run.repository {
+            None => "stays here".to_owned(),
+            Some(repository) => {
+                format!("stays here, nobody takes reports for {repository} on GitHub")
+            }
+        },
         Sending::Unsent => format!("not sent to `{source}` yet"),
         Sending::Sent { at } => format!("sent to `{source}` {}", time(*at)),
         Sending::Failed { reason, retry, .. } => {

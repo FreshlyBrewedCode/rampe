@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Kind, Result};
+use crate::github::Repository;
 use crate::keys::{PublicKey, SecretKey};
 use crate::model::{Id, ReleaseRecord};
 
@@ -41,6 +42,7 @@ pub struct Release {
     key: PublicKey,
     record: ReleaseRecord,
     signed: Unverified,
+    repository: Option<Repository>,
 }
 
 impl Release {
@@ -55,6 +57,16 @@ impl Release {
 
     pub fn record(&self) -> &ReleaseRecord {
         &self.record
+    }
+
+    /// The GitHub repository that it is from, if it isn't from a build server or this computer.
+    /// Whoever runs it has nobody there who takes a report.
+    pub fn repository(&self) -> Option<&Repository> {
+        self.repository.as_ref()
+    }
+
+    pub(crate) fn in_repository(self, repository: Option<Repository>) -> Self {
+        Release { repository, ..self }
     }
 
     pub(crate) fn signed(&self) -> &Unverified {
@@ -125,6 +137,7 @@ impl Unverified {
             key: key.clone(),
             record,
             signed: self,
+            repository: None,
         })
     }
 }

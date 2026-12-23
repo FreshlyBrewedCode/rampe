@@ -93,6 +93,9 @@ pub struct Server {
     pub preparing: Preparing,
 }
 
+/// What a link to a repository on GitHub gets for an answer. Its releases show once it was added.
+pub const NO_REPOSITORIES: &str = "This link leads to releases on GitHub. The window can't add those yet, “rampe source add” with the link in a terminal can.";
+
 /// The build server that a release is from, if it isn't from this computer.
 pub fn server_of(release: &ReleaseRef) -> Option<&Id> {
     Some(&release.source).filter(|name| name.as_str() != Store::LOCAL)

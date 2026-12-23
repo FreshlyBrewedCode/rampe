@@ -1,0 +1,357 @@
+//! Releases that travel through a repository on GitHub, all through the real command. GitHub is a
+//! small one on loopback.
+
+mod common;
+#[path = "../../rampe-core/tests/common/github.rs"]
+mod fake;
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::process::Stdio;
+
+use common::{Machine, until};
+use fake::{Answer, GitHub, REPOSITORY};
+use serde_json::{Value, json};
+
+fn message(error: &Value) -> &str {
+    error["error"]["message"].as_str().unwrap()
+}
+
+/// Exports a release and publishes it as `scripts/publish-github` would.
+fn give(there: &Machine, github: &GitHub, release: &str) -> Value {
+    let dir = there.path(release);
+    let args = ["releases", "export", release, dir.to_str().unwrap()];
+    let exported = there.json(0, &args);
+    github.publish_dir(exported["tag"].as_str().unwrap(), &dir);
+    exported
+}
+
+/// Adds the repository as `apps` and makes it lead to the small GitHub.
+fn add(here: &Machine, there: &Machine, github: &GitHub) {
+    let invite = ["key", "invite", "--repository", REPOSITORY];
+    let link = there.json(0, &invite)["link"].as_str().unwrap().to_owned();
+    here.json(0, &["source", "add", &link, "--yes"]);
+    lead(here, github);
+}
+
+fn lead(here: &Machine, github: &GitHub) {
+    let file = here.path("store/github/apps.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let new = text.replace("https://api.github.com", &github.url());
+    assert_ne!(text, new);
+    fs::write(&file, new).unwrap();
+}
+
+#[test]
+fn a_release_travels_through_a_repository() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    let exported = give(&there, &github, &release);
+    assert_eq!(exported["tag"], format!("rampe/hello/{release}"));
+    assert_eq!(exported["has_source"], false);
+    let files = exported["files"].as_array().unwrap();
+    assert_eq!(
+        (files.len(), &files[0]["name"]),
+        (3, &json!("release.json"))
+    );
+    let dir = there.path(&release);
+    let again = ["releases", "export", &release, dir.to_str().unwrap()];
+    assert!(message(&there.json(2, &again)).contains("exists already"));
+
+    let invite = there.json(0, &["key", "invite", "--repository", REPOSITORY]);
+    let link = invite["link"].as_str().unwrap();
+    assert!(
+        link.starts_with("rampe://source?repository=owner"),
+        "{link}"
+    );
+    assert!(link.ends_with("&name=apps"));
+    // Trusting somebody is never the default, and what it means is said.
+    let asked = here.command(&["source", "add", link]).output().unwrap();
+    assert_eq!(asked.status.code(), Some(2));
+    let text = String::from_utf8(asked.stderr).unwrap();
+    assert!(text.contains("owner/apps on GitHub") && text.contains(invite["id"].as_str().unwrap()));
+    assert_eq!(here.json(0, &["source", "list"])["sources"], json!([]));
+    let added = here.json(0, &["source", "add", link, "--yes"]);
+    assert_eq!(
+        (&added["source"]["kind"], &added["source"]["repository"]),
+        (&json!("github"), &json!(REPOSITORY))
+    );
+    assert_eq!(added["source"]["reports"], false);
+    lead(&here, &github);
+
+    let synced = here.json(0, &["sync"]);
+    assert_eq!(synced["sources"][0]["new"][0]["release"], *release);
+    assert_eq!(synced["sources"][0]["unfinished"], Value::Null);
+    let shown = here.json(0, &["releases", "show", &release]);
+    assert_eq!(
+        (&shown["repository"], &shown["state"]),
+        (&json!(REPOSITORY), &json!("available"))
+    );
+    assert!(
+        here.text(0, &["releases", "show", &release])
+            .contains("owner/apps")
+    );
+    let run = here.json(0, &["run", "hello", "--fetch", "--note", "from GitHub"]);
+    assert_eq!(run["repository"], REPOSITORY);
+    for part in ["report", "note_report"] {
+        assert_eq!(run[part]["state"], "off");
+        assert!(
+            run[part]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("nobody takes reports")
+        );
+    }
+    let id = run["run"].as_str().unwrap();
+    assert!(
+        here.text(0, &["runs", "show", id])
+            .contains("nobody takes reports for owner/apps")
+    );
+    assert!(message(&here.json(2, &["runs", "send", id])).contains("GitHub"));
+    assert_eq!(here.json(0, &["runs", "send"])["runs"], json!([]));
+
+    // What only a build server can do says so.
+    let name = format!("apps/hello/{release}");
+    for args in [
+        &["source", "set", "apps", "--reports", "on"][..],
+        &["storage", "show", "--source", "apps"],
+        &["storage", "clean", "--source", "apps", "--yes"],
+        &["storage", "policy", "--source", "apps"],
+        &["releases", "pin", &name, "--on-server"],
+        &["releases", "remove", &name, "--on-server"],
+    ] {
+        let error = here.json(2, args);
+        assert!(
+            message(&error).contains("only possible with a build server"),
+            "{error}"
+        );
+    }
+    assert_eq!(here.json(0, &["sync", "--prepare"])["prepared"], json!([]));
+}
+
+#[test]
+fn sources_of_both_kinds_are_shown_renamed_and_removed() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &github);
+    assert!(
+        here.text(0, &["sync"])
+            .contains("owner/apps has no Rampe release yet")
+    );
+    let key = there.json(0, &["key", "show"])["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let server = [
+        "source",
+        "add",
+        "--url",
+        "http://127.0.0.1:9",
+        "--key",
+        &key,
+        "--yes",
+        "--name",
+    ];
+    let taken = here.json(2, &[&server[..], &["apps"]].concat());
+    assert!(message(&taken).contains("apps"), "{taken}");
+    here.json(0, &[&server[..], &["lab"]].concat());
+    let repository = [
+        "source",
+        "add",
+        "--repository",
+        "Owner/Other.One",
+        "--key",
+        &key,
+        "--yes",
+    ];
+    let added = here.json(0, &repository);
+    assert_eq!(added["source"]["name"], "other-one");
+    assert_eq!(added["source"]["api"], "https://api.github.com");
+    here.json(0, &["source", "remove", "other-one"]);
+
+    let listed = here.json(0, &["source", "list"]);
+    let kinds: Vec<_> = listed["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (&s["name"], &s["kind"]))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (&json!("apps"), &json!("github")),
+            (&json!("lab"), &json!("build-server"))
+        ]
+    );
+    assert_eq!(listed["unusable"], json!([]));
+    let text = here.text(0, &["source", "list"]);
+    assert!(
+        text.contains(&format!("owner/apps at {}", github.url())),
+        "{text}"
+    );
+    assert!(
+        here.text(0, &["source", "show", "apps"])
+            .contains("stay on this computer")
+    );
+    assert_eq!(
+        here.json(0, &["source", "show", "lab"])["url"],
+        "http://127.0.0.1:9"
+    );
+    here.json(3, &["source", "show", "nobody"]);
+
+    here.json(2, &["source", "rename", "apps", "lab"]);
+    let renamed = here.json(0, &["source", "rename", "apps", "games"]);
+    assert_eq!(
+        (&renamed["source"]["name"], &renamed["before"]),
+        (&json!("games"), &json!("apps"))
+    );
+    here.json(0, &["sync", "games"]);
+    here.json(3, &["sync", "apps"]);
+
+    // One that can't be read is said and stops nothing else, and can go.
+    fs::write(here.path("store/github/broken.toml"), "?").unwrap();
+    let listed = here.json(0, &["source", "list"]);
+    assert_eq!(listed["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["unusable"][0]["name"], "broken");
+    let output = here.command(&["source", "list"]).output().unwrap();
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("`broken` is left out")
+    );
+    here.json(2, &["source", "show", "broken"]);
+    here.json(0, &["source", "remove", "broken"]);
+    here.json(0, &["source", "remove", "games"]);
+    let listed = here.json(0, &["source", "list"]);
+    assert_eq!(
+        (
+            listed["sources"].as_array().unwrap().len(),
+            &listed["unusable"]
+        ),
+        (1, &json!([]))
+    );
+}
+
+#[test]
+fn a_build_server_that_took_the_name_goes_first() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    give(&there, &github, &release);
+    add(&here, &there, &github);
+    // As an older Rampe would do it.
+    let other = Machine::new();
+    other.text(0, &["key", "create"]);
+    let key = other.json(0, &["key", "show"])["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::create_dir_all(here.path("store/sources")).unwrap();
+    let server = format!("url = \"http://127.0.0.1:9\"\nkeys = [\"{key}\"]\nreports = true\n");
+    fs::write(here.path("store/sources/apps.toml"), server).unwrap();
+    let listed = here.json(0, &["source", "list"]);
+    assert_eq!(listed["sources"][0]["kind"], "build-server");
+    let problem = listed["unusable"][0]["problem"].as_str().unwrap();
+    assert!(
+        problem.contains("rampe source rename apps NEW_NAME"),
+        "{problem}"
+    );
+    here.json(9, &["sync"]);
+
+    let removed = here
+        .command(&["source", "remove", "apps"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(removed.stderr).unwrap();
+    assert!(text.contains("again"), "{text}");
+    assert_eq!(
+        here.json(0, &["sync"])["sources"][0]["new"][0]["release"],
+        *release
+    );
+}
+
+#[test]
+fn asking_too_often_is_said_and_fails_nothing() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    add(&here, &there, &github);
+    let limited = Answer::new(403).header("x-ratelimit-remaining", 0);
+    github.lie(move |_| Some(limited.clone()));
+    let synced = here.json(0, &["sync"]);
+    let unfinished = &synced["sources"][0]["unfinished"];
+    assert_eq!(
+        (&unfinished["why"], &synced["sources"][0]["error"]),
+        (&json!("asked-too-often"), &Value::Null)
+    );
+    assert!(unfinished["until"].is_string() && unfinished["message"].is_string());
+    assert!(here.text(0, &["sync"]).contains("asked too often"));
+
+    github.lie(|_| Some(Answer::new(404)));
+    let failed = here.json(9, &["sync"]);
+    let error = failed["sources"][0]["error"]["message"].as_str().unwrap();
+    assert!(
+        error.contains("not found, or private: tokens come with the next version"),
+        "{error}"
+    );
+}
+
+#[test]
+fn links_and_arguments_that_say_two_things_are_refused() {
+    let here = Machine::new();
+    here.text(0, &["key", "create"]);
+    let key = here.json(0, &["key", "show"])["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let link = format!("rampe://source?repository=owner/apps&key={key}&name=apps");
+    for more in [
+        "&url=https://build.example.com",
+        "&repository=a/b",
+        "&token=x",
+    ] {
+        here.json(2, &["source", "add", &format!("{link}{more}"), "--yes"]);
+    }
+    let url = ["--url", "https://build.example.com"];
+    for args in [
+        &["--repository", "owner/apps", "--key", &key, url[0], url[1]][..],
+        &["--repository", "owner/apps"],
+        &["--key", &key],
+        &[&link, "--repository", "owner/apps", "--key", &key],
+        &["--repository", "owner", "--key", &key],
+        &[],
+    ] {
+        let args = [&["source", "add", "--yes"], args].concat();
+        assert_eq!(
+            here.command(&args).output().unwrap().status.code(),
+            Some(2),
+            "{args:?}"
+        );
+    }
+    assert!(!here.path("store/github").exists());
+}
+
+#[test]
+fn a_new_release_is_watched() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    give(&there, &github, &release);
+    add(&here, &there, &github);
+    let mut child = here
+        .command(&["watch", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(line["release"], *release);
+    // It ends with the last source.
+    here.json(0, &["source", "remove", "apps"]);
+    until("it ends", || child.try_wait().unwrap().is_some());
+}

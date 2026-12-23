@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
+use crate::github::Repository;
 use crate::keys::PublicKey;
 use crate::model::{BlobId, Id, Payload};
 use crate::release::{RECORD_LIMIT, Release, SIGNATURE_LIMIT, Unverified};
@@ -21,9 +22,9 @@ pub trait Source {
     /// The app and release ids on offer.
     fn releases(&self) -> Result<Vec<(Id, Id)>>;
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified>;
-    /// The bytes of a payload file from the position `from` on. The error kind `NotFound` means
-    /// that the source no longer has it.
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>>;
+    /// The bytes of a payload file of this release from the position `from` on. The error kind
+    /// `NotFound` means that the source no longer has it.
+    fn blob(&self, app: &Id, release: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>>;
 }
 
 /// What a store on this machine has from one source: what was published into it, or what was
@@ -90,7 +91,7 @@ impl Source for Directory {
         })
     }
 
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+    fn blob(&self, _: &Id, _: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
         let mut file = self.file(&payload.sha256)?;
         file.seek(SeekFrom::Start(from)).at(&self.root)?;
         Ok(Box::new(file))
@@ -144,13 +145,25 @@ impl Listing {
 pub struct TrustedSource {
     id: Id,
     keys: Vec<PublicKey>,
+    /// If it is one on GitHub.
+    repository: Option<Repository>,
     source: Box<dyn Source>,
 }
 
 impl TrustedSource {
     pub fn new(id: Id, keys: Vec<PublicKey>, source: impl Source + 'static) -> Self {
-        let source = Box::new(source);
-        TrustedSource { id, keys, source }
+        TrustedSource {
+            id,
+            keys,
+            repository: None,
+            source: Box::new(source),
+        }
+    }
+
+    /// The same for what is or was in this repository on GitHub. Its releases say so.
+    pub(crate) fn in_repository(self, repository: Repository) -> Self {
+        let repository = Some(repository);
+        TrustedSource { repository, ..self }
     }
 
     /// What was published on this machine, trusted through this machine's own key.
@@ -173,10 +186,15 @@ impl TrustedSource {
         &self.keys
     }
 
+    pub(crate) fn repository(&self) -> Option<&Repository> {
+        self.repository.as_ref()
+    }
+
     /// Without the name in the error, for callers that say it themselves.
     pub(crate) fn verified(&self, app: &Id, release: &Id) -> Result<Release> {
         let signed = self.source.signed_record(app, release)?;
-        signed.verify(&self.id, &self.keys, app, release)
+        let release = signed.verify(&self.id, &self.keys, app, release)?;
+        Ok(release.in_repository(self.repository.clone()))
     }
 
     pub fn release(&self, app: &Id, release: &Id) -> Result<Release> {
@@ -206,8 +224,13 @@ impl TrustedSource {
         Ok(listing)
     }
 
-    pub(crate) fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
-        self.source.blob(payload, from)
+    pub(crate) fn blob(
+        &self,
+        name: &ReleaseRef,
+        payload: &Payload,
+        from: u64,
+    ) -> Result<Box<dyn Read>> {
+        self.source.blob(&name.app, &name.release, payload, from)
     }
 }
 

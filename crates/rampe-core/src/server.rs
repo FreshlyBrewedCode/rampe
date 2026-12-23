@@ -53,6 +53,78 @@ impl Default for Patience {
 /// A download slower than this on average ends too, so that a trickle can't hold it for ever.
 const SLOWEST: u64 = 20_000;
 
+impl Patience {
+    /// For all of a download of this many bytes.
+    pub(crate) fn whole_download(&self, size: u64) -> Duration {
+        self.download + Duration::from_secs(size / SLOWEST)
+    }
+
+    /// A client that follows no redirect, uses no proxy and gives up in time.
+    pub(crate) fn agent(&self) -> Agent {
+        let config = Agent::config_builder()
+            .user_agent("rampe")
+            .http_status_as_error(false)
+            // A redirect could lead anywhere, and a build server has no reason to send one. Where
+            // GitHub has one, it is read and checked.
+            .max_redirects(0)
+            // A tailnet can't be reached through one.
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(self.answer))
+            .build();
+        config.new_agent()
+    }
+}
+
+/// Reads a whole small answer. `place` says whose it is.
+pub(crate) fn read_answer(
+    place: &impl Display,
+    response: &mut Response<Body>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut body = response.body_mut().as_reader().take(limit + 1);
+    body.read_to_end(&mut bytes)
+        .map_err(|e| Error::unreachable(format!("{place}: {e}")))?;
+    if bytes.len() as u64 > limit {
+        let message = format!("{place}: its answer is larger than {limit} bytes");
+        return Err(Error::refused(message));
+    }
+    Ok(bytes)
+}
+
+/// The bytes of a payload from `from` on, out of the answer to a request for that part. Tells a
+/// file of another size before any of it is downloaded.
+pub(crate) fn payload_body(
+    place: &impl Display,
+    response: Response<Body>,
+    payload: &Payload,
+    from: u64,
+) -> Result<Box<dyn Read>> {
+    let size = payload.size;
+    let text = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
+    let whole = response.status() == StatusCode::OK;
+    let as_signed = match whole {
+        true => text(header::CONTENT_LENGTH).is_none_or(|length| length == size.to_string()),
+        false => {
+            let last = size.saturating_sub(1);
+            text(header::CONTENT_RANGE) == Some(&format!("bytes {from}-{last}/{size}"))
+        }
+    };
+    if !as_signed {
+        return Err(Error::refused(format!(
+            "{place} has a file of another size than the {size} bytes in the signed record"
+        )));
+    }
+    let mut body = response.into_body().into_reader();
+    if whole {
+        // It doesn't know ranges. What is there already passes by unused.
+        io::copy(&mut (&mut body).take(from), &mut io::sink())
+            .map_err(|e| Error::unreachable(format!("{place}: {e}")))?;
+    }
+    Ok(Box::new(body))
+}
+
 const OFFER_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// The answer to a change, or a list of everything in a store.
@@ -270,21 +342,10 @@ impl BuildServer {
     }
 
     pub fn with_patience(url: ServerUrl, patience: Patience) -> Self {
-        let config = Agent::config_builder()
-            .user_agent("rampe")
-            .http_status_as_error(false)
-            // A redirect could lead anywhere, and a build server has no reason to send one.
-            .max_redirects(0)
-            // A tailnet can't be reached through one.
-            .proxy(None)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(patience.answer))
-            .build();
-        let agent = config.new_agent();
         BuildServer {
             url,
             patience,
-            agent,
+            agent: patience.agent(),
         }
     }
 
@@ -322,14 +383,7 @@ impl BuildServer {
 
     /// Reads a whole small answer.
     fn small(&self, response: &mut Response<Body>, limit: u64) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let mut body = response.body_mut().as_reader().take(limit + 1);
-        body.read_to_end(&mut bytes).map_err(|e| self.failed(e))?;
-        if bytes.len() as u64 > limit {
-            let message = format!("{}: its answer is larger than {limit} bytes", self.url);
-            return Err(Error::refused(message));
-        }
-        Ok(bytes)
+        read_answer(&self.url, response, limit)
     }
 
     /// Asks the server to change something. The header can't come from a web page of another site,
@@ -504,7 +558,7 @@ impl Source for BuildServer {
         })
     }
 
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+    fn blob(&self, _: &Id, _: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
         let Payload { sha256, size, .. } = payload;
         let mut request = self.agent.get(format!("{}/v1/blobs/{sha256}", self.url));
         if from > 0 {
@@ -512,9 +566,7 @@ impl Source for BuildServer {
         }
         let response = request
             .config()
-            .timeout_global(Some(
-                self.patience.download + Duration::from_secs(size / SLOWEST),
-            ))
+            .timeout_global(Some(self.patience.whole_download(*size)))
             .timeout_per_read(Some(self.patience.silence))
             .build()
             .call()
@@ -524,32 +576,7 @@ impl Source for BuildServer {
             StatusCode::PARTIAL_CONTENT,
             StatusCode::RANGE_NOT_SATISFIABLE,
         ];
-        let response = self.expect(response, &good)?;
-        let text = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
-        // Tells a file of another size before any of it is downloaded.
-        let whole = response.status() == StatusCode::OK;
-        let as_signed = match whole {
-            true => text(header::CONTENT_LENGTH).is_none_or(|length| length == size.to_string()),
-            false => {
-                let last = size.saturating_sub(1);
-                text(header::CONTENT_RANGE) == Some(&format!("bytes {from}-{last}/{size}"))
-            }
-        };
-        if !as_signed {
-            return Err(Error::new(
-                Kind::Refused,
-                format!(
-                    "{} has a file of another size than the {size} bytes in the signed record",
-                    self.url
-                ),
-            ));
-        }
-        let mut body = response.into_body().into_reader();
-        if whole {
-            // It doesn't know ranges. What is there already passes by unused.
-            io::copy(&mut (&mut body).take(from), &mut io::sink()).map_err(|e| self.failed(e))?;
-        }
-        Ok(Box::new(body))
+        payload_body(&self.url, self.expect(response, &good)?, payload, from)
     }
 }
 

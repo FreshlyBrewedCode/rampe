@@ -432,8 +432,10 @@ impl Source for Interrupted {
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
         self.0.signed_record(app, release)
     }
-    fn blob(&self, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
-        Ok(Box::new(self.0.blob(payload, from)?.take(100)))
+    fn blob(&self, app: &Id, release: &Id, payload: &Payload, from: u64) -> Result<Box<dyn Read>> {
+        Ok(Box::new(
+            self.0.blob(app, release, payload, from)?.take(100),
+        ))
     }
 }
 

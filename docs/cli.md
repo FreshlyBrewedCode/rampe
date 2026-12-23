@@ -92,22 +92,47 @@ rampe runs wait --note "$run" --since 2026-12-22T10:40:12.345Z --timeout 86400 -
 
 Agents: use `--json`, open the files by the paths in it, and don't change into their directory. [They come from another computer](architecture.md#reports). In the text output, lines that start with `|` go on with a note, an error or a log, and are not from Rampe.
 
-The network is used by `sync`, `watch`, `fetch`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
+The network is used by `sync`, `watch`, `fetch`, `run --fetch`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
+
+## Give releases away through GitHub
+
+A public repository can stand in for the build server. It only keeps the files: a launcher trusts [the key and not GitHub](architecture.md#github-releases). Reports don't come back this way.
+
+On the build machine, with `gh` logged in:
+
+```sh
+rampe releases export 20261222-1015 export                 # record, signature and files, into a new directory
+scripts/publish-github export --repo someone/games         # a script in Rampe's own repository
+rampe key invite --repository someone/games                # prints a link with the public key
+```
+
+On the other computer:
+
+```sh
+rampe source add 'rampe://source?repository=…&key=…&name=games'
+rampe sync games
+```
+
+- **Everybody who can read the repository can read all of it.** `export` warns if the source of the app is among the files.
+- A private repository doesn't work yet, that needs a token.
+- GitHub answers 60 questions an hour for all computers behind one address, and each new release takes two. `sync` says if it has to wait and until when, and goes on with the rest later. It ends with 0 then.
 
 ## Commands
 
 | Command | Does |
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
+| `key invite --repository OWNER/REPO [--name NAME]` | Prints the link that adds what this machine signed in a GitHub repository. Asks nobody whether that exists |
 | `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--no-source] [--dry-run]` | Builds and adds a release, with its source if the manifest has `[source]`. `REV` is the [app's own revision](architecture.md#manifest), one line |
 | `server invite [--url URL] [--name NAME]` | Prints the link that adds this machine as a source. The address is `public_url` in `server.toml`, or `--url` if there is none |
 | `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
 | `serve [--listen ADDR] [--allow-login LOGIN]… [--public-url URL]` | [The build server](server.md) |
 | `source add LINK [--name NAME] [--no-reports] [--yes]`, `source add --url URL --key KEY` | Trusts a build server. Asks unless `--yes` is given |
-| `source list`, `source remove NAME` | Removing takes its key and releases, and keeps the runs |
+| `source add LINK`, `source add --repository OWNER/REPO --key KEY` | The same for the [signed releases in a public GitHub repository](architecture.md#github-releases) |
+| `source list`, `source show NAME`, `source remove NAME` | Removing takes its key and releases, and keeps the runs. `list` warns about a repository that counts for nothing, because its file can't be read or a build server has its name |
 | `source rename NAME NEW_NAME` | Gives it another name on this computer. [Releases and runs go with it](architecture.md#sources). Not while one of its releases runs or is being fetched |
-| `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later |
+| `source set NAME [--reports on\|off] [--prepare APP=WHAT]… [--prepare-new-apps WHAT]` | Whether reports and notes go there, and which releases the window downloads by itself: `nothing`, `newest` or `all`, for an app and for those that appear later. Only for a build server |
 | `sync [SOURCE] [--prepare]` | Asks sources what they have and keeps the verified records. With `--prepare` it then downloads and unpacks what `source set --prepare` says, once, as the window [does by itself](architecture.md#states) while it is open. If a server can't be reached or the disk can't be written, it doesn't try what that would stop too. Starts nothing |
 | `watch [SOURCE]` | Prints releases as they appear, until interrupted. Survives a server that is away, and ends when no source that it watches has its name any more |
 | `fetch RELEASE [--source]` | Downloads the build for this platform, or with `--source` only the source that the release carries. Goes on where an earlier attempt stopped. Warns when that leaves little free space on the disk |
@@ -115,6 +140,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | `releases show RELEASE` | One release with its revision, notes, actions, also hidden ones, variants, and whether it carries source |
 | `releases unpack RELEASE DIR` | Checks the source of a release and puts it into `DIR`, a new directory outside of the store. Needs `fetch --source` first if the release is from a build server. Runs nothing. Ctrl-C leaves nothing behind |
 | `releases verify [RELEASE]` | Checks signatures and reads all files |
+| `releases export RELEASE DIR` | Writes the signed record and all files into the new directory `DIR`, checked on the way, and says the tag for GitHub. All of them must be on this computer |
 | `releases pin\|unpin RELEASE` | Keeps the files through cleanup, or no longer |
 | `releases remove RELEASE` | Removes files and record, keeps the runs |
 | `releases pin\|unpin\|remove RELEASE --on-server` | The same on the build server that the release is from, and only there. The next `sync` shows here what is gone |
@@ -147,7 +173,7 @@ The network is used by `sync`, `watch`, `fetch`, `run` for a release from a buil
 | 6 | `build-failed` | A build command failed, nothing was published |
 | 7 | | The app ran and ended badly. The result is printed as usual |
 | 8 | `busy` | The release is pinned or in use, or the window is still open |
-| 9 | `unreachable` | A build server didn't answer, broke off or doesn't accept the login |
+| 9 | `unreachable` | A build server or GitHub didn't answer, broke off or doesn't accept the login. Or a repository isn't found |
 | 10 | `timeout` | `runs wait` saw no report or note in time |
 
 ## JSON
@@ -158,20 +184,22 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | --- | --- |
 | `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
 | `publish`, `releases show`, `fetch` | A *release* |
-| `server invite` | `{link, key, id}` |
+| `server invite`, `key invite` | `{link, key, id}` |
 | `server offer` | A *download*: `{name, path, size, offered, sha256}`. `path` comes after the address of the server |
 | `server offers` | `{downloads: [download]}` |
 | `server withdraw` | `{name, done}` |
 | `serve` | `{listening}`, then nothing more |
-| `source list` | `{sources: [source]}`, a *source* is `{name, url, keys: [{key, id}], reports, prepare, prepare_new_apps}`. `prepare` has an entry per app, such as `{"hello": "newest"}` |
+| `source list` | `{sources: [source]}`, a *source* is `{name, kind, url, repository, keys: [{key, id}], reports, prepare, prepare_new_apps}`. `kind` is `build-server`, or `github` with `repository` instead of `url` and also `api`. `prepare` has an entry per app, such as `{"hello": "newest"}`. Also `unusable: [{name, repository, problem}]`: repositories that count for nothing now |
+| `source show` | A *source* |
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
-| `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null}]}`. The exit code is that of the first error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
+| `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null, unfinished}]}`. The exit code is that of the first error. `unfinished` is `null`, or if GitHub's list wasn't read to its end `{why, message}`, with `why` one of `asked-too-often` (also `until`), `too-many`, `out-of-time` and `unsteady`. That is no error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
 | `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}], source_payload}`. `source_payload` is `null` or `{files, bytes, left_out}`, with the fields of `[source]` that aren't published yet |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{kind, target, sha256, state}]}]}`. `kind` is `build` or `source`, which has no `target`. `state` is `ok`, `expired` or `damaged` |
 | `releases unpack` | `{source, app, release, done, dir}` |
 | `releases pin\|unpin\|remove` | `{source, app, release, done, on_server}` |
+| `releases export` | `{source, app, release, tag, dir, files: [{name, size}], has_source}` |
 | `run`, `runs show`, `runs note`, `runs wait` | A *run* |
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
 | `runs send` | `{runs: [run]}`, those that it tried |
@@ -182,7 +210,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired` or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
 A **run**:
 
@@ -204,5 +232,7 @@ A **run**:
 `args` are the extra arguments, always as a list. In the text output of `runs show`, those with anything but plain characters are quoted and escaped.
 
 `outcome.status` is `running`, `exited` with `code`, `killed` with `signal`, `failed` with `error` if it never started, or `lost` if the launcher was killed and nobody saw the end. `run` prints the document when the app has ended.
+
+A run of a release from GitHub also has `repository`, and both reports are `off` with a `reason`.
 
 `report.state` is `off`, `unsent`, `sent` with `at`, or `failed` with `at`, `reason` and `retry`, which says whether it is tried again by itself. `note_report` says the same about the note as it is now. It is `off` if there never was one or if it stays here, and `unsent` while the report itself hasn't arrived, because it goes with that. It has one more state, `server-too-old` with `at` and `reason`: the build server has the report and can't take the note until Rampe is updated there. Both are `off` as well when something would still have to go but the source gets no reports any more or is gone. On the build machine a report from another computer has `received: {at, login, note: {at, login}}`. `note` in it says when the note last changed there, and is `null` if there never was one. `note_written` is the time by the clock of the computer where it was written, or that of its arrival if that clock was far ahead. A report that could not be sent doesn't change the exit code of `run`.
