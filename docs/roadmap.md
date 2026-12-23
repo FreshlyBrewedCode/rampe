@@ -41,7 +41,7 @@ Items 1 to 5 are built and reviewed, and the build server runs them. They wait f
 
 Item 7 goes first, because wave 3 starts from its source payloads too. First a release carries its source without a new record format, then format 3 says how to build it, then the commands that build, then the window. **A launcher that knows format 3 has to be on the Mac before the first release uses it.**
 
-**Left out of wave 2:**
+**Proposed to leave out of wave 2, the user decides:**
 
 - **Unsigned git branches.** They are [designed](architecture.md#unsigned-branches), small and last. On a computer without the app's tools they are only a list, so they wait until local builds are in use and somebody still asks for them.
 - **GitHub releases made without Rampe.** Nothing says how to start them. A browser downloads them.
