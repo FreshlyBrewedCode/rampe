@@ -2,6 +2,7 @@
 //! Metal. `scripts/shot` prepares the two stores. The second one is served on loopback, and what
 //! the first one shows of it went through the real build server and client.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,13 +98,25 @@ fn serve(served: &Path, store: &Path) -> String {
 #[track_caller]
 fn until(events: &Receiver<Event>, fits: impl Fn(&Snapshot) -> bool) -> Snapshot {
     let end = Instant::now() + Duration::from_secs(30);
+    let mut last = None;
     while Instant::now() < end {
         match events.try_recv() {
             Ok(Event::Changed(data)) if fits(&data) => return *data,
-            Ok(Event::Changed(_)) => {}
+            Ok(Event::Changed(data)) => last = Some(data),
             Ok(Event::Notice(notice)) => println!("{}", notice.text),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
+    }
+    if let Some(data) = last {
+        for run in data.all_runs().iter().take(3) {
+            let (id, title, running) = (&run.id, &run.title, run.is_running());
+            println!(
+                "run {id} of {title}: running {running}, {}, {:?}",
+                run.outcome(),
+                run.sending
+            );
+        }
+        println!("the log that is shown: {:?}", data.log);
     }
     panic!("this state never came")
 }
@@ -560,19 +573,30 @@ fn building(root: &Path, engine: &Engine, events: &Receiver<Event>) -> Vec<Scene
             again,
         })
     };
-    // Everything that the window shows of the last build, with this at the end of its log.
+    // Everything that the window shows of the last build, with this at the end of its log. What is
+    // still to come about the build before it doesn't count.
+    let before = RefCell::new(None);
     let last = |running: bool, end: &str| {
-        let last = |d: &Snapshot| d.all_runs().first().filter(|r| r.is_build()).cloned();
+        let last = |d: &Snapshot| {
+            let run = d.all_runs().first().filter(|r| r.is_build());
+            run.filter(|r| Some(&r.id) != before.borrow().as_ref())
+                .cloned()
+        };
         let data = until(events, |d| {
             last(d).is_some_and(|r| r.here && r.is_running() == running)
                 && d.release(&id)
                     .is_some_and(|r| r.activity.is_some() == running)
         });
         engine.send(Intent::ShowLog(last(&data).map(|r| r.id)));
-        until(events, |d| {
+        let data = until(events, |d| {
             last(d).is_some_and(|r| r.is_running() == running && r.sending != Some(Sending::Now))
                 && d.log.as_ref().is_some_and(|(_, log)| log.contains(end))
-        })
+        });
+        if !running {
+            let ended = last(&data).map(|r| r.id);
+            before.replace(ended);
+        }
+        data
     };
     hold("demo-hold");
     hold("demo-fail");
