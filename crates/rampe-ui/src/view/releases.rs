@@ -908,6 +908,11 @@ impl Launcher {
             .children(revision.map(|r| fact("Revision", copied("copy-revision", r), cx)))
             .children(commit.map(|c| fact(commit_name, copied("copy-commit", c), cx)))
             .child(fact("Builds for", platforms.join(", "), cx))
+            .children(
+                details
+                    .source
+                    .map(|bytes| fact("Source", model::bytes(bytes), cx)),
+            )
             .child(fact(
                 "Signed by",
                 h_flex()

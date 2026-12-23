@@ -221,6 +221,8 @@ pub struct Details {
     /// All of them, for the names in runs.
     pub variants: Vec<Choice>,
     pub targets: Vec<String>,
+    /// Bytes of the source, if the release carries it.
+    pub source: Option<u64>,
 }
 
 /// What this computer can do with a release.
@@ -346,7 +348,14 @@ impl Release {
             (State::OtherPlatform, _) => {
                 let targets = self.details.iter().flat_map(|d| &d.targets);
                 let names: Vec<_> = targets.map(|t| platform(t)).collect();
-                format!("Made for {} only.", names.join(" and "))
+                let made_for = format!("Made for {} only.", names.join(" and "));
+                match self.details.as_ref().and_then(|d| d.source) {
+                    Some(_) => format!(
+                        "{made_for} It carries its source, and “rampe releases show {}” says how to get that.",
+                        self.id.release
+                    ),
+                    None => made_for,
+                }
             }
             (State::Refused { reason }, _) => sentence(reason),
         }
@@ -1004,6 +1013,7 @@ mod tests {
                 actions: Vec::new(),
                 variants: Vec::new(),
                 targets: Vec::new(),
+                source: None,
             };
             let parts = super::origin(&details).into_iter();
             let parts = parts.map(|(word, text)| match word {

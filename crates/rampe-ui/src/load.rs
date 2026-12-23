@@ -118,6 +118,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
                 .collect(),
             variants: variants(None),
             targets: record.targets().map(Target::to_string).collect(),
+            source: record.source().map(|p| p.size),
         }),
         activity: None,
         ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))
@@ -131,7 +132,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
 fn size(record: &ReleaseRecord, target: &Target) -> u64 {
     match record.build(target) {
         Some(payload) => payload.size,
-        None => record.payloads.iter().map(|p| p.size).sum(),
+        None => record.builds().map(|p| p.size).sum(),
     }
 }
 

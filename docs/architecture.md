@@ -16,7 +16,7 @@ There is no background service on the launcher's computer. Window and CLI share 
 
 ## Manifest
 
-*Built, except for what `[source]` does.*
+*Built, except that `exclude`, `targets`, `needs`, `build` and `run` in `[source]` aren't published yet.*
 
 `rampe.toml` describes how to build and run an app. The publisher reads it. The launcher only reads the signed release made from it.
 
@@ -56,7 +56,7 @@ label = "Ten minutes"
 actions = ["bench"]              # optional, all actions if left out
 args = ["minutes=10"]
 
-[source]                         # optional, how a launcher may build it itself
+[source]                         # optional: publish the source too, and how to build it
 build = ["tools/islands", "build"]
 [source.run]
 play = ["tools/islands", "solo"]
@@ -75,13 +75,13 @@ play = ["tools/islands", "solo"]
 - **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
 - Unknown keys are errors.
 
-`[source]` is checked today and left out when publishing. What it becomes is [below](#source-payloads).
+With `[source]`, a release carries its [source](#source-payloads). What the section says about building is checked and left out, until format 3 of a record can say it. `publish` warns about that.
 
 **The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown or that can't be seen. In a title or a note such characters are allowed, and the CLI prints a mark in their place. It is for people, nothing is looked up by it.
 
 ## Release and signature
 
-*Built, except for [source payloads](#source-payloads) with format 3.*
+*Built, up to format 2. [Source payloads](#source-payloads) say what format 3 adds.*
 
 A release is a JSON document plus a detached Ed25519 signature over its exact bytes with a fixed context prefix. It names every payload by SHA-256 and size, so the signature covers the files too.
 
@@ -122,7 +122,7 @@ Packing refuses links that leave the payload or lead nowhere, and anything that 
 
 ### Source payloads
 
-*Not built.* A release can carry its source: the project's files as they were when it was published, signed like a build. [Local builds](#local-builds) are made from it, and a working copy (wave 3) starts from it. There is one definition for both.
+*Built without format 3.* A release can carry its source: the project's files as they were when it was published, signed like a build. [Local builds](#local-builds) are made from it, and a working copy (wave 3) starts from it. There is one definition for both.
 
 ```toml
 [source]                         # alone it says: publish the source too
@@ -135,11 +135,24 @@ play = ["tools/islands", "solo"]
 ```
 
 - **It is the manifest's directory, and in it the files that git tracks**, with the content that they have in the working tree. So changes that aren't committed are in it, and the record says `dirty` as always. Files come from the working tree and not from `git archive`, because that knows only commits.
-- **A file that is neither tracked nor ignored stops publishing**, with its name. It could be a new file without which nothing builds, or a password. Rampe can't tell, and either guess would do harm in silence. `git add` or an ignore rule says it. A tracked file that was deleted is left out. Submodules and sparse checkouts are refused by name unless `exclude` covers them, and so is a directory without git.
+- **A file that is neither tracked nor ignored stops publishing**, with its name. It could be a new file without which nothing builds, or a password. Rampe can't tell, and either guess would do harm in silence. `git add` or an ignore rule says it. All of git's ignore rules count, also those in `.git/info/exclude` and in the person's own git settings. These exist only on that computer, so a file that they hide is missing from the source and nothing says so. What others should know about belongs into `.gitignore`. A tracked file that was deleted is left out. Submodules and sparse checkouts are refused by name unless `exclude` covers them, and so is a directory without git. So is a file that `git update-index` was told to assume unchanged: git would not say that it was changed or is missing, and so the record would not either.
 - **`[source]` in the manifest means that every release carries it**, `rampe publish --no-source` leaves it out of one. It is packed before the build commands run, so nothing that they leave gets into it.
-- **It is an archive like any other**, by the rules of [payload archives](#payload-archives) for links, names and modes. Unchanged source is one file in the store, however many releases have it. At most 1 GB unpacked and 100,000 files, checked when publishing, and the error names the largest directories. Every release costs this on the server, and agents publish many.
+- **It is an archive like any other**, by the rules of [payload archives](#payload-archives) for links, names and modes. A link must also lead to something that is in the source too, or it could point to a file that git ignores here and that is missing elsewhere. It keeps its target byte for byte, where a build's `d//f` becomes `d/f`: to git that would be a change. Unchanged source is one file in the store, however many releases have it. At most 1 GB unpacked and 100,000 files, checked when publishing, and the error names the largest directories. Every release costs this on the server, and agents publish many.
 - **The record names it as a payload** `{"kind": "source", "sha256": …, "size": …, "unpacked_size": …}` without a target. Every version of Rampe reads that already, in format 1 too. So source alone needs no new format, and launchers that weren't updated go on playing the builds next to it.
 - **Nobody gets it unasked.** `fetch`, Play and preparing take the build for this platform only. `rampe fetch RELEASE --source` gets the source, and `rampe releases unpack RELEASE DIR` puts it, checked, into a new directory outside the store. Neither runs anything.
+- **What is packed is what was checked.** Everything is listed first, also with `--dry-run`, so somebody hears what is wrong before a long build. A file that is another one when it is packed stops publishing. No link is followed on the way to a file, also none that appeared meanwhile. If somebody commits or switches branches while the files are listed, that stops publishing too. Otherwise a release could name a commit, call it clean and lack its files.
+- **Git finds no repository in it**, checked when publishing and when unpacking. A repository says which programs git starts, so whoever looks at unpacked source with git, or has a shell that does, would run them. That is anything called `.git`, also as Mac OS Extended and Windows read a name (`.g\u200cit`, `git~1`, by the lists of git's own `core.protectHFS` and `core.protectNTFS`). And it is a directory with a file `HEAD` beside `objects`, `refs` or `commondir`, which git takes for a repository without a working tree. Git looks for both in the current directory and in all above it, so both are refused at every depth. At the top it matters most: in the project, git finds `.git` there first, and unpacking takes that protection away. A project that tracks such directories for its tests can't publish its source until there is `exclude`.
+- **Names that are one name on a Mac are refused when publishing**, such as `README` and `Readme` in one directory. Unpacking would fail there, and the publisher is the one who can rename them. Names are compared as APFS does by default: decomposed (NFD) and with their case folded, for all of Unicode, so `é` in both spellings and `ß` and `ss` are the same. What Mac OS Extended leaves out of names is left out too. A few more pairs count as the same than on a Mac, such as `ı` and `i`.
+- **Unpacking happens beside the new directory**, in `.rampe-unpacking-…`, and the finished one is renamed. Ctrl-C removes it. A crash can leave it behind, but nothing half under the final name, and the next `unpack` beside it removes what nobody has locked. Only its owner can look into it. It is not made in the store's `tmp`, because that can be on another disk.
+
+**Until format 3 is written, two things are refused**, each with its reason and a way out: a manifest that isn't at the top of its repository, and `exclude`. Without `dir` and `left_out`, whoever puts the files on top of the commit again would take them for the whole repository and the rest for deleted. A signed release can't be corrected later. `targets`, `needs`, `build` and `run` only say how to build. Without them the source is complete and nobody is misled, so they are left out with a warning.
+
+**A repository runs nothing while it is published.** Git starts programs that a repository's own configuration names, also when it only looks. Rampe switches off `core.fsmonitor`, the check of signatures in `git log`, fetching what a partial clone misses, and each `filter` that is configured in the repository itself. Git gets arguments and no shell, and names come back separated by NUL. None of these commands runs a hook. Variables such as `GIT_DIR` or `GIT_CONFIG`, which say what another repository is, don't count, and `git replace` doesn't either: the record names the real commit.
+
+- What the person configured for all of their repositories stays, such as Git LFS. That is their own choice.
+- With a filter switched off, a file that git has to compare again looks changed if the filter would have changed it. Then the record says `dirty` once too often.
+- **Still open:** without `[source]`, a submodule is asked for its state as before, and a filter in the submodule's own configuration runs then.
+- The build commands run right after this, with all rights. So this protects somebody who looks with `--dry-run`, not somebody who publishes a repository that they don't trust.
 
 **Format 3** adds one object, `source`, for what the payload alone doesn't say:
 
@@ -155,7 +168,8 @@ play = ["tools/islands", "solo"]
 - All fields are optional, and an empty object isn't written. A release has format 3 only if it needs one of them. With a manifest at the top of its repository, no `exclude` and no `[source.run]`, it stays format 1 or 2, byte for byte.
 - Readers check what the publisher checks: there is a source payload, `run` names only actions of the record and at least one that isn't hidden, the commands follow the rules of the manifest, `needs` has no characters that deceive, and `build` or `targets` without `run` are refused.
 - The commands are in the record and nowhere else. The `rampe.toml` in the payload is a file like the others and is never read, so there can't be two answers.
-- A release still needs at least one build. Source is what is left when a platform has none, not another way to publish.
+- In `releases show --json` and wherever else a release is printed, this object is called `source_build`. `source` is the name of the source there, and the payload is `source_payload`.
+- A release still needs at least one build. Source is what is left when a platform has none, not another way to publish. In every format a record is refused that has two source payloads, one with a target, or a build without one.
 
 ## Sources
 
@@ -301,6 +315,8 @@ The window ends its apps when it closes, after asking. Runs that were started el
 | Built here | `built-here` | *Play*, with "built on this computer" beside it | Starts it |
 | The source is gone | `expired` | As today | As today |
 
+All of these need a release that says how to build it, so they come with format 3. In format 1 and 2, a release without a build for this platform is `not-for-this-platform`, with or without source, as every version of Rampe says. *Needs building* would promise something that no permission can give. *Built:* where there is source, the window, `releases show` and the error of `run` and `fetch` say so in one line, and how to get it.
+
 As after a download, nothing starts when a build ends in the window. `rampe build RELEASE` builds and ends, `--again` starts over. `rampe run --build` fetches the source, builds and then starts, because whoever types it has said all of that. A release without a build whose `source.targets` leave out this platform is not for this platform.
 
 **It is a type of its own**, `LocalBuild`, made from a `Release`, its verified source and the permission. It can't become a `Build`, because its files are in no signature: the release says who wrote the source, not what a compiler here made of it. `Running` and the record of the run say which of the two was started.
@@ -416,7 +432,7 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 - **Being over the limit is never silent.** `storage show`, `/v1/storage` and every cleanup say by how much and what keeps it there, and the server prints it once when an automatic cleanup ends that way.
 - **Work in progress doesn't count towards the size**: what is in `tmp`, such as a report on its way or a build being packed, and unfinished downloads. It comes and goes, and must not make releases go.
 - **The policy that counts is the one at the moment in which a cleanup decides**, not the one when somebody asked for it. That can be a while before, if another cleanup is under way.
-- **An old release whose files all belong to one that stays** stays with it and isn't counted as expired.
+- **An old release whose files all belong to one that stays** stays with it and isn't counted as expired. If only its source does, its builds go and it has expired. The source can still be unpacked as long as the other one keeps it.
 
 **Automatic cleanup.** With `automatic = true` in `policy.toml` nobody has to ask. It is off by default, so nothing changes for a store that never asked for it. Agents publish many releases a day, and a build machine shouldn't fill up because nobody thought of it.
 

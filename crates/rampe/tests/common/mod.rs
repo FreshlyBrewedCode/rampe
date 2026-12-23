@@ -103,6 +103,9 @@ label = "Loud"
             .env("RAMPE_STORE", self.path("store"))
             // Nothing may ever reach the real store, not even by mistake.
             .env("HOME", self.path("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME");
         command
     }
@@ -130,6 +133,13 @@ label = "Loud"
     pub fn publish(&self) -> String {
         let release = self.json(0, &["publish"]);
         release["release"].as_str().unwrap().to_owned()
+    }
+
+    /// From now on releases carry their source.
+    pub fn add_source(&self, section: &str) {
+        let path = self.path("project/rampe.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{manifest}\n{section}\n")).unwrap();
     }
 
     /// Makes it look as if nobody had fetched or run anything here since yesterday.

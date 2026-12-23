@@ -86,6 +86,37 @@ fn what_another_process_does_appears() {
 }
 
 #[test]
+fn source_alone_does_not_start_even_when_asked() {
+    let machine = Machine::new();
+    let here = machine.publish_with_source("For everybody", Target::current().as_str());
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let other = machine.publish_with_source("For the others", foreign);
+    let mut desk = Desk::at(machine.root());
+    let data = desk.until("two", |d| d.releases().len() == 2);
+    assert_eq!(state(&data, &here), Some(State::Ready));
+    assert_eq!(state(&data, &other), Some(State::OtherPlatform));
+    for release in [&here, &other] {
+        let details = data.release(release).unwrap().details.as_ref().unwrap();
+        assert!(details.source.is_some());
+    }
+    let only_source = data.release(&other).unwrap();
+    assert!(!only_source.can_start());
+    assert!(only_source.explain().contains("carries its source"));
+
+    desk.play(&other, "play", None);
+    let data = desk.until("the reason", |d| {
+        d.release(&other).is_some_and(|r| r.problem.is_some())
+    });
+    let problem = data.release(&other).unwrap().problem.clone().unwrap();
+    assert!(problem.text.contains("carries its source"), "{problem:?}");
+    assert_eq!(state(&data, &other), Some(State::OtherPlatform));
+    assert!(machine.store.runs().unwrap().is_empty());
+}
+
+#[test]
 fn a_refused_release_does_not_start_even_when_asked() {
     let machine = Machine::new();
     let release = machine.publish("Painted garden");

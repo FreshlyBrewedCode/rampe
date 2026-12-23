@@ -278,6 +278,8 @@ struct Item {
     used_lately: bool,
     /// Those that are here.
     blobs: BTreeSet<BlobId>,
+    /// None of its builds are. What is left of it is its source.
+    builds_gone: bool,
 }
 
 impl Item {
@@ -541,6 +543,13 @@ impl Survey {
         let mut items: Vec<Item> = with_files.cloned().collect();
         let blocked = !self.unreadable.is_empty();
         let decisions = plan(policy, now, &mut items, &self.sizes, self.other, blocked);
+        // Many releases have the same source. One that has lost its builds has expired, also while
+        // a newer one keeps that source here, and isn't told of again at every cleanup.
+        let (items, decisions): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .zip(decisions)
+            .filter(|(item, decision)| !item.builds_gone || decision.detail != Some(Detail::Shared))
+            .unzip();
         let mut gone = BTreeSet::new();
         let mut kept = BTreeSet::new();
         for (item, decision) in items.iter().zip(&decisions) {
@@ -854,6 +863,7 @@ impl Store {
                 .or_default();
             let rank = *next;
             *next += 1;
+            let builds_gone = !record.builds().any(|p| self.has_payload(&p.sha256));
             let mut blobs: BTreeSet<_> = record.payloads.into_iter().map(|p| p.sha256).collect();
             referenced.extend(blobs.iter().cloned());
             blobs.retain(|blob| self.has_payload(blob));
@@ -867,6 +877,7 @@ impl Store {
                     .is_some_and(|at| apart(now, at) < DAY),
                 release,
                 blobs,
+                builds_gone,
             });
         }
 
@@ -1348,6 +1359,7 @@ mod tests {
             in_use: false,
             used_lately: false,
             blobs: BTreeSet::from([blob(n)]),
+            builds_gone: false,
         };
         (0..count).map(item).collect()
     }

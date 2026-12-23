@@ -4,9 +4,11 @@
 //! links, and drops owners, times and other modes. Unpacking accepts only what packing makes:
 //! directories, files and links that end up inside.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -15,7 +17,7 @@ use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
-use crate::model::{BlobId, RelativePath};
+use crate::model::{BlobId, RelativePath, is_deceptive};
 
 /// Builds are packed once and downloaded many times, so a bit slower than zstd's default.
 const LEVEL: i32 = 9;
@@ -62,26 +64,120 @@ impl<T: Write> Write for Meter<T> {
     }
 }
 
+/// An archive that is being written. Whatever is packed goes through here, so equal files give
+/// equal bytes and nothing gets in that [`unpack`] would refuse by its kind.
+pub(crate) struct Packer {
+    tar: Builder<Meter<zstd::Encoder<'static, Meter<File>>>>,
+    to: PathBuf,
+}
+
+impl Packer {
+    pub fn create(to: &Path) -> Result<Self> {
+        let file = Meter::new(File::create_new(to).at(to)?);
+        let zstd = zstd::Encoder::new(file, LEVEL).at(to)?;
+        Ok(Packer {
+            tar: Builder::new(Meter::new(zstd)),
+            to: to.to_owned(),
+        })
+    }
+
+    fn header(kind: EntryType, size: u64, executable: bool) -> Header {
+        let mut header = Header::new_gnu();
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(size);
+        header.set_mode(if executable { 0o755 } else { 0o644 });
+        header.set_entry_type(kind);
+        header
+    }
+
+    /// Before everything in it.
+    pub fn dir(&mut self, relative: &Path) -> io::Result<()> {
+        let mut header = Self::header(EntryType::Directory, 0, true);
+        self.tar.append_data(&mut header, relative, io::empty())
+    }
+
+    /// Returns whether `from` had all the `size` bytes. More aren't read.
+    pub fn file(
+        &mut self,
+        relative: &Path,
+        size: u64,
+        executable: bool,
+        from: impl Read,
+    ) -> io::Result<bool> {
+        let mut header = Self::header(EntryType::Regular, size, executable);
+        let mut from = from.take(size);
+        self.tar.append_data(&mut header, relative, &mut from)?;
+        Ok(from.limit() == 0)
+    }
+
+    pub fn link(&mut self, relative: &Path, target: &Path) -> io::Result<()> {
+        let mut header = Self::header(EntryType::Symlink, 0, true);
+        self.tar.append_link(&mut header, relative, target)
+    }
+
+    /// The same with the target byte for byte. [`link`](Packer::link) writes `d/f` for `d//f`. That
+    /// leads to the same file, but to git it is another link. Builds keep what they always had, so
+    /// that the same files go on giving the same archive.
+    pub fn link_exactly(&mut self, relative: &Path, target: &OsStr) -> io::Result<()> {
+        let target = target.as_bytes();
+        let mut header = Self::header(EntryType::Symlink, 0, true);
+        if header.set_link_name_literal(target).is_err() {
+            // Too long for its field. Then it comes first, as an entry of its own.
+            let mut long = Header::new_gnu();
+            long.set_entry_type(EntryType::GNULongLink);
+            long.set_mode(0o644);
+            long.set_uid(0);
+            long.set_gid(0);
+            long.set_mtime(0);
+            long.set_size(target.len() as u64 + 1);
+            let name = b"././@LongLink";
+            long.as_mut_bytes()[..name.len()].copy_from_slice(name);
+            long.set_cksum();
+            self.tar.append(&long, target.chain(&b"\0"[..]))?;
+        }
+        self.tar.append_data(&mut header, relative, io::empty())
+    }
+
+    pub fn finish(self) -> Result<Packed> {
+        let to = &self.to;
+        let tar = self.tar.into_inner().at(to)?;
+        let unpacked_size = tar.bytes;
+        let file = tar.inner.finish().at(to)?;
+        file.inner.sync_all().at(to)?;
+        let size = file.bytes;
+        Ok(Packed {
+            sha256: file.sha256().parse()?,
+            size,
+            unpacked_size,
+        })
+    }
+}
+
 /// Packs the contents of `from` into the new file `to`.
 pub fn pack(from: &Path, to: &Path) -> Result<Packed> {
     let root = fs::canonicalize(from).at(from)?;
-    let file = Meter::new(File::create_new(to).at(to)?);
-    let zstd = zstd::Encoder::new(file, LEVEL).at(to)?;
-    let mut tar = Builder::new(Meter::new(zstd));
-    add_dir(&mut tar, &root, Path::new(""))?;
-    let tar = tar.into_inner().at(to)?;
-    let unpacked_size = tar.bytes;
-    let file = tar.inner.finish().at(to)?;
-    file.inner.sync_all().at(to)?;
-    let size = file.bytes;
-    Ok(Packed {
-        sha256: file.sha256().parse()?,
-        size,
-        unpacked_size,
-    })
+    let mut packer = Packer::create(to)?;
+    add_dir(&mut packer, &root, Path::new(""))?;
+    packer.finish()
 }
 
-fn add_dir(tar: &mut Builder<impl Write>, root: &Path, dir: &Path) -> Result<()> {
+pub(crate) fn changed_meanwhile(path: &Path) -> Error {
+    Error::invalid(format!(
+        "{} changed while it was packed, publish again when nothing writes to it",
+        path.display()
+    ))
+}
+
+pub(crate) fn no_plain_file(path: &Path) -> Error {
+    Error::invalid(format!(
+        "{} is not a file, directory or link, so it can't be published",
+        path.display()
+    ))
+}
+
+fn add_dir(packer: &mut Packer, root: &Path, dir: &Path) -> Result<()> {
     let path = root.join(dir);
     let mut names = Vec::new();
     for entry in fs::read_dir(&path).at(&path)? {
@@ -93,44 +189,24 @@ fn add_dir(tar: &mut Builder<impl Write>, root: &Path, dir: &Path) -> Result<()>
         let path = root.join(&relative);
         inside(&relative).map_err(|e| Error::invalid(e.message))?;
         let meta = fs::symlink_metadata(&path).at(&path)?;
-        let mut header = Header::new_gnu();
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_size(0);
-        header.set_mode(0o755);
         if meta.is_dir() {
-            header.set_entry_type(EntryType::Directory);
-            tar.append_data(&mut header, &relative, io::empty())
-                .at(&path)?;
-            add_dir(tar, root, &relative)?;
+            packer.dir(&relative).at(&path)?;
+            add_dir(packer, root, &relative)?;
         } else if meta.is_file() {
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(meta.len());
-            if meta.permissions().mode() & 0o100 == 0 {
-                header.set_mode(0o644);
-            }
-            let mut file = File::open(&path).at(&path)?.take(meta.len());
-            tar.append_data(&mut header, &relative, &mut file)
-                .at(&path)?;
-            if file.limit() != 0 {
-                return Err(Error::invalid(format!(
-                    "{} changed while it was packed, publish again when nothing writes to it",
-                    path.display()
-                )));
+            let executable = meta.permissions().mode() & 0o100 != 0;
+            let file = File::open(&path).at(&path)?;
+            let complete = packer.file(&relative, meta.len(), executable, file);
+            if !complete.at(&path)? {
+                return Err(changed_meanwhile(&path));
             }
         } else if meta.is_symlink() {
             let target = fs::read_link(&path).at(&path)?;
             check_link(&relative, &target)
                 .and_then(|()| ends_inside(root, &path))
                 .map_err(|e| Error::invalid(e.message))?;
-            header.set_entry_type(EntryType::Symlink);
-            tar.append_link(&mut header, &relative, &target).at(&path)?;
+            packer.link(&relative, &target).at(&path)?;
         } else {
-            return Err(Error::invalid(format!(
-                "{} is not a file, directory or link, so it can't be published",
-                path.display()
-            )));
+            return Err(no_plain_file(&path));
         }
     }
     Ok(())
@@ -193,6 +269,39 @@ impl<R: Read> Read for Bounded<R> {
 /// Unpacks into the new directory `into`. On an error the directory is left half full, so unpack
 /// to a temporary place and rename.
 pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {
+    unpack_with(archive, unpacked_size, into, &mut |_, _| Ok(()))
+}
+
+/// The same for source, in which git must not find a repository. Goes on for as long as `go_on`
+/// says so.
+pub(crate) fn unpack_source(
+    archive: impl Read,
+    unpacked_size: u64,
+    into: &Path,
+    go_on: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut repositories = Repositories::default();
+    unpack_with(archive, unpacked_size, into, &mut |path, is_dir| {
+        if !go_on() {
+            return Err(Error::unreachable("unpacking was stopped"));
+        }
+        match repositories.found(path, is_dir) {
+            Some(at) => Err(Error::refused(format!(
+                "git would take {} in it for a repository, and run what its configuration says",
+                shown(&at)
+            ))),
+            None => Ok(()),
+        }
+    })
+}
+
+/// `check` sees each path, and whether it is a directory, before anything is made there.
+fn unpack_with(
+    archive: impl Read,
+    unpacked_size: u64,
+    into: &Path,
+    check: &mut dyn FnMut(&Path, bool) -> Result<()>,
+) -> Result<()> {
     let bad = |e: io::Error| Error::refused(format!("the archive is not usable: {e}"));
     fs::create_dir(into).at(into)?;
     let root = fs::canonicalize(into).at(into)?;
@@ -206,6 +315,7 @@ pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()>
     for entry in tar.entries().map_err(bad)? {
         let mut entry = entry.map_err(bad)?;
         let relative = inside(&entry.path().map_err(bad)?)?;
+        check(&relative, entry.header().entry_type().is_dir())?;
         let path = root.join(&relative);
         if !dirs.contains(relative.parent().unwrap_or(Path::new(""))) {
             return Err(Error::refused(format!(
@@ -278,7 +388,7 @@ fn occupied(error: io::Error, path: &Path) -> Error {
 }
 
 /// The path of an entry, without a trailing slash.
-fn inside(path: &Path) -> Result<PathBuf> {
+pub(crate) fn inside(path: &Path) -> Result<PathBuf> {
     let shown = path.display();
     let text = path.to_str().ok_or_else(|| {
         Error::refused(format!("{shown} has a name that isn't valid Unicode text"))
@@ -288,8 +398,81 @@ fn inside(path: &Path) -> Result<PathBuf> {
     Ok(path.components().collect())
 }
 
+/// Finds the places in some source where git would see a repository. A repository says which
+/// programs git starts, so somebody who only looks at unpacked source with git, or has a shell that
+/// does, would run them.
+///
+/// Git looks in a directory for `.git`, and then whether the directory itself is a repository
+/// without a working tree: `HEAD`, `objects` and `refs`, or `HEAD` and `commondir`, which says
+/// where the others are. It does that in the current directory and in all above it. So every
+/// directory counts here, not only the top.
+#[derive(Default)]
+pub(crate) struct Repositories {
+    /// Of each directory whether it has a `HEAD`, and whether it has one of the others.
+    seen: BTreeMap<PathBuf, (bool, bool)>,
+}
+
+impl Repositories {
+    /// Takes the next path, in any order, and says where a repository is with it.
+    pub fn found(&mut self, path: &Path, is_dir: bool) -> Option<PathBuf> {
+        let name = as_git_reads(path.file_name()?.to_str()?);
+        if is_dot_git(&name) {
+            return Some(path.to_owned());
+        }
+        let dir = path.parent()?;
+        let (head, rest) = self.seen.entry(dir.to_owned()).or_default();
+        match name.trim_end_matches(['.', ' ']) {
+            // One that is a directory is none to git, and `head` is a likely name for pictures.
+            "head" if !is_dir => *head = true,
+            "commondir" | "objects" | "refs" => *rest = true,
+            _ => {}
+        }
+        (*head && *rest).then(|| dir.to_owned())
+    }
+}
+
+/// The code points that a disk with Mac OS Extended leaves out when it compares names, as git's
+/// `next_hfs_char` in `utf8.c` has them for `core.protectHFS`.
+pub(crate) fn is_ignored_by_hfs(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+fn as_git_reads(name: &str) -> String {
+    let seen = name.chars().filter(|c| !is_ignored_by_hfs(*c));
+    seen.map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// What git takes for `.git` with `core.protectNTFS` (`is_ntfs_dotgit` in `path.c`): Windows drops
+/// dots and spaces at the end of a name, has a short name for it, reads what follows a `:` as a
+/// part of the same file, and `\` as a `/`.
+fn is_dot_git(name: &str) -> bool {
+    name.split('\\').any(|part| {
+        let stem = part.split(':').next().unwrap_or(part);
+        matches!(stem.trim_end_matches(['.', ' ']), ".git" | "git~1")
+    })
+}
+
+/// A name in an error, in quotes if it could pass for something else than one name.
+pub(crate) fn shown(path: &Path) -> String {
+    match path.to_str() {
+        Some("") => ".".to_owned(),
+        Some(name)
+            if !name.contains([',', '"', ' '])
+                && !name
+                    .chars()
+                    .any(|c| is_deceptive(c) || is_ignored_by_hfs(c)) =>
+        {
+            name.to_owned()
+        }
+        _ => format!("{path:?}"),
+    }
+}
+
 /// The part of the link rule that needs no file system: relative, and never above the root.
-fn check_link(link: &Path, target: &Path) -> Result<()> {
+pub(crate) fn check_link(link: &Path, target: &Path) -> Result<()> {
     let mut depth = link.components().count() as i64 - 1;
     for part in target.components() {
         match part {
@@ -362,15 +545,25 @@ mod tests {
             let tar = self.0.into_inner().unwrap();
             unpack_tar(&tar, tar.len() as u64)
         }
+
+        fn unpack_source(self) -> Result<Vec<String>> {
+            let tar = self.0.into_inner().unwrap();
+            let (packed, size) = (zstd::encode_all(&tar[..], 1).unwrap(), tar.len() as u64);
+            unpack_beside(|into| super::unpack_source(&packed[..], size, into, &|| true))
+        }
     }
 
     /// Unpacks next to a file that must survive, and lists what was made.
     fn unpack_tar(tar: &[u8], size: u64) -> Result<Vec<String>> {
+        let packed = zstd::encode_all(tar, 1).unwrap();
+        unpack_beside(|into| unpack(&packed[..], size, into))
+    }
+
+    fn unpack_beside(unpack: impl FnOnce(&Path) -> Result<()>) -> Result<Vec<String>> {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("outside"), "untouched").unwrap();
         let into = dir.path().join("build");
-        let packed = zstd::encode_all(tar, 1).unwrap();
-        let result = unpack(&packed[..], size, &into);
+        let result = unpack(&into);
         let outside = fs::read_to_string(dir.path().join("outside")).unwrap();
         assert_eq!(outside, "untouched");
         assert_eq!(files::names(dir.path()).unwrap(), ["build", "outside"]);
@@ -521,6 +714,98 @@ mod tests {
         refused(unpack_tar(&padded, size), "more than");
         // A header that promises more than there is.
         refused(unpack_tar(&tar[..514], 514), "middle of a file");
+    }
+
+    #[test]
+    fn source_is_unpacked_by_the_same_rules_and_has_no_repository() {
+        let made = Forge::new().dir("d").file("d/a").link("l", "d/a");
+        assert_eq!(made.unpack_source().unwrap(), ["d", "l"]);
+        let similar = Forge::new().file(".gitignore").dir("a.git").file("git");
+        similar.unpack_source().unwrap();
+        for name in [
+            ".git",
+            ".GIT",
+            ".g\u{200c}it",
+            "\u{feff}.gi\u{206f}t",
+            ".git. .",
+            ".git::$INDEX_ALLOCATION",
+            "GIT~1",
+            "a\\.git",
+        ] {
+            refused(Forge::new().dir(name).unpack_source(), "for a repository");
+            let below = Forge::new().dir("d").file(&format!("d/{name}"));
+            refused(below.unpack_source(), "for a repository");
+        }
+        let link = Forge::new().file("f").link(".Git", "f");
+        refused(link.unpack_source(), "for a repository");
+        // A build may have one, whatever for.
+        Forge::new().dir(".git").unpack().unwrap();
+        refused(Forge::new().file("../outside").unpack_source(), "allowed");
+        refused(Forge::new().link("l", "..").unpack_source(), "outside");
+        refused(Forge::new().link("l", "gone").unpack_source(), "lead");
+        let through = Forge::new().dir("d").link("l", "d").file("l/x");
+        refused(through.unpack_source(), "before its directory");
+        let hard = Forge::new().file("f").add(EntryType::Link, "x", "f", b"");
+        refused(hard.unpack_source(), "only files, directories");
+    }
+
+    #[test]
+    fn a_repository_without_a_working_tree_is_found_at_any_depth() {
+        let bare = |head: &str, other: &str| {
+            let forge = Forge::new().dir("a").dir("a/b");
+            forge
+                .dir(&format!("a/b/{other}"))
+                .file(&format!("a/b/{head}"))
+        };
+        for (head, other) in [
+            ("HEAD", "objects"),
+            ("HEAD", "refs"),
+            ("HEAD", "commondir"),
+            ("head", "Refs"),
+            ("HE\u{200d}AD", "refs."),
+        ] {
+            refused(bare(head, other).unpack_source(), "take a/b in it");
+        }
+        let top = Forge::new().file("d").link("HEAD", "d").file("commondir");
+        refused(top.unpack_source(), "take . in it");
+        for harmless in [
+            Forge::new().file("HEAD"),
+            Forge::new().dir("objects").dir("refs"),
+            // To git, a `HEAD` is a file or a link.
+            Forge::new().dir("Head").dir("Objects"),
+            Forge::new().file("HEAD").dir("d").dir("d/refs"),
+        ] {
+            harmless.unpack_source().unwrap();
+        }
+        bare("HEAD", "refs").unpack().unwrap();
+    }
+
+    /// Every version so far has packed these files like this. With another hash, each release would
+    /// bring its unchanged files again.
+    #[test]
+    fn a_build_gives_the_archive_that_it_always_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let long = format!("d/deep/{}", "n".repeat(120));
+        fs::create_dir_all(out.join("d/deep")).unwrap();
+        for (name, text) in [("app", "#!/bin/sh\n"), ("d/f", "text"), (&long, "long")] {
+            fs::write(out.join(name), text).unwrap();
+        }
+        fs::set_permissions(out.join("app"), fs::Permissions::from_mode(0o755)).unwrap();
+        for (link, target) in [
+            ("l1", "d//f"),
+            ("l2", "./d/./f"),
+            ("l3", "d/."),
+            ("l4", &long),
+            ("l5", "d/"),
+            ("d/l6", "../d//deep/../f"),
+        ] {
+            symlink(target, out.join(link)).unwrap();
+        }
+        let packed = pack(&out, &dir.path().join("packed")).unwrap();
+        let known = "491e2452c02150752a221a44ea648dbd8ed7278ce24cb9dc0978d1502ad4ae53";
+        assert_eq!(packed.sha256.as_str(), known);
+        assert_eq!((packed.size, packed.unpacked_size), (300, 10240));
     }
 
     #[test]

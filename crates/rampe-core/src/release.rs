@@ -396,6 +396,49 @@ mod tests {
     }
 
     #[test]
+    fn source_and_builds_do_not_pass_for_each_other() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        for format in [1, 2] {
+            let mut good = serde_json::to_value(record()).unwrap();
+            good["format"] = json!(format);
+            let mut source = good["payloads"][0].clone();
+            source["kind"] = json!("source");
+            source.as_object_mut().unwrap().remove("target");
+            let payloads = |payloads: &[&Value]| {
+                let mut record = good.clone();
+                record["payloads"] = json!(payloads);
+                record
+            };
+            let build = &good["payloads"][0];
+            // In any order.
+            for both in [payloads(&[build, &source]), payloads(&[&source, build])] {
+                let release = check(&both).unwrap();
+                let record = release.record();
+                assert_eq!(record.lowest_format(), 1);
+                assert!(record.source().unwrap().target.is_none());
+                assert_eq!((record.builds().count(), record.targets().count()), (1, 1));
+            }
+            let two = payloads(&[build, &source, &source]);
+            refused(check(&two), "two payloads are source");
+            let mut with_target = source.clone();
+            with_target["target"] = build["target"].clone();
+            refused(check(&payloads(&[build, &with_target])), "target");
+            // It can't stand in for the build either.
+            refused(check(&payloads(&[&with_target])), "target");
+            let mut without = build.clone();
+            without.as_object_mut().unwrap().remove("target");
+            refused(check(&payloads(&[build, &without])), "target");
+            refused(check(&payloads(&[&without])), "target");
+            // Something has to start.
+            refused(check(&payloads(&[&source])), "there is no");
+            let mut other = source.clone();
+            other["kind"] = json!("sources");
+            refused(check(&payloads(&[build, &other])), "sources");
+        }
+    }
+
+    #[test]
     fn a_list_does_not_pass_for_an_object() {
         let key = SecretKey::generate().unwrap();
         let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);

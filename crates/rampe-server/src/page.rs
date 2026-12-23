@@ -122,7 +122,8 @@ pub fn release(store: &Store, release: &Release) -> String {
         app: record.app.id.clone(),
         release: record.release.clone(),
     };
-    let expired = record.payloads.iter().any(|p| !store.has_file(&p.sha256));
+    // About what can be opened. Another release can have the same source and keep it here.
+    let expired = record.builds().any(|p| !store.has_file(&p.sha256));
     let mut body = format!(
         "<a class=\"soft\" href=\"/\">All releases</a>
 <h1>{}</h1>
@@ -158,11 +159,15 @@ pub fn release(store: &Store, release: &Release) -> String {
         Some(format!("<li>{label}<small>{}{only}</small></li>", v.id))
     });
     body.push_str(&list("Variants", variants.collect()));
-    let builds = record.payloads.iter().map(|p| {
-        let target = p.target.as_ref().map_or("source", |t| t.as_str());
-        format!("<li>{target}<small>{}</small></li>", size_text(p.size))
+    let builds = record.builds().filter_map(|p| {
+        let (target, size) = (p.target.as_ref()?, size_text(p.size));
+        Some(format!("<li>{target}<small>{size}</small></li>"))
     });
     body.push_str(&list("Runs on", builds.collect()));
+    if let Some(source) = record.source().filter(|p| store.has_file(&p.sha256)) {
+        let size = size_text(source.size);
+        body.push_str(&format!("<p class=\"soft\">Has source, {size}</p>\n"));
+    }
     let revision = record.revision.as_ref();
     let revision = revision.map(|r| format!("<br>revision {}", Escaped(r)));
     let commit = record.commit.as_ref().map(|c| {

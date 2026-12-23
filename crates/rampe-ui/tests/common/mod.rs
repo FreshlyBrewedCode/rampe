@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[path = "../../../rampe-core/tests/common/alone.rs"]
+mod alone;
 #[path = "../../../rampe-server/tests/common/front.rs"]
 pub mod front;
 
@@ -54,6 +56,7 @@ pub fn variant(id: &str, label: &str, more: &str) -> String {
 
 impl Machine {
     pub fn new() -> Self {
+        alone::without_own_git_settings();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();
         store.create_key().unwrap();
@@ -111,6 +114,24 @@ impl Machine {
             ..publish::Request::default()
         });
         publish::publish(&self.store, &plan.unwrap(), &mut |_| {}).unwrap()
+    }
+
+    /// One that carries its source too.
+    pub fn publish_with_source(&self, title: &str, target: &str) -> ReleaseRef {
+        let project = self.dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(".gitignore"), "out/\n").unwrap();
+        fs::write(project.join("rampe.toml"), "").unwrap();
+        for args in [&["init", "--quiet"] as &[&str], &["add", "."]] {
+            let git = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&project)
+                .status();
+            assert!(git.unwrap().success());
+        }
+        let parts = action("play", "Play", "") + "[source]\n";
+        let release = self.publish_parts(title, target, title.as_bytes(), &parts, None);
+        ReleaseRef::from(&release)
     }
 
     /// Changes a record after it was signed.

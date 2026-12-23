@@ -170,6 +170,11 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         scene("05-refused", &data, on_release(&data, "Refused")),
         scene("06-expired", &data, on_release(&data, "Doors remember")),
         scene("07-other-platform", &data, on_release(&data, "A clock for")),
+        scene(
+            "59-other-platform-source",
+            &data,
+            on_release(&data, "A clock that"),
+        ),
         Scene {
             press: |window, cx| {
                 window.click("search", cx);

@@ -227,6 +227,334 @@ fn a_publisher_killed_at_any_moment_leaves_a_sound_store() {
 }
 
 #[test]
+fn an_unpacking_killed_at_any_moment_leaves_no_half_directory() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    for file in 0..300 {
+        fs::write(machine.path("project").join(format!("f{file}")), "text").unwrap();
+    }
+    machine.git(&["add", "."]);
+    let id = machine.publish();
+    let whole = |dir: &std::path::Path| fs::read_dir(dir).unwrap().count() == 304;
+    let start = Instant::now();
+    let run =
+        |to: &std::path::Path| machine.command(&["releases", "unpack", &id, to.to_str().unwrap()]);
+    let to = machine.path("first");
+    assert!(run(&to).output().unwrap().status.success());
+    assert!(whole(&to));
+    let time = start.elapsed();
+    let mut broken_off = 0;
+    for step in 0..20 {
+        let to = machine.path(&format!("copy-{step}"));
+        let null = std::process::Stdio::null;
+        let mut command = run(&to);
+        let mut unpacking = command.stdout(null()).stderr(null()).spawn().unwrap();
+        std::thread::sleep(time * step / 18);
+        let _ = unpacking.kill();
+        unpacking.wait().unwrap();
+        match to.exists() {
+            true => assert!(whole(&to), "step {step}"),
+            false => broken_off += 1,
+        }
+    }
+    assert!(broken_off > 0);
+}
+
+/// A `git` that comes before the real one in `PATH`. `script` runs first, with the real one as
+/// `$GIT` and the number of this call as `$n`.
+fn wrap_git(machine: &Machine, script: &str) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+    let real = dirs.iter().map(|dir| dir.join("git")).find(|p| p.is_file());
+    let bin = machine.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let (real, count) = (real.unwrap(), machine.path("count"));
+    let text = format!(
+        "#!/bin/sh\nGIT='{}'\nn=$(($(cat '{count}' 2>/dev/null || echo 0) + 1))\necho $n > '{count}'\n{script}\nexec \"$GIT\" \"$@\"\n",
+        real.display(),
+        count = count.display()
+    );
+    fs::write(bin.join("git"), text).unwrap();
+    make_executable(&bin.join("git"));
+    dirs.insert(0, bin);
+    std::env::join_paths(dirs).unwrap()
+}
+
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Agents share checkouts, so another one can commit at any moment. Whenever that is, a release
+/// that calls itself clean has exactly the files of the commit that it names.
+#[test]
+fn a_commit_while_publishing_never_makes_a_release_lie() {
+    // It adds a file, or commits what was changed before anybody published.
+    for (before, during) in [("", "echo new > new.rs"), ("changed", "true")] {
+        let (mut refused, mut clean) = (0, 0);
+        for moment in 1.. {
+            match publish_with_commit_at(moment, before, during) {
+                None => break,
+                Some(Outcome::Refused) => refused += 1,
+                Some(Outcome::Clean) => clean += 1,
+                Some(Outcome::Dirty) => {}
+            }
+        }
+        assert!(refused > 0 && clean > 0, "{refused} and {clean}");
+    }
+}
+
+enum Outcome {
+    Refused,
+    Clean,
+    Dirty,
+}
+
+/// Somebody commits right before `rampe publish` calls git for the `moment`th time. Nothing if it
+/// doesn't call it that often.
+fn publish_with_commit_at(moment: i32, before: &str, during: &str) -> Option<Outcome> {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    machine.git(&["commit", "--quiet", "-am", "Add source"]);
+    if !before.is_empty() {
+        machine.change_app(before);
+    }
+    let project = machine.path("project");
+    let script = format!(
+        "if [ $n = {moment} ]; then (cd '{}' && {during} && $GIT add . && \
+         $GIT -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false \
+         commit --quiet -m Meanwhile) >&2 || exit 9; fi",
+        project.display()
+    );
+    let path = wrap_git(&machine, &script);
+    let mut command = machine.command(&["publish", "--json"]);
+    let output = command.env("PATH", path).output().unwrap();
+    let calls = fs::read_to_string(machine.path("count")).unwrap();
+    if calls.trim().parse::<i32>().unwrap() < moment {
+        return None;
+    }
+    let release: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if !output.status.success() {
+        assert!(message(&release).contains("Publish again"), "{release}");
+        return Some(Outcome::Refused);
+    }
+    if release["commit"]["dirty"] == true {
+        return Some(Outcome::Dirty);
+    }
+    let id = release["release"].as_str().unwrap();
+    machine.json(0, &["releases", "unpack", id, "../copy"]);
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        let output = git.args(args).current_dir(&project).output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        output.stdout
+    };
+    let commit = release["commit"]["id"].as_str().unwrap();
+    let names = String::from_utf8(git(&["ls-tree", "-r", "--name-only", commit])).unwrap();
+    let copy = machine.path("copy");
+    assert_eq!(names.lines().count(), fs::read_dir(&copy).unwrap().count());
+    for name in names.lines() {
+        let there = git(&["show", &format!("{commit}:{name}")]);
+        assert!(
+            there == fs::read(copy.join(name)).unwrap(),
+            "{moment}: {name}"
+        );
+    }
+    Some(Outcome::Clean)
+}
+
+#[test]
+fn a_filter_of_the_repository_never_runs_and_that_of_the_person_does() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    fs::write(machine.path("project/.gitattributes"), "app.sh filter=f\n").unwrap();
+    machine.git(&["add", "."]);
+    machine.git(&["commit", "--quiet", "-m", "Filter"]);
+    let log = machine.path("log");
+    let filter = |name: &str| {
+        let path = machine.path(name);
+        let script = format!("#!/bin/sh\necho {name} >> '{}'\ncat\n", log.display());
+        fs::write(&path, script).unwrap();
+        make_executable(&path);
+        path.to_str().unwrap().to_owned()
+    };
+    machine.git(&["config", "filter.f.clean", &filter("theirs")]);
+    let publish = |environment: &[(&str, &std::path::Path)]| {
+        let _ = fs::remove_file(&log);
+        // So that git has to look at the content.
+        let app = machine.path("project/app.sh");
+        let app = fs::File::options().write(true).open(app).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        app.set_modified(hour_ago).unwrap();
+        let mut command = machine.command(&["publish", "--dry-run", "--json"]);
+        command.envs(environment.iter().copied());
+        let output = command.output().unwrap();
+        check(0, &["publish"], &output);
+        let planned: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(planned["commit"]["dirty"], false);
+        fs::read_to_string(&log).unwrap_or_default()
+    };
+    assert_eq!(publish(&[]), "");
+    // `git config` would look for filters there, and `git status` not.
+    assert_eq!(
+        publish(&[("GIT_CONFIG", std::path::Path::new("/dev/null"))]),
+        ""
+    );
+
+    let own = machine.path("gitconfig");
+    let text = format!("[filter \"f\"]\n\tclean = {}\n", filter("mine"));
+    fs::write(&own, text).unwrap();
+    assert_eq!(publish(&[("GIT_CONFIG_GLOBAL", &own)]).trim(), "mine");
+}
+
+#[test]
+fn a_directory_can_have_any_name() {
+    use std::os::unix::ffi::OsStringExt;
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    let id = machine.publish();
+    let to = machine
+        .path("")
+        .join(std::ffi::OsString::from_vec(b"caf\xe9".to_vec()));
+    if fs::create_dir(&to).is_err() {
+        // Not every file system takes it.
+        return;
+    }
+    fs::remove_dir(&to).unwrap();
+    for json in [&["--json"] as &[&str], &[]] {
+        let mut command = machine.command(&["releases", "unpack", &id]);
+        let output = command.arg(&to).args(json).output().unwrap();
+        check(0, &["releases", "unpack"], &output);
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("caf\u{fffd}")
+        );
+        assert!(to.join("app.sh").exists());
+        fs::remove_dir_all(&to).unwrap();
+    }
+}
+
+#[test]
+fn an_interrupted_unpacking_leaves_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source("[source]");
+    for file in 0..2000 {
+        fs::write(machine.path("project").join(format!("f{file}")), "text").unwrap();
+    }
+    machine.git(&["add", "."]);
+    let id = machine.publish();
+    let base = machine.path("base");
+    fs::create_dir(&base).unwrap();
+    let names = || fs::read_dir(&base).unwrap().count();
+    let to = base.join("copy");
+    for (signal, number) in [("-INT", 2), ("-TERM", 15), ("-HUP", 1)] {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts < 20, "it was never in the middle");
+            let mut unpacking = machine
+                .command(&["releases", "unpack", &id, to.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            until("it has begun", || names() > 0);
+            kill(signal, &unpacking);
+            let status = unpacking.wait().unwrap();
+            if status.success() {
+                fs::remove_dir_all(&to).unwrap();
+                continue;
+            }
+            assert_eq!(status.signal(), Some(number));
+            assert_eq!(names(), 0);
+            break;
+        }
+    }
+}
+
+#[test]
+fn source_goes_with_a_release_unless_told_otherwise() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    // As the documentation shows it, without what can't be published yet.
+    machine.add_source(
+        "[source]\ntargets = [\"linux-arm64\"]\nneeds = \"a shell\"\n\
+         build = [\"sh\", \"build.sh\"]\nrun.play = [\"sh\", \"app.sh\"]",
+    );
+    let dry = machine.json(0, &["publish", "--dry-run"]);
+    let files = [".gitignore", "app.sh", "build.sh", "rampe.toml"];
+    assert_eq!(dry["source_payload"]["files"], files.len());
+    // What a hook of another repository sets, says nothing about this one.
+    let mut hooked = machine.command(&["publish", "--dry-run", "--json"]);
+    for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+        hooked.env(name, "/nonexistent");
+    }
+    let hooked = hooked.output().unwrap();
+    check(0, &["publish", "in a hook"], &hooked);
+    let hooked: Value = serde_json::from_slice(&hooked.stdout).unwrap();
+    assert_eq!(hooked, dry);
+    let left_out = json!(["targets", "needs", "build", "run"]);
+    assert_eq!(dry["source_payload"]["left_out"], left_out);
+    let output = machine.command(&["publish"]).output().unwrap();
+    check(0, &["publish"], &output);
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        warning.contains("`targets`, `needs`, `build`, `run`"),
+        "{warning}"
+    );
+    assert!(warning.contains("format 3"), "{warning}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("of it source")
+    );
+
+    let list = machine.json(0, &["releases", "list"]);
+    let id = list["releases"][0]["release"].as_str().unwrap();
+    let shown = machine.json(0, &["releases", "show", id]);
+    assert_eq!(shown["source"], "local", "where it is from, as ever");
+    assert_eq!(shown["source_payload"]["here"], true);
+    let id = shown["release"].as_str().unwrap();
+    let text = machine.text(0, &["releases", "show", id]);
+    assert!(
+        text.contains(&format!("`rampe releases unpack hello/{id} DIR`")),
+        "{text}"
+    );
+    let verified = machine.json(0, &["releases", "verify"]);
+    let kinds = verified["releases"][0]["files"].as_array().unwrap();
+    assert_eq!(
+        (&kinds[0]["kind"], &kinds[1]["kind"]),
+        (&json!("build"), &json!("source"))
+    );
+
+    let unpacked = machine.json(0, &["releases", "unpack", id, "../copy"]);
+    assert_eq!(unpacked["done"], "unpacked");
+    let dir = fs::canonicalize(machine.path("copy")).unwrap();
+    assert_eq!(unpacked["dir"], dir.to_str().unwrap());
+    assert!(dir.join("build.sh").exists() && !dir.join("out").exists());
+    let again = machine.json(2, &["releases", "unpack", id, "../copy"]);
+    assert!(message(&again).contains("exists already"), "{again}");
+    let inside = machine.json(2, &["releases", "unpack", id, "../store/copy"]);
+    assert!(message(&inside).contains("inside of the store"), "{inside}");
+
+    fs::write(machine.path("project/forgotten"), "").unwrap();
+    let refused = machine.json(2, &["publish"]);
+    assert!(message(&refused).contains("forgotten"), "{refused}");
+    machine.json(2, &["publish", "--dry-run"]);
+    let without = machine.json(0, &["publish", "--no-source"]);
+    assert_eq!(without["source_payload"], Value::Null);
+    let id = without["release"].as_str().unwrap();
+    let error = machine.json(5, &["releases", "unpack", id, "../none"]);
+    assert!(message(&error).contains("doesn't carry"), "{error}");
+}
+
+#[test]
 fn an_app_learns_nothing_of_rampes_own_settings() {
     let machine = Machine::new();
     let script = "#!/bin/sh\nenv | grep ^RAMPE_ | cut -d= -f1 | sort\n";

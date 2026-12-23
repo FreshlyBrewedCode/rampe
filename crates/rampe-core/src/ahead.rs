@@ -192,12 +192,16 @@ impl Store {
     /// Whether the disk has room for a release and stays usable. Somebody who asks for one can be
     /// told, and decides that alone.
     pub fn space_for(&self, release: &Release, target: &Target, margin: &Margin) -> Result<Space> {
+        self.space_for_bytes(self.bytes(release, target), margin)
+    }
+
+    /// The same for so many bytes more.
+    pub fn space_for_bytes(&self, missing: u64, margin: &Margin) -> Result<Space> {
         let disk = rustix::fs::statvfs(self.root())
             .map_err(std::io::Error::from)
             .at(self.root())?;
         let bytes = |blocks: u64| blocks.saturating_mul(disk.f_frsize);
         let part = bytes(disk.f_blocks) / 100 * margin.percent;
-        let missing = self.bytes(release, target);
         Ok(Space {
             free: bytes(disk.f_bavail),
             needed: missing.saturating_add(margin.bytes.min(part)),
@@ -205,7 +209,7 @@ impl Store {
     }
 
     /// What a release still takes until it is unpacked. With less, starting it would go over the
-    /// limit.
+    /// limit. Its source is not in it, because nothing here gets that.
     fn bytes(&self, release: &Release, target: &Target) -> u64 {
         let Some(payload) = release.record().build(target) else {
             return 0;
