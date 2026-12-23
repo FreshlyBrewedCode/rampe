@@ -35,68 +35,6 @@ click() {
     const at = {x: left + $1, y: top + $2};
     for (const type of [5, 1, 2]) { \$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, type, at, 0)); delay(0.1); }"
 }
-# Where something is that a person would call by this name, as `left top width height`. Where it
-# is on the page changes with every setting that comes above it, what it is called doesn't.
-place() {
-  osascript - "$1" <<'APPLESCRIPT'
-on run {wanted}
-  tell application "System Events" to tell (first process whose name is "Rampe" or name is "rampe")
-    set seen to {}
-    repeat with one in (entire contents of window 1)
-      try
-        set called to title of one
-        if called is wanted then
-          set {x, y} to position of one
-          set {w, h} to size of one
-          return "" & x & " " & y & " " & w & " " & h
-        end if
-        if called is not missing value and called is not "" then set end of seen to called
-      end try
-    end repeat
-    set AppleScript's text item delimiters to " | "
-    error "nothing here is called " & wanted & ", only: " & (seen as text)
-  end tell
-end run
-APPLESCRIPT
-}
-# A click on what has this name, after scrolling to it like a person would.
-press() {
-  local left top width height x y
-  for _ in $(seq 12); do
-    if read -r left top width height < <(place "$1") && [ "${height:-}" ]; then
-      x=$((left + width / 2)) y=$((top + height / 2))
-      echo "\"$1\" is at $left $top, $width x $height"
-      # Below the title bar and what is said there, and above the Dock.
-      if [ $y -gt 130 ] && [ $y -lt 690 ]; then mouse $x $y click; return; fi
-      mouse 512 400 $((400 - y))
-    fi
-    sleep 0.5
-  done
-  echo "never got to \"$1\""
-  return 1
-}
-# Real events at a place on the screen: a click, or the wheel turned by so many points.
-mouse() {
-  osascript -l JavaScript - "$@" <<'JS'
-ObjC.import('CoreGraphics');
-function run([x, y, what]) {
-  for (const type of what === 'click' ? [5, 1, 2] : [5]) {
-    $.CGEventPost(0, $.CGEventCreateMouseEvent(null, type, {x: Number(x), y: Number(y)}, 0));
-    delay(0.1);
-  }
-}
-JS
-  [ "$3" = click ] || turn "$3"
-}
-turn() {
-  osascript -l JavaScript - "$1" <<'JS'
-ObjC.bindFunction('CGEventCreateScrollWheelEvent2', ['void *', ['void *', 'unsigned int', 'unsigned int', 'int', 'int', 'int']]);
-ObjC.bindFunction('CGEventPost', ['void', ['unsigned int', 'void *']]);
-function run([points]) {
-  $.CGEventPost(0, $.CGEventCreateScrollWheelEvent2(null, 0, 1, Number(points), 0, 0));
-}
-JS
-}
 newest_run() { "$bin" --json runs list | python3 -c '
 import json, sys
 found = json.load(sys.stdin)
@@ -218,23 +156,14 @@ check "it appears by itself" eventually offered available
 runs_before=$("$bin" --json runs list | grep -c '"run":')
 source_is() { [ "$("$bin" --json source list | field "[\"sources\"][0]$1")" = "$2" ]; }
 key 'keystroke "," using command down'; sleep 2; shot settings
-press "Send reports of runs to lab"
+click 838 256
 check "a switch counts at once" eventually source_is '["reports"]' False
-press "Send reports of runs to lab"
+click 838 256
 check "and back" eventually source_is '["reports"]' True
-press "Bell: The newest"
-check "The newest is saved for the first app" eventually source_is '["prepare"].get("bell")' newest
-check "it is downloaded with no further click" eventually offered ready
-prepared() { [ -e "$store/releases/lab/bell/$id/prepared" ]; }
-check "and known to be unasked for" prepared
-build_is_unpacked() { [ -n "$(find "$store/builds" -name bell -type f)" ]; }
-check "and unpacked" eventually build_is_unpacked
-check "nothing was started" [ "$("$bin" --json runs list | grep -c '"run":')" = "$runs_before" ]
-sleep 2; shot settings-prepared
 # The second paste replaces the first one. Twice the same link in the field would be refused.
 pasted=$("$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name again | field '["link"]')
 printf %s "$pasted" | pbcopy
-press "Link of a build server or a repository"
+click 358 517
 key 'keystroke "v" using command down'; sleep 1
 key 'keystroke "a" using command down'; sleep 1
 key 'keystroke "v" using command down'; sleep 1
@@ -247,6 +176,20 @@ key 'key code 53'; sleep 1
 in_field=$(pbpaste)
 check "the link is in the field, once" [ "$in_field" = "$pasted" ]
 check "a pasted link trusts nothing" [ "$(ls "$store/sources")" = lab.toml ]
+# With keys, because it is further down than this screen shows: from the empty field to the switch
+# for what was published here, to the first app, and there from "Nothing" to "The newest". The test
+# `the_first_app_is_two_steps_from_the_link` presses the same.
+click 358 517
+key 'keystroke "a" using command down'; key 'key code 51'; sleep 1
+key 'key code 48'; sleep 0.5; key 'key code 48'; sleep 0.5; key 'key code 124'
+check "The newest is saved for the first app" eventually source_is '["prepare"].get("bell")' newest
+check "it is downloaded with no further click" eventually offered ready
+prepared() { [ -e "$store/releases/lab/bell/$id/prepared" ]; }
+check "and known to be unasked for" prepared
+build_is_unpacked() { [ -n "$(find "$store/builds" -name bell -type f)" ]; }
+check "and unpacked" eventually build_is_unpacked
+check "nothing was started" [ "$("$bin" --json runs list | grep -c '"run":')" = "$runs_before" ]
+sleep 2; shot settings-prepared
 
 say "a damaged one is refused by the real codesign"
 trial="$RUNNER_TEMP/a trial"; mkdir -p "$trial/apps"

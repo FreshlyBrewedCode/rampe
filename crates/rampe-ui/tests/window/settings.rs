@@ -273,6 +273,24 @@ fn what_is_sent_and_prepared_is_chosen(cx: &mut TestAppContext) {
     assert!(!source().reports, "the rest is as it was");
 }
 
+/// `scripts/prove-macos` presses these keys, because the place on the screen changes too easily.
+/// If there is another control in between now, it needs one more there.
+#[gpui_kit::test]
+fn the_first_app_is_two_steps_from_the_link(cx: &mut TestAppContext) {
+    let lab = Machine::new();
+    let release = there("lab", &lab.publish("Painted garden"));
+    let here = trusting(lab.serve("lab"));
+    here.publish("Published here");
+    let mut page = Page::open(cx, &here, |d| state(d, &release).is_some());
+    page.screen.click("link");
+    for key in ["tab", "tab", "right"] {
+        page.press(key);
+    }
+    page.pass_on("the newest", |d| {
+        d.servers[0].preparing.of(&release.app) == Preparation::Newest
+    });
+}
+
 #[gpui_kit::test]
 fn the_cleanup_of_this_computer_is_set(cx: &mut TestAppContext) {
     let here = Machine::new();
