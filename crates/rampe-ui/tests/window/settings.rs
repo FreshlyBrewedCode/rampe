@@ -45,7 +45,7 @@ impl<'a> Page<'a> {
     fn retype(&mut self, field: &'static str, text: &str) {
         self.screen.with(|window, cx| {
             window.click(field, cx);
-            window.press("ctrl-a", cx);
+            window.press(&shortcut("a"), cx);
             window.press("backspace", cx);
             window.input(text, cx);
         });
@@ -96,7 +96,7 @@ fn a_pasted_link_is_asked_about_like_any_other(cx: &mut TestAppContext) {
     ];
     for (link, about) in bad {
         screen.click("link");
-        screen.with(|window, cx| window.press("ctrl-a", cx));
+        screen.with(|window, cx| window.press(&shortcut("a"), cx));
         screen.type_text(&link);
         screen.with(|window, cx| window.press("enter", cx));
         let problem = screen.label("link-problem");
@@ -105,7 +105,7 @@ fn a_pasted_link_is_asked_about_like_any_other(cx: &mut TestAppContext) {
         assert_eq!(screen.asked(), [], "{link}");
     }
 
-    screen.with(|window, cx| window.press("ctrl-a", cx));
+    screen.with(|window, cx| window.press(&shortcut("a"), cx));
     screen.type_text(&format!(" {good}\u{20}"));
     assert!(!screen.has("link-problem"), "it is about the old text");
     screen.click("add");
@@ -132,7 +132,8 @@ fn enter_doesnt_agree_to_a_pasted_link(cx: &mut TestAppContext) {
     // Enter opens the question. Whoever holds it down or presses it again hasn't read that.
     screen.with(|window, cx| window.press("enter", cx));
     assert!(screen.has("trust"));
-    for key in ["enter", "enter", "enter", "ctrl-enter", "space", "enter"] {
+    let agree = shortcut("enter");
+    for key in ["enter", "enter", "enter", &agree, "space", "enter"] {
         screen.with(|window, cx| window.press(key, cx));
         assert_eq!(screen.asked(), [], "nobody agreed");
     }
@@ -150,7 +151,7 @@ fn a_new_computer_gets_its_first_server_here(cx: &mut TestAppContext) {
     let mut screen = Screen::open(cx);
     screen.show(&data);
     assert!(screen.has("empty"));
-    screen.with(|window, cx| window.press("ctrl-,", cx));
+    screen.with(|window, cx| window.press(&shortcut(","), cx));
     assert_eq!(screen.section(), Section::Settings);
     assert!(!screen.has("empty") && !screen.has("keep-newest"));
     screen.click("link");

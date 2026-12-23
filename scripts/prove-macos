@@ -99,7 +99,9 @@ check "the old one says what it is" [ "$(version | grep -c older-build)" = 1 ]
 check "also in its window" logged "older-build"
 lab="$RUNNER_TEMP/the lab"
 "$new" --store "$lab" key create
-check "publish-self" scripts/publish-self --artifact dist --commit "$GITHUB_SHA" --store "$lab" --rampe "$new"
+# With a short title. What a pull request is called can take two lines, and Download is below them.
+check "publish-self" scripts/publish-self --artifact dist --commit "$GITHUB_SHA" --store "$lab" --rampe "$new" \
+  --title "Rampe as this run built it"
 "$new" --store "$lab" serve --listen 127.0.0.1:8932 --unauthenticated-for-development & server=$!
 field() { python3 -c "import json, sys; print(json.load(sys.stdin)$1)"; }
 "$bin" source add "$("$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name lab | field '["link"]')" --yes
@@ -133,6 +135,49 @@ echo "-- the log in the store that published it"; cat "$(field '["log"]' <<<"$re
 check "the report says what happened" grep -q "Installed Rampe 0.1.0 ($GITHUB_SHA) in /Applications/Rampe.app, in place of 0.1.0 (older-build)" \
   "$(field '["log"]' <<<"$report")"
 echo "-- what took over"; cat "$HOME/Library/Logs/Rampe-install.log"
+
+say "Settings, and a release that arrives in the background"
+bell="$RUNNER_TEMP/a bell"; mkdir -p "$bell/dist"
+printf '#!/bin/sh\necho "The bell rings"\n' >"$bell/dist/bell"; chmod +x "$bell/dist/bell"
+cat >"$bell/rampe.toml" <<'TOML'
+[app]
+id = "bell"
+name = "Bell"
+[build.macos-arm64]
+output = "dist"
+[[action]]
+id = "play"
+label = "Play"
+run.macos-arm64.command = ["bell"]
+TOML
+"$new" --store "$lab" publish --manifest "$bell/rampe.toml" --title "It rings"
+id=$("$new" --store "$lab" --json releases list bell | field '["releases"][0]["release"]')
+check "it appears by itself" eventually offered available
+runs_before=$("$bin" --json runs list | grep -c '"run":')
+source_is() { [ "$("$bin" --json source list | field "[\"sources\"][0]$1")" = "$2" ]; }
+key 'keystroke "," using command down'; sleep 2; shot settings
+click 838 256
+check "a switch counts at once" eventually source_is '["reports"]' False
+click 838 256
+check "and back" eventually source_is '["reports"]' True
+click 724 587
+check "The newest is saved for the first app" eventually source_is '["prepare"].get("bell")' newest
+check "it is downloaded with no further click" eventually offered ready
+prepared() { [ -e "$store/releases/lab/bell/$id/prepared" ]; }
+check "and known to be unasked for" prepared
+build_is_unpacked() { [ -n "$(find "$store/builds" -name bell -type f)" ]; }
+check "and unpacked" eventually build_is_unpacked
+check "nothing was started" [ "$("$bin" --json runs list | grep -c '"run":')" = "$runs_before" ]
+sleep 2; shot settings-prepared
+# The second paste replaces the first one. Twice the same link in the field would be refused.
+"$new" --store "$lab" --json server invite --url http://127.0.0.1:8932 --name again | field '["link"]' | tr -d '\n' | pbcopy
+click 358 413
+key 'keystroke "v" using command down'; sleep 1
+key 'keystroke "a" using command down'; sleep 1
+key 'keystroke "v" using command down'; sleep 1
+key 'key code 36'; sleep 2; shot settings-pasted-link
+key 'key code 53'; sleep 1
+check "a pasted link trusts nothing" [ "$(ls "$store/sources")" = lab.toml ]
 
 say "a damaged one is refused by the real codesign"
 trial="$RUNNER_TEMP/a trial"; mkdir -p "$trial/apps"

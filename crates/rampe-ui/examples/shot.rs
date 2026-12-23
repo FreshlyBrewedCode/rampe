@@ -42,6 +42,10 @@ struct Scene {
 }
 
 const SIZE: (f32, f32) = (1080., 740.);
+const SELECT_ALL: &str = match cfg!(target_os = "macos") {
+    true => "cmd-a",
+    false => "ctrl-a",
+};
 /// Shown in place of the port on loopback.
 const URL: &str = "https://lab.example.com:8449";
 
@@ -574,7 +578,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             |window, cx| {
                 window.click("rename-lab", cx);
                 window.render_frame(cx);
-                window.press("ctrl-a", cx);
+                window.press(SELECT_ALL, cx);
                 window.input("workshop", cx);
                 window.press("enter", cx);
             },
@@ -591,7 +595,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             &usual,
             |window, cx| {
                 window.click("keep-newest", cx);
-                window.press("ctrl-a", cx);
+                window.press(SELECT_ALL, cx);
                 window.input("0", cx);
                 window.press("enter", cx);
             },
@@ -624,7 +628,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             &unsaved,
             |window, cx| {
                 window.click("keep-newest-lab", cx);
-                window.press("ctrl-a", cx);
+                window.press(SELECT_ALL, cx);
                 window.input("8", cx);
                 window.press("enter", cx);
             },
