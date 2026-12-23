@@ -1,0 +1,96 @@
+{
+  "format": 2,
+  "app": {
+    "id": "sunward",
+    "name": "Sunward Court"
+  },
+  "release": "20261223-030655-09ba20",
+  "version": "561c526fa5",
+  "title": "Warmer light",
+  "notes": "Look at the **fountain**.\n\nIs it wärmer?",
+  "created": "2026-12-23T03:06:55.542Z",
+  "commit": {
+    "id": "561c526fa5c5712d47ffaa3fffad06d82120f84c",
+    "dirty": false
+  },
+  "revision": "dusk-study 4f2a1c9",
+  "actions": [
+    {
+      "id": "play",
+      "label": "Play",
+      "default_variant": "garden",
+      "run": {
+        "linux-x86_64": {
+          "command": [
+            "sunward",
+            "--fullscreen"
+          ]
+        },
+        "macos-arm64": {
+          "command": [
+            "sunward"
+          ]
+        }
+      }
+    },
+    {
+      "id": "bench",
+      "label": "Benchmark",
+      "requires_variant": true,
+      "hidden": true,
+      "run": {
+        "macos-arm64": {
+          "command": [
+            "sunward",
+            "bench"
+          ]
+        }
+      }
+    }
+  ],
+  "variants": [
+    {
+      "id": "garden",
+      "label": "Painted garden",
+      "args": [
+        "look=garden",
+        ""
+      ],
+      "env": {
+        "LOOK": "garden",
+        "LOOK_QUALITY": "high"
+      }
+    },
+    {
+      "id": "long",
+      "label": "Ten minutes",
+      "actions": [
+        "bench"
+      ],
+      "args": [],
+      "env": {}
+    }
+  ],
+  "payloads": [
+    {
+      "kind": "build",
+      "target": "linux-x86_64",
+      "sha256": "b7a923aed91e6ca3fb9f2c313be5fc0407c532980a2b01c46913bb061d03bcad",
+      "size": 91,
+      "unpacked_size": 2048
+    },
+    {
+      "kind": "build",
+      "target": "macos-arm64",
+      "sha256": "b7a923aed91e6ca3fb9f2c313be5fc0407c532980a2b01c46913bb061d03bcad",
+      "size": 91,
+      "unpacked_size": 2048
+    },
+    {
+      "kind": "source",
+      "sha256": "82c88ba8818a901f303e600e98597f35e0d376e0a96056f0875b19f151ee5324",
+      "size": 544,
+      "unpacked_size": 7168
+    }
+  ]
+}

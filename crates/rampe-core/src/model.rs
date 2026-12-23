@@ -8,15 +8,17 @@ use std::path::{Component, Path};
 use std::str::FromStr;
 
 use jiff::Timestamp;
-use serde::de::{SeqAccess, Visitor};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::archive;
 use crate::error::{Error, Result};
+use crate::worktree::LeftOut;
 
 /// The record formats this version reads. Any change to the shape of a record adds one. A record is
 /// written in the [lowest that can express it](ReleaseRecord::lowest_format).
-pub const FORMATS: RangeInclusive<u32> = 1..=2;
+pub const FORMATS: RangeInclusive<u32> = 1..=3;
 
 /// A checked string: `FromStr` holds the rule, serde and `Display` follow from it.
 macro_rules! checked_string {
@@ -147,6 +149,57 @@ impl FromStr for RelativePath {
     }
 }
 
+/// Most bytes of a [`PlainPath`]. A Mac takes at most 1024 for a whole path, and it lies below some
+/// other directory.
+const LONGEST_PATH: usize = 512;
+
+/// Most bytes of where a source is in its repository. Together with a path in it that leaves a
+/// quarter of what a Mac takes for where the repository is.
+const LONGEST_DIR: usize = 256;
+
+/// A path below some directory that is written in only one way: no part of it is empty, `.` or
+/// `..`, and nothing in it deceives whoever reads it. For paths that others compare.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PlainPath(String);
+checked_string!(PlainPath);
+
+impl FromStr for PlainPath {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let is_part = |part: &str| !matches!(part, "" | "." | "..");
+        if text.len() > LONGEST_PATH {
+            return Err(Error::invalid(format!(
+                "a path is longer than {LONGEST_PATH} bytes: `{}`",
+                shortened(text, 60)
+            )));
+        }
+        if !text.split('/').all(is_part) || text.chars().any(is_deceptive) {
+            return Err(Error::invalid(format!(
+                "`{}` must be a relative path that stays inside its directory, without `.`, `..`, empty parts or characters that change how text is shown",
+                text.escape_debug()
+            )));
+        }
+        Ok(PlainPath(text.to_owned()))
+    }
+}
+
+impl PlainPath {
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl TryFrom<&RelativePath> for PlainPath {
+    type Error = Error;
+    /// `art/raw/` and `art//raw` are `art/raw`.
+    fn try_from(path: &RelativePath) -> Result<Self> {
+        let parts = Path::new(path.as_str()).components();
+        let parts: Vec<_> = parts.map(|c| c.as_os_str().to_string_lossy()).collect();
+        parts.join("/").parse()
+    }
+}
+
 /// A program and its arguments. Never a shell string.
 struct Words(Vec<String>);
 
@@ -236,6 +289,12 @@ impl BuildCommand {
     pub fn program(&self) -> &str {
         &self.0[0]
     }
+
+    /// Whether the program is a file below the directory where it starts, and not one that the
+    /// computer has.
+    pub(crate) fn is_file(&self) -> bool {
+        self.program().contains('/')
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +381,153 @@ pub struct Payload {
     pub unpacked_size: u64,
 }
 
+/// Most paths that a source can leave out.
+const MOST_LEFT_OUT: usize = 1000;
+
+/// What a release says about its source that the files alone don't: where they belong and how they
+/// are built. Format 3.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SourceBuild {
+    /// Where the files are in their repository. At its top if not given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PlainPath>,
+    /// Files and directories below `dir` that belong there and are not in the payload. Sorted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<PlainPath>,
+    /// Where it can be built. Everywhere if not given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<BTreeSet<Target>>,
+    /// What building needs, in a line for people.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildCommand>,
+    /// How each action starts in the directory where it was built.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub run: BTreeMap<Id, BuildCommand>,
+}
+
+impl SourceBuild {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether it says how to build something for this platform that can be started.
+    pub fn is_for(&self, target: &Target) -> bool {
+        let targets = self.targets.as_ref();
+        !self.run.is_empty() && targets.is_none_or(|targets| targets.contains(target))
+    }
+
+    /// The commands whose program has to be in the source already, if it isn't one of the
+    /// computer's own: with a build, that can make what `run` starts.
+    pub(crate) fn first_commands(&self) -> impl Iterator<Item = &BuildCommand> {
+        let run = self.run.values().filter(|_| self.build.is_none());
+        self.build.iter().chain(run)
+    }
+
+    /// The rules for the manifest's section and for the record. Its paths have checked themselves.
+    pub(crate) fn check(&self, actions: &[Action]) -> Result<()> {
+        if let Some(dir) = &self.dir
+            && dir.as_str().len() > LONGEST_DIR
+        {
+            return Err(Error::invalid(format!(
+                "the source is from a directory whose path in the repository is longer than {LONGEST_DIR} bytes: `{}`",
+                shortened(dir.as_str(), 60)
+            )));
+        }
+        // Whoever puts the files there would write into the repository's own directory.
+        if let Some(dir) = &self.dir
+            && dir.as_str().split('/').any(archive::is_repository_name)
+        {
+            return Err(Error::invalid(format!(
+                "the source is from `{}`, and git takes a part of that for a repository",
+                dir.as_str().escape_debug()
+            )));
+        }
+        check_left_out(&self.left_out)?;
+        for id in self.run.keys() {
+            if !actions.iter().any(|a| a.id == *id) {
+                return Err(Error::invalid(format!(
+                    "[source.run] names `{id}`, which is not an action"
+                )));
+            }
+        }
+        let for_people = |id: &Id| actions.iter().any(|a| a.id == *id && !a.hidden);
+        if !self.run.is_empty() && !self.run.keys().any(for_people) {
+            return Err(Error::invalid(
+                "all actions in [source.run] are hidden, one must be for people",
+            ));
+        }
+        if self.run.is_empty() && (self.build.is_some() || self.targets.is_some()) {
+            return Err(Error::invalid(
+                "[source] says how or where to build it, but without [source.run] nothing could be started after that",
+            ));
+        }
+        if self.targets.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err(Error::invalid(
+                "`targets` in [source] is empty, leave it out if it can be built everywhere",
+            ));
+        }
+        if let Some(needs) = &self.needs {
+            check_name("`needs` in [source]", needs, 200)?;
+        }
+        for command in self.build.iter().chain(self.run.values()) {
+            let program = command.program().parse::<PlainPath>();
+            program.map_err(|e| Error::invalid(format!("a program in [source]: {e}")))?;
+            let is_seen = |c: char| !c.is_whitespace() && !is_unseen(c);
+            if !command.program().chars().any(is_seen) {
+                return Err(Error::invalid(format!(
+                    "a program in [source] has a name without anything to see: `{}`",
+                    command.program().escape_unicode()
+                )));
+            }
+        }
+        let left_out = LeftOut::new(&self.left_out);
+        for command in self.first_commands() {
+            let program = Path::new(command.program());
+            let is_file = command.is_file();
+            if is_file && (left_out.has(program) || left_out.is_below(program)) {
+                return Err(Error::invalid(format!(
+                    "the source leaves out `{}`, so it could never be started from it",
+                    command.program().escape_debug()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// There is one way to write down what was left out, so that two records of the same are equal.
+fn check_left_out(paths: &[PlainPath]) -> Result<()> {
+    if paths.len() > MOST_LEFT_OUT {
+        return Err(Error::invalid(format!(
+            "the source leaves out {} paths, and {MOST_LEFT_OUT} are allowed",
+            paths.len()
+        )));
+    }
+    let all: BTreeSet<&Path> = paths.iter().map(PlainPath::as_path).collect();
+    for path in paths {
+        let mut above = path.as_path().ancestors().skip(1);
+        if let Some(outer) = above.find(|above| all.contains(above)) {
+            return Err(Error::invalid(format!(
+                "the source leaves out `{}`, which is in `{}` already",
+                path.as_str().escape_debug(),
+                outer.display().to_string().escape_debug()
+            )));
+        }
+    }
+    for pair in paths.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(Error::invalid(format!(
+                "what the source leaves out has `{}` twice or not in order",
+                pair[1].as_str().escape_debug()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Everything a release says about itself. This is plain data that anybody can write. Only a
 /// [`Release`](crate::release::Release) has been checked against a trusted key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +548,9 @@ pub struct ReleaseRecord {
     pub actions: Vec<Action>,
     pub variants: Vec<Variant>,
     pub payloads: Vec<Payload>,
+    /// More about the source that is among the payloads. Format 3.
+    #[serde(default, rename = "source", skip_serializing_if = "Option::is_none")]
+    pub source_build: Option<SourceBuild>,
 }
 
 impl ReleaseRecord {
@@ -361,22 +570,55 @@ impl ReleaseRecord {
             )));
         }
         let given = serde_json::from_slice(bytes).map_err(unreadable)?;
-        if format < 2 {
-            refuse_newer_fields(&given)?;
+        refuse_newer_fields(format, &given)?;
+        if format >= 3 {
+            // Of two values with one name serde takes the last, and others may take the first. In
+            // older formats that was let through, and stays so.
+            serde_json::from_slice::<NamesOnce>(bytes).map_err(unreadable)?;
         }
         let record: Self = serde_json::from_slice(bytes).map_err(unreadable)?;
-        if !names_its_fields(&given, &serde_json::to_value(&record).map_err(unreadable)?) {
+        let written = serde_json::to_value(&record).map_err(unreadable)?;
+        if !names_its_fields(&given, &written) {
             return Err(Error::refused(
                 "the release record has a list where an object with named fields belongs",
             ));
         }
         record.check()?;
+        if format >= 3 {
+            record.check_spelling(&given, &written)?;
+        }
         Ok(record)
+    }
+
+    /// From format 3 on there is one way to say something: what Rampe writes for it, apart from
+    /// space and the order of names. Older formats never asked for that, and releases exist.
+    fn check_spelling(&self, given: &Value, written: &Value) -> Result<()> {
+        if self.format != self.lowest_format() {
+            return Err(Error::refused(format!(
+                "the release record says format {} in another way than Rampe writes it, as it needs only {}",
+                self.format,
+                self.lowest_format()
+            )));
+        }
+        let objects = [given, written].into_iter().filter_map(Value::as_object);
+        let names: BTreeSet<&String> = objects.flat_map(|object| object.keys()).collect();
+        match names
+            .iter()
+            .find(|name| given.get(name) != written.get(name))
+        {
+            None => Ok(()),
+            Some(name) => Err(Error::refused(format!(
+                "the release record says something in `{name}` in another way than Rampe writes it, such as with an empty field or a list that is not in order"
+            ))),
+        }
     }
 
     /// The oldest format that has everything this record says. Launchers that don't know a newer
     /// one can still read what doesn't need it.
     pub fn lowest_format(&self) -> u32 {
+        if self.source_build.is_some() {
+            return 3;
+        }
         let newer = self.revision.is_some()
             || self
                 .actions
@@ -429,6 +671,19 @@ impl ReleaseRecord {
                 return Err(Error::invalid(twice));
             }
         }
+        if let Some(source) = &self.source_build {
+            if self.source().is_none() {
+                return Err(Error::invalid(
+                    "the release says something about its source and doesn't carry it",
+                ));
+            }
+            if source.is_empty() {
+                return Err(Error::invalid(
+                    "the release has `source` with nothing in it, which must be left out",
+                ));
+            }
+            source.check(&self.actions)?;
+        }
         // As in the manifest: whatever is offered can be started, and the other way round.
         for target in self.targets() {
             if !self.actions.iter().any(|a| a.run.contains_key(target)) {
@@ -465,9 +720,76 @@ impl ReleaseRecord {
         self.builds().filter_map(|p| p.target.as_ref())
     }
 
+    /// How to build it on a platform that it has no build for, if it says so.
+    pub fn buildable(&self, target: &Target) -> Option<&SourceBuild> {
+        let source = self.source_build.as_ref().filter(|s| s.is_for(target));
+        source.filter(|_| self.build(target).is_none())
+    }
+
+    /// What a platform can have of it: the build for it, or else the source.
+    pub(crate) fn needed_on(&self, target: &Target) -> Option<&Payload> {
+        self.build(target).or_else(|| self.source())
+    }
+
     /// The files that it was made from, if it carries them. Nothing in here can be started.
     pub fn source(&self) -> Option<&Payload> {
         self.payloads.iter().find(|p| p.kind == PayloadKind::Source)
+    }
+}
+
+/// Any JSON in which no object has a name twice, at any depth.
+struct NamesOnce;
+
+impl<'de> Deserialize<'de> for NamesOnce {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = NamesOnce;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<NamesOnce, A::Error> {
+                let mut names = BTreeSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if names.contains(&name) {
+                        let name = shortened(&name, 60);
+                        return Err(serde::de::Error::custom(format!("`{name}` is there twice")));
+                    }
+                    names.insert(name);
+                    map.next_value::<NamesOnce>()?;
+                }
+                Ok(NamesOnce)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<NamesOnce, A::Error> {
+                while seq.next_element::<NamesOnce>()?.is_some() {}
+                Ok(NamesOnce)
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<NamesOnce, E> {
+                Ok(NamesOnce)
+            }
+        }
+        deserializer.deserialize_any(Any)
     }
 }
 
@@ -487,30 +809,39 @@ fn names_its_fields(given: &Value, written: &Value) -> bool {
     }
 }
 
-/// A record of format 1 that carries something of format 2 was made by nothing that we know. The
-/// launchers that read only format 1 refuse it, and so does everybody else. This looks at what is
-/// written, because `"hidden": false` and a missing one are the same once they are parsed.
-fn refuse_newer_fields(record: &Value) -> Result<()> {
+/// A record that carries something of a later format than it says was made by nothing that we know.
+/// The launchers that read only its format refuse it, and so does everybody else. This looks at what
+/// is written, because `"hidden": false` and a missing one are the same once they are parsed.
+fn refuse_newer_fields(format: u32, record: &Value) -> Result<()> {
     let list = |name: &str| record[name].as_array().into_iter().flatten();
     let action_fields = ["default_variant", "requires_variant", "hidden"];
     let revision = record.get("revision").map(|_| "revision");
     let of_action = list("actions")
         .find_map(|action| action_fields.into_iter().find(|f| action.get(f).is_some()));
     let of_variant = list("variants").find_map(|v| v.get("actions").map(|_| "actions"));
-    match revision.or(of_action).or(of_variant) {
+    let second = revision.or(of_action).or(of_variant);
+    let third = record.get("source").map(|_| "source");
+    let fields = [(second, 2), (third, 3)].into_iter();
+    let mut newer = fields.filter_map(|(field, since)| Some((field?, since)));
+    match newer.find(|(_, since)| format < *since) {
         None => Ok(()),
-        Some(field) => Err(Error::refused(format!(
-            "the release record says format 1 and has `{field}`, which came with format 2"
+        Some((field, since)) => Err(Error::refused(format!(
+            "the release record says format {format} and has `{field}`, which came with format {since}"
         ))),
     }
 }
 
 pub(crate) fn check_revision(revision: &str) -> Result<()> {
-    check_line("the revision", revision, 100)?;
-    if revision.chars().any(|c| is_deceptive(c) || is_unseen(c)) {
-        return Err(Error::invalid(
-            "the revision has characters that can't be seen or that change how text is shown",
-        ));
+    check_name("the revision", revision, 100)
+}
+
+/// A line that people compare or act on, so everything in it can be seen.
+fn check_name(what: &str, text: &str, limit: usize) -> Result<()> {
+    check_line(what, text, limit)?;
+    if text.chars().any(|c| is_deceptive(c) || is_unseen(c)) {
+        return Err(Error::invalid(format!(
+            "{what} has characters that can't be seen or that change how text is shown"
+        )));
     }
     Ok(())
 }
@@ -756,13 +1087,57 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_path_is_written_in_one_way() {
+        let long = "a".repeat(LONGEST_PATH);
+        for good in [
+            "art/raw",
+            ".github",
+            "..a/b..",
+            "\u{645}\u{6cc}\u{200c}\u{62e}",
+            &long,
+        ] {
+            good.parse::<PlainPath>().unwrap();
+        }
+        let longer = format!("{long}a");
+        // It counts bytes, as every system does.
+        let wide = "\u{e9}".repeat(LONGEST_PATH / 2);
+        wide.parse::<PlainPath>().unwrap();
+        assert!(format!("{wide}a").parse::<PlainPath>().is_err());
+        for bad in [
+            "",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "./a",
+            "a/.",
+            "a/./b",
+            "a/../b",
+            "../a",
+            "a\nb",
+            "a\0b",
+            "a/\u{202e}b",
+            "\u{200b}",
+            &longer,
+        ] {
+            assert!(bad.parse::<PlainPath>().is_err(), "{bad:?}");
+        }
+        for (written, plain) in [("art/raw/", "art/raw"), ("a//b", "a/b"), ("a/./b", "a/b")] {
+            let written: RelativePath = written.parse().unwrap();
+            assert_eq!(PlainPath::try_from(&written).unwrap().as_str(), plain);
+        }
+    }
+
+    #[test]
     fn the_current_platform_is_known() {
         Target::current().as_str().parse::<Target>().unwrap();
     }
 
     #[test]
     fn a_newer_record_asks_for_an_update() {
-        for format in [0, 3] {
+        for format in [0, 4] {
             let record = format!(r#"{{"format":{format},"surprise":true}}"#);
             let error = ReleaseRecord::parse(record.as_bytes()).unwrap_err();
             assert!(error.message.contains("update Rampe"), "{error}");

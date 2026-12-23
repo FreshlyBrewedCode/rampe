@@ -20,7 +20,9 @@ rampe-core = { path = "../rampe-core" }
 serde_json = "1.0.157"
 
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
+hex = "=0.4.3"
 rampe-server = { path = "../rampe-server" }
 tempfile = "3.27.0"
 

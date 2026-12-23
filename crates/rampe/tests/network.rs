@@ -186,10 +186,7 @@ fn source_travels_only_when_asked_for() {
     there.add_source("[source]");
     let id = there.publish();
     // And one that isn't built for this platform.
-    let foreign = match cfg!(target_os = "macos") {
-        true => "linux-x86_64",
-        false => "macos-arm64",
-    };
+    let foreign = foreign();
     let manifest = there.path("project/rampe.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace(&common::target(), foreign)).unwrap();
@@ -269,6 +266,199 @@ fn source_travels_only_when_asked_for() {
     assert!(message.contains("expired"), "{message}");
     drop(server);
     here.json(0, &["fetch", &id, "--source"]);
+}
+
+fn foreign() -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    }
+}
+
+#[test]
+fn a_release_that_needs_building_says_so_everywhere() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    there.text(0, &["key", "create"]);
+    there.add_source(
+        "[source]\nneeds = \"a shell\"\nbuild = [\"sh\", \"build.sh\"]\nrun.play = [\"out/bin/app\"]",
+    );
+    let ready = there.publish();
+    let manifest = there.path("project/rampe.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let text = text.replace(&common::target(), foreign());
+    fs::write(&manifest, &text).unwrap();
+    let needs = there.publish();
+    let elsewhere = text.replace(
+        "needs =",
+        &format!("targets = [\"{}\"]\nneeds =", foreign()),
+    );
+    fs::write(&manifest, elsewhere).unwrap();
+    let elsewhere = there.publish();
+
+    let (server, link) = serve(&there);
+    here.json(0, &["source", "add", &link, "--yes"]);
+    let mut watch = Background::start(&here, &["watch"]);
+    let seen: Vec<_> = (0..3).map(|_| watch.line()).collect();
+    assert!(
+        seen.iter()
+            .all(|r| r["format"] == 3 && r["source"] == "lab")
+    );
+    assert!(seen.iter().all(|r| r["source_build"]["needs"] == "a shell"));
+    drop(watch);
+    let state = |id: &str| here.json(0, &["releases", "show", id])["state"].clone();
+    assert_eq!(state(&ready), "available");
+    assert_eq!(state(&needs), "building-not-allowed");
+    assert_eq!(state(&elsewhere), "not-for-this-platform");
+    for (id, line) in [
+        (
+            &needs,
+            "\nWhat building needs, in the words of its publisher on `lab`: \"a shell\"",
+        ),
+        (&elsewhere, "can be built only on"),
+    ] {
+        assert!(here.text(0, &["releases", "show", id]).contains(line));
+        for args in [
+            &["fetch", id.as_str()] as &[&str],
+            &["run", "hello", id],
+            &["run", "hello", id, "--fetch"],
+        ] {
+            let error = here.json(5, args);
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(line), "{args:?}: {message}");
+        }
+    }
+    here.json(0, &["fetch", &needs, "--source"]);
+    assert_eq!(state(&needs), "building-not-allowed");
+    here.json(0, &["releases", "unpack", &needs, "../copy"]);
+    assert!(here.path("copy/build.sh").exists());
+
+    // Without its source, nobody can ever build it.
+    let third = Machine::new();
+    third.json(0, &["source", "add", &link, "--yes"]);
+    for id in [&needs, &elsewhere] {
+        let record: Value = serde_json::from_slice(&fs::read(there.record(id)).unwrap()).unwrap();
+        let blob = record["payloads"][1]["sha256"].as_str().unwrap();
+        fs::remove_file(there.path("store/blobs").join(blob)).unwrap();
+    }
+    third.json(0, &["sync"]);
+    let shown = third.json(0, &["releases", "show", &needs]);
+    assert_eq!(shown["state"], "expired");
+    // Nothing recommends what can't be had, whichever way somebody asks.
+    let shown = third.text(0, &["releases", "show", &needs]);
+    assert!(shown.contains("is gone too") && shown.contains("unpacked"));
+    assert!(!shown.contains("--source") && !shown.contains("building needs"));
+    for args in [
+        &["fetch", needs.as_str()] as &[&str],
+        &["run", "hello", &needs],
+        &["run", "hello", &needs, "--fetch"],
+    ] {
+        let error = third.json(5, args);
+        let message = error["error"]["message"].as_str().unwrap();
+        let says_so = ["is gone too", "have expired"].iter();
+        assert!(
+            says_so.clone().any(|m| message.contains(m)),
+            "{args:?}: {message}"
+        );
+        assert!(!message.contains("--source"), "{args:?}: {message}");
+    }
+    let shown = third.json(0, &["releases", "show", &elsewhere]);
+    assert_eq!(shown["state"], "not-for-this-platform");
+    let error = third.json(5, &["run", "hello", &elsewhere]);
+    let error = error["error"]["message"].as_str().unwrap();
+    assert!(error.contains("is gone too"), "{error}");
+    // Here it still is.
+    here.json(0, &["sync"]);
+    assert_eq!(state(&needs), "building-not-allowed");
+    drop(server);
+}
+
+/// Somebody with the key signs what no Rampe writes. Nobody who reads it takes it for a release,
+/// and the one beside it is as good as ever.
+#[test]
+fn what_a_record_says_wrongly_of_its_source_is_refused_by_every_reader() {
+    let there = Machine::new();
+    there.text(0, &["key", "create"]);
+    there.add_source("[source]\nneeds = \"a shell\"\nrun.play = [\"sh\", \"app.sh\"]");
+    let bad = there.publish();
+    let good = there.publish();
+    let honest = [
+        there.record(&bad),
+        there.record(&bad).with_file_name("release.sig"),
+    ];
+    let honest = honest.map(|path| (fs::read(&path).unwrap(), path));
+    let (_server, address, link) = serve_at(&there, "127.0.0.1:0");
+    type Change = fn(&mut Value);
+    let cases: [(Change, &str); 9] = [
+        (|r| r["format"] = json!(2), "came with format 3"),
+        (|r| r["source"]["dir"] = json!("../../etc"), "relative path"),
+        (
+            |r| r["source"]["dir"] = json!(".git/hooks"),
+            "for a repository",
+        ),
+        (
+            |r| r["source"]["left_out"] = json!(["b", "a"]),
+            "not in order",
+        ),
+        (
+            |r| r["source"]["run"] = json!({"fly": ["sh"]}),
+            "not an action",
+        ),
+        (
+            |r| r["source"]["run"]["play"] = json!(["/bin/sh"]),
+            "relative path",
+        ),
+        (
+            |r| r["source"]["needs"] = json!("a\u{202e}b"),
+            "how text is shown",
+        ),
+        (|r| r["source"]["surprise"] = json!(1), "unknown field"),
+        (
+            |r| drop(r["payloads"].as_array_mut().unwrap().pop()),
+            "doesn't carry it",
+        ),
+    ];
+    for (change, reason) in cases {
+        there.sign_changed(&bad, change);
+        let has = |text: &Value| {
+            let text = text.as_str().unwrap();
+            assert!(text.contains(reason), "{reason}: {text}");
+        };
+        // Where it lies.
+        let verified = there.json(4, &["releases", "verify"]);
+        let all = verified["releases"].as_array().unwrap();
+        let found = |id: &str| all.iter().find(|r| r["release"] == *id).unwrap();
+        has(&found(&bad)["reason"]);
+        assert_eq!(found(&good)["ok"], true);
+        for args in [
+            &["releases", "show", &bad] as &[&str],
+            &["run", "hello", &bad],
+            &["fetch", &bad, "--source"],
+            &["releases", "unpack", &bad, "../copy"],
+        ] {
+            has(&there.json(4, args)["error"]["message"]);
+        }
+        // On the server's page.
+        let mut stream = TcpStream::connect(&address).unwrap();
+        let request = format!(
+            "GET /releases/hello/{bad} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+        assert!(page.contains("<h1>Refused</h1>"), "{page}");
+        // And at whoever asks the server.
+        let here = Machine::new();
+        here.json(0, &["source", "add", &link, "--yes"]);
+        let synced = here.json(0, &["sync"]);
+        let synced = &synced["sources"][0];
+        has(&synced["refused"][0]["reason"]);
+        assert_eq!(synced["new"].as_array().unwrap().len(), 1);
+        assert_eq!(synced["new"][0]["release"], *good);
+        assert!(!here.path("store/releases/lab/hello").join(&bad).exists());
+        for (bytes, path) in &honest {
+            fs::write(path, bytes).unwrap();
+        }
+    }
 }
 
 #[test]

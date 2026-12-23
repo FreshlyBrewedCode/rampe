@@ -285,7 +285,7 @@ impl Launcher {
             is_selected(release, self.release.as_ref()),
             !matches!(
                 release.state,
-                State::Ready | State::Available | State::Downloading { .. } | State::NeedsBuilding
+                State::Ready | State::Available | State::Downloading { .. }
             ),
             move |this, window, cx| this.show_release(id.clone(), window, cx),
             cx,
@@ -508,6 +508,21 @@ impl Launcher {
                 .test_support()
                 .child(text),
         );
+        // What somebody else wrote stands apart from what Rampe says.
+        let needs = release.needs().map(|(heading, text)| {
+            v_flex()
+                .id("needs")
+                .role(gpui_kit::Role::Note)
+                .aria_label(format!("{heading} {text}"))
+                .test_support()
+                .w_full()
+                .gap_1()
+                .pl_3()
+                .border_l_2()
+                .border_color(cx.theme().border)
+                .child(muted(heading, cx))
+                .child(div().child(text))
+        });
         v_flex()
             .w_full()
             .gap_3()
@@ -529,6 +544,7 @@ impl Launcher {
                     .max_w(px(420.))
             }))
             .child(state)
+            .children(needs)
             .children(further)
     }
 

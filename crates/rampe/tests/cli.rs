@@ -482,11 +482,7 @@ fn an_interrupted_unpacking_leaves_nothing() {
 fn source_goes_with_a_release_unless_told_otherwise() {
     let machine = Machine::new();
     machine.text(0, &["key", "create"]);
-    // As the documentation shows it, without what can't be published yet.
-    machine.add_source(
-        "[source]\ntargets = [\"linux-arm64\"]\nneeds = \"a shell\"\n\
-         build = [\"sh\", \"build.sh\"]\nrun.play = [\"sh\", \"app.sh\"]",
-    );
+    machine.add_source("[source]");
     let dry = machine.json(0, &["publish", "--dry-run"]);
     let files = [".gitignore", "app.sh", "build.sh", "rampe.toml"];
     assert_eq!(dry["source_payload"]["files"], files.len());
@@ -499,16 +495,12 @@ fn source_goes_with_a_release_unless_told_otherwise() {
     check(0, &["publish", "in a hook"], &hooked);
     let hooked: Value = serde_json::from_slice(&hooked.stdout).unwrap();
     assert_eq!(hooked, dry);
-    let left_out = json!(["targets", "needs", "build", "run"]);
-    assert_eq!(dry["source_payload"]["left_out"], left_out);
+    assert_eq!(dry["source_payload"]["unpublished"], json!([]));
+    assert_eq!(dry["source_build"], Value::Null);
     let output = machine.command(&["publish"]).output().unwrap();
     check(0, &["publish"], &output);
     let warning = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        warning.contains("`targets`, `needs`, `build`, `run`"),
-        "{warning}"
-    );
-    assert!(warning.contains("format 3"), "{warning}");
+    assert!(!warning.contains("[source]"), "{warning}");
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
@@ -520,6 +512,10 @@ fn source_goes_with_a_release_unless_told_otherwise() {
     let shown = machine.json(0, &["releases", "show", id]);
     assert_eq!(shown["source"], "local", "where it is from, as ever");
     assert_eq!(shown["source_payload"]["here"], true);
+    assert_eq!(
+        (&shown["format"], &shown["source_build"]),
+        (&json!(1), &Value::Null)
+    );
     let id = shown["release"].as_str().unwrap();
     let text = machine.text(0, &["releases", "show", id]);
     assert!(
@@ -552,6 +548,54 @@ fn source_goes_with_a_release_unless_told_otherwise() {
     let id = without["release"].as_str().unwrap();
     let error = machine.json(5, &["releases", "unpack", id, "../none"]);
     assert!(message(&error).contains("doesn't carry"), "{error}");
+}
+
+#[test]
+fn a_release_shows_how_its_source_is_built() {
+    let machine = Machine::new();
+    machine.text(0, &["key", "create"]);
+    machine.add_source(
+        "[source]\nexclude = [\"two words\", \"art\"]\ntargets = [\"linux-arm64\", \"macos-arm64\"]\n\
+         needs = \"a shell\"\nbuild = [\"sh\", \"build.sh\"]\nrun.play = [\"out/bin/app\", \"a b\"]",
+    );
+    fs::write(machine.path("project/two words"), "").unwrap();
+    fs::create_dir(machine.path("project/art")).unwrap();
+    fs::write(machine.path("project/art/raw"), "").unwrap();
+    let says = json!({
+        "left_out": ["art", "two words"], "targets": ["linux-arm64", "macos-arm64"],
+        "needs": "a shell", "build": ["sh", "build.sh"], "run": {"play": ["out/bin/app", "a b"]},
+    });
+    let lines = [
+        ["left out", "art, \"two words\""],
+        ["built on", "linux-arm64, macos-arm64"],
+        ["needs", "\"a shell\""],
+        ["build", "sh build.sh"],
+        ["run play", "out/bin/app \"a b\""],
+    ];
+    let is_shown = |text: &str| {
+        for [name, value] in lines {
+            let has = |line: &str| line.trim().starts_with(name) && line.ends_with(value);
+            assert!(text.lines().any(has), "{name}: {text}");
+        }
+    };
+    let dry = machine.json(0, &["publish", "--dry-run"]);
+    assert_eq!(dry["source_build"], says);
+    is_shown(&machine.text(0, &["publish", "--dry-run"]));
+    let published = machine.json(0, &["publish"]);
+    assert_eq!(published["format"], 3);
+    // `source` is where it is from, as ever.
+    assert_eq!(
+        (&published["source"], &published["source_build"]),
+        (&json!("local"), &says)
+    );
+    let id = published["release"].as_str().unwrap();
+    is_shown(&machine.text(0, &["releases", "show", id]));
+    let listed = machine.json(0, &["releases", "list"]);
+    assert_eq!(listed["releases"][0]["source_build"], says);
+    // The build for this platform is as good as any.
+    assert_eq!(published["state"], "ready");
+    machine.json(0, &["run", "hello", id]);
+    machine.json(0, &["releases", "verify", id]);
 }
 
 #[test]
@@ -790,7 +834,7 @@ fn what_does_not_fit_is_neither_published_nor_run() {
             "longer than 100",
         ),
         (|r| r["format"] = json!(1), "came with format 2"),
-        (|r| r["format"] = json!(3), "update Rampe"),
+        (|r| r["format"] = json!(4), "update Rampe"),
     ];
     for (change, reason) in cases {
         refused(&machine, &id, change, reason);

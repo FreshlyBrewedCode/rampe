@@ -11,9 +11,10 @@ use crate::archive::{self, Packed};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::git;
-use crate::manifest::{Build, Manifest, Source};
+use crate::manifest::{Build, Manifest};
 use crate::model::{
-    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, Target, Variant, size_text,
+    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, SourceBuild, Target,
+    Variant, size_text,
 };
 use crate::release::{self, Release};
 use crate::source::TrustedSource;
@@ -50,6 +51,10 @@ pub struct Plan {
     pub revision: Option<String>,
     /// What goes into the release as its source.
     pub source: Option<SourceTree>,
+    /// What it says about that, if anything. Then it has format 3.
+    pub source_build: Option<SourceBuild>,
+    /// Fields of `[source]` that it leaves out, because no action that they are for is in it.
+    pub unpublished: Vec<&'static str>,
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
@@ -76,7 +81,7 @@ pub fn plan(request: Request) -> Result<Plan> {
     }
     let head = git::head(&dir);
     let source = match &manifest.source {
-        Some(source) if !request.no_source => Some(source_tree(source, &dir)?),
+        Some(source) if !request.no_source => Some(SourceTree::list(&dir, &source.left_out()?)?),
         _ => None,
     };
     let commit = git::commit(&dir);
@@ -109,7 +114,7 @@ pub fn plan(request: Request) -> Result<Plan> {
             subject => subject.to_owned(),
         }
     });
-    let plan = Plan {
+    let mut plan = Plan {
         manifest,
         dir,
         targets,
@@ -119,20 +124,13 @@ pub fn plan(request: Request) -> Result<Plan> {
         commit,
         revision: request.revision,
         source,
+        source_build: None,
+        unpublished: Vec::new(),
     };
+    plan.describe_source()?;
     // Finds a bad title now and not after a long build.
     plan.check_texts()?;
     Ok(plan)
-}
-
-/// Refuses what the record couldn't say about it, and lists the rest.
-fn source_tree(source: &Source, dir: &Path) -> Result<SourceTree> {
-    if !source.exclude.is_empty() {
-        return Err(Error::invalid(
-            "`exclude` in [source] can't be published yet: the release couldn't say what was left out, and for whoever puts its files back into the repository that would look deleted. It comes with record format 3. Until then take it out of the manifest, or publish without source with --no-source",
-        ));
-    }
-    SourceTree::list(dir)
 }
 
 impl Plan {
@@ -143,6 +141,20 @@ impl Plan {
         self.revision
             .as_deref()
             .map_or(Ok(()), crate::model::check_revision)
+    }
+
+    fn describe_source(&mut self) -> Result<()> {
+        let (Some(tree), Some(section)) = (&self.source, &self.manifest.source) else {
+            return Ok(());
+        };
+        let actions = self.actions();
+        let (mut says, unpublished) = section.says_for(&actions)?;
+        says.dir = tree.dir().cloned();
+        says.check(&actions)?;
+        tree.check_programs(&says)?;
+        self.source_build = (!says.is_empty()).then_some(says);
+        self.unpublished = unpublished;
+        Ok(())
     }
 
     pub fn build(&self, target: &Target) -> &Build {
@@ -221,6 +233,7 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         variants: plan.variants(&actions),
         actions,
         payloads,
+        source_build: plan.source_build.clone(),
     };
     record.format = record.lowest_format();
     let signed = release::sign(&record, &key)?;

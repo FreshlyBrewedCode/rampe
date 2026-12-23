@@ -322,7 +322,7 @@ pub(crate) enum Offered {
 }
 
 /// Notes which files the source has lost, and forgets releases that are neither there nor here.
-/// `offered` also gets the file for this platform, if the release has one.
+/// `offered` also gets the file that this platform needs, if the release has one.
 ///
 /// Unless `all` of the source was looked at, nothing counts as lost.
 pub(crate) fn update_states(
@@ -337,8 +337,8 @@ pub(crate) fn update_states(
     for release in known {
         let id = ReleaseRef::from(release);
         let payloads = &release.record().payloads;
-        let build = release.record().build(&Target::current());
-        let offered = offered(&name(release), build.map(|p| &p.sha256));
+        let needed = release.record().needed_on(&Target::current());
+        let offered = offered(&name(release), needed.map(|p| &p.sha256));
         let is_there = offered == Offered::Files;
         if !is_there && !all {
             continue;

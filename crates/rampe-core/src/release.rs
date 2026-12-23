@@ -263,7 +263,11 @@ mod tests {
 
     /// Signs whatever it gets, as a publisher could that has the key and another program.
     fn sign_anything(key: &SecretKey, record: &impl Serialize) -> Unverified {
-        let bytes = serde_json::to_vec(record).unwrap();
+        sign_text(key, &serde_json::to_string(record).unwrap())
+    }
+
+    fn sign_text(key: &SecretKey, record: &str) -> Unverified {
+        let bytes = record.as_bytes().to_vec();
         let signature = SignatureFile {
             key: key.public().id(),
             signature: hex::encode(key.sign(&[CONTEXT, &bytes].concat())),
@@ -343,7 +347,7 @@ mod tests {
             ("/revision", json!("a\u{e0041}b"), "can't be seen"),
             ("/surprise", json!(1), "unknown field"),
             ("/format", json!(1), "came with format 2"),
-            ("/format", json!(3), "update Rampe"),
+            ("/format", json!(4), "update Rampe"),
         ] {
             let mut bad = good.clone();
             let (parent, name) = pointer.rsplit_once('/').unwrap();
@@ -359,6 +363,404 @@ mod tests {
             verify(sign_anything(&key, &bad), &[key.public()]),
             "requires a variant",
         );
+    }
+
+    /// The same as Rampe writes it, with what may be missing in formats 1 and 2.
+    fn as_written(record: Value) -> Value {
+        let record = ReleaseRecord::parse(record.to_string().as_bytes()).unwrap();
+        serde_json::to_value(record).unwrap()
+    }
+
+    /// A record that uses everything of format 3, and needs nothing of format 2.
+    fn record_with_source() -> Value {
+        let mut json = serde_json::to_value(record()).unwrap();
+        json["format"] = json!(3);
+        let mut source = json["payloads"][0].clone();
+        source["kind"] = json!("source");
+        source.as_object_mut().unwrap().remove("target");
+        json["payloads"].as_array_mut().unwrap().push(source);
+        json["source"] = json!({
+            "dir": "games/sunward", "left_out": ["art", "art-x/raw", "b"],
+            "targets": ["linux-x86_64"], "needs": "Godot 4.5 and Rust",
+            "build": ["tools/islands", "build"], "run": {"play": ["tools/islands", "solo"]},
+        });
+        json
+    }
+
+    #[test]
+    fn format_3_is_read_and_checked() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let good = record_with_source();
+        let release = check(&good).unwrap();
+        assert_eq!(release.record().lowest_format(), 3);
+        let again = sign(release.record(), &key).unwrap();
+        let written: Value = serde_json::from_slice(&again.record).unwrap();
+        assert_eq!(written["source"], good["source"]);
+        verify(again, &[key.public()]).unwrap();
+        // With everything of format 2 too.
+        let mut both = as_written(newer_record());
+        both["format"] = json!(3);
+        refused(check(&both), "as it needs only 2");
+        both["payloads"] = good["payloads"].clone();
+        both["source"] = good["source"].clone();
+        check(&both).unwrap();
+        // Each of these is something to say alone.
+        for (name, value) in [
+            ("dir", json!("a")),
+            ("left_out", json!(["a"])),
+            ("needs", json!("a")),
+            ("run", json!({"play": ["cargo", "run", ""]})),
+        ] {
+            let mut one = good.clone();
+            one["source"] = json!({name: value});
+            assert_eq!(check(&one).unwrap().record().lowest_format(), 3, "{name}");
+        }
+
+        // The limit counts bytes, as the systems do.
+        let wide = "\u{e9}".repeat(256);
+        let mut fits = good.clone();
+        fits["source"]["left_out"] = json!([wide]);
+        fits["source"]["build"] = json!([wide.replacen('\u{e9}', "a/", 1)]);
+        fits["source"]["dir"] = json!("\u{e9}".repeat(128));
+        check(&fits).unwrap();
+        let (long, longer) = (format!("{wide}a"), "r".repeat(201));
+        let deep = format!("{}a", "\u{e9}".repeat(128));
+        let many: Vec<_> = (0..1001).map(|n| format!("{n:04}")).collect();
+        let path = "must be a relative path";
+        let mut cases = vec![
+            ("/source/left_out", json!(["b", "a"]), "not in order"),
+            ("/source/left_out", json!(["a", "a"]), "twice"),
+            (
+                "/source/left_out",
+                json!(["a", "a-b", "a/b"]),
+                "in `a` already",
+            ),
+            (
+                "/source/left_out",
+                json!(["a", "a-b", "a/b/c/d"]),
+                "in `a` already",
+            ),
+            ("/source/left_out", json!(many), "1000 are allowed"),
+            ("/source/left_out", json!("a"), "can't be read"),
+            ("/source/left_out", json!([]), "in another way"),
+            ("/source/left_out", json!(null), "can't be read"),
+            ("/source/left_out", json!(["tools"]), "leaves out `tools/is"),
+            ("/source/left_out", json!(["Tools"]), "leaves out `tools/is"),
+            (
+                "/source/left_out",
+                json!(["tools/islands"]),
+                "leaves out `tools/is",
+            ),
+            (
+                "/source/left_out",
+                json!(["tools/islands/more"]),
+                "leaves out `tools/is",
+            ),
+            ("/source/dir", json!(null), "in another way"),
+            ("/source/dir", json!(deep), "longer than 256 bytes"),
+            ("/source/needs", json!(null), "in another way"),
+            ("/source/build", json!(null), "in another way"),
+            ("/source/targets", json!(null), "in another way"),
+            (
+                "/source/targets",
+                json!(["macos-arm64", "linux-x86_64"]),
+                "in another way",
+            ),
+            (
+                "/source/targets",
+                json!(["linux-x86_64", "linux-x86_64"]),
+                "in another way",
+            ),
+            (
+                "/source",
+                json!({"needs": "a", "run": {}}),
+                "in another way",
+            ),
+            ("/source", json!(null), "in another way"),
+            ("/source/build", json!([" "]), "without anything to see"),
+            (
+                "/source/run",
+                json!({"play": ["\u{200d}\u{a0}"]}),
+                "without anything to see",
+            ),
+            ("/source/dir", json!(1), "can't be read"),
+            ("/source/dir", json!(".git/hooks"), "for a repository"),
+            ("/source/dir", json!("a/.GIT"), "for a repository"),
+            ("/source/dir", json!("a/git~1/b"), "for a repository"),
+            ("/source/dir", json!(".g\u{200c}it"), "for a repository"),
+            ("/source/dir", json!(".git. "), "for a repository"),
+            ("/source/targets", json!([]), "is empty"),
+            ("/source/targets", json!(["windows"]), "not a known target"),
+            ("/source/targets", json!("linux-x86_64"), "can't be read"),
+            ("/source/needs", json!(""), "is empty"),
+            ("/source/needs", json!(longer), "longer than 200"),
+            ("/source/needs", json!("one\ntwo"), "single line"),
+            ("/source/needs", json!("a\u{1b}[2J"), "control characters"),
+            ("/source/needs", json!("a\u{202e}b"), "how text is shown"),
+            ("/source/needs", json!("a\u{200d}b"), "can't be seen"),
+            ("/source/run", json!({}), "without [source.run]"),
+            ("/source/run", json!([["a"]]), "can't be read"),
+            ("/source/run", json!({"fly": ["a"]}), "not an action"),
+            (
+                "/source/run",
+                json!({"play": ["a"], "fly": ["a"]}),
+                "not an action",
+            ),
+            ("/source/run", json!({"../x": ["a"]}), "not a valid id"),
+            ("/source/surprise", json!(null), "unknown field"),
+            ("/source", json!({}), "nothing in it"),
+            (
+                "/source",
+                json!({"dir": null, "left_out": [], "run": {}}),
+                "nothing in it",
+            ),
+            ("/source", json!({"build": ["a"]}), "without [source.run]"),
+            (
+                "/source",
+                json!({"targets": ["linux-x86_64"]}),
+                "without [source.run]",
+            ),
+            ("/source", json!("local"), "can't be read"),
+            ("/source", json!(["a", []]), "has a list where an object"),
+            ("/format", json!(1), "`source`, which came with format 3"),
+            ("/format", json!(2), "`source`, which came with format 3"),
+        ];
+        for bad in [
+            "",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "./a",
+            "a/.",
+            "a/./b",
+            "a/../b",
+            "../a",
+            "a\nb",
+            "a\0b",
+            "a/\u{202e}b",
+            "\u{200b}",
+        ] {
+            cases.push(("/source/dir", json!(bad), path));
+            cases.push(("/source/left_out", json!([bad]), path));
+            // A command has its own words for that one.
+            let path = if bad.contains('\0') { "NUL" } else { path };
+            cases.push(("/source/build", json!([bad]), path));
+            cases.push(("/source/run", json!({"play": [bad]}), path));
+        }
+        for (pointer, value) in [
+            ("/source/dir", json!(long)),
+            ("/source/left_out", json!([long])),
+            ("/source/build", json!([long])),
+        ] {
+            cases.push((pointer, value, "longer than 512 bytes"));
+        }
+        for pointer in ["/source/build", "/source/run/play"] {
+            cases.push((pointer, json!([]), "at least a program"));
+            cases.push((pointer, json!("make it"), "shell string"));
+            cases.push((pointer, json!(["sh", "a\0b"]), "NUL"));
+        }
+        for (pointer, value, reason) in cases {
+            let mut bad = good.clone();
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            println!("{pointer} {}", bad.pointer(pointer).unwrap());
+            refused(check(&bad), reason);
+        }
+        // A build can make what `run` starts. Without one it has to be there already.
+        let mut made = good.clone();
+        made["source"]["left_out"] = json!(["out"]);
+        made["source"]["run"] = json!({"play": ["out/app"]});
+        check(&made).unwrap();
+        made["source"].as_object_mut().unwrap().remove("build");
+        refused(check(&made), "leaves out `out/app`");
+        // What comes from the computer has nothing to do with it.
+        made["source"]["run"] = json!({"play": ["out"]});
+        check(&made).unwrap();
+        // It says how to build what isn't there.
+        let mut bad = good.clone();
+        bad["payloads"].as_array_mut().unwrap().pop();
+        refused(check(&bad), "doesn't carry it");
+        // Only something for agents.
+        let mut bad = both.clone();
+        bad["source"]["run"] = json!({"bench": ["a"]});
+        refused(check(&bad), "[source.run] are hidden");
+        bad["source"]["run"]["play"] = json!(["a"]);
+        check(&bad).unwrap();
+        // This program writes none of it either.
+        let mut lying = check(&good).unwrap().record().clone();
+        lying.format = 2;
+        assert!(sign(&lying, &key).unwrap_err().message.contains("needs 3"));
+    }
+
+    /// A release that was signed once has to be read by every later Rampe. So this text never
+    /// changes, also if something here begins to write times or numbers in another way.
+    const FORMAT_3: &str = r#"{
+        "format": 3, "app": {"id": "demo", "name": "Demo"},
+        "release": "r1", "version": "1", "title": "First", "notes": "",
+        "created": "2026-12-23T04:05:06.12Z", "commit": {"id": "3e4942a6", "dirty": false},
+        "revision": "dusk-study 4f2a1c9",
+        "actions": [
+            {"id": "play", "label": "Play", "default_variant": "split",
+                "run": {"linux-x86_64": {"command": ["run.sh"]}}},
+            {"id": "bench", "label": "Benchmark", "requires_variant": true, "hidden": true,
+                "run": {"linux-x86_64": {"command": ["run.sh", "", "two words"]}}}],
+        "variants": [
+            {"id": "split", "label": "Split", "args": [], "env": {}},
+            {"id": "long", "label": "Long", "actions": ["bench"], "args": ["10"],
+                "env": {"LOOK": ""}}],
+        "payloads": [
+            {"kind": "build", "target": "linux-x86_64",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "size": 1, "unpacked_size": 1},
+            {"kind": "source",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "size": 1, "unpacked_size": 1}],
+        "source": {"dir": "games/sunward", "left_out": ["art"],
+            "targets": ["linux-x86_64", "macos-arm64"], "needs": "Rust",
+            "build": ["cargo", "build"], "run": {"play": ["target/app"]}}
+    }"#;
+
+    #[test]
+    fn format_3_has_one_way_to_say_something() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        verify(sign_text(&key, FORMAT_3), &[key.public()]).unwrap();
+        let good: Value = serde_json::from_str(FORMAT_3).unwrap();
+        check(&good).unwrap();
+        // What may be missing: that isn't left out, and the other way round.
+        for (parent, name, value) in [
+            ("", "revision", Value::Null),
+            ("", "created", json!("2026-12-23T04:05:06.120Z")),
+            ("", "created", json!("2026-12-23T05:05:06.12+01:00")),
+            ("/actions/0", "hidden", json!(false)),
+            ("/actions/0", "requires_variant", json!(false)),
+            ("/actions/1", "default_variant", Value::Null),
+            ("/variants/0", "actions", Value::Null),
+            ("/payloads/1", "target", Value::Null),
+            ("/source", "dir", Value::Null),
+            ("/source", "left_out", json!([])),
+        ] {
+            let mut bad = good.clone();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            println!("{parent}/{name} {}", bad.pointer(parent).unwrap()[name]);
+            let part = parent.split('/').nth(1).unwrap_or(name);
+            refused(check(&bad), &format!("in `{part}` in another way"));
+        }
+        for (parent, name) in [
+            ("", "commit"),
+            ("/variants/0", "args"),
+            ("/variants/0", "env"),
+        ] {
+            let mut bad = good.clone();
+            let parts = bad.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            parts.remove(name).unwrap();
+            println!("no {parent}/{name}");
+            let part = parent.split('/').nth(1).unwrap_or(name);
+            refused(check(&bad), &format!("in `{part}` in another way"));
+        }
+        // Formats 1 and 2 accept all of these, now as before.
+        let mut old = good.clone();
+        old.as_object_mut().unwrap().remove("source");
+        old["format"] = json!(2);
+        old["revision"] = Value::Null;
+        old["created"] = json!("2026-12-23T05:05:06.12000+01:00");
+        old["actions"][0]["hidden"] = json!(false);
+        old["actions"][0]["requires_variant"] = json!(false);
+        old["actions"][1]["default_variant"] = Value::Null;
+        old["variants"][0] = json!({"id": "split", "label": "Split", "actions": null});
+        old["payloads"][1]["target"] = Value::Null;
+        old.as_object_mut().unwrap().remove("commit");
+        assert_eq!(check(&old).unwrap().record().format, 2);
+        let mut old = serde_json::to_value(record()).unwrap();
+        old.as_object_mut().unwrap().remove("commit");
+        old["payloads"][0]["target"] = json!("linux-x86_64");
+        old["variants"] = json!([{"id": "split", "label": "Split"}]);
+        assert_eq!(check(&old).unwrap().record().format, 1);
+        // Also one that says a higher format than it needs.
+        old["format"] = json!(2);
+        check(&old).unwrap();
+        old["format"] = json!(3);
+        refused(check(&old), "as it needs only 1");
+    }
+
+    /// Of two values with one name, one reader takes the last and another one the first. So the same
+    /// signed bytes would start two different programs.
+    #[test]
+    fn no_name_is_there_twice_in_format_3() {
+        let key = SecretKey::generate().unwrap();
+        let check = |text: &str| verify(sign_text(&key, text), &[key.public()]);
+        let mut good = as_written(newer_record());
+        let with_source = record_with_source();
+        for name in ["format", "payloads", "source"] {
+            good[name] = with_source[name].clone();
+        }
+        good["variants"][0]["env"] = json!({"LOOK": "high"});
+        let good = good.to_string();
+        check(&good).unwrap();
+        let of_action = r#""run":{"linux-x86_64":{"#;
+        for (at, more, name) in [
+            (
+                r#""run":{"play":["#,
+                r#""run":{"play":["evil"],"play":["#,
+                "play",
+            ),
+            (
+                r#""run":{"play":["#,
+                r#""run":{"pl\u0061y":["evil"],"play":["#,
+                "play",
+            ),
+            (r#""LOOK":"#, r#""LOOK":"low","LOOK":"#, "LOOK"),
+            (
+                of_action,
+                r#""run":{"linux-x86_64":{"command":["evil"]},"linux-x86_64":{"#,
+                "linux-x86_64",
+            ),
+            (r#""source":{"#, r#""source":null,"source":{"#, "source"),
+            (r#""needs":"#, r#""needs":"nothing","needs":"#, "needs"),
+            (r#""title":"#, r#""title":"x","title":"#, "title"),
+        ] {
+            assert!(good.contains(at), "{at}");
+            let bad = good.replacen(at, more, 1);
+            println!("{bad}");
+            refused(check(&bad), &format!("`{name}` is there twice"));
+        }
+        // The older formats let it through where the names are free, and still do.
+        let mut old = newer_record();
+        old["variants"][0]["env"] = json!({"LOOK": "high"});
+        let old = old.to_string();
+        let twice = old
+            .replacen(r#""LOOK":"#, r#""LOOK":"low","LOOK":"#, 1)
+            .replacen(
+                of_action,
+                r#""run":{"linux-x86_64":{"command":["other"]},"linux-x86_64":{"#,
+                1,
+            );
+        assert!(twice.len() > old.len() + 40);
+        assert_eq!(
+            check(&twice).unwrap().record(),
+            check(&old).unwrap().record()
+        );
+    }
+
+    #[test]
+    fn formats_1_and_2_have_no_source_whatever_its_value() {
+        let key = SecretKey::generate().unwrap();
+        let mut good = record_with_source();
+        let says = good.as_object_mut().unwrap().remove("source").unwrap();
+        for format in [1, 2] {
+            good["format"] = json!(format);
+            verify(sign_anything(&key, &good), &[key.public()]).unwrap();
+            for value in [says.clone(), json!({}), Value::Null, json!([]), json!("x")] {
+                let mut bad = good.clone();
+                bad["source"] = value;
+                let result = verify(sign_anything(&key, &bad), &[key.public()]);
+                refused(result, "`source`, which came with format 3");
+            }
+        }
     }
 
     /// The same record in both formats, with a second platform that only `second` runs on.
@@ -529,7 +931,7 @@ mod tests {
         let mut empty = good.clone();
         empty.payloads.clear();
         let mut newer = good;
-        newer.format = 3;
+        newer.format = 4;
         for (bad, reason) in [
             (titled, "control characters"),
             (empty, "no payload"),

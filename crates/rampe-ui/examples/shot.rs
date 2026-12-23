@@ -175,6 +175,16 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
             &data,
             on_release(&data, "A clock that"),
         ),
+        scene(
+            "60-needs-building",
+            &data,
+            on_release(&data, "A clock to build yourself"),
+        ),
+        scene(
+            "61-built-elsewhere",
+            &data,
+            on_release(&data, "A clock to build over"),
+        ),
         Scene {
             press: |window, cx| {
                 window.click("search", cx);

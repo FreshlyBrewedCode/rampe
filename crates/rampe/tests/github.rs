@@ -438,3 +438,120 @@ fn source_travels_through_a_repository_when_asked_for() {
         "{text}"
     );
 }
+
+#[test]
+fn what_a_release_says_about_its_source_travels_and_is_checked() {
+    let there = Machine::new();
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    there.add_source(
+        "[source]\nexclude = [\"art\"]\nneeds = \"a shell\"\nbuild = [\"sh\", \"build.sh\"]\nrun.play = [\"out/bin/app\"]",
+    );
+    fs::create_dir(there.path("project/art")).unwrap();
+    fs::write(there.path("project/art/raw"), "").unwrap();
+    // It has no build for this platform.
+    let manifest = there.path("project/rampe.toml");
+    let foreign = match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    };
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace(&common::target(), foreign)).unwrap();
+    let [bad, good] = [there.publish(), there.publish()];
+    give(&there, &github, &bad);
+    give(&there, &github, &good);
+
+    let here = Machine::new();
+    add(&here, &there, &github);
+    here.json(0, &["sync"]);
+    let shown = here.json(0, &["releases", "show", &good]);
+    let says = json!({
+        "left_out": ["art"], "needs": "a shell",
+        "build": ["sh", "build.sh"], "run": {"play": ["out/bin/app"]},
+    });
+    assert_eq!(
+        (&shown["format"], &shown["source_build"]),
+        (&json!(3), &says)
+    );
+    assert_eq!(
+        (&shown["source"], &shown["repository"], &shown["state"]),
+        (
+            &json!("apps"),
+            &json!(REPOSITORY),
+            &json!("building-not-allowed")
+        )
+    );
+    let error = here.json(5, &["run", "hello", &good, "--fetch"]);
+    assert!(
+        message(&error).ends_with("on `apps`: \"a shell\""),
+        "{error}"
+    );
+    here.json(0, &["fetch", &good, "--source"]);
+    here.json(0, &["releases", "unpack", &good, "../copy"]);
+    assert!(here.path("copy/build.sh").exists() && !here.path("copy/art").exists());
+
+    // A repository without the source has nothing left to build from.
+    let source = shown["payloads"][1]["sha256"].as_str().unwrap();
+    let there_still = there.path("store/blobs").join(source);
+    let bytes = fs::read(&there_still).unwrap();
+    github.change(|releases| {
+        for release in releases {
+            release.assets.retain(|asset| asset.name != source);
+        }
+    });
+    let third = Machine::new();
+    add(&third, &there, &github);
+    third.json(0, &["sync"]);
+    let state = |machine: &Machine| machine.json(0, &["releases", "show", &good])["state"].clone();
+    assert_eq!(state(&third), "expired");
+    let error = third.json(5, &["run", "hello", &good, "--fetch"]);
+    assert!(message(&error).ends_with("that is gone too"), "{error}");
+    here.json(0, &["sync"]);
+    assert_eq!(state(&here), "building-not-allowed", "it is here");
+    assert_eq!(fs::read(&there_still).unwrap(), bytes);
+
+    type Change = fn(&mut Value);
+    let cases: [(Change, &str); 5] = [
+        (|r| r["format"] = json!(2), "came with format 3"),
+        (|r| r["source"]["dir"] = json!("../x"), "relative path"),
+        (
+            |r| r["source"]["left_out"] = json!(["b", "a"]),
+            "not in order",
+        ),
+        (|r| r["source"]["run"] = json!({}), "without [source.run]"),
+        (|r| r["source"]["surprise"] = json!(1), "unknown field"),
+    ];
+    let record = there.record(&bad);
+    let files = [record.clone(), record.with_file_name("release.sig")];
+    let honest = files.clone().map(|path| fs::read(path).unwrap());
+    for (change, reason) in cases {
+        there.sign_changed(&bad, change);
+        // It can't be exported any more, so somebody puts it there by hand.
+        let error = there.json(4, &["releases", "export", &bad, "../export"]);
+        assert!(message(&error).contains(reason), "{reason}: {error}");
+        assert!(!there.path("export").exists());
+        github.change(|releases| {
+            let mut releases = releases.iter_mut();
+            let release = releases.find(|r| r.tag.ends_with(&bad)).unwrap();
+            for path in &files {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let asset = release.asset(name);
+                asset.bytes = fs::read(path).unwrap();
+                asset.size = asset.bytes.len() as u64;
+            }
+        });
+        let here = Machine::new();
+        add(&here, &there, &github);
+        let synced = here.json(0, &["sync"]);
+        let synced = &synced["sources"][0];
+        let refused = &synced["refused"][0];
+        assert_eq!(refused["release"], *bad);
+        let why = refused["reason"].as_str().unwrap();
+        assert!(why.contains(reason), "{reason}: {why}");
+        assert_eq!(synced["new"][0]["release"], *good);
+        assert!(!here.path("store/releases/apps/hello").join(&bad).exists());
+        for (path, bytes) in files.iter().zip(&honest) {
+            fs::write(path, bytes).unwrap();
+        }
+    }
+}
