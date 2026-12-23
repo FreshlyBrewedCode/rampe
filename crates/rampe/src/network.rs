@@ -246,9 +246,9 @@ pub fn source(store: &Store, command: Source, json: bool) -> Result<Output> {
         Source::Remove { name } => {
             let done = match store.added(&name) {
                 Ok(source) => output::source_done(store, &source, "removed")?,
+                Err(e) if e.kind == Kind::NotFound => return Err(e),
                 // It can still go. Nobody can say more about it than its name.
-                Err(e) if e.kind == Kind::Invalid => output::source_gone(&name),
-                Err(e) => return Err(e),
+                Err(_) => output::source_gone(&name),
             };
             store.remove_added(&name)?;
             if let Ok(Added::GitHub(again)) = store.added(&name) {
@@ -604,6 +604,7 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
     let name = linked.name().clone();
     let mut follow = Follow::new(linked.clone());
     let mut failing = false;
+    let mut said = None;
     loop {
         match follow.next(store) {
             Ok(synced) => {
@@ -611,9 +612,13 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                     eprintln!("`{name}` is back");
                 }
                 failing = false;
-                if let Some(why) = &synced.unfinished {
+                // It can stay like that for long.
+                if synced.unfinished != said
+                    && let Some(why) = &synced.unfinished
+                {
                     eprintln!("`{name}`: {why}");
                 }
+                said = synced.unfinished;
                 if news.send(synced).is_err() {
                     return;
                 }
@@ -630,6 +635,10 @@ fn follow(store: &Store, linked: Added, news: &mpsc::Sender<Synced>) {
                     eprintln!("warning: `{name}`: {why}. Trying again until it works");
                 }
                 failing = true;
+                // Some releases can have been learned all the same.
+                if news.send(Synced::default()).is_err() {
+                    return;
+                }
             }
         }
     }

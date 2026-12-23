@@ -23,7 +23,7 @@ use crate::files;
 use crate::github::Repository;
 use crate::model::{Action, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::report::{Received, Sending, check_file_path, dropped_path};
-use crate::repositories::Added;
+use crate::repositories::{Added, origin_of, write_origin};
 use crate::store::{Build, ReleaseRef, Store, StoreLock};
 
 /// How long an app may take to end after it was asked to, before it is killed.
@@ -389,6 +389,7 @@ fn create_run(store: &Store, record: &RunRecord) -> Result<(PathBuf, File)> {
     let lock = files::lock_file(&new.join("lock"))?;
     lock.lock().at(&new)?;
     files::write_synced(&new.join("run.json"), &json(record)?)?;
+    write_origin(&new, record.repository.as_ref())?;
     let dir = store.runs_dir().join(record.run.as_str());
     fs::rename(&new, &dir).at(&dir)?;
     files::sync_dir(&store.runs_dir())?;
@@ -800,8 +801,13 @@ impl Store {
         let read = || -> Result<RunRecord> {
             let path = dir.join("run.json");
             let bytes = fs::read(&path).at(&path)?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))
+            let mut record: RunRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))?;
+            // An older Rampe that changed the note has dropped it.
+            if record.repository.is_none() && record.received.is_none() {
+                record.repository = origin_of(&dir)?;
+            }
+            Ok(record)
         };
         let mut record = read()?;
         if record.outcome == Outcome::Running && !files::is_locked(&dir.join("lock"))? {
@@ -855,6 +861,12 @@ impl Store {
             let Some(mut record) = record.filter(|r| r.release.source == *before) else {
                 continue;
             };
+            if record.repository.is_none() {
+                let Ok(origin) = origin_of(&self.run_dir(&run)) else {
+                    continue;
+                };
+                record.repository = origin;
+            }
             let is_its_key = |key: &String| now.keys().iter().any(|k| k.id() == *key);
             // A build server and a repository can have the same key.
             if record.key.as_ref().is_none_or(is_its_key)

@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,37 @@ use crate::store::{Store, StoreLock};
 /// The steps of renaming a repository, from the first to the last. Not in the `rename.json` of
 /// build servers: an older Rampe would find nothing to do there and remove it half done.
 pub(crate) const REPOSITORY_RENAME: &str = "github/rename.json";
+
+/// Beside `release.json` and `run.json`: the repository that the release came from. A build server
+/// and a repository can have the same key, so the key alone doesn't tell. An older Rampe leaves the
+/// file alone, also where it writes `run.json` again without what it doesn't know.
+const ORIGIN: &str = "repository";
+
+/// The repository that a release or a run in this directory is from, if it is one. Fails if that
+/// is said and can't be read, so that it never passes for something else.
+pub(crate) fn origin_of(dir: &Path) -> Result<Option<Repository>> {
+    let path = dir.join(ORIGIN);
+    let bytes = match fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other.at(&path)?,
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let repository = text.trim_end().parse();
+    repository
+        .map(Some)
+        .map_err(|e: Error| Error::refused(format!("{}: {e}", path.display())))
+}
+
+pub(crate) fn write_origin(dir: &Path, repository: Option<&Repository>) -> Result<()> {
+    let path = dir.join(ORIGIN);
+    match repository {
+        Some(repository) => files::replace(&path, format!("{repository}\n").as_bytes()),
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at(&path),
+            _ => Ok(()),
+        },
+    }
+}
 
 /// A repository that somebody added to this store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,8 +265,7 @@ impl Store {
             ));
         }
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
-        self.finish_repository_rename(&lock)?;
+        self.finish_renames(&lock)?;
         self.check_free(&linked.name)?;
         let dir = self.root().join("github");
         fs::create_dir_all(&dir).at(&dir)?;
@@ -270,8 +300,7 @@ impl Store {
             return Ok(self.rename_source(from, to)?.into());
         }
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
-        self.finish_repository_rename(&lock)?;
+        self.finish_renames(&lock)?;
         let Added::GitHub(_) = self.added(from)? else {
             return Err(crate::linked::gone(from));
         };

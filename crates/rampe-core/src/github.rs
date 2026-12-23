@@ -202,6 +202,21 @@ fn rests_until(headers: &HeaderMap, now: Timestamp, least: Duration) -> Timestam
 /// In seconds. GitHub counts by the hour.
 const LONGEST_REST: i64 = 60 * 60;
 
+/// Whether a host is an address and no name, in any way of writing that some system reads as one,
+/// such as `127.1` or `0x7f000001`.
+fn is_number(host: &str) -> bool {
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let is_hex = |text: &str| text.chars().all(|c| c.is_ascii_hexdigit());
+    host.starts_with('[')
+        || !last.is_empty() && last.chars().all(|c| c.is_ascii_digit())
+        || last.strip_prefix("0x").is_some_and(is_hex)
+}
+
+fn is_this_computer(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 /// Where GitHub hands out a file, if that is an address that may be asked.
 fn storage_address(location: Option<&str>, api: &ServerUrl) -> std::result::Result<Uri, String> {
     let location = location.ok_or("without an address")?;
@@ -215,8 +230,14 @@ fn storage_address(location: Option<&str>, api: &ServerUrl) -> std::result::Resu
         return Err("to an address that can't be read".into());
     }
     let host = authority.host().to_ascii_lowercase();
-    // For tests. An answer from GitHub itself can't lead to this computer.
+    // For tests, whose GitHub is on this computer.
     let is_test = api.is_loopback() && is_loopback(&host);
+    // GitHub names its storage. An address in numbers can be of something on this computer or
+    // beside it. A name can still lead there, which isn't looked at: whatever answers needs a
+    // certificate for that name, and its files still have to be the signed ones.
+    if !is_test && (is_number(&host) || is_this_computer(&host)) {
+        return Err("to an address that isn't a public name".into());
+    }
     if scheme != "https" && !(scheme == "http" && is_test) {
         return Err("to an address without https".into());
     }
@@ -243,6 +264,8 @@ pub struct GitHub {
     storage: Agent,
     /// What was listed last. A release that isn't in here is asked for by its tag.
     listed: Mutex<BTreeMap<(Id, Id), Files>>,
+    /// The shortest rest after it was asked too often.
+    least_rest: Duration,
 }
 
 /// One page of the list of releases.
@@ -264,6 +287,7 @@ impl GitHub {
             agent: patience.agent(),
             storage: patience.agent(),
             listed: Mutex::default(),
+            least_rest: LEAST_REST,
         }
     }
 
@@ -348,7 +372,7 @@ impl GitHub {
         if !too_often {
             return self.failed(format!("it answered {status}"));
         }
-        let until = rests_until(&headers, files::now(), LEAST_REST);
+        let until = rests_until(&headers, files::now(), self.least_rest);
         Error {
             rests_until: Some(until),
             ..self.failed(format!(
@@ -570,6 +594,8 @@ pub enum Unfinished {
     OutOfTime,
     /// The list changed while it was read, or never comes to an end.
     Unsteady,
+    /// Releases are in the list, and GitHub says that their records aren't there.
+    Missing,
 }
 
 impl fmt::Display for Unfinished {
@@ -588,6 +614,9 @@ impl fmt::Display for Unfinished {
             Unfinished::OutOfTime => {
                 f.write_str("it took too long, the rest comes with the next sync")
             }
+            Unfinished::Missing => f.write_str(
+                "GitHub lists a release and doesn't find its files. It is asked for them again next time",
+            ),
             Unfinished::Unsteady => f.write_str(
                 "the list of releases changed while it was read, so nothing counts as gone this time",
             ),
@@ -743,6 +772,8 @@ pub struct Pace {
     pub all: Duration,
     /// After an error. Doubles with each one, up to `every`.
     pub rest: Duration,
+    /// After GitHub was asked too often, at least. Doubles each time in a row, up to an hour.
+    pub least_rest: Duration,
 }
 
 impl Default for Pace {
@@ -753,6 +784,7 @@ impl Default for Pace {
             every: Duration::from_secs(5 * 60),
             all: Duration::from_secs(60 * 60),
             rest: Duration::from_secs(10),
+            least_rest: LEAST_REST,
         }
     }
 }
@@ -782,7 +814,10 @@ pub(crate) struct Follow {
 
 impl Follow {
     pub(crate) fn new(linked: LinkedRepository, pace: Pace) -> Self {
-        let github = Arc::new(GitHub::new(&linked, pace.patience));
+        let github = Arc::new(GitHub {
+            least_rest: pace.least_rest,
+            ..GitHub::new(&linked, pace.patience)
+        });
         Follow {
             source: linked.through(&github),
             github,
@@ -849,13 +884,15 @@ impl Follow {
             let mut synced = self.keep(store, look.end, deadline)?;
             self.left = matches!(
                 synced.unfinished,
-                Some(Unfinished::AskedTooOften { .. } | Unfinished::OutOfTime)
+                Some(
+                    Unfinished::AskedTooOften { .. } | Unfinished::OutOfTime | Unfinished::Missing
+                )
             );
             self.refusals = match &mut synced.unfinished {
                 Some(Unfinished::AskedTooOften { until }) => {
                     // Longer each time if GitHub goes on saying no, as its documentation asks.
                     let now = files::now();
-                    let least = LEAST_REST * 2u32.saturating_pow(self.refusals);
+                    let least = self.pace.least_rest * 2u32.saturating_pow(self.refusals);
                     *until = (*until).max(rests_until(&HeaderMap::new(), now, least));
                     let rest = Duration::try_from(until.duration_since(now)).unwrap_or(least);
                     self.due = Instant::now() + rest;
@@ -883,6 +920,7 @@ impl Follow {
         let mut names: Vec<_> = names.collect();
         names.sort_by(|a, b| b.1.cmp(&a.1));
         let mut end = end;
+        let mut missing = false;
         let refused = &mut self.refused;
         let source = &self.source;
         let kept = keep_new(store, &added, names.into_iter(), |app, release| {
@@ -909,6 +947,11 @@ impl Follow {
                     }
                     Err(e)
                 }
+                // The list has it. So it isn't gone, and the list will say nothing new about it.
+                Err(e) if e.kind == Kind::NotFound => {
+                    missing = true;
+                    Ok(None)
+                }
                 other => other.map(Some),
             }
         })?;
@@ -924,9 +967,14 @@ impl Follow {
                 Some(_) => Offered::Files,
             },
         )?;
-        let mut synced = kept.synced;
+        // One error of many. That GitHub wants to be left alone counts more, and the next look
+        // meets the error again.
+        let mut synced = match why_rests(&end) {
+            Some(_) => kept.synced,
+            None => kept.done()?,
+        };
         synced.unfinished = match end {
-            End::Complete => None,
+            End::Complete => missing.then_some(Unfinished::Missing),
             End::Stopped(why) => Some(why),
         };
         Ok(synced)
@@ -941,14 +989,42 @@ mod tests {
     fn a_file_is_only_asked_for_where_it_may_be() {
         let github = ServerUrl::github();
         let ask = |to: &str| storage_address(Some(to), &github);
-        let good = "https://storage.example.com/a/b?sig=x%2Fy&se=1";
-        assert_eq!(ask(good).unwrap().to_string(), good);
+        for good in [
+            "https://storage.example.com/a/b?sig=x%2Fy&se=1",
+            // A name can lead anywhere, and looks like this.
+            "https://10.0.0.1.example.com/a",
+            "https://localhost.example.com/a",
+            "https://0xcafe.example.com/a",
+        ] {
+            assert_eq!(ask(good).unwrap().to_string(), good);
+        }
         for bad in [
             "http://storage.example.com/a",
             // What a test may do, and GitHub may not.
             "http://127.0.0.1:80/a",
             "http://localhost/a",
             "http://[::1]/a",
+            "https://127.0.0.1/a",
+            "https://[::1]/a",
+            "https://[::]/a",
+            "https://[::ffff:10.0.0.1]/a",
+            "https://[fe80::1]/a",
+            "https://[fd00::1]/a",
+            "https://0.0.0.0/a",
+            "https://10.0.0.1/a",
+            "https://172.16.0.1/a",
+            "https://192.168.1.1/a",
+            "https://169.254.169.254/a",
+            "https://100.64.0.1/a",
+            "https://192.168.1.1./a",
+            // Other ways to write one, which some systems read.
+            "https://127.1/a",
+            "https://2130706433/a",
+            "https://0x7f000001/a",
+            "https://0177.0.0.0x1/a",
+            "https://localhost/a",
+            "https://LOCALHOST./a",
+            "https://apps.localhost/a",
             "https://api.github.com/repos/owner/apps/releases/assets/1",
             "https://API.github.com:443/x",
             "https://api.github.com:443@storage.example.com/a",
@@ -964,6 +1040,8 @@ mod tests {
         for (to, may) in [
             ("http://127.0.0.1:7001/a", true),
             ("http://127.0.0.1:7000/a", false),
+            ("https://10.0.0.1/a", false),
+            ("https://[fe80::1]/a", false),
             ("http://storage.example.com/a", false),
         ] {
             assert_eq!(storage_address(Some(to), &test).is_ok(), may, "{to}");

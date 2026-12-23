@@ -193,12 +193,11 @@ impl FollowServer {
         let names = names.map(|r| (r.app.clone(), r.release.clone()));
         let start = Instant::now();
         let (mut asked, mut learned) = (0, 0);
+        let mut more = false;
         let kept = keep_new(store, &added, names.clone(), |app, release| {
             if asked == self.bounds.releases || start.elapsed() > self.bounds.time {
-                return Err(Error::unreachable(format!(
-                    "{}: it offers more than can be read at once. {learned} releases are new here, sync again for the rest",
-                    self.linked.url,
-                )));
+                more = true;
+                return Ok(None);
             }
             asked += 1;
             let release = self.source.verified(app, release)?;
@@ -214,7 +213,14 @@ impl FollowServer {
                 (true, _) => Offered::Files,
             }
         })?;
-        Ok(kept.synced)
+        let synced = kept.done()?;
+        if more {
+            return Err(Error::unreachable(format!(
+                "{}: it offers more than can be read at once. {learned} releases are new here, sync again for the rest",
+                self.linked.url,
+            )));
+        }
+        Ok(synced)
     }
 }
 
@@ -222,10 +228,30 @@ pub(crate) struct Kept {
     /// All releases of this source that are here now.
     pub known: Vec<Release>,
     pub synced: Synced,
+    /// The first error with one of them. The others were asked for all the same.
+    failed: Option<Error>,
 }
 
+impl Kept {
+    /// What was learned, or the error that kept it from being all.
+    pub(crate) fn done(self) -> Result<Synced> {
+        let new = self.synced.new.len();
+        match self.failed {
+            None => Ok(self.synced),
+            Some(e) if new == 0 => Err(e),
+            Some(e) => Err(Error {
+                message: format!("{}. Others were learned all the same: {new}", e.message),
+                ..e
+            }),
+        }
+    }
+}
+
+/// So many errors in a row are about the source and not about its releases.
+const MOST_FAILURES: usize = 3;
+
 /// Keeps the verified releases among these that aren't here yet. `ask` gets one, or nothing if it
-/// has to wait for another time.
+/// has to wait for another time. One that can't be got doesn't keep the others from being learned.
 pub(crate) fn keep_new(
     store: &Store,
     added: &Added,
@@ -235,12 +261,26 @@ pub(crate) fn keep_new(
     let mut known = store.trusted(added.name())?.releases()?.releases;
     let have: BTreeSet<(Id, Id)> = known.iter().map(name).collect();
     let mut synced = Synced::default();
+    let mut failed = None;
+    let mut failures = 0;
     for (app, release) in names {
         if have.contains(&(app.clone(), release.clone())) {
             continue;
         }
-        let kept = match ask(&app, &release) {
+        let asked = ask(&app, &release);
+        failures = match &asked {
+            Err(e) if !matches!(e.kind, Kind::NotFound | Kind::Refused) => failures + 1,
+            _ => 0,
+        };
+        let kept = match asked {
             Ok(None) => continue,
+            Err(e) if failures > 0 => {
+                failed.get_or_insert(e);
+                if failures == MOST_FAILURES {
+                    break;
+                }
+                continue;
+            }
             Ok(Some(release)) => {
                 let lock = store.lock_for(added)?;
                 store.keep_record(&lock, &release).map(|()| release)
@@ -261,7 +301,11 @@ pub(crate) fn keep_new(
         }
     }
     known.extend(synced.new.iter().cloned());
-    Ok(Kept { known, synced })
+    Ok(Kept {
+        known,
+        synced,
+        failed,
+    })
 }
 
 fn name(release: &Release) -> (Id, Id) {

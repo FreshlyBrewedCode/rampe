@@ -265,13 +265,20 @@ impl Store {
     /// Trusts a build server from now on.
     pub fn add_source(&self, linked: &Linked) -> Result<()> {
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
+        self.finish_renames(&lock)?;
         self.check_free(&linked.name)?;
         let dir = self.root().join("sources");
         fs::create_dir_all(&dir).at(&dir)?;
         self.forget_removed(&lock, &linked.name, &|_, _| false)?;
         self.write_preparing(&lock, linked)?;
         self.write_source(&lock, linked)
+    }
+
+    /// Both kinds, for whoever gives a source a name. Until a rename is finished it isn't sure
+    /// which names are free.
+    pub(crate) fn finish_renames(&self, lock: &StoreLock) -> Result<()> {
+        self.finish_rename(lock)?;
+        self.finish_repository_rename(lock)
     }
 
     /// Whether a source can get this name.
@@ -403,7 +410,7 @@ impl Store {
     /// store after a crash does the rest.
     pub fn rename_source(&self, from: &Id, to: &Id) -> Result<Linked> {
         let lock = self.lock()?;
-        self.finish_rename(&lock)?;
+        self.finish_renames(&lock)?;
         self.source(from)?;
         self.check_free(to)?;
         self.check_movable(&lock, from, to)?;
@@ -641,17 +648,20 @@ impl Store {
             return TrustedSource::local(self);
         }
         let directory = Directory::new(self.root(), name.clone());
-        let source = |keys: &[PublicKey]| TrustedSource::new(name.clone(), keys.into(), directory);
         match self.added(name) {
             Ok(added) => {
-                let source = source(added.keys());
-                Ok(match added.repository() {
-                    Some(repository) => source.in_repository(repository.clone()),
+                let repository = added.repository().cloned();
+                let directory = directory.only_from(repository.clone());
+                let source = TrustedSource::new(name.clone(), added.keys().into(), directory);
+                Ok(match repository {
+                    Some(repository) => source.in_repository(repository),
                     None => source,
                 })
             }
             // A file about a repository that can't be read is no reason to stop anything else.
-            Err(e) if e.kind == Kind::NotFound || !self.has_source(name) => Ok(source(&[])),
+            Err(e) if e.kind == Kind::NotFound || !self.has_source(name) => {
+                Ok(TrustedSource::new(name.clone(), Vec::new(), directory))
+            }
             Err(e) => Err(e),
         }
     }

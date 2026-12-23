@@ -696,6 +696,12 @@ impl Store {
         if let Some(why) = record.why_it_stays() {
             return Err(Error::invalid(format!("{run} can't be sent: {why}")));
         }
+        let source = &record.release.source;
+        if !self.has_source(source) && self.has_repository(source) {
+            return Err(Error::invalid(format!(
+                "{run} can't be sent: `{source}` is a repository on GitHub, where nobody takes reports"
+            )));
+        }
         let asked = effort == Effort::Asked;
         let mut whole = asked && !(record.is_sent() && record.has_had_note());
         let mut note = !whole && (asked || record.is_due(effort) && !record.is_waiting());

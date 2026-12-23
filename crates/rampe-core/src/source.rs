@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -15,6 +15,7 @@ use crate::github::Repository;
 use crate::keys::PublicKey;
 use crate::model::{BlobId, Id, Payload};
 use crate::release::{RECORD_LIMIT, Release, SIGNATURE_LIMIT, Unverified};
+use crate::repositories::origin_of;
 use crate::store::{ReleaseRef, Store};
 
 /// Fetches bytes. Implementations check nothing, everything they return is checked by the caller.
@@ -32,12 +33,45 @@ pub trait Source {
 pub struct Directory {
     root: PathBuf,
     source: Id,
+    /// If only what came from the source as it is now counts: the repository that it is, or
+    /// nothing for a build server.
+    origin: Option<Option<Repository>>,
 }
 
 impl Directory {
     pub fn new(store_root: impl Into<PathBuf>, source: Id) -> Self {
         let root = store_root.into();
-        Directory { root, source }
+        Directory {
+            root,
+            source,
+            origin: None,
+        }
+    }
+
+    /// Refuses what came from another kind of source with the same name. Its key can be the same.
+    pub(crate) fn only_from(self, repository: Option<Repository>) -> Self {
+        let origin = Some(repository);
+        Directory { origin, ..self }
+    }
+
+    fn check_origin(&self, dir: &Path) -> Result<()> {
+        let Some(now) = &self.origin else {
+            return Ok(());
+        };
+        let before = origin_of(dir)?;
+        if before == *now {
+            return Ok(());
+        }
+        let words = |what: &Option<Repository>| match what {
+            Some(repository) => format!("the repository {repository} on GitHub"),
+            None => "a build server".to_owned(),
+        };
+        Err(Error::refused(format!(
+            "it came from {}, and `{}` is {} now. It counts again when that has it too",
+            words(&before),
+            self.source,
+            words(now)
+        )))
     }
 
     fn records(&self) -> PathBuf {
@@ -81,7 +115,8 @@ impl Source for Directory {
 
     fn signed_record(&self, app: &Id, release: &Id) -> Result<Unverified> {
         let dir = self.records().join(app.as_str()).join(release.as_str());
-        read_signed(&dir).map_err(|e| {
+        let read = self.check_origin(&dir).and_then(|()| read_signed(&dir));
+        read.map_err(|e| {
             if dir.is_dir() {
                 return e;
             }
@@ -99,7 +134,7 @@ impl Source for Directory {
 }
 
 /// Reads the two files of a release directory.
-pub(crate) fn read_signed(dir: &std::path::Path) -> Result<Unverified> {
+pub(crate) fn read_signed(dir: &Path) -> Result<Unverified> {
     Ok(Unverified {
         record: files::read_small(&dir.join("release.json"), RECORD_LIMIT)?,
         signature: files::read_small(&dir.join("release.sig"), SIGNATURE_LIMIT)?,

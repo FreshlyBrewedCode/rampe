@@ -355,3 +355,43 @@ fn a_new_release_is_watched() {
     here.json(0, &["source", "remove", "apps"]);
     until("it ends", || child.try_wait().unwrap().is_some());
 }
+
+#[test]
+fn a_repository_whose_file_is_beyond_reading_can_go() {
+    let here = Machine::new();
+    let file = here.path("store/github/broken.toml");
+    here.text(0, &["source", "list"]);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // Too large, no text, and not for this user. Root may read the last one.
+    let bad: [(Vec<u8>, u32); 3] = [
+        (b"x".repeat(2_000_000), 0o600),
+        (vec![0xff, 0xfe], 0o600),
+        (b"?".to_vec(), 0),
+    ];
+    for (bytes, mode) in bad {
+        fs::write(&file, bytes).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(&file, mode).unwrap();
+        let removed = here.json(0, &["source", "remove", "broken"]);
+        assert_eq!(removed["source"]["name"], "broken", "{removed}");
+        assert!(!file.exists());
+    }
+    here.json(3, &["source", "remove", "broken"]);
+}
+
+/// GitHub lists it and doesn't have its files yet.
+#[test]
+fn a_release_that_is_not_there_yet_is_said() {
+    let [here, there] = [Machine::new(), Machine::new()];
+    let github = GitHub::start();
+    there.text(0, &["key", "create"]);
+    let release = there.publish();
+    give(&there, &github, &release);
+    add(&here, &there, &github);
+    github.lie(|asked| asked.path.contains("/assets/").then(|| Answer::new(404)));
+    let synced = here.json(0, &["sync"]);
+    assert_eq!(synced["sources"][0]["unfinished"]["why"], "missing");
+    let text = here.text(0, &["sync"]);
+    assert!(text.contains("doesn't find its files"), "{text}");
+    assert!(!text.contains("no Rampe release yet"), "{text}");
+}

@@ -847,3 +847,26 @@ fn an_answer_for_an_old_name_changes_nothing() {
         }
     }
 }
+
+/// A repository can have had the name before, with the same key: one computer that serves its
+/// releases and exports them has only one.
+#[test]
+fn a_release_from_a_repository_is_the_servers_once_that_offers_it() {
+    let machine = Machine::new();
+    let release = machine.publish("demo", "First", b"data");
+    let linked = machine.linked("lab", machine.serve_openly());
+    let launcher = Launcher::new();
+    launcher.add(&linked);
+    sync::sync(&launcher.store, &linked).unwrap();
+    let dir = launcher.store.root().join("releases/lab/demo");
+    let origin = dir
+        .join(release.record().release.as_str())
+        .join("repository");
+    assert!(!origin.exists());
+    fs::write(&origin, "owner/apps\n").unwrap();
+    let listing = launcher.store.trusted(&id("lab")).unwrap().releases();
+    assert_eq!(listing.unwrap().refused.len(), 1);
+    assert_eq!(sync::sync(&launcher.store, &linked).unwrap().new.len(), 1);
+    assert!(!origin.exists());
+    assert_eq!(titles(&launcher.store, "lab"), ["First"]);
+}

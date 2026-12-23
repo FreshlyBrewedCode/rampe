@@ -733,11 +733,16 @@ fn releases_from_github_are_there_and_start() {
     let run = &data.all_runs()[0];
     assert!(run.sending.is_none() && !run.reports);
     // Its files go, and it is still on offer.
+    github.asked();
     let remove = Intent::Remove(Where::Here, release.clone());
     desk.engine.send(remove);
     desk.until("available again", |d| {
         state(d, &release) == Some(State::Available)
     });
+    // GitHub counts each question. The window itself asks only for the list.
+    let asked = github.asked();
+    let is_for_files = |path: &str| path.contains("/assets/") || path.contains("/tags/");
+    assert!(!asked.iter().any(|a| is_for_files(&a.path)), "{asked:?}");
 
     // One that can't be read is no reason to show nothing.
     fs::write(here.root().join("github/broken.toml"), "?").unwrap();

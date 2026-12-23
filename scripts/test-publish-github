@@ -11,7 +11,7 @@ export HOME=$top/home GH=$top/github
 unset XDG_DATA_HOME RAMPE_STORE GH_TOKEN GITHUB_TOKEN
 mkdir "$HOME" "$top/bin" "$GH"
 # It must never decide where something goes.
-export GH_REPO=somebody/else
+export GH_REPO=somebody/else GH_HOST=attacker.example
 
 store() { "$rampe" --store "$top/store" "$@"; }
 mkdir -p "$top/project/out"
@@ -46,9 +46,10 @@ home, args = os.environ["GH"], sys.argv[1:]
 with open(f"{home}/log", "a") as file: file.write(json.dumps(args) + "\n")
 def broken(what): return os.path.exists(f"{home}/fail-{what}")
 def stop(text): sys.exit(text)
-if os.environ.get("GH_REPO"): stop("GH_REPO is set")
+for name in ("GH_REPO", "GH_HOST"):
+    if name in os.environ: stop(f"{name} is set")
 what, tag, rest = args[1], args[2], args[3:]
-if args[0] != "release" or rest[rest.index("--repo") + 1] != "owner/apps": stop(f"unexpected: {args}")
+if args[0] != "release" or rest[rest.index("--repo") + 1] != "github.com/owner/apps": stop(f"unexpected: {args}")
 path = f"{home}/release.json"
 there = json.load(open(path)) if os.path.exists(path) else None
 if what == "view":
@@ -74,6 +75,20 @@ elif what == "edit":
 else: stop(f"unexpected: {args}")
 PY
 chmod +x "$top/bin/gh"
+# As old as the one of macOS, and it fails where a test says so.
+cat >"$top/bin/python3" <<SH
+#!/bin/sh
+[ "\$1" = -I ] || exec "$(type -P python3)" "\$@"
+shift
+exec "$(type -P python3)" -I -c '
+import hashlib, os, runpy, sys
+hashlib.__dict__.pop("file_digest", None)
+def broken(*_): raise TypeError("broken")
+if os.path.exists(os.environ["GH"] + "/fail-hash"): hashlib.sha256 = broken
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "\$@"
+SH
+chmod +x "$top/bin/python3"
 
 fresh() { rm -rf "$GH"; mkdir "$GH"; }
 publish() { PATH=$top/bin:$PATH "$script" "$@" >"$top/output" 2>&1; }
@@ -114,6 +129,14 @@ bad "a record that isn't one" "can't be read" 'echo "?" >release.json'
 bad "a record without an app" "lacks something" 'echo "{}" >release.json'
 bad "an app that is no id" "is no id" 'sed -i.old "s/\"id\":\"demo\"/\"id\":\"..\/x\"/;s/\"id\": \"demo\"/\"id\": \"..\/x\"/" release.json; rm release.json.old'
 
+what="doesn't call a directory bad because of its own mistake"
+fresh; : >"$GH/fail-hash"
+! publish "$good" --repo owner/apps || wrong "went on"
+grep -qF "says nothing about whether" "$top/output" || wrong "doesn't say so"
+! grep -qF "is not what" "$top/output" || wrong "says it is bad"
+[ ! -e "$GH/log" ] || wrong "asked GitHub"
+echo "ok $what"
+
 what="a dry run asks nobody"
 fresh
 publish "$good" --repo owner/apps --dry-run || wrong "failed"
@@ -141,7 +164,7 @@ for how in "upload:GitHub didn't take all" "quietly:other files than were sent" 
   fresh; : >"$GH/fail-${how%%:*}"
   ! publish "$good" --repo owner/apps || wrong "says it worked"
   grep -qF "${how#*:}" "$top/output" || wrong "doesn't say why"
-  grep -qF "gh release delete $tag --repo owner/apps" "$top/output" || wrong "doesn't say how to remove it"
+  grep -qF "gh release delete $tag --repo github.com/owner/apps" "$top/output" || wrong "doesn't say how to remove it"
   [[ $(state) == "[\"$tag\", true, "* ]] || wrong "$(state)"
   ! publish "$good" --repo owner/apps || wrong "went on with a draft"
   grep -qF "has a draft with the tag" "$top/output" || wrong "doesn't say that there is a draft"
