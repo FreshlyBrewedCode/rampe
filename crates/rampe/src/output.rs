@@ -14,8 +14,8 @@ use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::{Linked, Preparation};
 use rampe_core::model::{
-    Action, Id, Payload, PlainPath, ReleaseRecord, SourceBuild, Target, Variant, is_deceptive,
-    size_text as size,
+    Action, Id, Payload, PlainPath, ReleaseRecord, SourceBuild, Target, Variant, arguments,
+    is_deceptive, size_text as size,
 };
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
@@ -101,22 +101,6 @@ fn brief(text: &str) -> String {
         short.push_str(" …");
     }
     short
-}
-
-/// Arguments as one line in which each can be told from the next, whatever is in it.
-fn arguments(args: &[String]) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
-    let shown = args.iter().map(|arg| match arg.is_empty() {
-        false if arg.chars().all(plain) => arg.clone(),
-        // What Rust shows as it is although it can't be seen.
-        _ => (format!("{arg:?}").chars())
-            .map(|c| match is_deceptive(c) {
-                true => c.escape_unicode().to_string(),
-                false => c.to_string(),
-            })
-            .collect(),
-    });
-    shown.collect::<Vec<_>>().join(" ")
 }
 
 fn to_json(value: &impl Serialize) -> Value {
@@ -1307,24 +1291,6 @@ mod tests {
         assert_eq!(lines[0], format!("a    {long}  end"));
         assert_eq!(lines[1], format!("bcd  one{}end", " ".repeat(WIDEST - 1)));
         assert_eq!(lines[2..], ["     | two", "     | ", "     | four"]);
-    }
-
-    #[test]
-    fn arguments_are_told_apart() {
-        let args = [
-            "--seed=7",
-            "",
-            "two words",
-            "a\"b'c",
-            "\u{1b}[2J\n| ok\u{202e}",
-            "\u{3164}",
-        ];
-        let text = arguments(&args.map(str::to_owned));
-        assert_eq!(
-            text,
-            r#"--seed=7 "" "two words" "a\"b'c" "\u{1b}[2J\n| ok\u{202e}" "\u{3164}""#
-        );
-        assert_eq!(printable(&text), text);
     }
 
     #[test]

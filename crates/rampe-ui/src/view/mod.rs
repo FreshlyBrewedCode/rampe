@@ -37,7 +37,7 @@ use rampe_core::model::Id;
 use rampe_core::run::MadeHere;
 use rampe_core::store::ReleaseRef;
 
-use crate::model::{self, Intent, Library, Notice, Release, Run, Snapshot, Where};
+use crate::model::{self, Intent, Library, Mood, Notice, Release, Run, Snapshot, Where};
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -105,6 +105,13 @@ const NOTE_REST: Duration = Duration::from_secs(60);
 /// Somebody who did something in the window this short a time ago is still at it.
 const AT_IT: Duration = Duration::from_secs(5);
 
+/// Something that ends when this window closes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    pub title: String,
+    pub is_build: bool,
+}
+
 /// Where intents go. The app passes the engine, tests pass a list.
 pub type Send = Rc<dyn Fn(Intent)>;
 
@@ -151,6 +158,8 @@ pub struct Launcher {
     releases_scroll: VirtualListScrollHandle,
     runs_scroll: UniformListScrollHandle,
     log_scroll: ScrollHandle,
+    /// The run whose log the engine was asked for last.
+    log_of: Option<Id>,
     _tick: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -208,6 +217,7 @@ impl Launcher {
             releases_scroll: VirtualListScrollHandle::new(),
             runs_scroll: UniformListScrollHandle::new(),
             log_scroll: ScrollHandle::new(),
+            log_of: None,
             _tick: Self::tick(cx),
             _subscriptions: subscriptions,
         }
@@ -237,6 +247,9 @@ impl Launcher {
     /// ended and nobody is doing anything else: that comes to the front with its note.
     pub fn show(&mut self, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let log_changed = self.data.log != data.log;
+        let run = |data: &Snapshot| data.log.as_ref().map(|(run, _)| run.clone());
+        // Whoever has scrolled up in a log that grows is reading there.
+        let follows = run(&self.data) != run(&data) || self.is_log_at_end();
         let note = self.note_of.as_ref().map(|(run, _)| run.clone());
         self.writing = note.filter(|_| self.is_note_focused(window, cx));
         self.data = data;
@@ -245,7 +258,7 @@ impl Launcher {
         if let Some(link) = self.link.take() {
             self.open(link, window, cx);
         }
-        if log_changed {
+        if log_changed && follows {
             self.log_scroll.scroll_to_bottom();
         }
         cx.notify();
@@ -256,19 +269,51 @@ impl Launcher {
         let known = |run: &Id| self.data.run(run).is_some();
         if !self.run.as_ref().is_some_and(known) {
             self.run = self.data.all_runs().first().map(|r| r.id.clone());
-            self.follow_log();
         }
+        self.follow_log();
         self.sync_note(window, cx);
         self.sync_settings(window, cx);
         self.tell_failed(window, cx);
         let runs = self.data.all_runs().iter();
         let ended = runs.filter(|r| r.here && !r.is_running() && !self.asked.contains(&r.id));
-        let ended: Vec<Id> = ended.map(|r| r.id.clone()).collect();
+        let ended: Vec<Run> = ended.cloned().collect();
         // The newest one is first, and gets the keyboard if any does.
         for run in ended {
-            self.asked.insert(run.clone());
-            self.ask_for_note(run, window, cx);
+            self.asked.insert(run.id.clone());
+            match run.is_build() {
+                true => self.tell_built(&run, window, cx),
+                false => self.ask_for_note(run.id, window, cx),
+            }
         }
+    }
+
+    /// A build can take long, so whoever is somewhere else by then hears what came of it. There is
+    /// nothing to write about it, so it doesn't come to the front.
+    fn tell_built(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        let on_screen = match self.section {
+            Section::Releases => self.release.as_ref() == Some(&run.release),
+            Section::Runs => self.run.as_ref() == Some(&run.id),
+            Section::Storage | Section::Settings => false,
+        };
+        let title = &run.title;
+        let (text, bad) = match run.mood() {
+            Mood::Good => (format!("“{title}” is built."), false),
+            Mood::Bad => (format!("Building “{title}” failed."), true),
+            Mood::Busy | Mood::Quiet => return,
+        };
+        if !on_screen && !self.closing {
+            self.tell(Notice { text, bad }, window, cx);
+        }
+    }
+
+    /// How far the log has been scrolled, for tests.
+    pub fn log_offset(&self) -> gpui_kit::Pixels {
+        self.log_scroll.offset().y
+    }
+
+    fn is_log_at_end(&self) -> bool {
+        let (scrolled, longest) = (self.log_scroll.offset().y, self.log_scroll.max_offset().y);
+        scrolled + longest <= px(8.)
     }
 
     /// Whether the store could be read, so that something that is missing is really gone.
@@ -388,12 +433,20 @@ impl Launcher {
         self.closing
     }
 
-    /// Apps that only this window can stop, by title.
-    pub fn running_here(&self) -> Vec<String> {
+    /// What only this window can stop: apps, and builds also before their command runs.
+    pub fn running_here(&self) -> Vec<Own> {
         let runs = self.data.all_runs().iter();
-        runs.filter(|r| r.here && r.is_running())
-            .map(|r| r.title.clone())
-            .collect()
+        let runs = runs.filter(|r| r.here && r.is_running()).map(|r| Own {
+            title: r.title.clone(),
+            is_build: r.is_build(),
+        });
+        let releases = self.data.releases().iter();
+        let before = releases.filter(|r| r.activity.is_some_and(|a| a.is_before_build()));
+        let before = before.map(|r| Own {
+            title: r.title.clone(),
+            is_build: true,
+        });
+        runs.chain(before).collect()
     }
 
     /// Asks whether to stop what is [running here](Self::running_here) and leave. `done` runs only
@@ -407,14 +460,25 @@ impl Launcher {
         if std::mem::replace(&mut self.quitting, true) {
             return;
         }
-        let what = match &self.running_here()[..] {
-            [one] => format!("“{one}” is still running"),
-            many => format!("{} apps are still running", many.len()),
+        let own = self.running_here();
+        let builds = own.iter().filter(|own| own.is_build).count();
+        let what = match (&own[..], builds) {
+            ([one], 0) => format!("“{}” is still running", one.title),
+            ([one], _) => format!("“{}” is still being built", one.title),
+            (many, 0) => format!("{} apps are still running", many.len()),
+            (many, n) if n == many.len() => format!("{n} apps are still being built"),
+            (many, _) => format!("{} apps are still running or being built", many.len()),
+        };
+        let text = match (&own[..], builds) {
+            ([_], 1) => {
+                "Closing Rampe stops that. Then nothing of it is left but its log, and it can be built again."
+            }
+            _ => "Closing Rampe stops it too, so that its log and how it ended are kept.",
         };
         let this = cx.weak_entity();
         parts::confirm_or(
             what,
-            "Closing Rampe stops it too, so that its log and how it ended are kept.".into(),
+            text.into(),
             "Stop and close",
             move |_, cx| done(cx),
             move |cx| {
@@ -515,9 +579,37 @@ impl Launcher {
     }
 
     /// Only the log that is on the screen is worth reading again and again.
-    fn follow_log(&self) {
-        let shown = (self.section == Section::Runs).then(|| self.run.clone());
-        self.ask(Intent::ShowLog(shown.flatten()));
+    fn follow_log(&mut self) {
+        let shown = match self.section {
+            Section::Runs => self.run.clone(),
+            Section::Releases => {
+                let run = self.latest_run().filter(|run| run.shows_log());
+                run.map(|run| run.id.clone())
+            }
+            Section::Storage | Section::Settings => None,
+        };
+        if self.log_of != shown {
+            self.log_of = shown.clone();
+            self.ask(Intent::ShowLog(shown));
+        }
+    }
+
+    /// Asks whether releases of a source may be built here, wherever that is wanted.
+    fn allow_building(&self, source: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.data.source(source);
+        // Without a question the source is gone, or can't be read. The next data says so.
+        let Some(question) = source.and_then(|s| Some((s.whose(), s.question.clone()?))) else {
+            return;
+        };
+        let (whose, question) = question;
+        let send = self.send.clone();
+        parts::confirm_building(
+            whose,
+            question,
+            move |question| send(Intent::AllowBuilding(Box::new(question))),
+            window,
+            cx,
+        );
     }
 
     fn ask(&self, intent: Intent) {
@@ -533,7 +625,8 @@ impl Launcher {
     /// The run that the page on the screen lets somebody write about.
     fn run_to_note(&self) -> Option<&Run> {
         let run = match self.section {
-            Section::Releases => self.latest_run(),
+            // Nobody has seen anything of the app in a build. Its own page has a note all the same.
+            Section::Releases => self.latest_run().filter(|run| !run.is_build()),
             Section::Runs => self.data.run(self.run.as_ref()?),
             Section::Storage | Section::Settings => None,
         };

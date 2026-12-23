@@ -9,8 +9,9 @@ mod alone;
 pub mod front;
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -125,6 +126,17 @@ impl Machine {
 
     /// The same with these lines in `[source]`.
     pub fn publish_source_that_says(&self, title: &str, target: &str, more: &str) -> ReleaseRef {
+        self.publish_source_of(title, target, more, &[])
+    }
+
+    /// The same with these files in the source.
+    pub fn publish_source_of(
+        &self,
+        title: &str,
+        target: &str,
+        more: &str,
+        files: &[(&str, &[u8])],
+    ) -> ReleaseRef {
         let project = self.dir.path().join("project");
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".gitignore"), "out/\n").unwrap();
@@ -133,6 +145,9 @@ impl Machine {
         fs::write(project.join("tools/play"), "#!/bin/sh\n").unwrap();
         let executable = fs::Permissions::from_mode(0o755);
         fs::set_permissions(project.join("tools/play"), executable).unwrap();
+        for (name, data) in files {
+            fs::write(project.join(name), data).unwrap();
+        }
         for args in [&["init", "--quiet"] as &[&str], &["add", "."]] {
             let git = std::process::Command::new("git")
                 .args(args)
@@ -211,11 +226,36 @@ impl Machine {
     }
 }
 
+/// A platform that this computer isn't.
+pub fn foreign() -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => "linux-x86_64",
+        false => "macos-arm64",
+    }
+}
+
+/// A program that does this. Written by another process, because one that this process has open
+/// while another test starts something couldn't be started for a moment.
+pub fn write_program(path: &Path, script: &str) {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = format!("#!/bin/sh\n{script}\n");
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 /// An engine and what it says.
 pub struct Desk {
     pub engine: Engine,
     pub events: Receiver<Event>,
     pub told: Vec<Notice>,
+    _shell: Option<tempfile::TempDir>,
 }
 
 impl Desk {
@@ -224,11 +264,23 @@ impl Desk {
     }
 
     pub fn with(root: PathBuf, pace: Pace) -> Self {
-        let (engine, events) = Engine::start_at(root, pace);
+        // The shell of whoever runs the tests would read their profile.
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        write_program(&shell, "eval \"$3\"");
+        Desk {
+            _shell: Some(dir),
+            ..Self::with_shell(root, pace, shell)
+        }
+    }
+
+    pub fn with_shell(root: PathBuf, pace: Pace, shell: PathBuf) -> Self {
+        let (engine, events) = Engine::start_with(root, pace, shell);
         Desk {
             engine,
             events,
             told: Vec::new(),
+            _shell: None,
         }
     }
 

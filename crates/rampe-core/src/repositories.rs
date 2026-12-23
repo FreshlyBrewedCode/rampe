@@ -194,6 +194,14 @@ impl Store {
         }
     }
 
+    /// Where the files of a release are that aren't here yet. What was published here is here.
+    pub fn online(&self, name: &Id) -> Result<TrustedSource> {
+        match name.as_str() {
+            Store::LOCAL => self.trusted(name),
+            _ => Ok(self.added(name)?.online()),
+        }
+    }
+
     /// All sources that count, by name.
     pub fn all_added(&self) -> Result<Vec<Added>> {
         let mut all: Vec<Added> = self.sources()?.into_iter().map(Added::from).collect();

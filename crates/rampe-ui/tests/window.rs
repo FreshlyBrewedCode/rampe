@@ -1,5 +1,7 @@
 //! The window without a display: real components, clicks and keys, on real temporary stores.
 
+#[path = "window/building.rs"]
+mod building;
 mod common;
 #[path = "window/settings.rs"]
 mod settings;
@@ -401,7 +403,7 @@ fn what_building_needs_stands_apart(cx: &mut TestAppContext) {
     let (_desk, data) = open_data(&machine, 1);
     let mut screen = Screen::open(cx);
     screen.show(&data);
-    assert!(screen.disabled("primary"));
+    assert!(!screen.has("primary") && screen.has("allow-building"));
     assert!(!screen.label("state").contains("nothing. Press"));
     let needs = screen.label("needs");
     assert!(needs.contains("in the words of its publisher"), "{needs}");

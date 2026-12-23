@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
+use crate::login::SearchPath;
 use crate::made::{LocalBuild, MADE_HERE, Making, ceiling, program};
 use crate::model::{Action, BlobId, Id, ReleaseRecord, Target, Variant, check_text};
 use crate::release::Release;
@@ -210,6 +211,8 @@ struct Launch<'a> {
     dir: &'a Path,
     /// Which of the two it is, and in which directory of `made-here`.
     made: Option<(MadeHere, &'a BlobId)>,
+    /// Where it finds programs, if not where this process does.
+    path: Option<&'a SearchPath>,
     /// Whether the report goes back from the start.
     reports: bool,
 }
@@ -278,6 +281,7 @@ pub fn start(
         args: &launch.args,
         dir: &root,
         made: None,
+        path: None,
         reports: !request.keep_report && sends_reports(store, build.release())?,
     };
     let limits = request.limits;
@@ -313,7 +317,7 @@ pub fn start_local(
         return Err(store.no_build(build.release(), build.target()));
     }
     let root = real(build.dir())?;
-    let program = program(&root, command)?;
+    let program = program(&root, command, build.path())?;
     let what = Launch {
         release: build.release(),
         target: build.target(),
@@ -324,6 +328,7 @@ pub fn start_local(
         args: &command.words()[1..],
         dir: &root,
         made: Some((MadeHere::Run, build.id())),
+        path: build.path(),
         reports,
     };
     let launched = launch_with(store, lock, what, request, echo)?;
@@ -384,11 +389,12 @@ fn launch_build(
         target: making.target(),
         action: "build".parse()?,
         variant: None,
-        program: program(&root, command),
+        program: program(&root, command, making.path()),
         shown: command.program().to_owned(),
         args: &command.words()[1..],
         dir: &root,
         made: Some((MadeHere::Build, making.id())),
+        path: making.path(),
         reports,
     };
     let request = Request {
@@ -443,7 +449,8 @@ fn launch_with(
     let log = File::create(&log_path).at(&log_path)?;
     let mut log = Log::new(log, request.limits.output);
     let line = made_here.map(|made| first_line(made, &record.release));
-    let line = line.unwrap_or_default();
+    let mut line = line.unwrap_or_default();
+    line.extend(what.path.map(SearchPath::line));
     log.write(line.as_bytes());
     let log = Arc::new(Mutex::new(log));
 
@@ -466,6 +473,7 @@ fn launch_with(
         {
             command.env("GIT_CEILING_DIRECTORIES", dirs);
         }
+        command.envs(what.path.map(|path| ("PATH", path.dirs())));
         command.envs(what.variant.iter().flat_map(|v| &v.env));
         match is_build {
             // Not the release: others with the same id get what is built here too.
@@ -565,12 +573,7 @@ fn pick_action<'a>(
     id: Option<&Id>,
 ) -> Result<&'a Action> {
     let actions = &record.actions;
-    // Built here, if there is no build for this platform and the release says how to.
-    let from_source = record.buildable(target);
-    let runs_here = |a: &&Action| match from_source {
-        Some(says) => says.run.contains_key(&a.id),
-        None => a.run.contains_key(target),
-    };
+    let runs_here = |a: &&Action| record.starts_on(a, target);
     let Some(id) = id else {
         return actions
             .iter()

@@ -52,6 +52,7 @@ pub mod github;
 pub mod keys;
 pub mod link;
 pub mod linked;
+pub mod login;
 pub mod made;
 pub mod manifest;
 pub mod model;

@@ -95,6 +95,42 @@ It rains in the court. The drops land on what is really there, so the arcade kee
 - Stand at the edge of the arcade and look out. Does the rain feel close?
 - Walk through the puddles. The rings should follow your steps." >/dev/null
   rampe releases pin "$swallows" >/dev/null
+
+  # One that every computer has to build itself, with as much to say about that as there can be.
+  # It waits while there is a `demo-hold` in the store that it is built in, and fails with a
+  # `demo-fail`.
+  mkdir -p tools
+  cat >tools/build-mosaic <<'SH'
+#!/bin/sh
+echo "Reading 214 tiles and 3 lights"
+i=0
+while [ $i -lt 40 ]; do
+  i=$((i + 1))
+  echo "[$((i * 100 / 43))%] Building src/tiles/pattern_$i.cpp"
+done
+while [ -e ../../../demo-hold ]; do sleep 0.1; done
+if [ -e ../../../demo-fail ]; then
+  echo "src/light/dusk.cpp:118:21: error: no member named 'afterglow' in 'mosaic::Light'"
+  echo "1 error generated."
+  exit 2
+fi
+bin="out/Mosaic Study.app/Contents/Resources/share/mosaic-study/bin/platforms/universal/release"
+mkdir -p "$bin"
+cp game "$bin/mosaic-study-launcher"
+chmod +x "$bin/mosaic-study-launcher"
+echo "[100%] Done"
+SH
+  chmod +x tools/build-mosaic
+  {
+    manifest mosaic "Mosaic Study" $other
+    cat <<'TOML'
+[source]
+needs = "a C++ compiler that knows C++20, CMake 3.28 or newer, Ninja, and about 3 GB of free space. On a Mac the command line tools of Xcode have the compiler, and the other two come from Homebrew."
+build = ["tools/build-mosaic", "--config=release with symbols", "--lights=baked,dusk,dawn", "--tiles=assets/tiles/the whole floor.json", "--output=out/Mosaic Study.app", "--jobs=8"]
+run.play = ["out/Mosaic Study.app/Contents/Resources/share/mosaic-study/bin/platforms/universal/release/mosaic-study-launcher", "--window=1280x800"]
+TOML
+  } >mosaic.toml
+  release -20h mosaic 640 "Tiles that follow the light" "Walk along the floor at dusk. Does the pattern lead you?" >/dev/null
   exit
 fi
 

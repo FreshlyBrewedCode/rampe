@@ -28,7 +28,9 @@ use rampe_core::store::{ReleaseRef, Store};
 
 use super::parts::{self, dot, fact, muted, part};
 use super::{Launcher, Section, is_selected};
-use crate::model::{self, Action, Activity, Details, Intent, Library, Release, Run, State, Where};
+use crate::model::{
+    self, Action, Activity, Details, Intent, Library, Release, Run, State, Step, Where,
+};
 
 /// A line of the list: an app, or one of its releases.
 pub enum Row {
@@ -255,6 +257,7 @@ impl Launcher {
         let second = match (&release.details, release.activity) {
             (_, Some(Activity::Preparing)) => "Starting".to_owned(),
             (_, Some(Activity::Running)) => "Running".to_owned(),
+            (_, Some(Activity::Building { .. })) => "Building".to_owned(),
             _ if matches!(release.state, State::Downloading { .. }) => release.explain(),
             (Some(details), _) => {
                 let ago = model::ago(details.created, self.now());
@@ -286,7 +289,11 @@ impl Launcher {
             is_selected(release, self.release.as_ref()),
             !matches!(
                 release.state,
-                State::Ready | State::Available | State::Downloading { .. }
+                State::Ready
+                    | State::Available
+                    | State::Downloading { .. }
+                    | State::NeedsBuilding
+                    | State::BuiltHere
             ),
             move |this, window, cx| this.show_release(id.clone(), window, cx),
             cx,
@@ -366,7 +373,7 @@ impl Launcher {
             .children(match &release.state {
                 State::Refused { reason } => Some(self.refused(release, reason, cx)),
                 // The card of the run says it all, and has Stop where Play was.
-                _ if release.activity == Some(Activity::Running) => None,
+                _ if self.latest_run().is_some_and(Run::is_running) => None,
                 _ => Some(self.actions(release, cx).into_any_element()),
             })
             .children(
@@ -460,7 +467,7 @@ impl Launcher {
 
     fn actions(&self, release: &Release, cx: &mut Context<Self>) -> Div {
         let details = release.details.as_ref();
-        let ready = release.state == State::Ready;
+        let ready = matches!(release.state, State::Ready | State::BuiltHere);
         let actions = match ready {
             true => details.map(|d| d.actions.as_slice()).unwrap_or_default(),
             false => &[],
@@ -490,10 +497,27 @@ impl Launcher {
                     .child(h_flex().flex_wrap().gap_2().children(buttons))
             })
             .collect();
-        let progress = match release.state {
-            State::Downloading { have, size, .. } => Some(100. * have as f32 / size.max(1) as f32),
+        let percent = |have: u64, size: u64| 100. * have as f32 / size.max(1) as f32;
+        let progress = match (&release.state, release.activity) {
+            (State::Downloading { have, size, .. }, _) => Some(percent(*have, *size)),
+            (
+                _,
+                Some(Activity::Building {
+                    step: Step::Source { have, size },
+                    ..
+                }),
+            ) => Some(percent(have, size)),
             _ => None,
         };
+        let built_here = (release.state == State::BuiltHere).then(|| {
+            let text = "built on this computer";
+            muted(text, cx)
+                .id("built-here")
+                .role(gpui_kit::Role::Label)
+                .aria_label(text)
+                .test_support()
+                .px_1()
+        });
         let waits = main
             .first()
             .is_some_and(|a| release.can_start() && !a.can_start(self.picked(&release.id, a)));
@@ -534,7 +558,8 @@ impl Launcher {
                     .gap_2()
                     .child(self.primary(release, cx))
                     .children(others)
-                    .child(self.more(release, cx)),
+                    .child(self.more(release, cx))
+                    .children(built_here),
             )
             .children(progress.map(|percent| {
                 Progress::new("progress")
@@ -546,7 +571,51 @@ impl Launcher {
             }))
             .child(state)
             .children(needs)
+            .children(self.commands(release, cx))
             .children(further)
+    }
+
+    /// What Build and Play are going to start, whole and before somebody presses one of them.
+    fn commands(&self, release: &Release, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let commands = release.commands();
+        if commands.is_empty() {
+            return None;
+        }
+        let rows = commands
+            .into_iter()
+            .enumerate()
+            .map(|(at, (what, command))| {
+                let label = format!("{what} {}", command.join(" "));
+                // Lines end between arguments. Inside of one they do only if it is longer than a
+                // line: "--" at the end of one line and its name on the next can't be read.
+                let command = command
+                    .into_iter()
+                    .map(|argument| div().max_w_full().child(argument));
+                // As much of it as fits beside the rest. All of it can be scrolled to.
+                let command = parts::monospaced(cx)
+                    .id(("command", at))
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(label)
+                    .test_support()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(7.5))
+                    .line_height(px(19.))
+                    .max_h(px(19. * 8.))
+                    .overflow_y_scroll()
+                    .children(command);
+                fact(what, command, cx)
+            });
+        let rows: Vec<_> = rows.collect();
+        Some(
+            v_flex()
+                .w_full()
+                .pt_1()
+                .gap_2()
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// A button besides the main one. `first` is the action whose choice of variants it shares.
@@ -574,10 +643,36 @@ impl Launcher {
         let action = release.details.as_ref().and_then(|d| d.actions.first());
         let id = release.id.clone();
         match (&release.state, release.activity, action) {
-            (State::Ready, Some(Activity::Preparing), _) => {
+            (_, Some(Activity::Preparing | Activity::Running), _) => {
                 button.label("Starting").loading(true).disabled(true)
             }
-            (State::Ready, None, Some(action)) => {
+            (_, Some(Activity::Building { stopping, .. }), _) => Button::new("stop-build")
+                .outline()
+                .large()
+                .icon(Icon::new(Lucide::Square).size_3p5())
+                .label(if stopping { "Stopping" } else { "Stop" })
+                .disabled(stopping)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.ask(Intent::StopBuild(id.clone()));
+                })),
+            (State::NeedsBuilding, ..) => {
+                let runs = self.data.all_runs().iter();
+                let again = runs.filter(|r| r.release == id).any(Run::is_build);
+                button
+                    .icon(Icon::new(Lucide::Hammer).size_3p5())
+                    .label(if again { "Build again" } else { "Build" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.build(&id, false, window, cx);
+                    }))
+            }
+            (State::BuildingNotAllowed, ..) => Button::new("allow-building")
+                .outline()
+                .large()
+                .label("Allow building…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.allow_building(&id.source, window, cx);
+                })),
+            (State::Ready | State::BuiltHere, None, Some(action)) => {
                 let action_id = action.id.clone();
                 button
                     .icon(Icon::new(IconName::Play).size_3p5())
@@ -602,6 +697,23 @@ impl Launcher {
                     this.ask(Intent::StopDownload(id.clone()));
                 })),
             (state, ..) => button.label(state.word()).disabled(true),
+        }
+    }
+
+    fn build(
+        &mut self,
+        release: &ReleaseRef,
+        again: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The button may be older than the data.
+        if self.data.release(release).is_some_and(Release::can_build) {
+            self.leave_text(window, cx);
+            self.ask(Intent::Build {
+                release: release.clone(),
+                again,
+            });
         }
     }
 
@@ -702,6 +814,8 @@ impl Launcher {
         let id = release.id.clone();
         let pinned = release.pinned;
         let running = release.activity.is_some();
+        let building = matches!(release.activity, Some(Activity::Building { .. }));
+        let built = release.state == State::BuiltHere;
         let removable = release.removable();
         let label = match release.server() {
             Some(_) => "Remove from this computer…",
@@ -720,6 +834,7 @@ impl Launcher {
                     false => ("Pin, so cleanup keeps it", Lucide::Pin),
                 };
                 let why_not = match (pinned, running) {
+                    _ if building => Some("Remove… (it is being built)"),
                     (_, true) => Some("Remove… (it is running)"),
                     (true, _) => Some("Remove… (unpin it first)"),
                     _ => None,
@@ -732,6 +847,22 @@ impl Launcher {
                             pin.update(cx, |this, _| this.ask(intent));
                         }),
                 );
+                let menu = match built {
+                    true => {
+                        let (again, id) = (this.clone(), id.clone());
+                        menu.item(
+                            PopupMenuItem::new("Build again")
+                                .icon(Icon::new(Lucide::Hammer))
+                                .disabled(running)
+                                .on_click(move |_, window, cx| {
+                                    again.update(cx, |this, cx| {
+                                        this.build(&id, true, window, cx);
+                                    });
+                                }),
+                        )
+                    }
+                    false => menu,
+                };
                 if !removable {
                     return menu;
                 }
@@ -753,7 +884,11 @@ impl Launcher {
         let id = run.id.clone();
         let log = Button::new("show-log")
             .ghost()
-            .label("Show log")
+            .label(if run.shows_log() {
+                "Show run"
+            } else {
+                "Show log"
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show_run(id.clone(), window, cx);
             }));
@@ -777,18 +912,30 @@ impl Launcher {
             .child(muted(lasted, cx));
         let card = parts::panel(cx).child(head);
         if !run.is_running() {
-            return card
+            let card = card
                 .children(run.explain().map(|text| muted(text, cx)))
-                .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)))
-                .child(self.note_editor(Some(log), cx))
+                .children(run.sending.as_ref().and_then(|s| self.sending(run, s, cx)));
+            if !run.is_build() {
+                return card
+                    .child(self.note_editor(Some(log), cx))
+                    .into_any_element();
+            }
+            // Nobody has to say anything about a build.
+            let shown = run.shows_log().then(|| self.log(run, cx));
+            return card
+                .children(shown)
+                .child(h_flex().child(log))
                 .into_any_element();
         }
         let id = run.id.clone();
+        let shown = run.is_build().then(|| self.log(run, cx));
         let text = match run.here {
+            true if run.is_build() => "Nothing starts when it has ended.",
             true => "When it ends, its log is kept and you can write a note.",
             false => "It was started outside this window, so it has to be stopped there.",
         };
         card.child(muted(text, cx))
+            .children(shown)
             .child(
                 h_flex()
                     .gap_2()

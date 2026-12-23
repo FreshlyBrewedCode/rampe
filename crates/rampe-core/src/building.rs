@@ -48,7 +48,7 @@ fn texts(keys: &[PublicKey]) -> Vec<String> {
 
 /// What a person has to agree to before anything of a source is built here. Made from the source as
 /// it is now, and good for nothing once that is another one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildingQuestion {
     source: Id,
     about: BuildingFile,

@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Context, HeadlessAppContext, Window,
+    AnyWindowHandle, AppContext, Context, HeadlessAppContext, ScrollDelta, Window,
     base::Root,
     component::{Theme, ThemeMode},
-    platform, px, size,
+    platform, point, px, size,
     test::TestWindowExt,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -22,9 +22,9 @@ use rampe_core::model::Id;
 use rampe_core::run::MadeHere;
 use rampe_core::store::Store;
 use rampe_server::{Access, Config, Server};
-use rampe_ui::engine::{Engine, Event};
+use rampe_ui::engine::{Engine, Event, Pace};
 use rampe_ui::model::{
-    Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Where,
+    Activity, Ahead, Cleanup, Intent, Library, Release, Run, Sending, Snapshot, State, Step, Where,
 };
 use rampe_ui::settings::{Changing, Saving};
 use rampe_ui::view::{Launcher, Section};
@@ -121,8 +121,18 @@ fn on_run(id: Id) -> Look {
     Box::new(move |view, window, cx| view.show_run(id.clone(), window, cx))
 }
 
+/// The profile of whoever draws the pictures has nothing to do with them.
+fn start(root: &Path) -> (Engine, Receiver<Event>) {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = root.with_extension("shell");
+    std::fs::write(&shell, "#!/bin/sh\neval \"$3\"\n").expect("write the shell");
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&shell, executable).expect("make it a program");
+    Engine::start_with(root.to_owned(), Pace::default(), shell)
+}
+
 fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
-    let (engine, events) = Engine::start(root.to_owned());
+    let (engine, events) = start(root);
     until(&events, |d| d.servers.iter().any(|s| s.answer.is_some()));
     engine.send(Intent::Measure);
     let data = until(&events, |d| {
@@ -409,7 +419,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     });
     scenes.push(scene("30-server-too-old", &old, on_run(run.clone())));
     // The same run as the build server shows it.
-    let (there, news) = Engine::start(served.to_owned());
+    let (there, news) = start(served);
     there.send(Intent::ShowLog(Some(run.clone())));
     let arrived = until(&news, |d| {
         d.run(&run).is_some_and(|r| r.note_arrived.is_some())
@@ -457,11 +467,21 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     ));
 
     scenes.extend(settings(&data, &away, key));
+    scenes.extend(building(root, &engine, &events));
 
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
         if scene.name != "32-ended-meanwhile" {
             scene.data = only_latest(scene.data.clone(), 1);
+        }
+        if let Some((_, log)) = &mut scene.data.log {
+            let lines = log.lines().map(|line| match line.starts_with("[rampe: PATH=") {
+                true => {
+                    "[rampe: PATH=/opt/homebrew/bin:/home/demo/.local/bin:/usr/bin:/bin, from the login shell /bin/zsh]"
+                }
+                false => line,
+            });
+            *log = lines.collect::<Vec<_>>().join("\n");
         }
         for server in &mut scene.data.servers {
             server.url = URL.replace("lab", server.name.as_str());
@@ -476,10 +496,129 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     scenes
 }
 
+/// From a release that nobody may build to one that was built here, all of it for real.
+fn building(root: &Path, engine: &Engine, events: &Receiver<Event>) -> Vec<Scene> {
+    const TITLE: &str = "Tiles that follow";
+    let scene = |name, data: &Snapshot| Scene {
+        name,
+        data: data.clone(),
+        look: on_release(data, TITLE),
+        press: |_, _| {},
+        size: SIZE,
+    };
+    let mut scenes = Vec::new();
+    let data = until(events, |d| !d.releases().is_empty());
+    let id = release(&data, TITLE).id.clone();
+    scenes.push(scene("65-building-not-allowed", &data));
+    let ask: Press = |window, cx| window.click("allow-building", cx);
+    scenes.push(Scene {
+        press: ask,
+        ..scene("66-allow-building", &data)
+    });
+    scenes.push(Scene {
+        press: ask,
+        size: (860., 520.),
+        ..scene("67-allow-building-small", &data)
+    });
+    let source = data.source(&id.source).expect("its source");
+    let question = source.question.clone().expect("a question");
+    engine.send(Intent::AllowBuilding(Box::new(question)));
+    let allowed = until(events, |d| {
+        d.release(&id).is_some_and(Release::can_build) && d.storage.iter().all(|p| p.kept.is_some())
+    });
+    scenes.push(scene("68-build", &allowed));
+    scenes.push(Scene {
+        size: (860., 1000.),
+        ..scene("69-build-narrow", &allowed)
+    });
+    let mut fetching = allowed.clone();
+    if let Library::Open(releases) = &mut fetching.library {
+        let found = releases.iter_mut().find(|r| r.id == id);
+        let step = Step::Source {
+            have: 410_000,
+            size: 640_000,
+        };
+        // Loopback is too fast to see it for real.
+        found.expect("the release").activity = Some(Activity::Building {
+            step,
+            stopping: false,
+        });
+    }
+    scenes.push(scene("70-build-source", &fetching));
+
+    let hold = |name: &str| std::fs::write(root.join(name), "").expect("write a mark");
+    let let_go = |name: &str| std::fs::remove_file(root.join(name)).expect("remove a mark");
+    let build = |again| {
+        engine.send(Intent::Build {
+            release: id.clone(),
+            again,
+        })
+    };
+    // Everything that the window shows of the last build, with this at the end of its log.
+    let last = |running: bool, end: &str| {
+        let last = |d: &Snapshot| d.all_runs().first().filter(|r| r.is_build()).cloned();
+        let data = until(events, |d| {
+            last(d).is_some_and(|r| r.here && r.is_running() == running)
+                && d.release(&id)
+                    .is_some_and(|r| r.activity.is_some() == running)
+        });
+        engine.send(Intent::ShowLog(last(&data).map(|r| r.id)));
+        until(events, |d| {
+            last(d).is_some_and(|r| r.is_running() == running && r.sending != Some(Sending::Now))
+                && d.log.as_ref().is_some_and(|(_, log)| log.contains(end))
+        })
+    };
+    hold("demo-hold");
+    hold("demo-fail");
+    build(false);
+    let running = last(true, "pattern_40");
+    scenes.push(scene("71-building", &running));
+    scenes.push(Scene {
+        press: |window, cx| {
+            let up = ScrollDelta::Pixels(point(px(0.), px(330.)));
+            window.scroll("log", up, cx);
+        },
+        ..scene("72-building-scrolled", &running)
+    });
+    let_go("demo-hold");
+    let failed = last(false, "1 error generated");
+    let_go("demo-fail");
+    scenes.push(Scene {
+        size: (1080., 900.),
+        ..scene("73-build-failed", &failed)
+    });
+    hold("demo-hold");
+    build(false);
+    last(true, "pattern_40");
+    engine.send(Intent::StopBuild(id.clone()));
+    scenes.push(scene("74-build-stopped", &last(false, "pattern_40")));
+    let_go("demo-hold");
+    build(false);
+    let built = last(false, "Done");
+    scenes.push(scene("75-built", &built));
+    scenes.push(Scene {
+        press: |window, cx| window.click("more", cx),
+        ..scene("76-built-more", &built)
+    });
+    let mut settings = built.clone();
+    settings.storage.truncate(1);
+    scenes.push(Scene {
+        look: on_section(Section::Settings),
+        size: (1080., 1500.),
+        ..scene("77-settings-building", &settings)
+    });
+    scenes.push(Scene {
+        look: on_section(Section::Settings),
+        size: (860., 1500.),
+        ..scene("78-settings-building-narrow", &settings)
+    });
+    scenes
+}
+
 /// The page for decisions. What needs a build server that allows more, is older or is away is said
 /// here, because the only one there is allows nothing special.
 fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
-    const WIDE: (f32, f32) = (1080., 1560.);
+    const WIDE: (f32, f32) = (1080., 1960.);
     let changing = |data: &Snapshot, to: Changing| {
         let mut data = data.clone();
         for place in &mut data.storage {
@@ -512,6 +651,11 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
     place.kept = Some(Err(reason.into()));
     (place.at, place.name) = (Where::Server(name.clone()), name.to_string());
     two.servers.push(second);
+    if let Some(at) = two.sources.iter().position(|s| s.name.as_str() == "lab") {
+        let mut source = two.sources[at].clone();
+        source.name = name.clone();
+        two.sources.insert(at + 1, source);
+    }
     two.storage.push(place);
     let empty = Snapshot {
         library: Library::Missing("/home/demo/.local/share/rampe".into()),
@@ -576,11 +720,11 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
         scene("33-settings", &usual, |_, _| {}, WIDE),
         scene("34-settings-top", &usual, |_, _| {}, SIZE),
         scene("58-settings-disk-full", &waiting, |_, _| {}, WIDE),
-        scene("35-settings-narrow", &usual, |_, _| {}, (860., 1640.)),
+        scene("35-settings-narrow", &usual, |_, _| {}, (860., 2040.)),
         scene("36-settings-small", &usual, |_, _| {}, (860., 520.)),
         scene("37-settings-empty", &empty, |_, _| {}, SIZE),
-        scene("38-settings-two", &two, |_, _| {}, (1080., 2060.)),
-        scene("39-settings-two-narrow", &two, |_, _| {}, (860., 2160.)),
+        scene("38-settings-two", &two, |_, _| {}, (1080., 2560.)),
+        scene("39-settings-two-narrow", &two, |_, _| {}, (860., 2660.)),
         scene(
             "40-settings-bad-link",
             &usual,
@@ -647,7 +791,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
             |_, _| {},
             WIDE,
         ),
-        scene("52-settings-stuck", &stuck, |_, _| {}, (1080., 1640.)),
+        scene("52-settings-stuck", &stuck, |_, _| {}, (1080., 2040.)),
         Scene {
             look: on_section(Section::Storage),
             ..scene("53-storage-stuck", &stuck, |_, _| {}, (1080., 1700.))
@@ -661,7 +805,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
                 window.input("8", cx);
                 window.press("enter", cx);
             },
-            (1080., 1620.),
+            WIDE,
         ),
         Scene {
             look: on_section(Section::Storage),

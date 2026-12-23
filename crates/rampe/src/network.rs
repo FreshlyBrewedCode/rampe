@@ -20,7 +20,7 @@ use rampe_core::report::{Effort, Sending};
 use rampe_core::repositories::{Added, LinkedRepository};
 use rampe_core::run::RunRecord;
 use rampe_core::server::{BuildServer, PolicyRequest};
-use rampe_core::source::{Listing, TrustedSource};
+use rampe_core::source::Listing;
 use rampe_core::store::{ReleaseRef, State, Store};
 use rampe_core::sync::{Follow, Synced};
 use rampe_core::{Error, Kind, Result, sync};
@@ -710,14 +710,6 @@ pub fn fetch(store: &Store, release: &str, source: bool) -> Result<Output> {
     Ok(output::fetched(store, &release, new))
 }
 
-/// Where the files of a release are.
-fn origin(store: &Store, release: &Release) -> Result<TrustedSource> {
-    match release.source().as_str() {
-        Store::LOCAL => store.trusted(release.source()),
-        _ => Ok(store.added(release.source())?.online()),
-    }
-}
-
 fn warn_of_full_disk(space: Space) {
     if !space.is_enough() {
         eprintln!(
@@ -733,7 +725,7 @@ pub fn download(store: &Store, release: &Release) -> Result<bool> {
     if store.state(release, &target) == State::Ready {
         return Ok(false);
     }
-    let source = origin(store, release)?;
+    let source = store.online(release.source())?;
     let size = release.record().build(&target).map_or(0, |p| p.size);
     warn_of_full_disk(store.space_for(release, &target, &Margin::default())?);
     store.download(&source, release, &target, &mut telling(size))?;
@@ -748,7 +740,11 @@ pub fn download_source(store: &Store, release: &Release) -> Result<bool> {
     }
     let size = payload.map_or(0, |p| p.size);
     warn_of_full_disk(store.space_for_bytes(size, &Margin::default())?);
-    store.download_source(&origin(store, release)?, release, &mut telling(size))?;
+    store.download_source(
+        &store.online(release.source())?,
+        release,
+        &mut telling(size),
+    )?;
     Ok(true)
 }
 

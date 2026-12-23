@@ -220,7 +220,7 @@ impl Launcher {
         Some(failed.into_any_element())
     }
 
-    fn log(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn log(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let log = match &self.data.log {
             Some((id, log)) if *id == run.id => log.clone(),

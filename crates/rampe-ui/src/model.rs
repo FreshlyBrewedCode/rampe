@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rampe_core::building::BuildingQuestion;
 use rampe_core::cleanup::{Decision, Detail, LastCleanup, OverLimit, Policy, Reason, Settings};
 use rampe_core::linked::{Linked, Preparation, Preparing};
 use rampe_core::model::{Commit, Id, is_deceptive};
@@ -20,6 +21,9 @@ pub struct Snapshot {
     pub library: Library,
     /// The build servers that this computer trusts, by name.
     pub servers: Vec<Server>,
+    /// Everything that releases come from here, by name: the build servers, repositories on
+    /// GitHub, and this computer if something was published on it.
+    pub sources: Vec<Source>,
     /// Newest first.
     pub runs: Result<Vec<Run>, String>,
     /// This computer first, then every build server.
@@ -33,6 +37,7 @@ impl Default for Snapshot {
         Snapshot {
             library: Library::Opening,
             servers: Vec::new(),
+            sources: Vec::new(),
             runs: Ok(Vec::new()),
             storage: Vec::new(),
             log: None,
@@ -64,6 +69,10 @@ impl Snapshot {
         self.servers.iter().find(|s| s.name == *name)
     }
 
+    pub fn source(&self, name: &Id) -> Option<&Source> {
+        self.sources.iter().find(|s| s.name == *name)
+    }
+
     /// What a release takes on this computer.
     pub fn bytes_here(&self, id: &ReleaseRef) -> u64 {
         self.bytes_at(&Where::Here, id)
@@ -91,6 +100,54 @@ pub struct Server {
     /// Whether reports and notes go to it.
     pub reports: bool,
     pub preparing: Preparing,
+}
+
+/// Where releases come from, for the one thing that can be decided about each of them: whether
+/// they may be built here.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub name: Id,
+    pub kind: SourceKind,
+    pub building: bool,
+    /// What somebody has to agree to first. Without it nobody can.
+    pub question: Option<BuildingQuestion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    /// What was published on this computer.
+    Here,
+    Server,
+    /// A repository on GitHub, by its name there.
+    Repository(String),
+}
+
+impl Source {
+    /// Whose releases they are, to follow “releases”.
+    pub fn whose(&self) -> String {
+        match self.kind {
+            SourceKind::Here => "that were published here".into(),
+            _ => format!("of {}", self.name),
+        }
+    }
+
+    /// Whether they may be built here, and what the other choice would mean.
+    pub fn about_building(&self) -> String {
+        let whose = self.whose();
+        match self.building {
+            true => format!(
+                "Allowed. Releases {whose} can be built here if they have only source for this computer, and Play starts what was built. Nothing is built before you press Build. Off: nothing new is built or started. What was built stays here and can't be started."
+            ),
+            false => format!(
+                "Not allowed. Releases {whose} can't be built or started if they have only source for this computer. Switching it on says first what that means."
+            ),
+        }
+    }
+}
+
+/// The paragraphs of a question, in the words of the core. Backticks are for terminals.
+pub fn paragraphs(question: &BuildingQuestion) -> Vec<String> {
+    question.text().lines().map(quoted).collect()
 }
 
 /// What a link to a repository on GitHub gets for an answer. Its releases show once it was added.
@@ -232,6 +289,19 @@ pub struct Details {
     pub built_on: Option<BuiltOn>,
     /// What building needs, in the words of the publisher.
     pub needs: Option<String>,
+    /// How it is built on this computer. Only if it is, so not if there is a build for it.
+    pub building: Option<Building>,
+}
+
+/// The commands of the publisher. Each argument is text that can be told from the next one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Building {
+    /// Nothing if the source only has to be unpacked.
+    pub command: Option<Vec<String>>,
+    /// What each of the actions starts, by its label.
+    pub starts: Vec<(String, Vec<String>)>,
+    /// Whether the source is on this computer already.
+    pub source_here: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,9 +321,13 @@ pub enum State {
         size: u64,
         stopping: bool,
     },
-    /// There is only source for this platform, and how to build it. So far only the command does
-    /// that. This is also what is shown of a release that it has built.
+    /// There is only source for this platform, and nobody has allowed to build what this source
+    /// has. Also if it was built when that was allowed.
     BuildingNotAllowed,
+    /// It may be built.
+    NeedsBuilding,
+    /// It was, so it can start.
+    BuiltHere,
     Expired,
     OtherPlatform,
     Refused {
@@ -267,7 +341,8 @@ impl State {
             State::Ready => "Ready",
             State::Available => "Not downloaded",
             State::Downloading { .. } => "Downloading",
-            State::BuildingNotAllowed => "Needs building",
+            State::BuildingNotAllowed | State::NeedsBuilding => "Needs building",
+            State::BuiltHere => "Built here",
             State::Expired => "Expired",
             State::OtherPlatform => "Not for this computer",
             State::Refused { .. } => "Refused",
@@ -297,11 +372,39 @@ pub enum Activity {
     /// Being checked and unpacked.
     Preparing,
     Running,
+    Building {
+        step: Step,
+        /// Somebody has asked this window to stop it.
+        stopping: bool,
+    },
+}
+
+impl Activity {
+    /// Whether it is a build that has no run yet, and so no log. Only this window knows of it.
+    pub fn is_before_build(&self) -> bool {
+        matches!(self, Activity::Building { step, .. } if *step != Step::Running)
+    }
+}
+
+/// How far a build is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Getting the source.
+    Source { have: u64, size: u64 },
+    /// Checking and unpacking it, and asking the login shell for its `PATH`.
+    Unpacking,
+    /// The command runs, and there is a run with its log.
+    Running,
 }
 
 impl Release {
     pub fn can_start(&self) -> bool {
-        self.state == State::Ready && self.activity.is_none()
+        matches!(self.state, State::Ready | State::BuiltHere) && self.activity.is_none()
+    }
+
+    /// Whether *Build* does something.
+    pub fn can_build(&self) -> bool {
+        matches!(self.state, State::NeedsBuilding | State::BuiltHere) && self.activity.is_none()
     }
 
     /// The state in a sentence.
@@ -309,6 +412,17 @@ impl Release {
         match (&self.state, self.activity) {
             (_, Some(Activity::Preparing)) => "Checking and unpacking the files.".into(),
             (_, Some(Activity::Running)) => "It is running.".into(),
+            (_, Some(Activity::Building { stopping: true, .. })) => "Stopping.".into(),
+            (_, Some(Activity::Building { step, .. })) => match step {
+                Step::Source { have: 0, .. } => {
+                    format!("Asking {} for the source.", self.id.source)
+                }
+                Step::Source { have, size } => {
+                    format!("Getting the source, {} of {}", bytes(have), bytes(size))
+                }
+                Step::Unpacking => "Checking and unpacking the source.".into(),
+                Step::Running => "It is being built.".into(),
+            },
             (State::Ready, _) => match self.ahead {
                 Some(Ahead::Done) => {
                     "Ready. It was prepared in the background, so it starts at once.".into()
@@ -353,10 +467,32 @@ impl Release {
                 0 => format!("Asking {} for the files.", self.id.source),
                 _ => format!("{} of {}", bytes(*have), bytes(*size)),
             },
-            (State::BuildingNotAllowed, _) => format!(
-                "There is only source for this computer. It would have to be built here, and this window can't do that yet. {}",
-                self.how_to_get_source()
-            ),
+            (State::BuildingNotAllowed, _) => {
+                let whose = match self.server() {
+                    Some(name) => format!("the releases of {name}"),
+                    None => "releases that were published here".to_owned(),
+                };
+                format!(
+                    "There is only source for this computer. It would have to be built here, and that isn't allowed for {whose}. {}",
+                    self.how_to_get_source()
+                )
+            }
+            (State::NeedsBuilding, _) => {
+                let details = self.details.as_ref();
+                let size = bytes(details.and_then(|d| d.source).unwrap_or_default());
+                let building = details.and_then(|d| d.building.as_ref());
+                let does = match building.is_some_and(|b| b.source_here) {
+                    true => format!("It is here, {size}, and Build makes the app from it."),
+                    false => format!(
+                        "Build gets it from {}, {size}, and makes the app from it here.",
+                        self.id.source
+                    ),
+                };
+                format!(
+                    "There is only source for this computer. {does} Nothing starts when that has ended."
+                )
+            }
+            (State::BuiltHere, _) => "Ready. Starts in a few seconds.".into(),
             (State::Expired, _) if self.server().is_some() => format!(
                 "{} doesn't have its files any more. To get them back, it has to be published again.",
                 self.id.source
@@ -398,10 +534,27 @@ impl Release {
         let details = self.details.as_ref()?;
         let needs = details.needs.as_ref()?;
         let who = self.server().map_or("this computer", Id::as_str);
-        (self.state == State::BuildingNotAllowed).then(|| {
+        let is_shown = matches!(self.state, State::BuildingNotAllowed | State::NeedsBuilding);
+        is_shown.then(|| {
             let heading = format!("What building needs, in the words of its publisher on {who}:");
             (heading, format!("“{needs}”"))
         })
+    }
+
+    /// The commands that a press on *Build* and one on *Play* after that start, each with what it
+    /// is for. They are shown before the first of them runs.
+    pub fn commands(&self) -> Vec<(String, Vec<String>)> {
+        let details = self.details.as_ref();
+        let building = details.and_then(|d| d.building.as_ref());
+        let Some(building) = building.filter(|_| self.state == State::NeedsBuilding) else {
+            return Vec::new();
+        };
+        let nothing = || vec!["nothing, the source only has to be unpacked".to_owned()];
+        let build = building.command.clone().unwrap_or_else(nothing);
+        let starts = building.starts.iter();
+        std::iter::once(("Build runs".to_owned(), build))
+            .chain(starts.map(|(label, command)| (format!("{label} starts"), command.clone())))
+            .collect()
     }
 
     fn how_to_get_source(&self) -> String {
@@ -417,6 +570,7 @@ impl Release {
                 Some(format!("preparing, {}%", 100 * have / (*size).max(1)))
             }
             Some(Ahead::Done) if self.state == State::Ready => Some("prepared".into()),
+            _ if self.state == State::BuiltHere => Some("built here".into()),
             _ => None,
         }
     }
@@ -428,7 +582,10 @@ impl Release {
     /// Whether there is something to remove from this computer. What a build server offers comes
     /// back by itself, so of that only the files can go.
     pub fn removable(&self) -> bool {
-        self.stored && (self.server().is_none() || self.state == State::Ready)
+        let building = self.details.as_ref().and_then(|d| d.building.as_ref());
+        let is_here = matches!(self.state, State::Ready | State::BuiltHere)
+            || building.is_some_and(|b| b.source_here);
+        self.stored && (self.server().is_none() || is_here)
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -498,6 +655,8 @@ pub struct Run {
     /// This window started it, so it can also stop it.
     pub here: bool,
     pub stopping: bool,
+    /// Somebody stopped this build here, however well it ended after that. It has made nothing.
+    pub stopped: bool,
     /// Where the report is. `None` if it stays here: its release is from this computer, or
     /// somebody said so.
     pub sending: Option<Sending>,
@@ -542,8 +701,18 @@ impl Run {
         self.outcome == Outcome::Running
     }
 
+    pub fn is_build(&self) -> bool {
+        self.made_here == Some(MadeHere::Build)
+    }
+
+    /// Whether its log is worth reading beside its release: a build that goes on or has failed.
+    pub fn shows_log(&self) -> bool {
+        self.is_build() && matches!(self.mood(), Mood::Busy | Mood::Bad)
+    }
+
     pub fn mood(&self) -> Mood {
         match &self.outcome {
+            Outcome::Exited { code: 0 } if self.stopped => Mood::Quiet,
             Outcome::Running => Mood::Busy,
             Outcome::Exited { code: 0 } => Mood::Good,
             Outcome::Killed { signal } if stopped(*signal) => Mood::Quiet,
@@ -555,7 +724,9 @@ impl Run {
     pub fn outcome(&self) -> String {
         match &self.outcome {
             Outcome::Running if self.stopping => "Stopping".into(),
+            Outcome::Running if self.is_build() => "Building".into(),
             Outcome::Running => "Running".into(),
+            Outcome::Exited { code: 0 } if self.stopped => "Stopped".into(),
             Outcome::Exited { code: 0 } => "Finished".into(),
             Outcome::Exited { code } => format!("Ended with error {code}"),
             Outcome::Killed { signal } if stopped(*signal) => "Stopped".into(),
@@ -835,6 +1006,14 @@ pub enum Intent {
     },
     Download(ReleaseRef),
     StopDownload(ReleaseRef),
+    /// Build a release from its source here, if that is allowed. `again` starts over if it was
+    /// built already. Starts nothing after that.
+    Build {
+        release: ReleaseRef,
+        again: bool,
+    },
+    /// Give up a build that has no run yet.
+    StopBuild(ReleaseRef),
     Stop(Id),
     Pin(Where, ReleaseRef, bool),
     Remove(Where, ReleaseRef),
@@ -856,6 +1035,9 @@ pub enum Intent {
     Prepare(Id, Id, Preparation),
     /// The same for apps that appear there from now on.
     PrepareNewApps(Id, Preparation),
+    /// Building on this computer. Only after a person agreed to what the question says.
+    AllowBuilding(Box<BuildingQuestion>),
+    ForbidBuilding(Id),
     ChangePolicy(Where, PolicyChange),
     /// Which run's log to keep reading.
     ShowLog(Option<Id>),
@@ -930,16 +1112,7 @@ pub fn platform(target: &str) -> &str {
 
 /// Messages from core start small and have no full stop, because they follow an `error:`.
 pub fn sentence(text: &str) -> String {
-    // Backticks are for terminals.
-    let mut open = false;
-    let quoted = text.trim().chars().map(|c| match c {
-        '`' => {
-            open = !open;
-            if open { '“' } else { '”' }
-        }
-        c => c,
-    });
-    let quoted: String = quoted.collect();
+    let quoted = quoted(text.trim());
     let mut chars = quoted.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     let text = first.unwrap_or_default() + chars.as_str();
@@ -947,6 +1120,19 @@ pub fn sentence(text: &str) -> String {
         true => text,
         false => text + ".",
     }
+}
+
+/// Backticks are for terminals.
+fn quoted(text: &str) -> String {
+    let mut open = false;
+    let quoted = text.chars().map(|c| match c {
+        '`' => {
+            open = !open;
+            if open { '“' } else { '”' }
+        }
+        c => c,
+    });
+    quoted.collect()
 }
 
 /// Output without the escape codes that colour it in a terminal, and without what would turn the
@@ -1096,6 +1282,7 @@ mod tests {
                 source_is_gone: false,
                 built_on: None,
                 needs: None,
+                building: None,
             };
             let parts = super::origin(&details).into_iter();
             let parts = parts.map(|(word, text)| match word {
@@ -1154,6 +1341,7 @@ mod tests {
             folder: PathBuf::new(),
             here: false,
             stopping: false,
+            stopped: false,
             sending: None,
             note_sending: None,
             reports: true,

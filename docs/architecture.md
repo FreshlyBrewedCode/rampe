@@ -75,7 +75,7 @@ play = ["tools/islands", "solo"]
 - **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
 - Unknown keys are errors.
 
-With `[source]`, a release carries its [source](#source-payloads) and says how to build it. `rampe build` does that on a computer where a person [allowed it](#local-builds). The window can't yet.
+With `[source]`, a release carries its [source](#source-payloads) and says how to build it. `rampe build` and *Build* in the window do that on a computer where a person [allowed it](#local-builds).
 
 **The app's own revision** is not in the manifest, because it changes with each release: `rampe publish --revision REV`. The commit in a release is that of the manifest's directory, which may be a repository that only packages the app. A revision is one line of at most 100 characters without any that change how text is shown or that can't be seen. In a title or a note such characters are allowed, and the CLI prints a mark in their place. It is for people, nothing is looked up by it.
 
@@ -299,11 +299,11 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 **Rampe updates itself without knowing it.** Its own repository has a manifest, and the action of such a release is a program that replaces the app and restarts it ([how](ui.md#a-new-version)). No code in the crates knows that app, where it is installed or how. What they contribute is general: a release says what it is, a run reports what happened, and `rampe quit` lets any program close the window the way a person would. An Apple event or a signal would skip its question and the last reports, and an Apple event may need a permission.
 
-**Settings** has what a person decides for this computer: which build servers it trusts, what is prepared, and cleanup, here and on each server that allows it. Everything in it is saved as soon as it is changed and lies in files of the store that the commands change too, so the window has no settings of its own. Changes are made one after the other in the order of the clicks, so the last click counts. What couldn't be saved is said, with the reason, and stays in its field for another attempt. When a server can't be reached, its last known policy stays on the page. A link that is pasted there goes the way of one from outside, with the same question and the same refusals.
+**Settings** has what a person decides for this computer: which build servers it trusts, what may be built here, what is prepared, and cleanup, here and on each server that allows it. Everything in it is saved as soon as it is changed and lies in files of the store that the commands change too, so the window has no settings of its own. Changes are made one after the other in the order of the clicks, so the last click counts. What couldn't be saved is said, with the reason, and stays in its field for another attempt. When a server can't be reached, its last known policy stays on the page. A link that is pasted there goes the way of one from outside, with the same question and the same refusals.
 
 ### States
 
-*Built, except for what the window offers for building.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · built here · not for this platform · expired · refused.
+*Built.* For this computer each release is one of: ready · available to download · needs building, allowed · needs building, not allowed · built here · not for this platform · expired · refused.
 
 **Preparing in the background** is a setting per app: nothing, the newest release, or all that the server still has. *Built.* It never builds and never fetches source, also not where building is allowed: that would run a program from a release that nobody pressed. A window that is open does it, or `rampe sync --prepare` once. `rampe-core` decides what comes next (`Store::look_ahead`), the same for both. A prepared release is downloaded, checked and unpacked in the same way as for somebody who presses Play, so that this press then starts it at once. Nothing is ever started.
 
@@ -317,11 +317,11 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 ### Local builds
 
-*Built, except for the window.* That shows such a release as before, also when building is allowed or done, and neither builds nor starts it. A release that has no build for this platform but [source](#source-payloads) for it can be built on this computer, if a person allowed that for its source. It may need whatever the app needs. The normal path stays a build that is ready.
+*Built.* A release that has no build for this platform but [source](#source-payloads) for it can be built on this computer, if a person allowed that for its source. It may need whatever the app needs. The normal path stays a build that is ready.
 
 **Allowed** is off for every source, also for `local`. It says that Rampe may offer to build and to start what was built, not that it does so by itself.
 
-- `rampe source set NAME --build on` asks, and so does *Allow building…* in the window, with the same words (`BuildingQuestion::text`). The last paragraph is only there for a build server that gets reports:
+- `rampe source set NAME --build on` asks, and so do *Allow building…* on the page of a release and the switch in Settings, with the same words (`BuildingQuestion::text`). In the window names stand in “ ” instead of backticks, as in all its sentences. The button that stands out there changes nothing, and Enter only closes the question. The last paragraph is only there for a build server that gets reports:
 
   > This lets Rampe build releases of `NAME` on this computer and start what was built. Both run programs from the release, and programs that are on this computer already, with all your rights: they can read, change and send anything that you can.
   >
@@ -340,14 +340,14 @@ The window ends its apps when it closes, after asking. Runs that were started el
 
 | State | `--json` | Window | `rampe run` |
 | --- | --- | --- | --- |
-| Needs building, allowed | `needs-building` | *Build*, with the size of the source and what `needs` says | Ends with 5 and names `--build` |
+| Needs building, allowed | `needs-building` | *Build*, with the size of the source, what `needs` says and both commands. After an earlier build of it, *Build again* | Ends with 5 and names `--build` |
 | Needs building, not allowed | `building-not-allowed` | No Play. "There is only source for this computer", what `needs` says as a quote, and *Allow building…* | Ends with 5 and names `source set --build on` |
 | Built here | `built-here` | *Play*, with "built on this computer" beside it | Starts it |
 | The source is gone | `expired` | As today | As today |
 
-All of these need a release that says how to build it here: `source.run`, and `targets` that name this platform or are missing. Without that, a release without a build for this platform is `not-for-this-platform`, with or without source. *Needs building* would promise something that no permission can give. Where there is source, the window, `releases show` and the error of `run` and `fetch` say in one line which of these it is and how to get the source, or that it is gone too. What `needs` says is the publisher's own text and stands beside a button, so it never runs into a sentence of Rampe's: it has a line of its own, in quotes, that says whose words they are. Until the window can build, it shows the first three states of the table as "needs building" and says that it can't do that yet, and the line names the command that can.
+All of these need a release that says how to build it here: `source.run`, and `targets` that name this platform or are missing. Without that, a release without a build for this platform is `not-for-this-platform`, with or without source. *Needs building* would promise something that no permission can give. Where there is source, the window, `releases show` and the error of `run` and `fetch` say in one line which of these it is and how to get the source, or that it is gone too. What `needs` says is the publisher's own text and stands beside a button, so it never runs into a sentence of Rampe's: it has a line of its own, in quotes, that says whose words they are.
 
-As after a download, nothing starts when a build ends in the window. `rampe build RELEASE` builds and ends, `--again` starts over. `rampe run --build` fetches the source, builds and then starts, because whoever types it has said all of that. `rampe build` fetches it too, for the same reason. Both print the commands, escaped, before the first one runs: `build` and those of `run`. Where there is a build for this platform, `run --build` does what `run` does, and `rampe build` refuses. A release without a build whose `source.targets` leave out this platform is not for this platform.
+As after a download, nothing starts when a build ends in the window. *Play* never builds either, also not from an old page: without something that was built, it says so. A release that was built can be built again from its menu. `rampe build RELEASE` builds and ends, `--again` starts over. `rampe run --build` fetches the source, builds and then starts, because whoever types it has said all of that. `rampe build` fetches it too, for the same reason. Both print the commands, escaped, before the first one runs: `build` and those of `run`. Where there is a build for this platform, `run --build` does what `run` does, and `rampe build` refuses. A release without a build whose `source.targets` leave out this platform is not for this platform.
 
 **It is a type of its own**, `LocalBuild`, made from a `Release`, its verified source and the permission. It can't become a `Build`, because its files are in no signature: the release says who wrote the source, not what a compiler here made of it. `Running` and the record of the run say which of the two was started.
 
@@ -363,12 +363,21 @@ As after a download, nothing starts when a build ends in the window. `rampe buil
 - Every build starts from nothing. Caches outside of it are the business of the app's own tools.
 - It belongs to the releases that it can be made from and goes when their files go. It counts towards the size with them. An older Rampe counts it as other files and leaves it alone, so its cleanup may take older releases sooner than expected. When it has removed the files of the release, the next cleanup of a Rampe that knows better takes this too.
 
-**How:** the command runs with the person's own environment and rights, no standard input, in its own process group, and *Stop* ends it like an app. `RAMPE_*` variables are removed, then `RAMPE_APP` and, if there is one, `RAMPE_COMMIT` are set. A build doesn't hear for which release it is, because others get the same result. A start of it does, as every run. A build counts only if it ended well and nobody has asked to stop it: many tools end well when they are asked to end, with half of the work done. There is no repository in the directory, so git is kept from finding one further up (`GIT_CEILING_DIRECTORIES`, in front of what it said before). Starting what was built gets that too, because a tool may compile only then, and otherwise the same as every run. If the path of the store has a colon in it, that variable can't name it and is left as it is. A program that a Mac opened from the Finder has a `PATH` with only the system's own programs. So the window asks the person's login shell for its `PATH` before a build, waits five seconds at most, and writes into the log which one it used. A build has no time limit, because nobody knows how long a good one takes, but it is never invisible: the window shows its log, and closing the window asks.
+**How:** the command runs with the person's own environment and rights, no standard input, in its own process group, and *Stop* ends it like an app. `RAMPE_*` variables are removed, then `RAMPE_APP` and, if there is one, `RAMPE_COMMIT` are set. A build doesn't hear for which release it is, because others get the same result. A start of it does, as every run. A build counts only if it ended well and nobody has asked to stop it: many tools end well when they are asked to end, with half of the work done. There is no repository in the directory, so git is kept from finding one further up (`GIT_CEILING_DIRECTORIES`, in front of what it said before). Starting what was built gets that too, because a tool may compile only then, and otherwise the same as every run. If the path of the store has a colon in it, that variable can't name it and is left as it is. A program that a Mac opened from the Finder has a `PATH` with only the system's own programs. So the window asks the person's [login shell](#the-path-of-a-person) for it, before a build and before a start of what was built. A build has no time limit, because nobody knows how long a good one takes, but it is never invisible: the window shows its log, and closing the window asks.
+
+<a id="the-path-of-a-person"></a>
+**The `PATH` of a person** is what their login shell passes on (`login.rs` in `rampe-core`). The shell is the one in `SHELL`, or else the usual one of the system. It is started with `-l -c`, no input, in a process group of its own, and has five seconds.
+
+- **One value of what it prints is used, and nothing else.** A profile may print anything. So the shell starts `/bin/sh`, and that prints the value between two marks from random numbers. The marks aren't in the command, so a shell that prints its commands doesn't print them. Nothing is evaluated, and more than 32 KB of value or 1 MB of output count as no answer.
+- **Only its absolute parts count**, here and for the programs that a build starts itself.
+- **If nothing comes of it**, it is the `PATH` that Rampe was started with. A slow profile is no reason not to build. The second line of the log says in each case which `PATH` it was, where it came from and why. That line isn't in `output_bytes`.
+- **It is a login shell and no interactive one.** Interactive shells want a terminal, and may start something in it or ask. So what stands only in `.zshrc` or `.bashrc` doesn't count. It belongs into `.zprofile` or `.zshenv`, or `.profile`. Homebrew's own line is there already. csh and tcsh take `-l` only alone, so they give no answer.
+- The command doesn't ask: it runs in a terminal and has that `PATH`. Neither does an ordinary start, whose log and environment stay as they were.
 
 **What a press on *Build* means has to be plain**, because a release brings the commands and the computer brings the programs:
 
 - A name without `/` is looked for only in the absolute parts of `PATH`. An empty part or `.` would find a `cargo` that lies in the unpacked source.
-- Such a name starts a program of this computer, with whatever arguments the release gives it. That can be `rampe` itself, and so another permission. No rule for names can stop that, because a script could do it too. So the question for the permission names the programs that are on this computer already, and before the first build of a release the window shows both commands, `build` and the one of `run`.
+- Such a name starts a program of this computer, with whatever arguments the release gives it. That can be `rampe` itself, and so another permission. No rule for names can stop that, because a script could do it too. So the question for the permission names the programs that are on this computer already, and before the first build of a release the window shows both commands, `build` and the one of `run`. It shows them for as long as there is something to build, and all of them if there are several actions.
 - Wherever the window shows a command, its arguments are escaped as in `releases show`. They may have any character, because `sh -c` needs that.
 
 **A build is recorded as a run**, with its log, its end and the action `build`, and has `made_here: "build"`. Starting what was built has `made_here: "run"`. An ordinary run has no such field.
@@ -376,7 +385,8 @@ As after a download, nothing starts when a build ends in the window. `rampe buil
 - **A failed build goes back to the build server** like a run that ended badly, by the same setting, also one whose program isn't there. `--no-report` keeps it here. Nothing goes to GitHub. Whoever published source that can't be built needs to hear it. One that succeeded or was stopped stays here: `runs wait` would take it for somebody who played. `runs send` refuses one that succeeded for the same reason, and sends one that was stopped if somebody asks for that.
 - The first line of the log says that this was built, or ran, on that computer from source. A build server from before this drops the field `made_here` and keeps the log, so it can't be mistaken there. `output_bytes` doesn't count that line.
 - The window says of each run whether it was a build, or started what was built, here or on the computer that sent it. *Built.*
-- The window asks for no note about a build. One can be written.
+- The window asks for no note about a build. One can be written on its page. It shows the log of a build beside its release while that runs and when it has failed. If nobody is looking at that release when it ends, a message says what came of it.
+- Some tools end well when somebody stops them. The window that did that says *Stopped*. The record has only how it ended, so any other window says *Finished*, and the release says that it needs building.
 
 ## Runs and reports
 

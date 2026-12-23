@@ -6,15 +6,19 @@ use jiff::Timestamp;
 use rampe_core::Result;
 use rampe_core::cleanup::{Cleaned, Reason, Usage};
 use rampe_core::linked::Linked;
-use rampe_core::model::{Id, ReleaseRecord, Target, printable};
+use rampe_core::model::{
+    BuildCommand, Id, ReleaseRecord, SourceBuild, Target, arguments, printable,
+};
 use rampe_core::release::Release as Verified;
 use rampe_core::report::Sending;
+use rampe_core::repositories::Added;
 use rampe_core::run::{MadeHere, Outcome};
 use rampe_core::source::{Listing, Refused};
 use rampe_core::store::{self, ReleaseRef, Store};
 
 use crate::model::{
-    self, Action, BuiltOn, Choice, Cleanup, Details, Item, Kept, Release, Run, State, Where,
+    self, Action, Building, BuiltOn, Choice, Cleanup, Details, Item, Kept, Release, Run, Source,
+    SourceKind, State, Where,
 };
 use crate::settings::Changing;
 
@@ -71,10 +75,53 @@ pub fn releases(store: &Store, offered: Vec<Refused>) -> Result<Vec<Release>> {
     Ok(releases)
 }
 
+/// Where releases come from, and whether they may be built here. `releases` are all that there are.
+pub fn sources(store: &Store, releases: &[Release]) -> Result<Vec<Source>> {
+    let source = |name: Id, kind| Source {
+        building: store.allows_building(&name),
+        question: store.building_question(&name).ok(),
+        name,
+        kind,
+    };
+    let added = store.all_added()?.into_iter().map(|added| {
+        let kind = match &added {
+            Added::Server(_) => SourceKind::Server,
+            Added::GitHub(linked) => SourceKind::Repository(linked.repository.to_string()),
+        };
+        source(added.name().clone(), kind)
+    });
+    let mut sources: Vec<_> = added.collect();
+    if let Ok(local) = Store::LOCAL.parse() {
+        let local = source(local, SourceKind::Here);
+        if local.building || releases.iter().any(|r| r.server().is_none()) {
+            sources.push(local);
+        }
+    }
+    Ok(sources)
+}
+
+/// The commands for building it here, each argument by itself.
+fn building(store: &Store, record: &ReleaseRecord, says: &SourceBuild) -> Building {
+    let shown = |command: &BuildCommand| -> Vec<String> {
+        let each = command.words().iter();
+        each.map(|a| arguments(std::slice::from_ref(a))).collect()
+    };
+    let people = record.actions.iter().filter(|a| !a.hidden);
+    let starts = people.filter_map(|a| {
+        let command = says.run.get(&a.id)?;
+        Some((a.label.clone(), shown(command)))
+    });
+    Building {
+        command: says.build.as_ref().map(shown),
+        starts: starts.collect(),
+        source_here: record.source().is_some_and(|p| store.has_file(&p.sha256)),
+    }
+}
+
 fn release(store: &Store, release: &Verified, target: &Target) -> Release {
     let record = release.record();
     let id = ReleaseRef::from(release);
-    let for_people = |a: &&rampe_core::model::Action| !a.hidden && a.run.contains_key(target);
+    let for_people = |a: &&rampe_core::model::Action| !a.hidden && record.starts_on(a, target);
     // All of them, or those for one action.
     let variants = |action: Option<&Id>| {
         let variants = record.variants.iter();
@@ -104,10 +151,9 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::Ready => State::Ready,
             store::State::Available => State::Available,
             store::State::Expired => State::Expired,
-            // The window doesn't build, and it doesn't start what the command has built either.
-            store::State::BuildingNotAllowed
-            | store::State::NeedsBuilding
-            | store::State::BuiltHere => State::BuildingNotAllowed,
+            store::State::BuildingNotAllowed => State::BuildingNotAllowed,
+            store::State::NeedsBuilding => State::NeedsBuilding,
+            store::State::BuiltHere => State::BuiltHere,
             store::State::NotForThisPlatform => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
@@ -131,6 +177,9 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             source_is_gone: store.source_is_gone(release, target),
             built_on: says.filter(|s| !s.run.is_empty()).map(built_on),
             needs: says.and_then(|s| s.needs.clone()),
+            building: record
+                .buildable(target)
+                .map(|says| building(store, record, says)),
         }),
         activity: None,
         ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))
@@ -142,7 +191,8 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
 }
 
 fn size(record: &ReleaseRecord, target: &Target) -> u64 {
-    match record.build(target) {
+    let build = record.build(target);
+    match build.or(record.buildable(target).and(record.source())) {
         Some(payload) => payload.size,
         None => record.builds().map(|p| p.size).sum(),
     }
@@ -206,6 +256,7 @@ pub fn runs(store: &Store, releases: &[Release]) -> Result<Vec<Run>> {
             folder: store.run_dir(&record.run),
             here: false,
             stopping: false,
+            stopped: false,
             sending: sending(&record.report),
             note_sending: sending(&record.note_report),
             note_arrived: record
