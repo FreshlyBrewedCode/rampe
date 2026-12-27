@@ -1,6 +1,6 @@
 # 0002 · Working copies come from the release, and changes go back as a report
 
-2026-12-23 · proposed, waits for the user
+2026-12-23 · not accepted. On 2026-12-27 the user chose git on their computer: [0003](0003-projects-are-git-checkouts.md) replaces this, except for the part "Rampe replaces itself with one press", which still waits for the user
 
 ## Context
 
