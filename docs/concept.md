@@ -14,13 +14,14 @@ The first user is a Godot game explored by agents on a Linux VM and played on a 
 - **Payload** · what a release offers. A *build* is ready to run on one platform. *Source* can be built by whoever is allowed to.
 - **Action** · something you can do with a release, such as Play or Open in Godot.
 - **Variant** · a named set of arguments or environment for an action. Three looks of one scene are one release with three variants.
+- **Project** · a git repository that a person added, to open its branches in an editor and send changes back. It stands next to releases ([ADR 0003](adr/0003-projects-are-git-checkouts.md)).
 - **Run** · one launch. Its log, the files the app left and your note form a *report* that goes back to the source.
 
 ## Principles
 
 1. **The normal path is a ready-made build.** The build server prepares it, the launcher downloads and starts it. The launcher's machine needs no toolchain.
 2. **Building locally is an explicit choice.** When a release has no build for this platform, the launcher offers its source, only if the user allowed building for that source. It never falls back silently.
-3. **Nothing unverified runs.** Every release from a build server is signed. Registering a source also registers the key to trust. A bad or unknown signature is refused before anything is downloaded or shown as playable.
+3. **Nothing unverified runs.** Every release from a build server is signed. Registering a source also registers the key to trust. A bad or unknown signature is refused before anything is downloaded or shown as playable. A project is the one exception and a decision of its own: whoever adds it trusts everybody who can push there.
 4. **Files have a lifetime.** Launcher and server both show what they keep, clean up by a visible policy and let the user pin what matters.
 5. **Feedback comes back by itself** from releases that came from your own server. Sending anything to a third party stays a deliberate press.
 6. **Agents are first-class users.** Everything the UI does has a CLI form with `--json`.
