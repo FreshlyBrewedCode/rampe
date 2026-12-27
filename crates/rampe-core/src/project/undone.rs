@@ -197,9 +197,8 @@ impl Tree<'_> {
             let path = self.dir().join(&name);
             let is_small = fs::symlink_metadata(&path)
                 .is_ok_and(|meta| meta.is_file() && meta.len() <= LARGEST_COMPARED);
-            let touched = |change: &&(_, _, Versions)| {
-                matches!(change.2.get(&name), Some((Some(_), Some(_))))
-            };
+            let touched =
+                |change: &&(_, _, Versions)| matches!(change.2.get(&name), Some((Some(_), _)));
             let touching: Vec<_> = changes.iter().filter(touched).collect();
             if !is_small || touching.is_empty() {
                 continue;
@@ -227,6 +226,8 @@ impl Tree<'_> {
                 };
                 for after in [to, newest.as_str()] {
                     match content(after)? {
+                        // It went, and came back as another one.
+                        None if after == to => {}
                         Some(after) if after != before && is_from_before(&before, &after, &now) => {
                         }
                         _ => return Ok(false),

@@ -2206,6 +2206,19 @@ fn an_old_version_is_remarked_on_after_a_merge_and_a_rewritten_branch() {
     assert_eq!(scene.with_git("push", kill, &send).status.code(), None);
     assert!(remarks().contains("changed last in world.txt"));
     assert_eq!(remarks(), "[]");
+
+    // The branch has removed a file and then has another one with that name.
+    let scene = Scene::new();
+    let remarks = || scene.json(0, &["send", "game", "look"])["remarks"].to_string();
+    scene.open("look", "true");
+    fs::remove_file(scene.path("agent/world.txt")).unwrap();
+    scene.push("Without it");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write("agent/world.txt", "another world\n");
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write(&format!("{}/world.txt", scene.tree("look")), &old);
+    assert!(remarks().contains("changed last in world.txt"));
 }
 
 #[test]
