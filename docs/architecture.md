@@ -435,6 +435,8 @@ made_from = ["engine/native", "models"]   # it fits where these are the same
 | `projects/<name>/repository` | The clone, without files. All worktrees share it |
 | `projects/<name>/trees/<hash of the branch>/` | What Rampe knows about one worktree, its locks and the log of its program |
 | `~/Rampe/<name>/<branch>` | The worktree. `--dir` puts it somewhere else |
+| `~/Rampe/<name>/.<branch>.rampe` | The files of a change [while it is made](#how-files-change). It is on the same disk, so that a file can take the place of another in one step |
+| `~/Rampe/<name>/<branch> (kept)` | Files of the person's that could not stay in the worktree. Rampe never removes them |
 
 - **The folder of a branch is one name.** `look/warm` goes to `look-warm`, because `look` can have a folder too. If a Mac would take two names for the same, the second one gets a number. Everything but letters, digits and `-_.+` becomes `-`.
 - **The folders are the person's.** No cleanup touches them, and `storage show` doesn't count them or the clone.
@@ -457,17 +459,32 @@ A worktree is on `rampe/<branch>/<n>`, a branch of its own. `send` commits every
 
 ### Nothing that wasn't sent is lost
 
-- `get`, `again`, `close` and `remove` refuse while files are changed and not sent. The last three also refuse while there are commits that nobody sent, and while the program runs. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
-- What git ignores isn't sent. `get` and `again` never write over it and name what is in the way. **`close` removes it with the worktree** and lists it.
-- **`close` refuses if there is a repository in an ignored directory**, because its commits can be nowhere else, or a submodule that somebody has set up, because git can't remove the worktree then. It says how to go on: save what is in it and remove the folder by hand. `remove` checks all worktrees before it closes the first.
-- **Rampe can be killed at any time, and a disk can be full.** Rampe believes neither its own note nor git's exit status. Before files are changed as a whole, the store has a note from which commit to which. Afterwards, or with the next command, Rampe looks at the files themselves:
-  - It goes on only if git is still where the note says, and **every file is clearly the version before or the one after**, or missing. Then it writes the rest.
-  - If only one file is neither, it changes nothing and names it. A file that git has half written looks like one that somebody has edited, and a guess would take an edit away. The person moves or deletes what is named, and the next command goes on.
-  - If somebody has used git in the meantime, the note is dropped and what they did counts.
-  - An interrupted `close` brings back what is missing with the next command, and closes nothing by itself.
+- `get`, `again`, `close` and `remove` refuse while files are changed and not sent, and while the program runs. The last three also refuse while there are commits that nobody sent. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
+- **The program has to be closed before `get`**, because an editor keeps the files that it has read. After a `get` it would save the old ones over the new, and that looks like a change of the person's. There is no switch for it. Looking for new commits goes on.
+- **What git ignores is only on this computer.** `status` names it with its size. `get` and `again` never write over it. `close` and `remove` would take it away, so they list it and want a yes: a question in a terminal, `--yes` in a script. What Rampe has placed there itself doesn't count. Where a large file is named, the advice says so too: whoever puts it into `.gitignore` keeps it only here.
+- **`close` refuses if there is a repository inside** that has anything its own remote doesn't: a change, a stash, a commit on a branch or on none. Git says nothing of one in a directory whose files the outer one tracks too, so Rampe looks for them itself. If everything is at its remote, it is listed with what git ignores. `close` also refuses for a submodule that somebody has set up, and for changes that git was told to overlook. Each refusal says how to go on. `remove` checks all worktrees before it closes the first.
+- If the `.git` of a folder is gone, Rampe names the files in it that are in no commit. The person moves them away and removes the folder, and `open` makes it anew.
 
-  The tests kill it before and after every call of git, and change a file before they go on.
-- **A lock file of git's that was left behind** is named, with what to do. Rampe never removes one, because it can't know that no git is at work.
+### How files change
+
+Rampe can be killed at any time, a disk can be full, and an editor that Rampe knows nothing about can save at any moment. So **no git ever writes into a worktree for Rampe.** One that goes on by itself after Rampe was killed would write over what somebody saves then.
+
+1. Git writes the new files into `.<branch>.rampe` next to the worktree. Rampe checks each against the commit. If one is wrong, as on a full disk, nothing has changed yet and nothing will.
+2. Rampe writes down what has to be done with which file, and what is in it before and after.
+3. It looks at each file right before its turn. The new one then **trades places** with it, in one step where the disk can do that. The old one stays in `.<branch>.rampe`.
+4. When all are there, the branch moves on. After a fifth of a second Rampe looks at the old ones again and only then removes them.
+
+**A file that is neither the old one nor the new one is somebody's work.** Rampe merges it with the new version, as git would. If that isn't possible, the new version stays, and theirs goes into the folder `<branch> (kept)` next to the worktree, under the same name. The command says so, and `status` does until somebody has removed it from there. It also says that putting the whole file back undoes what the branch has changed in it.
+
+- **After an interruption** the next command goes on with the plan, by the same rules, and says how many files came. Before a plan is written nothing has changed, so there is nothing to do.
+- **Git's lock on the index is Rampe's** for as long as files change, so nobody commits, switches or merges in between. After a kill it is still there. The next command of Rampe's takes it over, and git says what it always says about it.
+- **If somebody uses git all the same** while the files are half way, what they did counts. But their commit can have old versions of some files on top of the new commit. `send` compares each file of that change. If a commit would undo something, it names the files and the command that brings back the newer ones, and sends nothing.
+- **An editor that saves its old version later** can't be stopped or told from a person who means it. So `send` looks whether nothing is left in a file of what the branch has changed last. It sends it and says so. Sending by itself doesn't, and says why.
+- **`close`** renames the whole folder first and looks at it once more. If somebody has saved something in that moment, the folder comes back. What a program saves in the old place after that stays there and is named.
+
+The tests kill Rampe before and after every call of git and at every point where it changes files. They save files at these points in the ways that editors do. A random run with fixed seeds mixes a person, an agent, plain git and kills, and looks after each step for every line that somebody has written.
+
+- **A lock file of git's that was left behind** is named, with what to do. Rampe removes only its own, because it can't know that no other git is at work.
 - The program goes on when Rampe ends, by Ctrl-C or otherwise. It holds a lock, so a second `open` is refused for as long as it runs. Its output goes straight into the log.
 
 ### Git
@@ -476,13 +493,18 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 
 - **It asks nobody anything.** No terminal, no window for a password, and `ssh` in batch mode. What needs a login fails with what to do about it and then git's own words, and logins in addresses are masked in them.
 - **The limit is on silence.** A clone or a push may take as long as it gets on, and git is stopped with everything it started when nothing was heard for two minutes. `project add` shows git's progress. Opening a worktree that is there asks the remote for 20 seconds at most, and another Rampe is waited for 30 seconds.
-- Submodules are left alone.
+- **Git never tidies up a clone.** By itself it would do that in the background after some commands, and git 2.54.0 loses commits then: in 17 of 18 repositories with nothing but plain git, and in none without the tidying. So a clone has `maintenance.auto = false` and `gc.auto = 0`, which counts for everybody who uses git in it. One from an earlier Rampe gets them before the first command that writes. The price is that **a clone only grows**. `project remove` and `project add` make a small one.
+- **Submodules are left alone.** Changes in one belong to another remote, so `send` refuses, names it and says what to do.
 
 ### What the first version doesn't do
 
 - **Branches whose names differ only in upper and lower case**, on a disk that takes them for the same, as a Mac's does. Git can't keep both, and newer versions refuse to fetch then. Rampe passes that on or says which name is the trouble. One of the two needs another name.
 - **Keep the person's hooks out altogether.** `send` skips the ones that check a commit, but `prepare-commit-msg`, `post-commit` and `pre-push` run if the person has them.
 - **Speak of stashes and other branches in `close`.** They stay in the clone and nothing is lost, but it doesn't say that they are there. `remove`, which would take them away, refuses.
+- **Tidy up clones.** It needs a moment in which nobody else uses the clone, or a git that is known to do it right.
+- **Know a person's deletion from a missing file.** If they delete a file while a change is interrupted, the next command brings the new version.
+- **Notice an old version that an editor has kept while the folder was closed and opened again.** Rampe remembers the last 20 changes of a worktree, and they go with it.
+- **Protect a program that keeps a file open for longer** and goes on writing into it after the last look. Most editors open a file, write it and close it.
 - **Send to an address that is only for pushing** (`remote.origin.pushurl`) and is another repository. Rampe looks for the side branch where it fetches from, and says that it isn't there.
 
 ### For the window

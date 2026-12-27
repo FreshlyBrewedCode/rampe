@@ -162,7 +162,7 @@ rampe project get game look/warm                           # the agent's new com
 
 - **Agents: adding a project is the person's decision.** Whoever can push to that repository can then run programs on this computer. Don't answer the question with `--yes` unless they said so.
 - Rampe uses the git of this computer with the person's own login, and never asks for a password. If `git clone` works there without a question, so does this.
-- Files that git ignores aren't sent.
+- Files that git ignores aren't sent, so they are only on this computer. `project close` lists them and asks. **Agents: that yes is the person's too.**
 
 **On the other side, an agent needs only git.** What a person sent for the branch `look/warm`:
 
@@ -213,14 +213,14 @@ Then `get` brings the person what the agent did after that. Keep their commits a
 | `project add URL [--name NAME] [--dir DIR] [--yes]` | Clones a git repository, to open its [branches](architecture.md#projects) here. Says what that means and asks unless `--yes` is given. The folders go to `DIR`, or to `~/Rampe/NAME` |
 | `project list` | The projects and what is open of them. One whose file can't be read is named on standard error and stops no other |
 | `project branches NAME [--offline]` | The branches, the newest first, without side branches. `--offline` asks nobody and shows what is known |
-| `project status [NAME [BRANCH]] [--offline]` | What was changed and not sent, and what is new on the branch |
+| `project status [NAME [BRANCH]] [--offline]` | What was changed and not sent, what is new on the branch, and what git ignores in the folder, which is only on this computer |
 | `project open NAME BRANCH [--anyway]` | Makes the folder if there is none, with the compiled files of a release that fits, starts the program of `[checkout]` and waits for its end. A folder that is there is opened as it is, without new commits. `--anyway` also opens it if no release fits. Ctrl-C ends the waiting and not the program |
-| `project send NAME BRANCH [-m TEXT] [--large]` | Commits everything that was changed and pushes it to the side branch. `TEXT` says what it is about, otherwise it names the files. If there is nothing new to commit, it says that `TEXT` was not used. `--large` also sends files over 50 MB |
-| `project get NAME BRANCH` | Brings in new commits of the branch. Changes have to be sent first. If both sides changed the same, it names the files, changes nothing and ends with 8 |
+| `project send NAME BRANCH [-m TEXT] [--large]` | Commits everything that was changed and pushes it to the side branch. `TEXT` says what it is about, otherwise it names the files. If there is nothing new to commit, it says that `TEXT` was not used. `--large` also sends files over 50 MB. Refused for changes in submodules, and if a commit by hand would undo what is new on the branch |
+| `project get NAME BRANCH` | Brings in new commits of the branch. Changes have to be sent first, and the program has to be closed. What somebody saves meanwhile is merged, or goes to `<folder> (kept)` and is named. If both sides changed the same, it names the files, changes nothing and ends with 8 |
 | `project again NAME BRANCH` | Starts where the branch is now, on the next side branch. The one before stays at the remote |
 | `project auto NAME on\|off` | Whether the window sends changes by itself when files have been quiet for 15 seconds. Off until somebody says otherwise |
-| `project close NAME BRANCH` | Removes the folder, with what git ignores in it. Refused while something in it was never sent, or there is a repository or a submodule in it |
-| `project remove NAME` | Removes the project with its clone and all folders, by the same rule. Nothing changes at the remote |
+| `project close NAME BRANCH [--yes]` | Removes the folder. Refused while something in it was never sent, or there is a submodule in it, or a repository with something that its own remote doesn't have. If there is something that git ignores, it is nowhere else: `close` lists it and asks. Without a terminal it ends with 8, unless `--yes` is given |
+| `project remove NAME [--yes]` | Removes the project with its clone and all folders, by the same rule. Nothing changes at the remote |
 | `quit [--timeout SECONDS]` | Only with the window: asks the one that is open on this store to close, as its menu does, and waits up to 60 seconds for that. The window asks first if an app is running. 3 if none is open, 8 if it is still open |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
 | `storage policy [--keep-newest N] [--keep-days N] [--max-total-mb N] [--automatic on\|off]` | Shows the policy, or changes what is given and keeps the rest. Removes nothing, and says what a cleanup would remove now. With `--automatic on`, `rampe serve` [cleans up by itself](architecture.md#storage). Comments in `policy.toml` are lost |
@@ -279,14 +279,14 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `project add` | A *project*, and `done`: `added` |
 | `project list` | `{projects: [project]}`, a *project* is `{name, url, dir, auto}`. Here also `open`, the names of the branches. And `unreadable: [{project, reason}]`, the ones that are left out |
 | `project branches` | `{project, branches: [{branch, commit, subject, author, committed, open, release}], error}`. `release` is `null` or `{source, app, release, title}`, one that was made from this commit. `error` says why the remote could not be asked, and then the rest is what was known |
-| `project status` | `{projects: [project]}`, each with `worktrees: [worktree]` and `error`. Without `NAME` also `unreadable`, as above |
+| `project status` | `{projects: [project]}`, each with `worktrees: [worktree]` and `error`. A worktree also has `ignored: [{branch, path, size}]` here, what git ignores in it. Without `NAME` also `unreadable`, as above |
 | `project open` | A *worktree*, `outcome` like that of a run, and `remarks`: what a person should know about the files from releases |
-| `project send` | `{project, branch, side, commit, files, pushed, done}`. `files` is how many this put into a commit, `done` is `sent` or `unchanged`. `message_unused` is true if there was nothing to commit with `TEXT` |
+| `project send` | `{project, branch, side, commit, files, pushed, done}`. `files` is how many this put into a commit, `done` is `sent` or `unchanged`. `message_unused` is true if there was nothing to commit with `TEXT`. `remarks` are for the person, such as that a file seems to be an old version. `kept` as for a worktree |
 | `project get` | A *worktree* and `done`: `unchanged`, `moved`, `merged`, `conflict` with `files`, or `rewritten` |
 | `project again` | A *worktree*, `done`, which is `started` or `unchanged`, and the side branch `before` |
 | `project auto` | A *project* |
-| `project close` | `{project, branch, dir, ignored, done}`. `ignored` is what went with it that git ignores. `was_there` is false if the folder was gone already |
-| `project remove` | `{project, done, closed: [{branch, dir, ignored, was_there}]}` |
+| `project close` | `{project, branch, dir, ignored, saved_since, kept, was_there, done}`. `ignored` is what went with it that git ignores. `saved_since` is what somebody has saved in the same place meanwhile and is still there. `kept` as for a worktree. `was_there` is false if the folder was gone already |
+| `project remove` | `{project, done, closed: [{branch, dir, ignored, saved_since, kept, was_there}]}` |
 | `quit` | `{closed: true}` |
 | `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, made_here, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `made_here` is what was built there from source. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
 | `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
@@ -296,7 +296,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 
 A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, and nobody has allowed that), `needs-building` (the same, and allowed), `built-here` (that was done, `run` starts it) or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
-A **worktree** is `{project, branch, dir, side, commit, changed: [{path, kind}], own, unsent, new, rewritten, gone, running, trouble, files, log}`. `kind` is `added`, `changed` or `removed`. `own` is the number of commits that the branch doesn't have, `unsent` how many of those are nowhere else, `new` how many the branch has and the worktree doesn't. `rewritten` and `gone` are about the branch at the remote. `trouble` is `null`, or why Rampe can't work with the folder. `files` are those from releases by their path: `{release: {source, app, release}, from, fit, sha256, made_from}`, with `from`, the file in the build, and `fit`, one of `same`, `uncommitted` and `other`.
+A **worktree** is `{project, branch, dir, side, commit, changed: [{path, kind}], own, unsent, new, rewritten, gone, running, trouble, files, log, kept}`. `kind` is `added`, `changed` or `removed`. `own` is the number of commits that the branch doesn't have, `unsent` how many of those are nowhere else, `new` how many the branch has and the worktree doesn't. `rewritten` and `gone` are about the branch at the remote. `trouble` is `null`, or why Rampe can't work with the folder. `kept` are files of the person's that Rampe has put next to the folder, because the branch has changed the same. `files` are those from releases by their path: `{release: {source, app, release}, from, fit, sha256, made_from}`, with `from`, the file in the build, and `fit`, one of `same`, `uncommitted` and `other`.
 
 A **run**:
 
