@@ -199,6 +199,80 @@ RAMPE_TEST_APPLICATIONS="$trial/apps" "$trial/install-rampe"
 check "refused" [ $? = 1 ]
 check "nothing installed" [ -z "$(ls -A "$trial/apps")" ]
 
+say "Projects, with the git, the sh and the disk of this machine"
+began=$SECONDS
+git --version; which -a git; xcode-select -p
+yard="$RUNNER_TEMP/a yard"; side=rampe/lamp/1; tree="$HOME/Rampe/garden/lamp"
+as_agent() { git -C "$yard/agent" -c user.name=Agent -c user.email=agent@example.com "$@"; }
+push() { as_agent add --all && as_agent commit --quiet -m "$1" && as_agent push --quiet origin HEAD; }
+mkdir -p "$yard/agent/tools"
+git init --quiet --bare -b main "$yard/garden.git"
+git init --quiet -b main "$yard/agent"
+as_agent remote add origin "$yard/garden.git"
+# Stands for an editor: open until somebody closes it, and never for ever.
+cat >"$yard/agent/tools/edit" <<'SH'
+#!/bin/sh
+echo "editing $PWD"
+left=300
+until [ -e .closed ] || [ $left = 0 ]; do sleep 0.2; left=$((left - 1)); done
+rm -f .closed
+SH
+chmod +x "$yard/agent/tools/edit"
+cat >"$yard/agent/rampe.toml" <<'TOML'
+[app]
+id = "garden"
+name = "Garden"
+[build.macos-arm64]
+output = "dist"
+[[action]]
+id = "play"
+label = "Play"
+run.macos-arm64.command = ["garden"]
+[checkout]
+label = "Open the garden"
+open.macos-arm64.command = ["tools/edit"]
+TOML
+echo .closed >"$yard/agent/.gitignore"; echo grey >"$yard/agent/Stone.txt"; push "A garden"
+as_agent switch --quiet -c lamp; echo dim >"$yard/agent/lamp.txt"; push "A lamp"
+
+key 'keystroke "2" using command down'
+check "a project is added" "$bin" project add "$yard/garden.git" --name garden --yes
+git -C "$store/projects/garden/repository" config user.name Person
+git -C "$store/projects/garden/repository" config user.email person@example.com
+"$bin" project branches garden
+lamp() { "$bin" --json project status garden lamp --offline 2>/dev/null | field "['projects'][0]['worktrees'][0]$1"; }
+lamp_is() { [ "$(lamp "$1" 2>/dev/null)" = "$2" ]; }
+# A disk that ignores case would find a name in any other too, so this looks at the list of them.
+has_name() { ls "$tree" | grep -qx "$1"; }
+sent() { git -C "$yard/garden.git" "$@"; }
+"$bin" project open garden lamp & opening=$!
+check "its program runs" eventually lamp_is '["running"]' True
+echo warm >"$tree/lamp.txt"
+mv "$tree/Stone.txt" "$tree/between" && mv "$tree/between" "$tree/stone.txt"
+check "what was changed is seen, also a name in another case" eventually lamp_is '["changed"].__len__()' 3
+# Nobody has touched the window for a while, so it comes to this branch when its program ends.
+sleep 5; touch "$tree/.closed"
+wait "$opening"
+check "the command waits for its end" [ $? = 0 ]
+check "it has ended" eventually lamp_is '["running"]' False
+sleep 3; key 'keystroke "Warmer"'; sleep 2; shot projects
+check "the window asks what it is about, and keeps that" grep -qx Warmer "$store"/projects/garden/trees/*/draft.txt
+check "changes are sent" "$bin" project send garden lamp -m "Warmer, and a small stone"
+check "with what is in them" [ "$(sent show "$side:lamp.txt")" = warm ]
+check "and the new name only" [ "$(sent ls-tree --name-only "$side" | grep -i stone)" = stone.txt ]
+as_agent fetch --quiet && as_agent merge --quiet "origin/$side"
+as_agent mv stone.txt STONE.txt; echo green >"$yard/agent/moss.txt"; push "Moss"
+check "the agent's commit comes" "$bin" project get garden lamp
+check "with its file" [ "$(cat "$tree/moss.txt")" = green ]
+check "and the name as it is there" has_name STONE.txt
+check "nothing looks changed after that" lamp_is '["changed"]' "[]"
+check "the folder is removed" "$bin" project close garden lamp
+check "and is gone" [ ! -e "$tree" ]
+check "what was sent is still there" sent rev-parse --verify --quiet "refs/heads/$side"
+check "the project is removed" "$bin" project remove garden
+key 'keystroke "1" using command down'
+echo "that took $((SECONDS - began)) seconds"
+
 say "Play"
 before=$("$bin" --json runs list | grep -c '"run":')
 open "$(link sunward "$newest")"; sleep 3
