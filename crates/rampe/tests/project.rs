@@ -2207,6 +2207,21 @@ fn an_old_version_is_remarked_on_after_a_merge_and_a_rewritten_branch() {
     assert!(remarks().contains("changed last in world.txt"));
     assert_eq!(remarks(), "[]");
 
+    // Somebody has committed the new version while the change was interrupted.
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let remarks = || scene.json(0, &["send", "game", "look"])["remarks"].to_string();
+    scene.open("look", "true");
+    scene.write("agent/world.txt", new);
+    scene.push("Theirs");
+    scene.kill_when("traded", "world.txt", &["get", "game", "look"]);
+    fs::remove_file(scene.index_lock("look")).unwrap();
+    scene.git(&tree, &["commit", "--quiet", "--all", "-m", "By hand"]);
+    scene.json(0, &["get", "game", "look"]);
+    assert_eq!(remarks(), "[]");
+    scene.write(&format!("{tree}/world.txt"), &old);
+    assert!(remarks().contains("changed last in world.txt"));
+
     // The branch has removed a file and then has another one with that name.
     let scene = Scene::new();
     let remarks = || scene.json(0, &["send", "game", "look"])["remarks"].to_string();

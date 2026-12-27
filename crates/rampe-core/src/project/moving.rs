@@ -433,6 +433,10 @@ impl Tree<'_> {
         }
         if has_begun {
             self.record.half.push(moving.clone());
+            // A program can have the old files open here too.
+            if let Some(from) = &moving.from {
+                self.record.note_change(from.clone(), moving.to.clone());
+            }
         }
         self.drop_note(&moving, state.commit.as_ref(), patience)
     }
