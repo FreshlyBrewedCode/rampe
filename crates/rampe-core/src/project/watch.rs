@@ -25,7 +25,7 @@ pub struct Pace {
     pub quiet: Duration,
     /// How often a remote is asked for new commits. Never if not given.
     pub fetch: Option<Duration>,
-    /// The longest that one look waits for the network.
+    /// The longest that one look hears nothing from the network. See [`Patience::network`].
     pub network: Duration,
 }
 
@@ -87,6 +87,11 @@ impl Turn {
     }
 }
 
+/// Git reads every file whose time isn't the one that it has written down. A look that takes this
+/// long lets it write them down again, once in a while.
+const SLOW: Duration = Duration::from_millis(400);
+const BETWEEN_REFRESHES: Duration = Duration::from_secs(5 * 60);
+
 /// The changed files of a worktree. Another one if somebody has changed any of them again.
 type Changes = (
     Option<String>,
@@ -100,6 +105,7 @@ struct TreeMemory {
     changes: Option<Changes>,
     since: Option<Instant>,
     sending: Turn,
+    refreshed: Option<Instant>,
 }
 
 /// Remembers what [`look`](Watcher::look) needs from one time to the next.
@@ -130,15 +136,16 @@ impl Watcher {
     }
 
     /// Looks at all worktrees, and does at most one thing over the network: it asks one remote or
-    /// sends one worktree. So it never takes much longer than [`Pace::network`]. It is for a thread
-    /// of its own, every second or two. It changes no file, waits for no other Rampe, and starts
-    /// nothing but git.
+    /// sends one worktree. A remote that doesn't answer costs [`Pace::network`], and what gets on
+    /// may take as long as it needs. It is for a thread of its own, every second or two. It
+    /// changes no file, waits for no other Rampe, and starts nothing but git.
     pub fn look(&mut self, projects: &Projects, stop: &AtomicBool) -> Result<Vec<Watched>> {
         let patience = Patience {
             stop,
             lock: Duration::ZERO,
             network: self.pace.network,
             local: self.pace.network,
+            progress: None,
         };
         let mut used_network = false;
         let mut all = Vec::new();
@@ -236,7 +243,7 @@ impl TreeMemory {
     ) -> Result<Option<Seen>> {
         let not_sent = self.sending.error.clone().filter(|_| project.auto);
         // While files are being changed as a whole, they would look like somebody's changes.
-        let _tree = match projects.hold_tree(project, &record.branch, patience) {
+        let tree = match projects.hold_tree(project, &record.branch, patience) {
             Ok(tree) => tree,
             Err(e) if e.kind == Kind::Busy => {
                 let last = self.last.clone();
@@ -250,14 +257,22 @@ impl TreeMemory {
             Err(e) => return Err(e),
         };
         // What was read before that can be from before somebody else was done.
+        let start = Instant::now();
         let worktree = look(
             projects,
             project,
-            &_tree.record,
+            &tree.record,
             refs,
             &mut self.counted,
             patience,
         )?;
+        let is_due = self
+            .refreshed
+            .is_none_or(|at| at.elapsed() > BETWEEN_REFRESHES);
+        if start.elapsed() > SLOW && is_due {
+            self.refreshed = Some(Instant::now());
+            tree.refresh(patience)?;
+        }
         let files = worktree.changed.iter().map(|change| {
             let trace = trace(&worktree.dir.join(&change.path));
             (change.path.clone(), change.kind, trace)

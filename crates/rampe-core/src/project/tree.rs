@@ -1,12 +1,12 @@
-//! One worktree: what is written down about it, how it is, and changing its files as a whole.
+//! One worktree: what is written down about it, how it is, making it and removing it.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -17,15 +17,12 @@ use crate::files as disk;
 use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
 use super::names::{Side, directory};
-use super::{Closed, Held, Project, Projects, Refs, gone, there};
+use super::{Closed, Held, Project, Projects, Refs, gone};
 
 const RECORD: &str = "tree.json";
 
 /// Most names of files in a message.
 const MOST_NAMED: usize = 5;
-
-/// Most of what git ignores that is named when it goes.
-const MOST_IGNORED: usize = 50;
 
 /// `tree.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +207,72 @@ pub(super) fn state(call: &Call<'_>) -> Result<State> {
     let args = args
         .into_iter()
         .chain(["--untracked-files=all", "--ignore-submodules=none"]);
-    parse_status(&call.run(args)?.or(Kind::Io, "look for changes")?)
+    // On a disk that can't tell upper from lower case, git says nothing about a file whose name a
+    // person has changed only in that. This way it takes it for a new one.
+    let args = ["-c", "core.ignoreCase=false"].into_iter().chain(args);
+    let mut state = parse_status(&call.run(args)?.or(Kind::Io, "look for changes")?)?;
+    sort_out_renamed(call, &mut state)?;
+    Ok(state)
+}
+
+/// Finds the new files that are old ones under a name in another case, if this disk can't tell
+/// those apart. The old name counts as removed then. If only the name of a directory differs, that
+/// is no change: git itself leaves a directory as it is called when a branch renames it.
+fn sort_out_renamed(call: &Call<'_>, state: &mut State) -> Result<()> {
+    let Some(dir) = call.dir() else {
+        return Ok(());
+    };
+    let is_new = |(_, kind): &&(PathBuf, ChangeKind)| *kind == ChangeKind::Added;
+    let which = |path: &Path| {
+        let meta = fs::symlink_metadata(dir.join(path)).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    let in_other_case = |path: &Path| {
+        let name = path.to_str()?;
+        let turned = |c: char| match c.is_lowercase() {
+            true => c.to_uppercase().next().unwrap_or(c),
+            false => c.to_lowercase().next().unwrap_or(c),
+        };
+        let other: String = name.chars().map(turned).collect();
+        (other != name).then(|| PathBuf::from(other))
+    };
+    let new = state.changed.iter().filter(is_new).map(|(path, _)| path);
+    let mut new = new.filter_map(|path| Some((path, in_other_case(path)?)));
+    let Some(true) = new
+        .next()
+        .map(|(path, other)| which(path).is_some() && which(path) == which(&other))
+    else {
+        return Ok(());
+    };
+    let listed = call
+        .run(["ls-files", "-z"])?
+        .or(Kind::Io, "list the files")?;
+    let listed = String::from_utf8_lossy(&listed).into_owned();
+    let known: BTreeMap<String, &str> = listed
+        .split('\0')
+        .map(|name| (name.to_lowercase(), name))
+        .collect();
+    let mut removed = Vec::new();
+    state.changed.retain(|(path, kind)| {
+        let name = path.to_string_lossy();
+        let old = known.get(&name.to_lowercase()).filter(|old| **old != name);
+        let Some(old) = old.filter(|_| *kind == ChangeKind::Added) else {
+            return true;
+        };
+        let old = Path::new(old);
+        let is_file = old.file_name() != path.file_name();
+        if is_file {
+            removed.push(old.to_owned());
+        }
+        is_file
+    });
+    // It can also be changed, and then it is one of the changed files already.
+    state.changed.retain(|(path, _)| !removed.contains(path));
+    let removed = removed.into_iter();
+    state
+        .changed
+        .extend(removed.map(|path| (path, ChangeKind::Removed)));
+    Ok(())
 }
 
 pub(super) fn shown(path: &Path) -> String {
@@ -227,23 +289,53 @@ pub(super) fn some_of(paths: impl IntoIterator<Item = String>) -> String {
     format!("{}{more}", names[..names.len().min(MOST_NAMED)].join(", "))
 }
 
+/// Where the clone has what it knows about the worktree in this directory, if it is one of its own.
+fn admin_of(dir: &Path, repository: &Path) -> Option<PathBuf> {
+    let said = disk::read_small(&dir.join(".git"), 64 * 1024).ok()?;
+    let said = String::from_utf8(said).ok()?;
+    let admin = said.strip_prefix("gitdir: ")?.trim_end();
+    let admin = fs::canonicalize(dir.join(admin)).ok()?;
+    let all = fs::canonicalize(repository.join("worktrees")).ok()?;
+    (admin.parent() == Some(&all)).then_some(admin)
+}
+
+/// Where a worktree is now, if somebody has given its directory another name.
+fn moved_to(dir: &Path, repository: &Path, branch: &str) -> Option<PathBuf> {
+    if dir.exists() {
+        return None;
+    }
+    let others = fs::read_dir(dir.parent()?).ok()?;
+    others.flatten().map(|entry| entry.path()).find(|other| {
+        let Some(admin) = admin_of(other, repository) else {
+            return false;
+        };
+        let read = |name: &str| fs::read_to_string(admin.join(name)).unwrap_or_default();
+        // Git writes down the new place some day. A side branch can be only in one worktree.
+        let (place, head) = (read("gitdir"), read("HEAD"));
+        let head = head.trim_end().strip_prefix("ref: refs/heads/");
+        head.is_some_and(|head| Side::parse(head, branch).is_some())
+            || Path::new(place.trim_end()) == dir.join(".git")
+    })
+}
+
+fn moved(dir: &Path, now: &Path) -> String {
+    format!(
+        "the folder {} has another name now, {}. Give it back the one that it had",
+        dir.display(),
+        now.display()
+    )
+}
+
 /// Whether the directory is still the worktree that Rampe made. If somebody has removed its `.git`,
 /// git would look further up and find a repository that is about something else. `Err` says what is
 /// wrong, for a person.
-fn check_place(dir: &Path, repository: &Path) -> std::result::Result<(), String> {
+pub(super) fn check_place(dir: &Path, repository: &Path) -> std::result::Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} isn't there any more", dir.display()));
     }
-    let said = disk::read_small(&dir.join(".git"), 64 * 1024).ok();
-    let said = said.and_then(|said| String::from_utf8(said).ok());
-    let admin = said
-        .as_deref()
-        .and_then(|said| said.strip_prefix("gitdir: "));
-    let admin = admin.and_then(|admin| fs::canonicalize(dir.join(admin.trim_end())).ok());
-    let all = fs::canonicalize(repository.join("worktrees")).ok();
-    match admin.as_deref().and_then(Path::parent) {
-        Some(parent) if Some(parent) == all.as_deref() => Ok(()),
-        _ => Err(format!(
+    match admin_of(dir, repository) {
+        Some(_) => Ok(()),
+        None => Err(format!(
             "{} is no worktree of this project any more, its `.git` is gone or about something else",
             dir.display()
         )),
@@ -304,7 +396,8 @@ pub(super) fn look(
         trouble: None,
     };
     if let Err(trouble) = check_place(&record.dir, &repository) {
-        tree.trouble = Some(trouble);
+        let now = moved_to(&record.dir, &repository, &record.branch);
+        tree.trouble = Some(now.map_or(trouble, |now| moved(&record.dir, &now)));
         return Ok(tree);
     }
     let call = projects.git.nowhere(patience).in_tree(&record.dir);
@@ -367,10 +460,10 @@ impl Record {
     fn trouble(&self) -> Option<String> {
         let what = match (&self.moving, self.closing) {
             (Some(_), _) => "getting its files was interrupted, and some can look like changes",
-            (_, true) => "closing it was interrupted, and files are missing",
+            (_, true) => "closing it was interrupted, and files can be missing",
             _ => return None,
         };
-        Some(format!("{what}. The next command for it goes on"))
+        Some(format!("{what}. The next command for it sees to that"))
     }
 }
 
@@ -447,6 +540,14 @@ impl<'a> Tree<'a> {
         disk::is_locked(&self.home.join(super::open::RUNNING))
     }
 
+    /// Lets git write down which files it has read. It takes its lock on the index only if nobody
+    /// has it, and only for the end of that.
+    pub fn refresh(&self, patience: Patience<'_>) -> Result<()> {
+        let call = self.call(patience).refreshing();
+        let args = ["status", "--porcelain", "--untracked-files=no"];
+        call.run(args).map(|_| ())
+    }
+
     /// The commits that came from the branch, also if it doesn't have them any more.
     pub fn given(&self) -> impl Iterator<Item = &str> {
         self.record.given()
@@ -497,256 +598,6 @@ impl<'a> Tree<'a> {
 
     pub fn is_rewritten(&self, tip: &str, patience: Patience<'_>) -> Result<bool> {
         is_rewritten(&self.repository_call(patience), &self.record, Some(tip))
-    }
-
-    // Changing its files
-
-    /// Makes the worktree what `to` says, on the side branch with that number. Whoever calls this
-    /// has seen that it has no changes. Git leaves everything as it is if a file is in the way that
-    /// it doesn't know, also an ignored one.
-    pub fn go(&mut self, to: Moving, patience: Patience<'_>) -> Result<()> {
-        let side = Side::new(&self.record.branch, to.number);
-        let target = to.to.clone();
-        // A new name must not be one that is there.
-        let create = if to.again { "-b" } else { "-B" };
-        self.record.moving = Some(to);
-        self.save()?;
-        let args = [
-            "checkout",
-            "--quiet",
-            "--no-track",
-            "--no-overwrite-ignore",
-            create,
-        ];
-        let name = side.name();
-        let args = args
-            .into_iter()
-            .chain([name.as_str(), target.as_str(), "--"]);
-        let done = self.call(patience).run(args);
-        let done = done.and_then(|answer| answer.or(Kind::Busy, "change the files"));
-        if let Err(e) = done {
-            // It says no before it changes the first file. If it was ended later, the next one who
-            // holds the worktree goes on.
-            let still = Patience {
-                stop: &std::sync::atomic::AtomicBool::new(false),
-                ..patience
-            };
-            let state = state(&self.call(still));
-            if state.is_ok_and(|state| state.changed.is_empty() && state.commit != Some(target)) {
-                self.record.moving = None;
-                self.save()?;
-            }
-            return Err(e);
-        }
-        self.arrived()
-    }
-
-    fn arrived(&mut self) -> Result<()> {
-        if let Some(moving) = self.record.moving.take() {
-            self.record.number = moving.number;
-            self.got(moving.base);
-        }
-        self.save()
-    }
-
-    /// Notes that the worktree has this commit of the branch.
-    fn got(&mut self, base: String) {
-        self.record.bases.retain(|known| *known != base);
-        self.record.bases.push(base);
-    }
-
-    /// Goes on where somebody was interrupted.
-    pub fn settle(&mut self, patience: Patience<'_>) -> Result<()> {
-        if let Some(placing) = self.record.placing.take() {
-            self.settle_file(placing)?;
-            self.save()?;
-        }
-        let Some(moving) = self.record.moving.clone() else {
-            return Ok(());
-        };
-        if check_place(self.dir(), &self.repository).is_err() {
-            // There are no files that could be somebody's. Opening makes it anew.
-            return Ok(());
-        }
-        self.wait_for_index(patience)?;
-        self.finish_files(&moving, patience)?;
-        let reference = Side::new(&self.record.branch, moving.number).reference();
-        let call = self.call(patience);
-        for args in [
-            &["update-ref", &reference, &moving.to][..],
-            &["symbolic-ref", "HEAD", &reference],
-            // Only what git knows about the files. It is quiet about those that differ.
-            &["reset", "--quiet", "--mixed"],
-        ] {
-            call.run(args)?
-                .or(Kind::Io, "go on where it was interrupted")?;
-        }
-        self.arrived()
-    }
-
-    /// A git that was killed leaves its lock on the index. It is dead, or it would still hold ours.
-    /// If the lock is new, it can be that of somebody who uses git there now.
-    fn wait_for_index(&self, patience: Patience<'_>) -> Result<()> {
-        let answer = self
-            .call(patience)
-            .run(["rev-parse", "--git-path", "index.lock"])?;
-        let path = text(&answer.or(Kind::Io, "find its index")?);
-        let path = self.dir().join(path);
-        for _ in 0..100 {
-            let Ok(meta) = fs::metadata(&path) else {
-                return Ok(());
-            };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|at| SystemTime::now().duration_since(at).ok());
-            if age.is_some_and(|age| age > Duration::from_secs(3)) {
-                return gone(fs::remove_file(&path), &path);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(super::busy())
-    }
-
-    /// Changes the files that differ between the two commits, if git didn't get to them. They are
-    /// still what they were before, or cut off, or missing. Everything else in the worktree is by
-    /// somebody who has been there since, and stays.
-    fn finish_files(&self, moving: &Moving, patience: Patience<'_>) -> Result<()> {
-        let call = self.call(patience);
-        let empty;
-        let from = match &moving.from {
-            Some(from) => from,
-            None => {
-                // The name of the empty tree depends on the kind of repository.
-                let answer = call.ask(["hash-object", "-t", "tree", "--stdin"], Vec::new())?;
-                empty = text(&answer.or(Kind::Io, "compare two commits")?);
-                &empty
-            }
-        };
-        let args = [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--raw",
-            "--no-abbrev",
-            from,
-            &moving.to,
-        ];
-        let out = call.run(args)?.or(Kind::Io, "compare two commits")?;
-        let parts: Vec<&[u8]> = out.split(|b| *b == 0).collect();
-        let hashes = self.hashes(&call, parts.iter().skip(1).step_by(2).copied())?;
-        let mut take: BTreeSet<&[u8]> = BTreeSet::new();
-        for &[about, name] in parts.as_chunks::<2>().0 {
-            // `:<mode> <mode> <hash> <hash> <letter>`
-            let about = String::from_utf8_lossy(about);
-            let about: Vec<_> = about.trim_start_matches(':').split(' ').collect();
-            let [_, mode, before, after, _] = about[..] else {
-                return Err(Error::new(
-                    Kind::Io,
-                    "git compares in a way that this Rampe doesn't know",
-                ));
-            };
-            let path = self.dir().join(OsStr::from_bytes(name));
-            let Some(now) = hashes.get(name) else {
-                // Removed first, and not written yet.
-                if mode != "000000" {
-                    take.insert(name);
-                }
-                continue;
-            };
-            if *now == after {
-                continue;
-            }
-            if mode == "000000" {
-                if *now == before {
-                    gone(fs::remove_file(&path), &path)?;
-                    self.remove_empty_above(&path);
-                }
-            } else if *now == before || self.is_cut_off(&call, &path, &moving.to, name)? {
-                take.insert(name);
-            }
-        }
-        if take.is_empty() {
-            return Ok(());
-        }
-        let list = self.home.join("list");
-        let names: Vec<u8> = take
-            .into_iter()
-            .flat_map(|name| [name, b"\0"].concat())
-            .collect();
-        disk::write_synced(&list, &names)?;
-        let mut from_file = OsString::from("--pathspec-from-file=");
-        from_file.push(&list);
-        let source = format!("--source={}", moving.to);
-        let args = ["restore", "--worktree", &source, "--pathspec-file-nul"].map(OsStr::new);
-        let args = args.into_iter().chain([from_file.as_os_str()]);
-        let done = call
-            .run(args)?
-            .or(Kind::Io, "go on where it was interrupted");
-        gone(fs::remove_file(&list), &list)?;
-        done.map(|_| ())
-    }
-
-    /// The hashes that git has for what is in these files, or for where links lead. Nothing for one
-    /// that isn't there.
-    fn hashes<'n>(
-        &self,
-        call: &Call<'_>,
-        names: impl Iterator<Item = &'n [u8]>,
-    ) -> Result<BTreeMap<&'n [u8], String>> {
-        let mut hashes = BTreeMap::new();
-        let mut list = Vec::new();
-        let mut listed = Vec::new();
-        for name in names {
-            let path = self.dir().join(OsStr::from_bytes(name));
-            let Some(meta) = there(fs::symlink_metadata(&path)).at(&path)? else {
-                continue;
-            };
-            if meta.is_symlink() {
-                let target = fs::read_link(&path).at(&path)?;
-                let target = target.as_os_str().as_bytes().to_vec();
-                let answer = call.ask(["hash-object", "--stdin"], target)?;
-                hashes.insert(name, text(&answer.or(Kind::Io, "read a link")?));
-            } else if meta.is_file() && !name.contains(&b'\n') && !name.starts_with(b"\"") {
-                list.extend(name);
-                list.push(b'\n');
-                listed.push(name);
-            } else {
-                // A directory, or a name that can't be asked for. It counts as somebody's.
-                hashes.insert(name, String::new());
-            }
-        }
-        let answer = call.ask(["hash-object", "--stdin-paths"], list)?;
-        let out = text(&answer.or(Kind::Io, "read the files")?);
-        hashes.extend(listed.into_iter().zip(out.lines().map(str::to_owned)));
-        Ok(hashes)
-    }
-
-    /// Whether a file is only the start of what it was going to be.
-    fn is_cut_off(&self, call: &Call<'_>, path: &Path, to: &str, name: &[u8]) -> Result<bool> {
-        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-            return Ok(false);
-        }
-        let object = [to.as_bytes(), b":", name].concat();
-        let args = ["cat-file", "--filters"].map(OsStr::new);
-        let answer = call.run(args.into_iter().chain([OsStr::from_bytes(&object)]))?;
-        let whole = answer.or(Kind::Io, "read a file")?;
-        let mut there = Vec::new();
-        let file = fs::File::open(path).at(path)?;
-        file.take(whole.len() as u64 + 1)
-            .read_to_end(&mut there)
-            .at(path)?;
-        Ok(whole.starts_with(&there))
-    }
-
-    fn remove_empty_above(&self, path: &Path) {
-        let above = path.ancestors().skip(1);
-        for dir in above.take_while(|dir| *dir != self.dir()) {
-            if fs::remove_dir(dir).is_err() {
-                return;
-            }
-        }
     }
 
     // Making and removing
@@ -801,6 +652,15 @@ impl<'a> Tree<'a> {
         Ok(tree)
     }
 
+    /// Git's part of a renamed worktree is still in the clone and has only room for one, so a new
+    /// one in the old place would share it.
+    fn refuse_moved(&self) -> Result<()> {
+        match moved_to(self.dir(), &self.repository, &self.record.branch) {
+            None => Ok(()),
+            Some(now) => Err(Error::unavailable(moved(self.dir(), &now))),
+        }
+    }
+
     /// Whether its directory is one that nobody has put anything into: it isn't there, or has only
     /// what git starts with.
     fn is_untouched(&self) -> Result<bool> {
@@ -824,6 +684,7 @@ impl<'a> Tree<'a> {
         if check_place(self.dir(), &self.repository).is_ok() {
             return Ok(false);
         }
+        self.refuse_moved()?;
         if !self.is_untouched()? {
             check_place(self.dir(), &self.repository).map_err(Error::unavailable)?;
         }
@@ -863,6 +724,7 @@ impl<'a> Tree<'a> {
             base,
             again: false,
         });
+        self.record.closing = false;
         self.save()?;
         let mut args: Vec<&OsStr> = args.map(OsStr::new).to_vec();
         if is_new {
@@ -874,14 +736,14 @@ impl<'a> Tree<'a> {
         // Only now the files, which can take long. If that ends early, it can go on.
         let call = self.call(patience);
         let done = call.run(["reset", "--quiet", "--hard"])?;
-        done.or(Kind::Io, "write the files of the branch")?;
-        self.arrived()?;
+        self.look_again(&done, patience)?;
         Ok(true)
     }
 
-    /// Fails while there is something in it that was never sent.
+    /// Fails while there is something in it that was never sent, or that git wouldn't remove.
     pub fn check_closable(&mut self, patience: Patience<'_>) -> Result<()> {
         self.refuse_running()?;
+        self.refuse_moved()?;
         let branch = self.record.branch.clone();
         let name = self.project.name.clone();
         let refuse = |what: String| {
@@ -890,11 +752,17 @@ impl<'a> Tree<'a> {
             )))
         };
         let refs = self.projects.refs(&self.project.name, patience)?;
-        let is_here = check_place(self.dir(), &self.repository).is_ok();
-        if !is_here {
+        if check_place(self.dir(), &self.repository).is_err() {
             // Somebody has removed the files. Their commits are still in the clone.
             if !self.is_untouched()? {
-                check_place(self.dir(), &self.repository).map_err(Error::unavailable)?;
+                let what = check_place(self.dir(), &self.repository);
+                let more = match self.record.closing {
+                    true => {
+                        ". Closing it was interrupted, and what is left there can be removed by hand"
+                    }
+                    false => "",
+                };
+                return what.map_err(|e| Error::unavailable(e + more));
             }
             let name = Side::new(&branch, self.record.number).name();
             let commit = refs.local.get(&name).cloned();
@@ -906,24 +774,6 @@ impl<'a> Tree<'a> {
                     "its files are gone, and {n} commits were never sent"
                 )),
             };
-        }
-        if self.record.closing {
-            // It was fine before the first file went. What is missing went with that.
-            let state = state(&self.call(patience))?;
-            let mut left = state
-                .changed
-                .iter()
-                .filter(|(_, kind)| *kind != ChangeKind::Removed);
-            if let Some((path, _)) = left.next() {
-                let path = shown(path);
-                self.record.closing = false;
-                self.save()?;
-                return Err(Error::busy(format!(
-                    "`{branch}` was being closed when {path} appeared or changed in it. `git restore .` in {} brings back what is missing",
-                    self.dir().display()
-                )));
-            }
-            return Ok(());
         }
         self.settle(patience)?;
         let (state, _) = self.check(patience)?;
@@ -941,15 +791,71 @@ impl<'a> Tree<'a> {
         }
         let head = state.commit.unwrap_or_default();
         match self.own(&head, &refs, patience)?.1 {
-            0 => Ok(()),
-            1 => refuse("a commit in it was never sent".to_owned()),
-            n => refuse(format!("{n} commits in it were never sent")),
+            0 => {}
+            1 => return refuse("a commit in it was never sent".to_owned()),
+            n => return refuse(format!("{n} commits in it were never sent")),
         }
+        self.refuse_repositories(patience)
+    }
+
+    /// What is in a repository inside of this one, nobody has sent, and git would name only the
+    /// directory. Git itself removes no worktree with submodules.
+    fn refuse_repositories(&self, patience: Patience<'_>) -> Result<()> {
+        let branch = &self.record.branch;
+        let mut found = Vec::new();
+        for name in self.ignored(patience)? {
+            find_repositories(&self.dir().join(name), &mut found).at(self.dir())?;
+        }
+        if !found.is_empty() {
+            let names = found.iter().map(|dir| shown(self.inside(dir)));
+            return Err(Error::busy(format!(
+                "`{branch}` can't be closed, there are repositories in it that git ignores, and they would be removed with all that is in them: {}. Move them somewhere else first",
+                some_of(names)
+            )));
+        }
+        let listed = self.call(patience).run(["ls-files", "-z", "--stage"])?;
+        let listed = listed.or(Kind::Io, "list its files")?;
+        let modules = listed.split(|b| *b == 0);
+        let modules = modules.filter(|line| line.starts_with(b"160000 "));
+        let modules = modules.filter_map(|line| line.splitn(2, |b| *b == b'\t').nth(1));
+        let modules = modules.map(|name| Path::new(OsStr::from_bytes(name)));
+        let modules: Vec<_> = modules
+            .filter(|name| self.dir().join(name).join(".git").exists())
+            .map(shown)
+            .collect();
+        let admin = admin_of(self.dir(), &self.repository);
+        if modules.is_empty() && !admin.is_some_and(|admin| admin.join("modules").exists()) {
+            return Ok(());
+        }
+        let modules = match modules.is_empty() {
+            true => "submodules".to_owned(),
+            false => format!("submodules ({})", some_of(modules)),
+        };
+        Err(Error::busy(format!(
+            "`{branch}` can't be closed, somebody has set up {modules} in it, and Rampe doesn't look into those. Save what you changed there, remove the folder {} yourself, and close it again",
+            self.dir().display()
+        )))
+    }
+
+    fn inside<'p>(&self, path: &'p Path) -> &'p Path {
+        path.strip_prefix(self.dir()).unwrap_or(path)
+    }
+
+    /// What git ignores in it. A directory with nothing else in it is one name.
+    fn ignored(&self, patience: Patience<'_>) -> Result<Vec<PathBuf>> {
+        let args = ["ls-files", "-z", "--others", "--ignored"];
+        let args = args.into_iter().chain(["--exclude-standard"]);
+        let args = args.chain(["--directory", "--no-empty-directory"]);
+        let out = self.call(patience).run(args)?;
+        let out = out.or(Kind::Io, "list what it ignores")?;
+        let names = out.split(|b| *b == 0).filter(|name| !name.is_empty());
+        Ok(names
+            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+            .collect())
     }
 
     /// Removes it. Whoever calls this has asked [`check_closable`](Tree::check_closable).
     pub fn close(&mut self, patience: Patience<'_>) -> Result<Closed> {
-        let mut ignored = Vec::new();
         // All of it is there, or came from there. Nobody can tell once the record is gone.
         let refs = self.projects.refs(&self.project.name, patience)?;
         for (name, commit) in &refs.local {
@@ -961,47 +867,30 @@ impl<'a> Tree<'a> {
             }
         }
         let is_here = check_place(self.dir(), &self.repository).is_ok();
-        if is_here && !self.record.closing {
-            let args = [
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-            ];
-            let args = args
-                .into_iter()
-                .chain(["--directory", "--no-empty-directory"]);
-            let out = self.call(patience).run(args)?;
-            let out = out.or(Kind::Io, "list what it ignores")?;
-            let names = out.split(|b| *b == 0).filter(|name| !name.is_empty());
-            let names = names.map(|name| String::from_utf8_lossy(name).into_owned());
-            ignored = names.take(MOST_IGNORED).collect();
+        let mut ignored = Vec::new();
+        let mut args = ["worktree", "remove"].map(OsStr::new).to_vec();
+        if is_here {
+            let names = self.ignored(patience)?;
+            ignored = names
+                .iter()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            self.record.closing = true;
+            self.save()?;
+        } else {
+            args.push(OsStr::new("--force"));
         }
-        {
-            let call = self.projects.git.nowhere(patience);
-            let call = call.in_repository(&self.repository).holding(&self.lock.0);
-            let mut args = ["worktree", "remove"].map(OsStr::new).to_vec();
-            if self.record.closing || !is_here {
-                args.push(OsStr::new("--force"));
-            } else {
-                self.record.closing = true;
-                self.save()?;
-            }
-            args.extend([OsStr::new("--"), self.record.dir.as_os_str()]);
-            let done = call.run(args)?;
-            let done = done.or(Kind::Busy, "remove the worktree");
-            if let Err(e) = done
-                && is_here
-            {
-                // Git looks once more before it starts.
-                let state = state(&self.call(patience));
-                let is_whole = |(_, kind): &(PathBuf, ChangeKind)| *kind != ChangeKind::Removed;
-                if state.is_ok_and(|state| state.changed.iter().all(is_whole)) {
-                    self.record.closing = false;
-                    self.save()?;
-                }
-                return Err(e);
+        args.extend([OsStr::new("--"), self.record.dir.as_os_str()]);
+        let call = self.repository_call(patience);
+        let done = call.run(args)?;
+        if is_here {
+            // Without force, git looks once more before it starts.
+            done.or(Kind::Busy, "remove the worktree")?;
+            if self.dir().exists() {
+                return Err(Error::busy(format!(
+                    "{} is still there, although git has removed it. Something new must be in it",
+                    self.dir().display()
+                )));
             }
         }
         for name in [RECORD, super::open::LOG, super::open::LOG_BEFORE] {
@@ -1011,9 +900,30 @@ impl<'a> Tree<'a> {
         Ok(Closed {
             branch: self.record.branch.clone(),
             dir: self.record.dir.clone(),
+            was_there: is_here,
             ignored,
         })
     }
+}
+
+/// The directories that git takes for a repository, in `path` or below it.
+fn find_repositories(path: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
+    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    if !is_dir(path) {
+        return Ok(());
+    }
+    let has = |name: &str| path.join(name).exists();
+    if has(".git") || (has("HEAD") && is_dir(&path.join("objects")) && is_dir(&path.join("refs"))) {
+        found.push(path.to_owned());
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            find_repositories(&entry.path(), found)?;
+        }
+    }
+    Ok(())
 }
 
 /// The time that a file was changed last and its size, to see whether somebody is still at it.

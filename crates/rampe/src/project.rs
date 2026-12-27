@@ -1,9 +1,10 @@
 //! `rampe project`: opening branches of git repositories in an editor, and sending changes back.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Subcommand;
 use rampe_core::login::{self, SearchPath};
@@ -19,6 +20,9 @@ use serde_json::json;
 use crate::network::ask;
 use crate::output::{self, Output};
 use crate::{APP_FAILED, Signals, Switch, exit_code};
+
+/// Files that went with a worktree and are named in the text.
+const MOST_NAMED: usize = 20;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -126,7 +130,9 @@ pub fn project(store: &Store, command: Command, json: bool) -> Result<(Output, u
     signals.hold();
     let path = SearchPath::from_shell(&login::shell(), &|| !signals.has_stopped());
     let projects = Projects::new(store.clone(), path);
-    let patience = Patience::of_a_person(&signals.stop);
+    let progress = Progress::default();
+    let progress = |line: &str| progress.show(line);
+    let patience = Patience::of_a_person(&signals.stop).telling(&progress);
     let output = match command {
         Ready::Add(Add { url, name, dir }) => {
             eprintln!("cloning {}", output::printable(url.as_str()));
@@ -141,6 +147,27 @@ pub fn project(store: &Store, command: Command, json: bool) -> Result<(Output, u
         Ready::Other(command) => return execute(&projects, command, &signals.stop, patience),
     };
     Ok((output, 0))
+}
+
+/// One line on the terminal that is written over itself. Nothing if nobody looks at one.
+#[derive(Default)]
+struct Progress(AtomicBool);
+
+impl Progress {
+    fn show(&self, line: &str) {
+        if std::io::stderr().is_terminal() {
+            eprint!("\r\x1b[K{}", output::printable(line));
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.0.load(Ordering::Relaxed) {
+            eprint!("\r\x1b[K");
+        }
+    }
 }
 
 struct Add {
@@ -168,7 +195,7 @@ fn execute(
 ) -> Result<(Output, u8)> {
     let output = match command {
         Command::Add { .. } => unreachable!("done before"),
-        Command::List => list(projects, patience)?,
+        Command::List => list(projects)?,
         Command::Branches { name, offline } => {
             let error = fetch(projects, &name, offline, patience)?;
             let branches = projects.branches(&name, patience)?;
@@ -206,6 +233,12 @@ fn execute(
                 (true, 0) => format!("sent what was committed as {short} to {}\n", sent.side),
                 (true, 1) => format!("sent 1 file as {short} to {}\n", sent.side),
                 (true, n) => format!("sent {n} files as {short} to {}\n", sent.side),
+            };
+            let text = match sent.message_unused {
+                true => format!(
+                    "{text}your message was not used, because there was nothing new to commit with it\n"
+                ),
+                false => text,
             };
             let done = if sent.pushed { "sent" } else { "unchanged" };
             Output::new(json!(sent), text).and("done", &done)
@@ -275,12 +308,11 @@ fn described(project: &Project) -> String {
     format!("`{name}` from {url}, worktrees go to {}", dir.display())
 }
 
-fn list(projects: &Projects, patience: Patience<'_>) -> Result<Output> {
+fn list(projects: &Projects) -> Result<Output> {
     let mut rows = Vec::new();
     let mut all = Vec::new();
     for project in projects.list()? {
-        let trees = projects.worktrees(&project.name, patience)?;
-        let open: Vec<_> = trees.into_iter().map(|tree| tree.branch).collect();
+        let open = projects.open_branches(&project.name)?;
         rows.push(vec![
             project.name.to_string(),
             project.url.to_string(),
@@ -298,7 +330,22 @@ fn list(projects: &Projects, patience: Patience<'_>) -> Result<Output> {
         true => "no projects yet, `rampe project add URL` adds one\n".to_owned(),
         false => output::table(rows),
     };
-    Ok(Output::new(json!({"projects": all}), text))
+    let unreadable = unreadable(projects)?;
+    Ok(Output::new(
+        json!({"projects": all, "unreadable": unreadable}),
+        text,
+    ))
+}
+
+/// Warns about projects that are left out.
+fn unreadable(projects: &Projects) -> Result<Vec<serde_json::Value>> {
+    let broken = projects.unreadable()?.into_iter();
+    let broken = broken.map(|(name, e)| {
+        let why = output::printable(&output::continued(&e.message));
+        eprintln!("warning: the project `{name}` is left out: {why}");
+        json!({"project": name, "reason": e.message})
+    });
+    Ok(broken.collect())
 }
 
 /// Asks the repository, and says so if that doesn't work. What is known is shown all the same.
@@ -323,7 +370,7 @@ fn fetch(
 }
 
 fn signalled(patience: &Patience<'_>) -> bool {
-    patience.stop.load(std::sync::atomic::Ordering::Relaxed)
+    patience.stop.load(Ordering::Relaxed)
 }
 
 fn branch_row(branch: &Branch) -> Vec<String> {
@@ -388,7 +435,14 @@ fn status(
     if text.is_empty() {
         text = "no projects yet, `rampe project add URL` adds one\n".to_owned();
     }
-    Ok(Output::new(json!({"projects": documents}), text))
+    let unreadable = match name {
+        Some(_) => Vec::new(),
+        None => unreadable(projects)?,
+    };
+    Ok(Output::new(
+        json!({"projects": documents, "unreadable": unreadable}),
+        text,
+    ))
 }
 
 /// A few lines about a worktree.
@@ -483,15 +537,23 @@ fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
 }
 
 fn closed_text(closed: &Closed) -> String {
-    let mut text = format!(
-        "closed `{}`, removed {}\n",
-        closed.branch,
-        closed.dir.display()
-    );
-    if !closed.ignored.is_empty() {
+    let dir = closed.dir.display();
+    let mut text = match closed.was_there {
+        true => format!("closed `{}`, removed {dir}\n", closed.branch),
+        false => format!(
+            "closed `{}`. Its folder {dir} wasn't there. If you moved it, it still is where you put it, with everything in it\n",
+            closed.branch
+        ),
+    };
+    let names = &closed.ignored[..closed.ignored.len().min(MOST_NAMED)];
+    if !names.is_empty() {
+        let more = match closed.ignored.len() - names.len() {
+            0 => String::new(),
+            more => format!(" and {more} more, --json names them all"),
+        };
         text += &format!(
-            "with it went what git ignores there: {}\n",
-            closed.ignored.join(", ")
+            "with it went what git ignores there: {}{more}\n",
+            names.join(", ")
         );
     }
     text

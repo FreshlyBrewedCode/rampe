@@ -1,6 +1,7 @@
 //! Sending what a person has changed: committing it and pushing the side branch.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use crate::model::{Id, check_text, printable, size_text};
 
 use super::git::{Call, Patience, text};
 use super::names::Side;
-use super::tree::{State, Tree, shown, some_of};
+use super::tree::{ChangeKind, State, Tree, shown, some_of};
 use super::{Projects, Refs, SENT, is_commit};
 
 /// Files with more bytes than this are only sent if somebody says so. Git keeps every version of
@@ -44,6 +45,8 @@ pub struct Sent {
     pub files: usize,
     /// Whether anything went out. Not if all of it was there already.
     pub pushed: bool,
+    /// The person's words went nowhere, because there was nothing new to commit with them.
+    pub message_unused: bool,
 }
 
 impl Projects {
@@ -64,25 +67,15 @@ impl Projects {
 }
 
 impl Tree<'_> {
-    pub(super) fn refuse_closing(&self) -> Result<()> {
-        match self.record.closing {
-            false => Ok(()),
-            true => Err(Error::busy(format!(
-                "closing `{0}` was interrupted, and files are missing. `rampe project close {1} {0}` goes on",
-                self.record.branch, self.project.name
-            ))),
-        }
-    }
-
     pub fn send(&mut self, sending: Sending<'_>, patience: Patience<'_>) -> Result<Sent> {
-        self.refuse_closing()?;
         let (state, side) = self.check(patience)?;
         let mut head = state.commit.clone().ok_or_else(super::busy)?;
         let mut files = 0;
+        let words = sending.message.map(str::trim).filter(|m| !m.is_empty());
         if !state.changed.is_empty() || !state.nested.is_empty() {
             self.check_sendable(&state, sending.large)?;
             let usual;
-            let message = match sending.message.map(str::trim).filter(|m| !m.is_empty()) {
+            let message = match words {
                 Some(message) => message,
                 None => {
                     usual = usual_message(&state);
@@ -92,6 +85,19 @@ impl Tree<'_> {
             check_text("the message", message, LONGEST)?;
             let call = self.call(patience);
             check_identity(&call)?;
+            // Only the case of their names has changed, and this disk takes them for the same. Git
+            // would keep the old ones.
+            let is_there = |path: &Path| fs::symlink_metadata(self.dir().join(path)).is_ok();
+            let renamed = state.changed.iter().map(|(path, kind)| (path, *kind));
+            let renamed: Vec<_> = renamed
+                .filter(|(path, kind)| *kind == ChangeKind::Removed && is_there(path))
+                .map(|(path, _)| path.as_os_str())
+                .collect();
+            for names in renamed.chunks(200) {
+                let args = ["update-index", "--force-remove", "--"].map(OsStr::new);
+                let done = call.run(args.into_iter().chain(names.iter().copied()))?;
+                done.or(Kind::Io, "rename the files")?;
+            }
             call.run(["add", "--all"])?
                 .or(Kind::Io, "add the changes")?;
             // Such as a file whose line ends git changes back.
@@ -132,13 +138,14 @@ impl Tree<'_> {
             commit: head,
             files,
             pushed,
+            message_unused: words.is_some() && files == 0,
         })
     }
 
     fn check_sendable(&self, state: &State, large: bool) -> Result<()> {
         if !state.nested.is_empty() {
             return Err(Error::invalid(format!(
-                "{} has a repository of its own in it, and git would send only its name. Move it away, or add it to `.gitignore`",
+                "{} has a repository of its own in it, and git would send only its name. Move it somewhere else",
                 some_of(state.nested.iter().map(|path| shown(path)))
             )));
         }
@@ -194,7 +201,7 @@ impl Tree<'_> {
             }
             let args = [
                 "push",
-                "--quiet",
+                "--progress",
                 "--no-force",
                 "--no-force-with-lease",
                 "--no-follow-tags",
@@ -209,14 +216,21 @@ impl Tree<'_> {
             }
             let args = args.into_iter().chain([refspec.as_str()]);
             let pushed = self.call(patience).over_network(args)?;
-            if pushed.code() == Some(0) {
-                self.note_sent(&side, head, patience)?;
-                return Ok(side);
-            }
-            // Somebody can have been faster with the same number.
+            // Whatever git says, it was sent if it is there. If something else is, somebody was
+            // faster with the same number, or has gone on from ours already.
             let now = self.sides_there(patience)?;
             if now.get(&name) == tip.as_ref() {
+                if pushed.is_success() {
+                    return Err(Error::unreachable(format!(
+                        "git says that it pushed `{name}`, and the repository doesn't have it. Git's settings can name another address for pushing: `git remote -v` in {} shows both",
+                        self.dir().display()
+                    )));
+                }
                 return Err(pushed.error(Kind::Unreachable, &format!("push to `{name}`")));
+            }
+            if pushed.is_success() {
+                self.note_sent(&side, head, patience)?;
+                return Ok(side);
             }
             there = now;
         }

@@ -429,13 +429,20 @@ fn nothing_goes_anywhere_but_to_side_branches() {
         "1",
         "HEAD",
     ];
-    for name in names {
+    // Such a disk can't even have both at the remote.
+    let folds = folds(&scene);
+    let is_twin = |name: &str| matches!(name, "a-b" | "Main");
+    let names: Vec<_> = names
+        .into_iter()
+        .filter(|n| !folds || !is_twin(n))
+        .collect();
+    for name in &names {
         let reference = format!("refs/heads/{name}");
         scene.git("game.git", &["update-ref", &reference, &main]);
     }
     let before = scene.remote();
     let mut dirs = Vec::new();
-    for name in names {
+    for name in names.iter().copied() {
         let args = ["open", "game", "--", name];
         let opened = answer_before(
             0,
@@ -449,11 +456,7 @@ fn nothing_goes_anywhere_but_to_side_branches() {
         let args = ["--json", "send", "game", "--", name];
         let sent = answer_before(0, &args, &mut scene.project(&args));
         // `A-b` and `a-b` have one number each, because a Mac can't tell their names apart.
-        let number = if name == "a-b" || name == "Main" {
-            2
-        } else {
-            1
-        };
+        let number = if is_twin(name) { 2 } else { 1 };
         assert_eq!(sent["side"], format!("rampe/{name}/{number}"));
     }
     let mut folded: Vec<_> = dirs.iter().map(|dir| dir.to_lowercase()).collect();
@@ -1333,6 +1336,17 @@ fn killed(what: &str, args: &[&str], is_done: fn(&Scene)) {
                     "{context}"
                 );
             }
+            if kind == "middle" {
+                // Nobody but a person can tell a file that is cut off from work of theirs.
+                let half = format!("{}/world.txt", scene.tree(args[2]));
+                let text = scene.read(&half);
+                scene.fails(8, args, "world.txt. Move it somewhere else");
+                assert_eq!(scene.read(&half), text, "{context}");
+                fs::remove_file(scene.path(&half)).unwrap();
+                let error = scene.json(1, args)["error"]["message"].to_string();
+                let (lock, _) = error.split_once(".lock is in the way").unwrap();
+                fs::remove_file(format!("{}.lock", &lock[1..])).unwrap();
+            }
             scene.json(0, args);
             is_done(&scene);
             let branch = args[2];
@@ -1369,18 +1383,28 @@ fn what_a_person_does_after_an_interruption_is_theirs() {
     }
     scene.write("agent/deep/new.txt", "theirs\n");
     scene.push("Theirs");
-    assert!(scene.kill_at(1, "middle", &["get", "game", "look"]));
+    let get = ["get", "game", "look"];
+    assert!(scene.kill_at(1, "middle", &get));
+    fs::remove_file(scene.index_lock("look")).unwrap();
     scene.write(&format!("{tree}/world.txt"), "mine\n");
     scene.write(&format!("{tree}/deep/new.txt"), "mine too\n");
     scene.write(&format!("{tree}/more.txt"), "mine as well\n");
-    let status = scene.json(0, &["get", "game", "look"]);
-    assert_eq!(status["done"], "unchanged");
-    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs\n");
-    assert_eq!(scene.read(&format!("{tree}/world.txt")), "mine\n");
-    assert_eq!(scene.read(&format!("{tree}/deep/new.txt")), "mine too\n");
+    let files = scene.files(&tree);
+    for command in ["get", "send", "again", "close", "open"] {
+        let error = scene.fails(8, &[command, "game", "look"], "world.txt");
+        assert!(error.contains("deep/new.txt"), "{error}");
+        assert!(!error.contains("more.txt"), "{error}");
+    }
+    assert_eq!(scene.files(&tree), files);
+    let elsewhere = scene.path("elsewhere");
+    fs::rename(scene.path(&format!("{tree}/world.txt")), elsewhere).unwrap();
+    fs::remove_file(scene.path(&format!("{tree}/deep/new.txt"))).unwrap();
+    assert_eq!(scene.json(0, &get)["done"], "unchanged");
+    let world = scene.read(&format!("{tree}/world.txt"));
+    assert_eq!(world, "a long text of theirs\n");
     let changed = scene.git(&tree, &["status", "--porcelain"]);
-    assert_eq!(changed, " M deep/new.txt\n M world.txt\n?? more.txt");
-    assert_eq!(scene.json(0, &["send", "game", "look"])["files"], 3);
+    assert_eq!(changed, "?? more.txt");
+    assert_eq!(scene.json(0, &["send", "game", "look"])["files"], 1);
 }
 
 #[test]
@@ -1462,21 +1486,21 @@ fn closing_that_was_interrupted_goes_on() {
     };
     kill();
     assert!(!scene.path(&format!("{tree}/world.txt")).exists());
-    // Those are not the person's changes.
-    scene.fails(8, &["send", "game", "look"], "interrupted");
-    scene.fails(8, &["get", "game", "look"], "interrupted");
-    // Something that appeared since is.
+    // Those are not the person's changes, and something that appeared since is.
     scene.write(&format!("{tree}/mine.txt"), "mine\n");
     scene.fails(8, &["close", "game", "look"], "mine.txt");
-    assert_eq!(scene.read(&format!("{tree}/mine.txt")), "mine\n");
-    scene.git(&tree, &["restore", "."]);
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "?? mine.txt");
     scene.json(0, &["send", "game", "look"]);
     kill();
-    let opened = scene.open("look", "true");
     assert_eq!(
-        (&opened["changed"], &opened["side"]),
-        (&serde_json::json!([]), &"rampe/look/2".into())
+        scene.json(0, &["send", "game", "look"])["done"],
+        "unchanged"
     );
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    kill();
+    let opened = scene.open("look", "true");
+    let expected = (&serde_json::json!([]), &"rampe/look/1".into());
+    assert_eq!((&opened["changed"], &opened["side"]), expected);
     kill();
     scene.json(0, &["close", "game", "look"]);
     assert!(!scene.path(&tree).exists());
@@ -1510,4 +1534,534 @@ fn a_release_says_nothing_about_opening_a_branch() {
         "{with}"
     );
     assert!(!with.contains("checkout"));
+}
+
+impl Scene {
+    fn index_lock(&self, branch: &str) -> PathBuf {
+        let tree = self.tree(branch);
+        let path = self.git(&tree, &["rev-parse", "--git-path", "index.lock"]);
+        self.path(&tree).join(path)
+    }
+
+    /// Runs a command once with a git that does this when it is asked for `what`.
+    fn with_git(&self, what: &str, script: &str, args: &[&str]) -> Output {
+        let shim = format!("case \" $* \" in *' {what} '*) {script};; esac\nexec \"$REAL\" \"$@\"");
+        let path = self.shim(&shim);
+        let mut command = self.project(args);
+        command.env("PATH", path).output().unwrap()
+    }
+}
+
+/// Git has done all of it, and Rampe is gone before it knows.
+const DONE_AND_KILLED: &str = "\"$REAL\" \"$@\"; kill -9 $PPID; exit 1";
+
+#[test]
+fn what_is_new_after_an_interrupted_close_stays() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    let close = ["close", "game", "look"];
+    let killed = scene.with_git("worktree remove", "kill -9 $PPID; exit 1", &close);
+    assert_eq!(killed.status.code(), None);
+    // Everything is still there, and somebody goes on.
+    scene.write(&format!("{tree}/precious.txt"), "mine\n");
+    scene.git(&tree, &["add", "--all"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "Precious"]);
+    scene.write(&format!("{tree}/keep.cache"), "mine\n");
+    scene.fails(8, &close, "never sent");
+    let opened = scene.open("look", "true");
+    assert_eq!(
+        (&opened["unsent"], &opened["trouble"]),
+        (&1.into(), &Value::Null)
+    );
+    assert_eq!(scene.git(&tree, &["log", "-1", "--format=%s"]), "Precious");
+    assert_eq!(scene.read(&format!("{tree}/keep.cache")), "mine\n");
+}
+
+#[test]
+fn a_commit_after_an_interrupted_get_stays() {
+    for switches in [false, true] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "true");
+        scene.write("agent/new.txt", "theirs\n");
+        scene.push("Theirs");
+        let get = ["get", "game", "look"];
+        let killed = scene.with_git("checkout", DONE_AND_KILLED, &get);
+        assert_eq!(killed.status.code(), None);
+        scene.write(&format!("{tree}/precious.txt"), "mine\n");
+        scene.git(&tree, &["add", "--all"]);
+        scene.git(&tree, &["commit", "--quiet", "-m", "Precious"]);
+        let precious = scene.git(&tree, &["rev-parse", "HEAD"]);
+        if switches {
+            scene.git(&tree, &["switch", "--quiet", "-c", "experiment", "HEAD~1"]);
+            scene.fails(8, &["send", "game", "look"], "it is on `experiment`");
+            scene.fails(8, &["close", "game", "look"], "it is on `experiment`");
+            scene.git(&tree, &["switch", "--quiet", "rampe/look/1"]);
+        }
+        assert_eq!(scene.git(&tree, &["rev-parse", "rampe/look/1"]), precious);
+        let status = scene.status("look");
+        assert_eq!((&status["own"], &status["unsent"]), (&1.into(), &1.into()));
+        scene.json(0, &["send", "game", "look"]);
+        assert_eq!(
+            scene.git("game.git", &["rev-parse", "rampe/look/1"]),
+            precious
+        );
+        assert_eq!(scene.status("look")["trouble"], Value::Null);
+    }
+}
+
+#[test]
+fn git_that_is_used_while_files_are_missing_is_not_guessed_about() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    scene.write("agent/world.txt", "theirs\n");
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let half = "\"$REAL\" show origin/look:look.txt > look.txt; kill -9 $PPID; exit 1";
+    let get = ["get", "game", "look"];
+    assert_eq!(scene.with_git("checkout", half, &get).status.code(), None);
+    scene.write(&format!("{tree}/mine.txt"), "mine\n");
+    scene.git(&tree, &["add", "mine.txt"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "Mine"]);
+    scene.fails(
+        8,
+        &["send", "game", "look"],
+        "are: look.txt. Commit them with git",
+    );
+    scene.git(&tree, &["restore", "look.txt"]);
+    assert_eq!(scene.json(0, &["send", "game", "look"])["done"], "sent");
+    assert_eq!(scene.json(0, &get)["done"], "merged");
+    assert_eq!(scene.read(&format!("{tree}/world.txt")), "theirs\n");
+}
+
+#[test]
+fn an_edit_during_an_interruption_undoes_nothing() {
+    // At whatever point Rampe is killed, somebody then edits a file that the branch has changed.
+    for kind in ["before", "after"] {
+        for step in 1.. {
+            let scene = Scene::new();
+            let tree = scene.tree("look");
+            scene.open("look", "true");
+            scene.write(
+                "agent/world.txt",
+                "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n",
+            );
+            scene.write("agent/look.txt", "theirs\n");
+            scene.push("Theirs");
+            if !scene.kill_at(step, kind, &["get", "game", "look"]) {
+                assert!(step > 1);
+                break;
+            }
+            let world = format!("{tree}/world.txt");
+            scene.write(&world, &(scene.read(&world) + "mine\n"));
+            for command in ["get", "send", "get", "send"] {
+                let code = scene.project(&[command, "game", "look"]).output().unwrap();
+                let code = code.status.code().unwrap();
+                assert!(
+                    [0, 8].contains(&code),
+                    "{kind} {step}: {command} ends with {code}"
+                );
+                assert!(
+                    scene.read(&world).ends_with("seven\nmine\n"),
+                    "{kind} {step}"
+                );
+            }
+            for (side, _) in scene.remote().iter().filter(|(n, _)| n.contains("rampe/")) {
+                let base = scene.git("game.git", &["merge-base", side, "look"]);
+                let changes = scene.git("game.git", &["diff", "--numstat", &base, side]);
+                assert_eq!(changes, "1\t0\tworld.txt", "{kind} {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_saved_just_before_git_starts_is_only_a_change() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    scene.write(
+        "agent/world.txt",
+        "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n",
+    );
+    scene.push("Theirs");
+    let get = ["get", "game", "look"];
+    let late = scene.with_git("checkout", "echo mine >> world.txt", &get);
+    let words = String::from_utf8_lossy(&late.stderr).into_owned();
+    assert_eq!(late.status.code(), Some(8), "{words}");
+    assert!(words.contains("world.txt"), "{words}");
+    let status = scene.status("look");
+    assert_eq!(
+        (&status["trouble"], &status["new"]),
+        (&Value::Null, &1.into())
+    );
+    scene.fails(8, &get, "changes that were not sent");
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.json(0, &get)["done"], "merged");
+    let world = scene.read(&format!("{tree}/world.txt"));
+    assert_eq!(world, "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\nmine\n");
+}
+
+#[test]
+fn files_that_git_could_not_write_are_not_sent() {
+    // On a full disk git leaves files cut off or empty, says so, and ends with 0.
+    let full = "\"$REAL\" \"$@\"; echo 'error: No space left on device' >&2; \
+                printf 'a long' > world.txt; : > look.txt; exit 0";
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    scene.write("agent/look.txt", "theirs\n");
+    scene.write("agent/world.txt", "a long text of theirs\n");
+    scene.push("Theirs");
+    let failed = scene.with_git("checkout", full, &["get", "game", "look"]);
+    let words = String::from_utf8_lossy(&failed.stderr).into_owned();
+    assert_eq!(failed.status.code(), Some(8), "{words}");
+    assert!(
+        words.contains("No space left") && words.contains("world.txt"),
+        "{words}"
+    );
+    let before = scene.remote();
+    scene.fails(8, &["send", "game", "look"], "world.txt");
+    assert!(scene.status("look")["trouble"].is_string());
+    assert_eq!(scene.remote(), before);
+    fs::remove_file(scene.path(&format!("{tree}/world.txt"))).unwrap();
+    assert_eq!(
+        scene.json(0, &["send", "game", "look"])["done"],
+        "unchanged"
+    );
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+
+    // The same for a new worktree.
+    let reset = full.replace("a long", "on").replace(": > look.txt; ", "");
+    let failed = scene.with_git("reset", &reset, &["open", "game", "main"]);
+    assert_eq!(failed.status.code(), Some(8));
+    scene.fails(8, &["send", "game", "main"], "world.txt");
+    let main = scene.tree("main");
+    fs::remove_file(scene.path(&format!("{main}/world.txt"))).unwrap();
+    assert_eq!(scene.open("main", "true")["changed"], serde_json::json!([]));
+}
+
+#[test]
+fn line_ends_that_git_would_change_stop_nothing() {
+    let scene = Scene::new();
+    scene.open("look", "true");
+    // Somebody has committed a file that its own attributes would change.
+    scene.write("agent/dos.txt", "one\r\ntwo\r\n");
+    scene.commit("With the wrong line ends");
+    scene.write("agent/.gitattributes", "*.txt text eol=lf\n");
+    scene.git("agent", &["add", ".gitattributes"]);
+    scene.git("agent", &["commit", "--quiet", "-m", "Attributes"]);
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+    assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "moved");
+    assert_eq!(scene.status("look")["trouble"], Value::Null);
+    scene.git("agent", &["push", "--quiet", "origin", "look:dos"]);
+    scene.open("dos", "true");
+}
+
+#[test]
+fn a_repository_that_git_ignores_is_not_removed() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open(
+        "look",
+        "mkdir -p out/deep; for i in $(seq 60); do echo > $i.cache; done",
+    );
+    let addon = format!("{tree}/out/deep/addon");
+    scene.git(&tree, &["init", "--quiet", "out/deep/addon"]);
+    scene.git(
+        &addon,
+        &["commit", "--quiet", "--allow-empty", "-m", "Precious"],
+    );
+    for command in [&["close", "game", "look"][..], &["remove", "game"]] {
+        scene.fails(8, command, "out/deep/addon. Move them somewhere else");
+    }
+    assert_eq!(scene.git(&addon, &["log", "--format=%s"]), "Precious");
+    // And nobody is told to ignore one.
+    scene.git(&tree, &["init", "--quiet", "addon"]);
+    let error = scene.fails(2, &["send", "game", "look"], "Move it somewhere else");
+    assert!(!error.contains(".gitignore"), "{error}");
+    fs::remove_dir_all(scene.path(&format!("{tree}/addon"))).unwrap();
+    fs::rename(scene.path(&addon), scene.path("addon")).unwrap();
+    // All that goes is named.
+    let closed = scene.json(0, &["close", "game", "look"]);
+    assert_eq!(closed["ignored"].as_array().unwrap().len(), 60);
+    assert_eq!(closed["was_there"], true);
+}
+
+#[test]
+fn another_file_of_the_same_release_takes_the_place_of_the_first() {
+    let scene = Scene::new();
+    let lib = format!("{}/bin/lib", scene.tree("look"));
+    let build = scene.read("agent/build.sh");
+    scene.write("agent/build.sh", &(build + "echo wrong > out/bin/debug\n"));
+    let wrong = library("bin/lib").replace("from = \"bin/lib\"", "from = \"bin/debug\"");
+    scene.write("agent/rampe.toml", &manifest(&wrong));
+    scene.push("The library");
+    scene.publish();
+    scene.open("look", "true");
+    assert_eq!(scene.read(&lib), "wrong\n");
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The right library");
+    scene.json(0, &["get", "game", "look"]);
+    // Of the release that is there, and also once there is a newer one.
+    let opened = scene.open("look", "true");
+    assert_eq!(opened["files"]["bin/lib"]["from"], "bin/lib");
+    assert_eq!(scene.read(&lib), "engine one\n");
+}
+
+/// Whether the disk of the tests can't tell upper from lower case, as that of most Macs.
+fn folds(scene: &Scene) -> bool {
+    scene.path("AGENT").exists()
+}
+
+/// Shows something only on a disk of that kind. Linux has them too: a tmpfs with `casefold`, and
+/// `TMPDIR` in a directory with `chattr +F`.
+#[test]
+fn a_name_in_another_case_is_the_same_file_on_some_disks() {
+    let scene = Scene::new();
+    if !folds(&scene) {
+        eprintln!("this disk can tell upper from lower case, so nothing was tested");
+        return;
+    }
+    let tree = scene.tree("look");
+    let names = |dir: &str| -> Vec<String> {
+        let files = scene.files(dir).into_iter().map(|(name, _)| name);
+        files
+            .filter(|name| name.eq_ignore_ascii_case("zed.txt"))
+            .collect()
+    };
+    scene.write("agent/Zed.txt", "zed\n");
+    scene.push("Zed");
+    scene.open("look", "true");
+    for (kind, from, to) in [
+        ("before", "Zed.txt", "zed.txt"),
+        ("after", "zed.txt", "ZED.txt"),
+    ] {
+        scene.git("agent", &["mv", from, to]);
+        scene.push("Another case");
+        let script = match kind {
+            "before" => "kill -9 $PPID; exit 1",
+            _ => DONE_AND_KILLED,
+        };
+        let get = ["get", "game", "look"];
+        assert_eq!(scene.with_git("checkout", script, &get).status.code(), None);
+        scene.json(0, &get);
+        assert_eq!(names(&tree), [to]);
+        assert_eq!(scene.status("look")["changed"], serde_json::json!([]));
+    }
+    // The files are half there, and this one still has its old name.
+    scene.git("agent", &["mv", "ZED.txt", "Zed.txt"]);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Another case and more");
+    let half = "\"$REAL\" show origin/look:look.txt > look.txt; kill -9 $PPID; exit 1";
+    let get = ["get", "game", "look"];
+    assert_eq!(scene.with_git("checkout", half, &get).status.code(), None);
+    scene.json(0, &get);
+    assert_eq!(names(&tree), ["Zed.txt"]);
+    assert_eq!(scene.status("look")["changed"], serde_json::json!([]));
+
+    // A person renames one, and changes it too.
+    let path = |name: &str| scene.path(&format!("{tree}/{name}"));
+    fs::rename(path("look.txt"), path("between")).unwrap();
+    fs::rename(path("between"), path("Look.txt")).unwrap();
+    fs::write(path("Look.txt"), "mine\n").unwrap();
+    assert_eq!(scene.status("look")["changed"].as_array().unwrap().len(), 2);
+    scene.fails(8, &["close", "game", "look"], "Look.txt");
+    scene.json(0, &["send", "game", "look"]);
+    let sent = scene.git("game.git", &["ls-tree", "--name-only", "rampe/look/1"]);
+    assert!(sent.lines().any(|name| name == "Look.txt"), "{sent}");
+    assert!(!sent.lines().any(|name| name == "look.txt"), "{sent}");
+    assert_eq!(scene.status("look")["changed"], serde_json::json!([]));
+}
+
+#[test]
+fn submodules_have_a_way_out() {
+    let scene = Scene::new();
+    scene.git(".", &["init", "--quiet", "-b", "main", "module"]);
+    scene.git(
+        "module",
+        &["commit", "--quiet", "--allow-empty", "-m", "Module"],
+    );
+    let module = scene.path("module");
+    let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    let add = ["add", module.to_str().unwrap(), "addons/module"];
+    scene.git("agent", &["switch", "--quiet", "-c", "zoo"]);
+    scene.git("agent", &[&allow[..], &add].concat());
+    scene.push("A submodule");
+    scene.open("look", "true");
+    // Nobody has to care about one that is empty.
+    scene.open("zoo", "true");
+    scene.json(0, &["close", "game", "zoo"]);
+    scene.open("zoo", "true");
+    let tree = scene.tree("zoo");
+    scene.git(&tree, &[&allow[..], &["update", "--init"]].concat());
+    let words = "remove the folder";
+    let error = scene.fails(8, &["close", "game", "zoo"], words);
+    assert!(error.contains("addons/module"), "{error}");
+    // All of them are looked at before the first one goes.
+    scene.fails(8, &["remove", "game"], words);
+    assert_eq!(scene.status("look")["trouble"], Value::Null);
+    fs::remove_dir_all(scene.path(&tree)).unwrap();
+    assert_eq!(scene.json(0, &["close", "game", "zoo"])["was_there"], false);
+    scene.json(0, &["remove", "game"]);
+}
+
+#[test]
+fn a_lock_that_is_in_the_way_is_named() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > mine.txt");
+    let lock = scene.index_lock("look");
+    fs::write(&lock, "").unwrap();
+    let words = format!("{} is in the way", lock.display());
+    let error = scene.fails(1, &["send", "game", "look"], &words);
+    assert!(error.contains("delete that file"), "{error}");
+    // Somebody's git can still be at work, so it stays.
+    assert!(lock.exists());
+    fs::remove_file(&lock).unwrap();
+    scene.json(0, &["send", "game", "look"]);
+    let lock = scene.path("store/projects/game/repository/refs/remotes/origin/look.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.fails(9, &["get", "game", "look"], "look.lock is in the way");
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
+    assert_eq!(scene.read(&format!("{tree}/mine.txt")), "mine\n");
+}
+
+/// Git's exit status is about the address that it pushed to, and agents look at the other one.
+#[test]
+fn changes_that_went_somewhere_else_were_not_sent() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > mine.txt");
+    scene.git(".", &["init", "--quiet", "--bare", "elsewhere.git"]);
+    let elsewhere = scene.path("elsewhere.git");
+    let elsewhere = elsewhere.to_str().unwrap();
+    scene.git(&tree, &["config", "remote.origin.pushurl", elsewhere]);
+    let args = ["send", "game", "look"];
+    scene.fails(9, &args, "another address for pushing");
+    assert_eq!(scene.status("look")["unsent"], 1);
+    scene.git(&tree, &["config", "--unset", "remote.origin.pushurl"]);
+    scene.json(0, &args);
+    assert_eq!(scene.status("look")["unsent"], 0);
+}
+
+#[test]
+fn a_missing_login_says_what_to_do() {
+    let scene = Scene::new();
+    let args = ["add", "ssh://git@example.invalid/x", "--yes"];
+    for (said, words) in [
+        ("Host key verification failed.", "doesn't know the server"),
+        (
+            "git@example.invalid: Permission denied (publickey).",
+            "has no login",
+        ),
+    ] {
+        let script = format!("#!/bin/sh\necho '{said}' >&2; exit 255\n");
+        scene.write("bin/ssh", &script);
+        let ssh = scene.path("bin/ssh");
+        fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut dirs = vec![scene.path("bin")];
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(dirs).unwrap();
+        let answer = answer(9, &args, scene.project(&args).env("PATH", path));
+        let message = answer["error"]["message"].as_str().unwrap();
+        let (ours, gits) = message.split_once("git could not").unwrap();
+        assert!(ours.contains(words), "{message}");
+        assert!(
+            ours.contains("git ls-remote ssh://git@example.invalid/x"),
+            "{message}"
+        );
+        assert!(gits.contains(said), "{message}");
+    }
+}
+
+#[test]
+fn words_that_go_nowhere_are_said_to() {
+    let scene = Scene::new();
+    let words = ["send", "game", "look", "-m", "Important"];
+    scene.open("look", "true");
+    let sent = scene.json(0, &words);
+    assert_eq!(
+        (&sent["done"], &sent["message_unused"]),
+        (&"unchanged".into(), &true.into())
+    );
+    // Somebody has committed it before.
+    let tree = scene.tree("look");
+    scene.git(&tree, &["commit", "--quiet", "--allow-empty", "-m", "x"]);
+    let sent = scene.project(&words).output().unwrap();
+    let text = String::from_utf8_lossy(&sent.stdout).into_owned();
+    assert!(text.contains("your message was not used"), "{text}");
+    scene.write(&format!("{tree}/mine.txt"), "mine\n");
+    assert_eq!(scene.json(0, &words)["message_unused"], false);
+}
+
+#[test]
+fn a_folder_with_another_name_is_not_taken_for_a_removed_one() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > mine.txt");
+    let (here, renamed) = (scene.path(&tree), scene.path("home/Rampe/game/my look"));
+    fs::rename(&here, &renamed).unwrap();
+    for command in [
+        &["close", "game", "look"][..],
+        &["remove", "game"],
+        &["open", "game", "look"],
+    ] {
+        let error = scene.fails(5, command, "has another name now");
+        assert!(error.contains("my look"), "{error}");
+    }
+    let trouble = scene.status("look")["trouble"].to_string();
+    assert!(trouble.contains("my look"), "{trouble}");
+    fs::rename(&renamed, &here).unwrap();
+    scene.json(0, &["send", "game", "look"]);
+    // Somewhere else it can't be found, and closing says only what it knows.
+    fs::rename(&here, scene.path("somewhere")).unwrap();
+    let closed = scene.project(&["close", "game", "look"]).output().unwrap();
+    let text = String::from_utf8_lossy(&closed.stdout).into_owned();
+    assert!(
+        text.contains("wasn't there") && !text.contains("removed"),
+        "{text}"
+    );
+    assert_eq!(scene.read("somewhere/mine.txt"), "mine\n");
+}
+
+#[test]
+fn a_new_folder_says_where_the_changes_before_are() {
+    let scene = Scene::new();
+    scene.open("look", "echo mine > mine.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.json(0, &["close", "game", "look"]);
+    let opened = scene.open("look", "true");
+    let remark = opened["remarks"][0].as_str().unwrap();
+    assert!(
+        remark.contains("not in it") && remark.contains("rampe/look/1"),
+        "{remark}"
+    );
+    scene.json(0, &["close", "game", "look"]);
+    scene.git("agent", &["fetch", "--quiet"]);
+    scene.git(
+        "agent",
+        &["merge", "--quiet", "--ff-only", "origin/rampe/look/1"],
+    );
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+    assert_eq!(scene.open("look", "true")["remarks"], serde_json::json!([]));
+}
+
+#[test]
+fn a_project_that_cant_be_read_stops_no_other() {
+    let scene = Scene::new();
+    scene.open("look", "true");
+    scene.write("store/projects/broken/project.toml", "url = 1");
+    for command in ["list", "status"] {
+        let all = scene.json(0, &[command]);
+        assert_eq!(all["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(all["unreadable"][0]["project"], "broken");
+    }
+    scene.fails(2, &["status", "broken"], "project.toml");
 }

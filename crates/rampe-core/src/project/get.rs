@@ -45,7 +45,7 @@ impl Projects {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
         tree.settle(patience)?;
-        self.fetch_for(name, branch, patience)?;
+        self.fetch_for(name, branch, None, patience)?;
         tree.get(patience)
     }
 
@@ -56,7 +56,7 @@ impl Projects {
         let mut tree = self.hold_tree(&project, branch, patience)?;
         tree.refuse_running()?;
         tree.settle(patience)?;
-        self.fetch_for(name, branch, patience)?;
+        self.fetch_for(name, branch, None, patience)?;
         tree.again(patience)
     }
 }
@@ -81,7 +81,6 @@ impl Tree<'_> {
     }
 
     fn get(&mut self, patience: Patience<'_>) -> Result<Got> {
-        self.refuse_closing()?;
         let refs = self.projects.refs(&self.project.name, patience)?;
         let branch = self.record.branch.clone();
         let Some(tip) = refs.remote.get(&branch).cloned() else {
@@ -155,7 +154,6 @@ impl Tree<'_> {
     }
 
     fn again(&mut self, patience: Patience<'_>) -> Result<Again> {
-        self.refuse_closing()?;
         let refs = self.projects.refs(&self.project.name, patience)?;
         let branch = self.record.branch.clone();
         let Some(tip) = refs.remote.get(&branch).cloned() else {

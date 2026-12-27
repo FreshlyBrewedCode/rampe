@@ -48,6 +48,9 @@ pub enum Fit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placed {
     pub release: ReleaseRef,
+    /// Where it was in the build. The manifest can name another file since.
+    #[serde(default)]
+    pub from: String,
     pub fit: Fit,
     pub sha256: String,
     /// What git calls the files that it was made from.
@@ -128,6 +131,7 @@ impl Tree<'_> {
             let content = self.content_of(file, state, patience)?;
             if let (Some(placed), Some(content), true) = (&placed, &content, hash.is_some())
                 && placed.fit == Fit::Same
+                && placed.from == file.from.as_str()
                 && placed.made_from.iter().eq(content.iter().flatten())
             {
                 continue;
@@ -171,7 +175,8 @@ impl Tree<'_> {
                     "{to} is from {name}, which was made with changes that nobody has committed. No other release fits"
                 ));
             }
-            let is_there = placed.as_ref().is_some_and(|p| p.release == name) && hash.is_some();
+            let is_it = |p: &Placed| p.release == name && p.from == file.from.as_str();
+            let is_there = placed.as_ref().is_some_and(is_it) && hash.is_some();
             if !is_there {
                 self.place(file, &to, &candidate, fit, content.as_ref(), offered)?;
             } else if let Some(placed) = self.record.placed.get_mut(to.as_str()) {
@@ -346,7 +351,7 @@ impl Tree<'_> {
             let missing = missing.filter(|commit| !known.contains_key(*commit));
             let missing: Vec<_> = missing.take(MOST_ASKED).collect();
             for commit in missing {
-                let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
+                let args = ["fetch", "--progress", "--no-tags", "--no-write-fetch-head"];
                 let args = args
                     .into_iter()
                     .chain(["--no-recurse-submodules", "origin", commit]);
@@ -428,6 +433,7 @@ impl Tree<'_> {
             new: new.clone(),
             file: Placed {
                 release: name,
+                from: file.from.as_str().to_owned(),
                 fit,
                 sha256,
                 made_from: content.into_iter().flatten().flatten().cloned().collect(),

@@ -337,3 +337,95 @@ fn a_remote_that_never_answers_costs_a_limited_time() {
     assert_eq!(sent.unwrap().files, 0);
     assert_eq!(scene.sides(), 1);
 }
+
+#[test]
+fn what_gets_on_may_take_longer_than_the_limit() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    let slow = "case \" $* \" in *' push '*|*' fetch '*) for i in 1 2 3 4 5 6 7 8; do \
+                printf 'Receiving objects:  %d0%% (%d/8)\\r' $i $i >&2; sleep 0.2; done;; esac\n\
+                exec \"$REAL\" \"$@\"";
+    let path = search_path(scene.dir.path(), Some(slow));
+    let projects = Projects::new(Store::open(&scene.path("store")).unwrap(), path);
+    let told = std::sync::Mutex::new(Vec::new());
+    let tell = |line: &str| told.lock().unwrap().push(line.to_owned());
+    let short = Patience {
+        network: Duration::from_millis(900),
+        ..patience()
+    };
+    let start = Instant::now();
+    let url: Address = scene.path("game.git").to_str().unwrap().parse().unwrap();
+    let place = scene.path("other");
+    let name = Some("other".parse().unwrap());
+    let added = projects.add(&url, name, Some(&place), short.telling(&tell));
+    assert_eq!(added.unwrap().name.as_str(), "other");
+    assert!(start.elapsed() > Duration::from_millis(1500));
+    let told = told.lock().unwrap().clone();
+    assert!(
+        told.contains(&"Receiving objects:  30% (3/8)".to_owned()),
+        "{told:?}"
+    );
+    // Sending by itself too.
+    projects.set_auto(&id(), true, patience()).unwrap();
+    let mut watcher = Watcher::new(Pace {
+        quiet: Duration::ZERO,
+        fetch: None,
+        network: Duration::from_millis(900),
+    });
+    watcher.look(&projects, &GO_ON).unwrap();
+    assert_eq!(scene.sides(), 1);
+}
+
+#[test]
+fn a_git_that_doesnt_work_is_tried_once_in_a_while() {
+    let scene = Scene::new();
+    scene.make();
+    // What a Mac has without Apple's tools. Each start opens a window.
+    let count = scene.path("count");
+    let stub = format!(
+        "echo >> '{}'; echo 'xcode-select: note: No developer tools were found' >&2; exit 1",
+        count.display()
+    );
+    let path = search_path(scene.dir.path(), Some(&stub));
+    let projects = Projects::new(Store::open(&scene.path("store")).unwrap(), path);
+    let mut watcher = Watcher::new(pace(Some(Duration::ZERO)));
+    for _ in 0..5 {
+        let seen = watcher.look(&projects, &GO_ON).unwrap();
+        let error = seen[0].error.clone().unwrap();
+        assert!(error.contains("`xcode-select --install`"), "{error}");
+    }
+    assert_eq!(fs::read_to_string(count).unwrap().len(), 1);
+}
+
+#[test]
+fn a_slow_look_makes_the_next_one_fast() {
+    let scene = Scene::new();
+    scene.make();
+    let log = scene.path("log");
+    let slow = format!(
+        "case \" $* \" in *' status '*) echo \"$GIT_OPTIONAL_LOCKS\" >> '{}'; sleep 0.5;; esac\n\
+         exec \"$REAL\" \"$@\"",
+        log.display()
+    );
+    let path = search_path(scene.dir.path(), Some(&slow));
+    let projects = Projects::new(Store::open(&scene.path("store")).unwrap(), path);
+    let mut watcher = Watcher::new(pace(None));
+    for _ in 0..3 {
+        watcher.look(&projects, &GO_ON).unwrap();
+    }
+    // Once, and not at every look if that doesn't help.
+    assert_eq!(fs::read_to_string(log).unwrap(), "0\n1\n0\n0\n");
+}
+
+#[test]
+fn a_look_leaves_out_what_cant_be_read() {
+    let scene = Scene::new();
+    scene.make();
+    let broken = scene.path("store/projects/broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("project.toml"), "url = 1").unwrap();
+    assert_eq!(scene.look(&mut Watcher::new(pace(None))).worktrees.len(), 1);
+    let unreadable = scene.projects.unreadable().unwrap();
+    assert_eq!(unreadable[0].0.as_str(), "broken");
+}

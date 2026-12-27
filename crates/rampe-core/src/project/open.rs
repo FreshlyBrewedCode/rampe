@@ -19,9 +19,9 @@ use crate::model::{Id, Launch, Target, arguments};
 use crate::run::Outcome;
 
 use super::git::Patience;
-use super::names::is_side;
+use super::names::{Side, is_side};
 use super::tree::{Record, Tree};
-use super::{Projects, gone, not_a_branch};
+use super::{Projects, Refs, gone, not_a_branch};
 
 /// Held by the program for as long as it exists, as its standard input.
 pub(super) const RUNNING: &str = "running";
@@ -81,24 +81,16 @@ impl Projects {
         (offered.tell)("asking the repository what is new");
         // An editor should not have to wait for a network that isn't there.
         let limit = match known.is_some() {
-            true => patience.network.min(Duration::from_secs(20)),
-            false => patience.network,
+            true => Some(Duration::from_secs(20)),
+            false => None,
         };
-        let asking = Patience {
-            network: limit,
-            ..patience
-        };
-        match self.fetch_for(name, branch, asking) {
+        match self.fetch_for(name, branch, limit, patience) {
             Err(e) if e.kind == Kind::Unreachable && known.is_some() && !patience.has_stopped() => {
                 remarks.push(format!("opened as it was, without asking what is new: {e}"));
             }
             // It is about new commits, and those don't come in here.
             Err(e) if e.kind == Kind::Unavailable && known.is_some() => remarks.push(e.message),
             other => other?,
-        }
-        if let Some(record) = known.filter(|record| record.closing) {
-            // Nothing in it was the person's when that began.
-            self.close(name, &record.branch, patience)?;
         }
         let is_new = Record::read(&self.tree_home(name, branch))?.is_none();
         let mut tree = match is_new {
@@ -107,7 +99,9 @@ impl Projects {
                 let refs = self.refs(name, patience)?;
                 let tip = refs.remote.get(branch);
                 let tip = tip.ok_or_else(|| not_a_branch(&project, branch))?;
-                Tree::plan(self, &project, branch, tip, &refs, patience)?
+                let tree = Tree::plan(self, &project, branch, tip, &refs, patience)?;
+                remarks.extend(tree.sent_elsewhere(&refs, patience)?);
+                tree
             }
         };
         let running = tree.start_running()?;
@@ -131,6 +125,25 @@ impl Projects {
 }
 
 impl Tree<'_> {
+    /// What was sent for this branch from here or by others and isn't in it, for somebody who gets
+    /// a new worktree and misses their changes.
+    fn sent_elsewhere(&self, refs: &Refs, patience: Patience<'_>) -> Result<Option<String>> {
+        let mut found = Vec::new();
+        for (name, commit) in &refs.remote {
+            let is_ours = Side::parse(name, &self.record.branch).is_some();
+            if is_ours && refs.sent.contains_key(name) && self.own(commit, refs, patience)?.0 > 0 {
+                found.push(name.as_str());
+            }
+        }
+        Ok((!found.is_empty()).then(|| {
+            format!(
+                "what you sent before is not in it, because nobody has taken it over into `{}` yet: {}",
+                self.record.branch,
+                found.join(", ")
+            )
+        }))
+    }
+
     fn start_running(&self) -> Result<File> {
         let path = self.home.join(RUNNING);
         let file = disk::lock_file(&path)?;

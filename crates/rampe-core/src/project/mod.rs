@@ -10,7 +10,8 @@
 //! - Everything is committed before anything else is put in its place, and a commit stays in the
 //!   clone until the project is removed.
 //! - Before Rampe changes files in a worktree it writes down from where to where. If that is
-//!   interrupted, the next command goes on, and takes back only what is not the person's.
+//!   interrupted, the next command goes on if every file is clearly one of the two versions, and
+//!   otherwise names what it found.
 //! - Whoever works on a worktree holds its `lock`. The program that it was opened with holds
 //!   `running`.
 
@@ -18,6 +19,7 @@ mod address;
 mod files;
 mod get;
 mod git;
+mod moving;
 mod names;
 mod open;
 mod send;
@@ -110,6 +112,8 @@ pub struct BranchRelease {
 pub struct Closed {
     pub branch: String,
     pub dir: PathBuf,
+    /// Not if the directory was gone before. Somebody can have moved it somewhere else.
+    pub was_there: bool,
     /// What git ignores there and what went with it. A directory with nothing else in it is one
     /// name.
     pub ignored: Vec<String>,
@@ -237,10 +241,33 @@ impl Projects {
         })
     }
 
+    /// All that can be read. [`unreadable`](Projects::unreadable) has the others.
     pub fn list(&self) -> Result<Vec<Project>> {
-        let names = disk::names(&self.home())?;
-        let names = names.iter().filter_map(|name| name.parse().ok());
-        names.map(|name| self.get(&name)).collect()
+        Ok(self
+            .all()?
+            .filter_map(|(_, project)| project.ok())
+            .collect())
+    }
+
+    /// The projects whose settings can't be read, and why.
+    pub fn unreadable(&self) -> Result<Vec<(Id, Error)>> {
+        let broken = |(name, project): (Id, Result<Project>)| Some((name, project.err()?));
+        Ok(self.all()?.filter_map(broken).collect())
+    }
+
+    fn all(&self) -> Result<impl Iterator<Item = (Id, Result<Project>)>> {
+        let names = disk::names(&self.home())?.into_iter();
+        let names = names.filter_map(|name| name.parse::<Id>().ok());
+        Ok(names.map(|name| {
+            let project = self.get(&name);
+            (name, project)
+        }))
+    }
+
+    /// The branches of a project that have a worktree.
+    pub fn open_branches(&self, name: &Id) -> Result<Vec<String>> {
+        let records = self.records(name)?.into_iter();
+        Ok(records.map(|record| record.branch).collect())
     }
 
     fn write_settings(project: &Project, path: &Path) -> Result<()> {
@@ -355,11 +382,21 @@ impl Projects {
     /// can't keep apart, such as `Look` and `look` on a Mac: what is known here of one of them can
     /// be the other one.
     pub fn fetch(&self, name: &Id, patience: Patience<'_>) -> Result<Vec<String>> {
+        self.fetch_within(name, None, patience)
+    }
+
+    fn fetch_within(
+        &self,
+        name: &Id,
+        limit: Option<Duration>,
+        patience: Patience<'_>,
+    ) -> Result<Vec<String>> {
         self.get(name)?;
         let lock = self.hold(name, &patience)?;
         let repository = self.repository(name);
         let call = self.git.nowhere(patience);
         let call = call.in_repository(&repository).holding(&lock.0);
+        let call = call.at_most(limit);
         fetch(&call)?;
         let said = fs::read(repository.join("FETCH_HEAD")).unwrap_or_default();
         let known = refs(&call)?.remote;
@@ -369,9 +406,20 @@ impl Projects {
         Ok(confused.map(|(branch, _)| branch).collect())
     }
 
-    /// The same for somebody who is about to use what is known of `branch`.
-    fn fetch_for(&self, name: &Id, branch: &str, patience: Patience<'_>) -> Result<()> {
-        match self.fetch(name, patience)?.iter().any(|b| b == branch) {
+    /// The same for somebody who is about to use what is known of `branch`, and waits no longer
+    /// than `limit`.
+    fn fetch_for(
+        &self,
+        name: &Id,
+        branch: &str,
+        limit: Option<Duration>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        match self
+            .fetch_within(name, limit, patience)?
+            .iter()
+            .any(|b| b == branch)
+        {
             false => Ok(()),
             true => Err(Error::unavailable(format!(
                 "the repository has a branch whose name this disk can't tell from `{branch}`, because they differ only in upper and lower case or in how a letter is written. One of the two needs another name"
@@ -407,7 +455,7 @@ impl Projects {
                 }
             }
         }
-        let open: Vec<String> = self.records(name)?.into_iter().map(|r| r.branch).collect();
+        let open = self.open_branches(name)?;
         let mut branches = Vec::new();
         for line in out.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
             // Nobody could type one that is no text.
@@ -528,9 +576,19 @@ impl Projects {
             return Err(busy());
         }
         self.check_removable(&project, &trees, patience)?;
-        let mut closed = Vec::new();
+        let mut closed: Vec<Closed> = Vec::new();
         for tree in &mut trees {
-            closed.push(tree.close(patience)?);
+            let done = tree.close(patience);
+            closed.push(done.map_err(|e| {
+                let names: Vec<_> = closed.iter().map(|c| c.branch.as_str()).collect();
+                match names.is_empty() {
+                    true => e,
+                    false => Error::new(
+                        e.kind,
+                        format!("{e}. The others are closed already: {}", names.join(", ")),
+                    ),
+                }
+            })?);
         }
         let store = self.store.lock()?;
         let workspace = self.store.workspace(&store)?;
@@ -591,7 +649,7 @@ impl Projects {
 fn fetch(call: &Call<'_>) -> Result<()> {
     let args = [
         "fetch",
-        "--quiet",
+        "--progress",
         "--prune",
         "--no-recurse-submodules",
         "origin",
