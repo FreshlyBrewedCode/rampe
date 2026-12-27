@@ -93,7 +93,7 @@ rampe runs wait --note "$run" --since 2026-12-22T10:40:12.345Z --timeout 86400 -
 
 Agents: use `--json`, open the files by the paths in it, and don't change into their directory. [They come from another computer](architecture.md#reports). In the text output, lines that start with `|` go on with a note, an error or a log, and are not from Rampe.
 
-The network is used by `sync`, `watch`, `fetch`, `build`, `run --fetch`, `run --build`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
+The network is used by `project` except `list`, `auto`, `close`, `remove` and with `--offline`, by `sync`, `watch`, `fetch`, `build`, `run --fetch`, `run --build`, `run` for a release from a build server, `runs send`, `runs note` for a run of one, and with `--source` or `--on-server`.
 
 ## Build a release here
 
@@ -148,6 +148,32 @@ rampe sync games                                           # shows whether it wo
 - A token ends some day, after 30 days if you don't choose. Then `sync` says so, and you set another one. To take one back, delete it on GitHub too: `--remove` only forgets it here.
 - Agents: a token is the person's to give. Never put one into a command, a link or a variable.
 
+## Open a branch and send changes back
+
+For people who work on an app in an editor. A [project](architecture.md#projects) is a git repository whose [`rampe.toml` has a `[checkout]`](architecture.md#checkout):
+
+```sh
+rampe project add https://github.com/someone/game          # says what that means and asks
+rampe project branches game                                # the newest first
+rampe project open game look/warm                          # makes a folder, opens the editor, waits
+rampe project send game look/warm -m "Warmer, and a lamp"  # to the side branch rampe/look/warm/1
+rampe project get game look/warm                           # the agent's new commits
+```
+
+- **Agents: adding a project is the person's decision.** Whoever can push to that repository can then run programs on this computer. Don't answer the question with `--yes` unless they said so.
+- Rampe uses the git of this computer with the person's own login, and never asks for a password. If `git clone` works there without a question, so does this.
+- Files that git ignores aren't sent.
+
+**On the other side, an agent needs only git.** What a person sent for the branch `look/warm`:
+
+```sh
+git fetch && git branch -r --list 'origin/rampe/look/warm/*' --sort=-committerdate   # find it
+git log -p origin/look/warm..origin/rampe/look/warm/1                                # read it
+git switch look/warm && git merge origin/rampe/look/warm/1 && git push               # take it over
+```
+
+Then `get` brings the person what the agent did after that. Keep their commits as they are. If they are squashed or rebased, git sees the same change twice, `get` can conflict, and the person has to start again with `again`. Don't push to `rampe/…`. The side branch can be deleted once it is merged.
+
 ## Commands
 
 | Command | Does |
@@ -184,6 +210,17 @@ rampe sync games                                           # shows whether it wo
 | `runs send [RUN]` | Sends the reports and notes that are waiting, also those that a server was too old for, or those of this run in any case. Not a build here that went well: there, it would pass for somebody who tried the app |
 | `runs wait [--app A] [--release R] [--after RUN] [--timeout SECONDS]` | Waits for a report from another computer. With `--release` or `--after`, one that is here already counts too |
 | `runs wait --note RUN [--since TIME] [--timeout SECONDS]` | Waits for the note about a report that is here. One that is here already counts, with `--since` only one that changed after that time |
+| `project add URL [--name NAME] [--dir DIR] [--yes]` | Clones a git repository, to open its [branches](architecture.md#projects) here. Says what that means and asks unless `--yes` is given. The folders go to `DIR`, or to `~/Rampe/NAME` |
+| `project list` | The projects and what is open of them |
+| `project branches NAME [--offline]` | The branches, the newest first, without side branches. `--offline` asks nobody and shows what is known |
+| `project status [NAME [BRANCH]] [--offline]` | What was changed and not sent, and what is new on the branch |
+| `project open NAME BRANCH [--anyway]` | Makes the folder if there is none, with the compiled files of a release that fits, starts the program of `[checkout]` and waits for its end. A folder that is there is opened as it is, without new commits. `--anyway` also opens it if no release fits. Ctrl-C ends the waiting and not the program |
+| `project send NAME BRANCH [-m TEXT] [--large]` | Commits everything that was changed and pushes it to the side branch. `TEXT` says what it is about, otherwise it names the files. `--large` also sends files over 50 MB |
+| `project get NAME BRANCH` | Brings in new commits of the branch. Changes have to be sent first. If both sides changed the same, it names the files, changes nothing and ends with 8 |
+| `project again NAME BRANCH` | Starts where the branch is now, on the next side branch. The one before stays at the remote |
+| `project auto NAME on\|off` | Whether the window sends changes by itself when files have been quiet for 15 seconds. Off until somebody says otherwise |
+| `project close NAME BRANCH` | Removes the folder, with what git ignores in it. Refused while something in it was never sent |
+| `project remove NAME` | Removes the project with its clone and all folders, by the same rule. Nothing changes at the remote |
 | `quit [--timeout SECONDS]` | Only with the window: asks the one that is open on this store to close, as its menu does, and waits up to 60 seconds for that. The window asks first if an app is running. 3 if none is open, 8 if it is still open |
 | `storage show`, `storage clean [--dry-run]` | Space, and the [cleanup policy](architecture.md#storage) |
 | `storage policy [--keep-newest N] [--keep-days N] [--max-total-mb N] [--automatic on\|off]` | Shows the policy, or changes what is given and keeps the rest. Removes nothing, and says what a cleanup would remove now. With `--automatic on`, `rampe serve` [cleans up by itself](architecture.md#storage). Comments in `policy.toml` are lost |
@@ -201,13 +238,13 @@ rampe sync games                                           # shows whether it wo
 | 0 | | Done. For `run`: the app exited with 0 |
 | 1 | `io` | The operating system refused something |
 | 2 | `invalid` | The command line or the manifest is wrong |
-| 3 | `not-found` | No such app, release, run, action, variant, key or download |
-| 4 | `refused` | A signature, hash, archive or stored report failed its check, or a build server doesn't allow this |
-| 5 | `unavailable` | No build for this platform, building it here isn't allowed or wasn't done, no source in the release, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this |
+| 3 | `not-found` | No such app, release, run, action, variant, key, download, project or branch |
+| 4 | `refused` | A signature, hash, archive or stored report failed its check, or a build server doesn't allow this. Or a manifest wants a file from a release where it may not go |
+| 5 | `unavailable` | No build for this platform, building it here isn't allowed or wasn't done, no source in the release, its files expired or aren't downloaded, or it couldn't be started. Or a build server is too old for this. For `project open`: nothing says how to open it here, or no release has files that fit |
 | 6 | `build-failed` | A build command failed or was stopped. Nothing was published, or for `build` and `run --build` nothing was started |
-| 7 | | The app ran and ended badly. The result is printed as usual |
-| 8 | `busy` | The release is pinned, in use or being built, or the window is still open |
-| 9 | `unreachable` | A build server or GitHub didn't answer, broke off or doesn't accept the login or the token. Or a repository isn't found, or its token can't be used |
+| 7 | | The app, or the program of `project open`, ran and ended badly. The result is printed as usual |
+| 8 | `busy` | The release is pinned, in use or being built, or the window is still open. For `project`: something wasn't sent or is in the way, the program is still open, or `get` can't merge. The last one prints its result as usual, with `done` |
+| 9 | `unreachable` | A build server, GitHub or the remote of a project didn't answer, broke off or doesn't accept the login or the token. Or a repository isn't found, or its token can't be used |
 | 10 | `timeout` | `runs wait` saw no report or note in time |
 
 ## JSON
@@ -239,6 +276,17 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `run`, `runs show`, `runs note`, `runs wait` | A *run* |
 | `runs list` | `{runs: [run], unreadable: [{run, reason}]}` |
 | `runs send` | `{runs: [run]}`, those that it tried |
+| `project add` | A *project*, and `done`: `added` |
+| `project list` | `{projects: [project]}`, a *project* is `{name, url, dir, auto}`. Here also `open`, the names of the branches |
+| `project branches` | `{project, branches: [{branch, commit, subject, author, committed, open, release}], error}`. `release` is `null` or `{source, app, release, title}`, one that was made from this commit. `error` says why the remote could not be asked, and then the rest is what was known |
+| `project status` | `{projects: [project]}`, each with `worktrees: [worktree]` and `error` |
+| `project open` | A *worktree*, `outcome` like that of a run, and `remarks`: what a person should know about the files from releases |
+| `project send` | `{project, branch, side, commit, files, pushed, done}`. `files` is how many this put into a commit, `done` is `sent` or `unchanged` |
+| `project get` | A *worktree* and `done`: `unchanged`, `moved`, `merged`, `conflict` with `files`, or `rewritten` |
+| `project again` | A *worktree*, `done`, which is `started` or `unchanged`, and the side branch `before` |
+| `project auto` | A *project* |
+| `project close` | `{project, branch, dir, ignored, done}`. `ignored` is what went with it that git ignores |
+| `project remove` | `{project, done, closed: [{branch, dir, ignored}]}` |
 | `quit` | `{closed: true}` |
 | `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, made_here, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `made_here` is what was built there from source. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
 | `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
@@ -247,6 +295,8 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
 
 A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, and nobody has allowed that), `needs-building` (the same, and allowed), `built-here` (that was done, `run` starts it) or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
+
+A **worktree** is `{project, branch, dir, side, commit, changed: [{path, kind}], own, unsent, new, rewritten, gone, running, trouble, files, log}`. `kind` is `added`, `changed` or `removed`. `own` is the number of commits that the branch doesn't have, `unsent` how many of those are nowhere else, `new` how many the branch has and the worktree doesn't. `rewritten` and `gone` are about the branch at the remote. `trouble` is `null`, or why Rampe can't work with the folder. `files` are those from releases by their path: `{release: {source, app, release}, fit, sha256, made_from}`, with `fit` one of `same`, `uncommitted` and `other`.
 
 A **run**:
 
