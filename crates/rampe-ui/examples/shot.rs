@@ -2,6 +2,9 @@
 //! Metal. `scripts/shot` prepares the two stores. The second one is served on loopback, and what
 //! the first one shows of it went through the real build server and client.
 
+#[path = "scenes/projects.rs"]
+mod projects;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,6 +49,8 @@ struct Scene {
     look: Look,
     press: Press,
     size: (f32, f32),
+    /// What the window knows after the press, if that is something else.
+    then: Option<Snapshot>,
 }
 
 const SIZE: (f32, f32) = (1080., 740.);
@@ -64,10 +69,16 @@ fn main() {
     };
     let key = serve(&served, &store);
     std::fs::create_dir_all(&out).expect("create the output directory");
-    for scene in scenes(&store, &served, &key) {
+    // Parts of names, for whoever works on one page: `SHOT_ONLY=project,branch`.
+    let only = std::env::var("SHOT_ONLY").unwrap_or_default();
+    let all = scenes(&store, &served, &key);
+    for scene in all
+        .iter()
+        .filter(|scene| only.split(',').any(|part| scene.name.contains(part)))
+    {
         for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
             let path = out.join(format!("{}-{suffix}.png", scene.name));
-            render(&scene, mode).save(&path).expect("write the PNG");
+            render(scene, mode).save(&path).expect("write the PNG");
             println!("{}", path.display());
         }
     }
@@ -162,6 +173,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         look,
         press: |_, _| {},
         size: SIZE,
+        then: None,
     };
     // Reads the log of a run as the window would.
     let with_log = |pick: &dyn Fn(&Run) -> bool| {
@@ -181,6 +193,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
         look: Box::new(|_, _, _| {}),
         press: |_, _| {},
         size: SIZE,
+        then: None,
     };
 
     let mut scenes = vec![
@@ -487,6 +500,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     scenes.extend(settings(&data, &away, key));
     scenes.extend(repositories(root, &data, key));
     scenes.extend(building(root, &engine, &events));
+    scenes.extend(projects::scenes(&data));
 
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {
@@ -524,6 +538,7 @@ fn building(root: &Path, engine: &Engine, events: &Receiver<Event>) -> Vec<Scene
         look: on_release(data, TITLE),
         press: |_, _| {},
         size: SIZE,
+        then: None,
     };
     let mut scenes = Vec::new();
     let data = until(events, |d| !d.releases().is_empty());
@@ -664,6 +679,7 @@ fn settings(data: &Snapshot, away: &Snapshot, key: &str) -> Vec<Scene> {
         look: on_section(Section::Settings),
         press,
         size,
+        then: None,
     };
     let mut usual = changing(data, Changing::Allowed);
     usual.servers[0].preparing.new_apps = Preparation::Newest;
@@ -944,6 +960,7 @@ fn repositories(root: &Path, data: &Snapshot, key: &str) -> Vec<Scene> {
         look: on_section(Section::Settings),
         press,
         size,
+        then: None,
     };
     let field: Press = |window, cx| window.click("set-token-apps", cx);
     // Ends in nothing that a real one has.
@@ -1054,6 +1071,10 @@ fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         launcher.update(cx, |view, cx| {
+            // Whoever is on a page already isn't told what it says.
+            if scene.data.projects != Default::default() {
+                (scene.look)(view, window, cx);
+            }
             view.show(scene.data.clone(), window, cx);
             (scene.look)(view, window, cx);
         });
@@ -1064,7 +1085,8 @@ fn render(scene: &Scene, mode: ThemeMode) -> image::RgbaImage {
     cx.run_until_parked();
     // What was pressed is answered by now.
     cx.update_window(window, |_, window, cx| {
-        launcher.update(cx, |view, cx| view.show(scene.data.clone(), window, cx));
+        let then = scene.then.as_ref().unwrap_or(&scene.data);
+        launcher.update(cx, |view, cx| view.show(then.clone(), window, cx));
     })
     .expect("show the answer");
     // Animations run on the test clock. Give each one a frame to start and one to end.

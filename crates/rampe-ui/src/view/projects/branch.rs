@@ -1,0 +1,688 @@
+//! The page of a branch: opening it, what changed there, sending it, and what is new.
+
+use gpui_kit::{
+    Context, Div, FontWeight, Role, TestSupportExt,
+    assets::IconName as Lucide,
+    component::{
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        input::Textarea,
+        menu::{DropdownMenu, PopupMenuItem},
+        v_flex,
+    },
+    div,
+    prelude::*,
+    px,
+};
+use rampe_core::project::{Change, Fit};
+
+use super::super::Launcher;
+use super::super::parts::{self, dot, fact, mono, muted, part};
+use super::{copied, copied_as, has_field, short, status};
+use crate::model::{self, count};
+use crate::project::{At, Branch, Decision, Do, Here, Problem, Work, kind};
+
+/// Changed files that are listed before somebody asks for all of them.
+const FILES: usize = 10;
+
+/// Files that are named in a sentence.
+const NAMED: usize = 6;
+
+/// How this system calls the place that shows a folder.
+const SHOW_FOLDER: &str = match cfg!(target_os = "macos") {
+    true => "Show in Finder",
+    false => "Show in folder",
+};
+
+impl Launcher {
+    pub(super) fn branch_detail(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
+        let project = self.data.projects.project(&branch.at.project);
+        let auto = project.is_some_and(|p| p.auto);
+        let here = branch.here.as_ref();
+        let trouble = here.and_then(|here| here.tree.trouble.clone());
+        let gone = here.is_some_and(|here| here.tree.gone).then(|| {
+            let text = "The repository doesn't have this branch any more. What is here stays, and can still be sent. When you don't need it any more, remove the folder.";
+            status("gone", text.into(), cx)
+        });
+        // With a rewritten branch, that is the reason and says more.
+        let problem = branch.problem.as_ref();
+        let problem =
+            problem.filter(|p| !(branch.is_stuck() && matches!(p, Problem::Conflict { .. })));
+        let log = self.shows_log(branch).then(|| {
+            let log = match &self.data.projects.log {
+                Some((at, log)) if *at == branch.at => {
+                    parts::log(log.clone(), &self.board.log_scroll, cx)
+                }
+                _ => muted("Reading…", cx).into_any_element(),
+            };
+            part("What it printed", log)
+        });
+        v_flex()
+            .child(self.branch_header(branch, cx))
+            .child(self.opening(branch, cx))
+            .children(trouble.map(|text| {
+                parts::trouble(
+                    "The folder isn't as Rampe left it",
+                    model::sentence(&text),
+                    cx,
+                )
+            }))
+            .children(gone)
+            .children(problem.map(|p| self.problem(branch, p, cx)))
+            .children(branch.is_stuck().then(|| self.rewritten(branch, cx)))
+            .children(here.and_then(|here| self.changes(branch, here, auto, cx)))
+            .children(here.and_then(|here| self.sent(branch, here, auto, cx)))
+            .children(here.and_then(|here| self.new_commits(branch, here, cx)))
+            .children(log)
+            .children(here.map(|here| self.branch_facts(here, cx)))
+    }
+
+    fn branch_header(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let release = branch.tip.as_ref().and_then(|tip| {
+            let mut releases = self.data.releases().iter();
+            releases.find(|release| {
+                let commit = release.details.as_ref().and_then(|d| d.commit.as_ref());
+                commit.is_some_and(|c| !c.dirty && c.id == tip.commit)
+            })
+        });
+        let release = release.map(|release| {
+            let id = release.id.clone();
+            h_flex().gap_2().child(dot()).child(
+                div()
+                    .id("release-of-branch")
+                    .role(Role::Link)
+                    .aria_label(release.title.clone())
+                    .test_support()
+                    .cursor_pointer()
+                    .text_color(theme.link)
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_release(id.clone(), window, cx);
+                    }))
+                    .child("Release"),
+            )
+        });
+        let meta = branch.tip.as_ref().map(|tip| {
+            h_flex()
+                .flex_wrap()
+                .gap_x_2()
+                .text_color(theme.muted_foreground)
+                .child(div().max_w_full().child(tip.subject.clone()))
+                .child(dot())
+                .child(model::ago(tip.committed, self.now()))
+                .child(dot())
+                .child(tip.author.clone())
+                .children(release)
+        });
+        v_flex()
+            .gap_1()
+            .child(muted(branch.at.project.to_string(), cx))
+            .child(parts::title(branch.at.branch.clone()))
+            .children(meta)
+    }
+
+    /// The main button, and what to know about it.
+    fn opening(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
+        let at = branch.at.clone();
+        let is_opening = matches!(branch.work, Some(Work::Opening { .. }));
+        let trouble = branch
+            .here
+            .as_ref()
+            .is_some_and(|h| h.tree.trouble.is_some());
+        let cannot = branch.cannot_open().filter(|_| !branch.is_running());
+        let primary = match &branch.work {
+            Some(Work::Opening { stopping, .. }) => Button::new("stop-opening")
+                .outline()
+                .large()
+                .icon(Icon::new(Lucide::Square).size_3p5())
+                .label(if *stopping { "Stopping" } else { "Stop" })
+                .disabled(*stopping)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.do_project(Do::StopOpening(at.clone()));
+                })),
+            work => Button::new("open-branch")
+                .primary()
+                .large()
+                .min_w(px(132.))
+                .label(branch.label())
+                .disabled(work.is_some() || trouble || cannot.is_some() || branch.is_running())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_branch(at.clone(), false, window, cx);
+                })),
+        };
+        let text = match &branch.work {
+            // It says so where its button is.
+            Some(Work::Sending | Work::Getting) => None,
+            Some(_) => branch.doing(),
+            None if branch.is_running() => {
+                Some("It is open. What you save there shows up here.".into())
+            }
+            None if cannot.is_some() => cannot,
+            None if branch.here.is_none() => Some(
+                "Not on this computer yet. The first time, its files are copied into a folder of their own."
+                    .into(),
+            ),
+            None => None,
+        };
+        let remarks = branch.remarks.iter().filter(|_| !is_opening);
+        let remarks = remarks.map(|remark| muted(remark.clone(), cx).text_size(px(13.)));
+        let remarks: Vec<_> = remarks.collect();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(primary)
+                    .child(self.more_of_branch(branch, cx)),
+            )
+            .children(text.map(|text| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .when(is_opening, |this| this.child(parts::busy(cx)))
+                    .child(status("branch-state", text, cx).flex_1().min_w_0())
+            }))
+            .children(remarks)
+    }
+
+    /// What is seldom wanted, or can't be undone.
+    fn more_of_branch(&self, branch: &Branch, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let at = branch.at.clone();
+        let here = branch.here.as_ref();
+        let dir = here.map(|here| here.tree.dir.clone());
+        let has_log = here.is_some_and(|here| here.tree.log.is_some());
+        let shows_log = self.shows_log(branch);
+        let why_not = match (branch.is_running(), branch.is_unsent()) {
+            _ if branch.work.is_some() => Some("busy"),
+            (true, _) => Some("close the editor first"),
+            (_, true) => Some("send your changes first"),
+            _ => None,
+        };
+        let is_empty = here.is_none_or(|h| h.tree.own == 0 && !branch.has_new());
+        Button::new("more-of-branch")
+            .outline()
+            .large()
+            .icon(IconName::Ellipsis)
+            .accessibility_label("More")
+            .dropdown_menu(move |menu, _, _| {
+                let item = |label: String, icon: Lucide, enabled: bool| {
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(icon))
+                        .disabled(!enabled)
+                };
+                let with = |label: &str| match why_not {
+                    Some(why) => format!("{label} ({why})"),
+                    None => label.to_owned(),
+                };
+                let (view, project) = (this.clone(), at.project.clone());
+                let look = item("Look for new commits".into(), Lucide::RefreshCw, true);
+                let menu = menu.item(look.on_click(move |_, _, cx| {
+                    let what = Do::Ask(project.clone());
+                    view.update(cx, |this, _| this.do_project(what));
+                }));
+                let Some(dir) = dir.clone() else {
+                    return menu;
+                };
+                let (log, log_at) = (this.clone(), at.clone());
+                let label = match shows_log {
+                    true => "Hide what it printed",
+                    false => "Show what it printed",
+                };
+                let (again, again_at) = (this.clone(), at.clone());
+                let (remove, remove_at) = (this.clone(), at.clone());
+                menu.item(
+                    item(SHOW_FOLDER.into(), Lucide::FolderOpen, true)
+                        .on_click(move |_, _, cx| cx.reveal_path(&dir)),
+                )
+                .item(
+                    item(label.into(), Lucide::ScrollText, has_log).on_click(move |_, _, cx| {
+                        log.update(cx, |this, cx| {
+                            this.board.log = Some((log_at.clone(), !shows_log));
+                            this.follow_program();
+                            cx.notify();
+                        });
+                    }),
+                )
+                .separator()
+                .item(
+                    item(
+                        with("Start again…"),
+                        Lucide::RotateCcw,
+                        why_not.is_none() && !is_empty,
+                    )
+                    .on_click(move |_, window, cx| {
+                        again.update(cx, |this, cx| {
+                            this.start_again(again_at.clone(), window, cx);
+                        });
+                    }),
+                )
+                .item(
+                    item(with("Remove folder…"), Lucide::Trash, why_not.is_none()).on_click(
+                        move |_, window, cx| {
+                            remove.update(cx, |this, cx| {
+                                this.remove_folder(remove_at.clone(), window, cx);
+                            });
+                        },
+                    ),
+                )
+            })
+    }
+
+    /// Why the last thing didn't work, and the way out.
+    fn problem(&self, branch: &Branch, problem: &Problem, cx: &mut Context<Self>) -> Div {
+        let at = branch.at.clone();
+        match problem {
+            Problem::Ended { heading } => {
+                parts::trouble(heading.clone(), "What it printed is below.", cx)
+            }
+            Problem::Failed {
+                heading,
+                text,
+                decision,
+            } => {
+                let shown = self.explained(heading, text, cx);
+                shown.children(decision.as_ref().map(|d| self.decision(&at, d, cx)))
+            }
+            Problem::Conflict { files } => {
+                let named = named(files.iter().map(String::as_str), files.len());
+                let side = side_of(branch);
+                let first = match branch.is_unsent() {
+                    true => "Send your changes, then ask",
+                    false => "Ask",
+                };
+                let text = format!(
+                    "Somebody else has changed the same places in {named}. Nothing here was touched. {first} whoever works on “{}” to take over {side}, and the new commits come in after that. Or start again from the newest commit: what you have sent stays on {side}.",
+                    at.branch
+                );
+                self.way_out(branch, "The new commits don't fit your changes", text, cx)
+            }
+        }
+    }
+
+    /// The branch goes on from somewhere else now.
+    fn rewritten(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
+        let side = side_of(branch);
+        let text = format!(
+            "Its older commits were replaced, so yours have nothing to go on from. What you have sent stays on {side}, and whoever works on “{}” can take it from there. To go on here, start again from the newest commit.",
+            branch.at.branch
+        );
+        self.way_out(branch, "This branch was rewritten", text, cx)
+    }
+
+    /// For changes that can't be joined with the new commits here. Nobody did anything wrong and
+    /// nothing is lost, so it doesn't look like an error.
+    fn way_out(
+        &self,
+        branch: &Branch,
+        heading: &'static str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let at = branch.at.clone();
+        let why_not = match (branch.is_running(), branch.is_unsent()) {
+            (_, true) => Some("Send your changes first."),
+            (true, _) => Some("Close the editor first."),
+            _ => None,
+        };
+        let again = Button::new("again")
+            .outline()
+            .label("Start again…")
+            .disabled(why_not.is_some() || branch.work.is_some())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_again(at.clone(), window, cx);
+            }));
+        parts::panel(cx)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                    .child(status("way-out", text, cx)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(again)
+                    .children(why_not.map(|why| muted(why, cx).text_size(px(13.)))),
+            )
+    }
+
+    /// The button that does it all the same.
+    fn decision(&self, at: &At, decision: &Decision, cx: &mut Context<Self>) -> Div {
+        let at = at.clone();
+        let idle = self
+            .data
+            .projects
+            .branch(&at)
+            .is_some_and(|b| b.work.is_none());
+        let (button, text) = match decision {
+            Decision::OpenAnyway(misfit) => {
+                let nearest = misfit.nearest.as_ref();
+                let title = nearest.map(|id| match self.data.release(id) {
+                    Some(release) => format!("“{}”", release.title),
+                    None => id.release.to_string(),
+                });
+                let text = match title {
+                    Some(title) => format!(
+                        "It is taken from {title} then, which is the nearest. Things can be missing or behave differently."
+                    ),
+                    None => "It opens without that file then, and something won't work.".into(),
+                };
+                let button = Button::new("open-anyway")
+                    .outline()
+                    .label("Open anyway")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_branch(at.clone(), true, window, cx);
+                    }));
+                (button, text)
+            }
+            Decision::SendLarge(files) => {
+                let label = match files.len() {
+                    1 => "Send it too",
+                    _ => "Send them too",
+                };
+                let button =
+                    Button::new("send-large")
+                        .outline()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.send_changes(&at, true, window, cx);
+                        }));
+                (button, String::new())
+            }
+        };
+        h_flex()
+            .w_full()
+            .gap_3()
+            .child(button.disabled(!idle))
+            .child(muted(text, cx).flex_1().min_w_0().text_size(px(13.)))
+    }
+
+    /// What is different in this folder, and sending it.
+    fn changes(
+        &self,
+        branch: &Branch,
+        here: &Here,
+        auto: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let waiting = here.waiting()?;
+        let sending = branch.work == Some(Work::Sending);
+        let idle = branch.work.is_none() && here.tree.trouble.is_none();
+        let at = branch.at.clone();
+        let send = Button::new("send-changes")
+            .map(|button| match auto {
+                true => button.outline().label("Send now"),
+                false => button.primary().label("Send"),
+            })
+            .loading(sending)
+            .disabled(!idle)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.send_changes(&at, false, window, cx);
+            }));
+        let doing = branch.doing().filter(|_| sending);
+        let text = match (doing, auto) {
+            (Some(doing), _) => doing,
+            (_, true) => match here.sent {
+                Some(at) => format!(
+                    "Goes by itself when nothing has changed for a moment. Last sent {}.",
+                    model::ago(at, self.now())
+                ),
+                None => "Goes by itself when nothing has changed for a moment.".into(),
+            },
+            _ => format!(
+                "Goes to a branch of its own. “{}” stays as it is until somebody takes it over.",
+                branch.at.branch
+            ),
+        };
+        let files = &here.tree.changed;
+        let field = (has_field(branch) && !auto).then(|| {
+            div().id("words-area").test_support().w_full().child(
+                Textarea::new(&self.board.words)
+                    .aria_label("What is this about?")
+                    .h(px(64.)),
+            )
+        });
+        let not_sent = here.not_sent.as_ref().map(|(why, decision)| {
+            self.explained("It didn't go by itself", why, cx)
+                .children(decision.as_ref().map(|d| self.decision(&branch.at, d, cx)))
+        });
+        let content = v_flex()
+            .w_full()
+            .gap_3()
+            .when(!files.is_empty(), |this| {
+                this.child(self.file_list(branch, files, cx))
+            })
+            .when(files.is_empty(), |this| {
+                this.child(status("waiting", waiting, cx))
+            })
+            .children(not_sent)
+            .children(field.map(|field| field.mt_1()))
+            .child(
+                h_flex().w_full().gap_3().child(send).child(
+                    status("send-state", text, cx)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.)),
+                ),
+            );
+        Some(part("Changed here", content))
+    }
+
+    fn file_list(&self, branch: &Branch, files: &[Change], cx: &mut Context<Self>) -> Div {
+        let all = self.board.all_files.as_ref() == Some(&branch.at);
+        let shown = match files.len() {
+            // One more line takes no more room than the button.
+            n if all || n <= FILES + 1 => n,
+            _ => FILES,
+        };
+        let lines = files.iter().take(shown).enumerate().map(|(at, file)| {
+            let word = kind(file.kind);
+            h_flex()
+                .id(("changed-file", at))
+                .role(Role::Label)
+                .aria_label(format!("{} {word}", file.path))
+                .test_support()
+                .w_full()
+                .gap_4()
+                .child(mono(file.path.clone(), cx).flex_1().min_w_0().truncate())
+                .child(muted(word, cx).flex_none().text_size(px(13.)))
+        });
+        let lines: Vec<_> = lines.collect();
+        let at = branch.at.clone();
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .children(lines)
+            .when(shown < files.len(), |this| {
+                this.child(
+                    h_flex().child(
+                        Button::new("all-files")
+                            .ghost()
+                            .small()
+                            .label(format!("Show all {}", files.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.board.all_files = Some(at.clone());
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+    }
+
+    /// Where the last changes went, until somebody has taken them over.
+    fn sent(
+        &self,
+        branch: &Branch,
+        here: &Here,
+        auto: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let side = here.sent_to()?;
+        let when = here.sent.map(|at| model::ago(at, self.now()));
+        let text = match (when, auto) {
+            (Some(when), true) => format!("By itself, {when}."),
+            (Some(when), false) => format!("{}.", capital(&when)),
+            (None, _) => String::new(),
+        };
+        let text = format!(
+            "{text} Everything you changed is there. Give this name to whoever works on “{}”, and they can take it over.",
+            branch.at.branch
+        );
+        let content = v_flex()
+            .w_full()
+            .gap_2()
+            .child(copied("copy-side", side, cx))
+            .child(status("sent-state", text.trim().to_owned(), cx).text_size(px(13.)));
+        Some(part("Sent to", content))
+    }
+
+    /// What the branch has and this folder doesn't.
+    fn new_commits(&self, branch: &Branch, here: &Here, cx: &mut Context<Self>) -> Option<Div> {
+        if !branch.has_new() || branch.is_stuck() {
+            return None;
+        }
+        let commits = here.new.iter().map(|commit| {
+            h_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(commit.subject.clone()),
+                )
+                .child(
+                    muted(model::ago(commit.committed, self.now()), cx)
+                        .flex_none()
+                        .text_size(px(13.)),
+                )
+        });
+        let commits: Vec<_> = commits.collect();
+        let more = here.tree.new.saturating_sub(here.new.len());
+        let getting = branch.work == Some(Work::Getting);
+        let changed = !here.tree.changed.is_empty();
+        // It can't know which of them somebody has open, so it names them.
+        let editor = branch.is_running().then(|| {
+            let files = here.new_files.iter().map(|file| file.path.as_str());
+            let named = named(files, here.new_files.len());
+            let text = format!(
+                "This changes files under the open editor: {named}. Save there first. When it asks afterwards, reload, or it writes the old ones back."
+            );
+            status("under-the-editor", text, cx)
+        });
+        let at = branch.at.clone();
+        let get = Button::new("get-new")
+            .outline()
+            .label("Get new commits")
+            .loading(getting)
+            .disabled(changed || branch.work.is_some() || here.tree.trouble.is_some())
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.do_project(Do::Get(at.clone()));
+            }));
+        let text = match (getting, changed) {
+            (true, _) => branch.doing(),
+            (_, true) => Some("Send your changes first. Then these come in beside them.".into()),
+            _ => None,
+        };
+        let heading = match here.tree.new {
+            0 => "New commits".to_owned(),
+            n => count(n, "new commit"),
+        };
+        let content = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .children(commits)
+                    .when(more > 0, |this| {
+                        this.child(muted(format!("and {more} more"), cx))
+                    }),
+            )
+            .children(editor.filter(|_| !changed))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(get)
+                    .children(text.map(|text| {
+                        status("get-state", text, cx)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                    })),
+            );
+        Some(part(heading, content))
+    }
+
+    fn branch_facts(&self, here: &Here, cx: &mut Context<Self>) -> Div {
+        let tree = &here.tree;
+        let dir = short(&tree.dir);
+        let files = tree.files.iter().map(|(path, placed)| {
+            let release = self.data.release(&placed.release);
+            let title = match release {
+                Some(release) => format!("“{}”", release.title),
+                None => placed.release.release.to_string(),
+            };
+            let fit = match placed.fit {
+                Fit::Same => "",
+                Fit::Uncommitted => ", which had changes that nobody has committed",
+                Fit::Other => ", which was made from something else",
+            };
+            v_flex()
+                .w_full()
+                .child(mono(path.clone(), cx).truncate())
+                .child(muted(format!("from {title}{fit}"), cx).text_size(px(13.)))
+        });
+        let files: Vec<_> = files.collect();
+        let commit = tree.commit.clone();
+        part(
+            "Details",
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(fact(
+                    "Folder",
+                    copied_as("copy-folder", dir, &tree.dir.display().to_string(), cx),
+                    cx,
+                ))
+                .children(
+                    commit
+                        .map(|commit| fact("Commit", copied("copy-tree-commit", &commit, cx), cx)),
+                )
+                .when(!files.is_empty(), |this| {
+                    this.child(fact("Not in git", v_flex().gap_2().children(files), cx))
+                }),
+        )
+    }
+}
+
+/// The branch in the repository that has what was changed here.
+fn side_of(branch: &Branch) -> String {
+    let side = branch.here.as_ref().and_then(|here| here.tree.side.clone());
+    side.unwrap_or_else(|| "a branch of its own".into())
+}
+
+/// Some names for a sentence.
+fn named<'a>(names: impl Iterator<Item = &'a str>, all: usize) -> String {
+    let shown: Vec<_> = names.take(NAMED).collect();
+    match all.saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    first.unwrap_or_default() + chars.as_str()
+}

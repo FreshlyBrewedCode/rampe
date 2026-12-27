@@ -1,0 +1,586 @@
+//! What the window does with projects, against a repository on this computer.
+
+mod common;
+#[path = "common/projects.rs"]
+mod scene;
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use common::Desk;
+use rampe_core::project::{ChangeKind, Pace};
+use rampe_core::store::Store;
+use rampe_ui::model::Snapshot;
+use rampe_ui::project::{Decision, Do, Problem, Work};
+use scene::{Scene, at, branch, here, library, manifest, quickly};
+
+fn problem(data: &Snapshot, name: &str) -> Option<Problem> {
+    branch(data, name)?.problem.clone()
+}
+
+/// The text of a problem that is no conflict.
+fn failure(data: &Snapshot, name: &str) -> Option<(String, Option<Decision>)> {
+    match problem(data, name)? {
+        Problem::Failed { text, decision, .. } => Some((text, decision)),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_project_is_added_and_its_branches_are_there() {
+    let scene = Scene::new();
+    let mut desk = scene.desk();
+    let data = desk.until("there are none", |d| {
+        !d.runs.as_ref().unwrap().iter().any(|_| true)
+    });
+    assert!(data.projects.all.is_empty());
+    let add = |dir: &str| Do::Add {
+        name: common::id("game"),
+        url: scene.url(),
+        dir: Some(scene.path(dir)),
+    };
+    desk.project(add("work"));
+    let data = desk.until("it is being added", |d| d.projects.adding.is_some());
+    let url = scene.url();
+    assert_eq!(data.projects.adding.unwrap().url, url.as_str());
+    // A look can find it a moment before the press is done.
+    let data = desk.until("it is there", |d| {
+        branch(d, "look").is_some() && d.projects.adding.is_none()
+    });
+    let look = branch(&data, "look").unwrap();
+    let tip = look.tip.as_ref().unwrap();
+    assert_eq!((&*tip.subject, &*tip.author), ("Warmer light", "Agent"));
+    // Before anything is opened, in the app's own words.
+    assert_eq!(look.how, Some(Ok("Open in Godot".to_owned())));
+    assert!(look.here.is_none());
+    assert_eq!(data.projects.not_added, None);
+
+    // Again under the same name.
+    desk.project(add("other"));
+    let data = desk.until("it is refused", |d| d.projects.not_added.is_some());
+    let reason = data.projects.not_added.unwrap().reason;
+    assert!(reason.contains("already"), "{reason}");
+    desk.project(Do::Remove(common::id("game")));
+    desk.until_told("game is removed from this computer.");
+    desk.until("it is gone", |d| d.projects.all.is_empty());
+    assert!(!scene.path("store/projects/game").exists());
+}
+
+#[test]
+fn a_repository_that_isnt_there_is_not_added_and_one_that_hangs_can_be_stopped() {
+    let scene = Scene::new();
+    let mut desk = scene.desk();
+    let url = scene.path("nothing.git").to_str().unwrap().parse().unwrap();
+    desk.project(Do::Add {
+        name: common::id("nothing"),
+        url,
+        dir: Some(scene.path("work")),
+    });
+    let data = desk.until("it says why", |d| d.projects.not_added.is_some());
+    assert!(data.projects.all.is_empty());
+
+    // Somebody who takes the connection and says nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    desk.project(Do::Add {
+        name: common::id("silent"),
+        url: format!("https://127.0.0.1:{port}/game.git")
+            .parse()
+            .unwrap(),
+        dir: Some(scene.path("work")),
+    });
+    desk.until("it tries", |d| d.projects.adding.is_some());
+    let begin = Instant::now();
+    desk.project(Do::StopAdding);
+    let data = desk.until("it stopped", |d| d.projects.adding.is_none());
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    // Whoever stopped it needn't hear that it stopped.
+    assert_eq!(
+        (data.projects.all.len(), data.projects.not_added),
+        (0, None)
+    );
+}
+
+#[test]
+fn a_branch_is_opened_changed_and_sent() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.open("look");
+    // A double click is one.
+    desk.open("look");
+    desk.until("it is opening", |d| {
+        matches!(branch(d, "look").unwrap().work, Some(Work::Opening { .. }))
+    });
+    let data = desk.until("it is open", |d| branch(d, "look").unwrap().is_running());
+    let look = here(&data, "look").unwrap();
+    assert_eq!(look.tree.dir, scene.path("work/look"));
+    assert_eq!(branch(&data, "look").unwrap().ended, 0);
+    // The other one can be opened meanwhile.
+    desk.opened("main");
+
+    // What is saved in the editor shows up by itself, and doesn't look sent.
+    scene.write("work/look/look.txt", "warmer\n");
+    scene.write("work/look/new.txt", "new\n");
+    let changed = |d: &Snapshot| here(d, "look").map_or(0, |h| h.tree.changed.len());
+    let data = desk.until("the changes show", |d| changed(d) == 2);
+    let look = here(&data, "look").unwrap();
+    let kinds = look.tree.changed.iter().map(|c| (&*c.path, c.kind));
+    assert_eq!(
+        kinds.collect::<Vec<_>>(),
+        [
+            ("look.txt", ChangeKind::Changed),
+            ("new.txt", ChangeKind::Added)
+        ]
+    );
+    assert_eq!(look.waiting().unwrap(), "2 changed files");
+    assert_eq!(look.sent_to(), None);
+
+    desk.send_words("look", "Even warmer");
+    let data = desk.until("it is sent", |d| {
+        here(d, "look").unwrap().sent_to().is_some()
+    });
+    let look = here(&data, "look").unwrap();
+    assert_eq!(look.sent_to(), Some("rampe/look/1"));
+    assert!(look.sent.is_some());
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+    let args = ["log", "-1", "--format=%an: %s", "rampe/look/1"];
+    assert_eq!(scene.git("game.git", &args), "Person: Even warmer");
+    // The branch itself is as it was.
+    assert_eq!(
+        scene.git("game.git", &["log", "-1", "--format=%s", "look"]),
+        "Warmer light"
+    );
+
+    // A program ends once for whoever counts, also if it was seen by both threads.
+    scene.close_editor(0);
+    desk.until("one of them has ended", |d| {
+        d.projects.branches().any(|b| b.ended == 1)
+    });
+    scene.close_editor(0);
+    let data = desk.until("both have ended", |d| {
+        d.projects.branches().all(|b| b.ended == 1)
+    });
+    let problems: Vec<_> = data.projects.branches().map(|b| &b.problem).collect();
+    assert_eq!(problems, [&None, &None]);
+}
+
+#[test]
+fn new_commits_come_when_somebody_asks_for_them() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.write("agent/world.txt", "one\ntwo\nthree\nfour\n");
+    scene.push("look", "A fourth");
+    desk.project(Do::Ask(common::id("game")));
+    let data = desk.until("they are known", |d| {
+        here(d, "look").is_some_and(|h| !h.new.is_empty())
+    });
+    let look = branch(&data, "look").unwrap();
+    assert!(look.has_new() && !look.is_stuck());
+    let new = look.here.as_ref().unwrap();
+    assert_eq!(new.new[0].subject, "A fourth");
+    // Whoever has it open in the editor has to know.
+    let files: Vec<_> = new.new_files.iter().map(|file| &*file.path).collect();
+    assert_eq!(files, ["world.txt"]);
+    assert!(
+        !scene.read("work/look/world.txt").contains("four"),
+        "nobody asked for it"
+    );
+    assert_eq!(look.tip.as_ref().unwrap().subject, "A fourth");
+
+    // Also while the editor is open.
+    desk.project(Do::Get(at("look")));
+    desk.until_told("The new commits are here.");
+    assert!(scene.read("work/look/world.txt").contains("four"));
+    let data = desk.until("they are here", |d| !branch(d, "look").unwrap().has_new());
+    assert!(branch(&data, "look").unwrap().is_running());
+
+    // Both have changed the same line. Nothing here is touched, and the page can say it.
+    scene.write("work/look/world.txt", "mine\n");
+    desk.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        here(d, "look").unwrap().sent_to().is_some()
+    });
+    scene.write("agent/world.txt", "theirs\n");
+    scene.push("look", "Theirs");
+    desk.project(Do::Get(at("look")));
+    let data = desk.until("it says so", |d| problem(d, "look").is_some());
+    let files = vec!["world.txt".to_owned()];
+    assert_eq!(problem(&data, "look"), Some(Problem::Conflict { files }));
+    assert_eq!(scene.read("work/look/world.txt"), "mine\n");
+    // The agent takes them over. Then it is no conflict any more, and nobody has to say so.
+    scene.git("agent", &["fetch", "--quiet"]);
+    let merge = [
+        "merge",
+        "--quiet",
+        "-X",
+        "theirs",
+        "-m",
+        "Take over",
+        "origin/rampe/look/1",
+    ];
+    scene.git("agent", &merge);
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+    desk.project(Do::Ask(common::id("game")));
+    desk.until("it is solved", |d| {
+        problem(d, "look").is_none() && branch(d, "look").unwrap().has_new()
+    });
+    desk.project(Do::Get(at("look")));
+    desk.until("they are here", |d| !branch(d, "look").unwrap().has_new());
+    scene.close_editor(0);
+}
+
+#[test]
+fn somebody_can_start_again_and_remove_a_folder() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.write("work/look/look.txt", "mine\n");
+    // Refused while it is open and while something isn't sent.
+    desk.project(Do::Again(at("look")));
+    let data = desk.until("it is refused", |d| problem(d, "look").is_some());
+    let Some(Problem::Failed { heading, .. }) = problem(&data, "look") else {
+        panic!("{data:#?}");
+    };
+    assert_eq!(heading, "It didn't start again");
+    scene.close_editor(0);
+    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    desk.project(Do::Close(at("look")));
+    desk.until("it is refused", |d| {
+        let heading = "The folder is still there";
+        matches!(problem(d, "look"), Some(Problem::Failed { heading: h, .. }) if h == heading)
+    });
+    assert_eq!(scene.read("work/look/look.txt"), "mine\n");
+
+    // Somebody rewrites the branch while there are own commits here.
+    desk.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        here(d, "look").unwrap().sent_to().is_some()
+    });
+    scene.write("agent/look.txt", "rewritten\n");
+    scene.git(
+        "agent",
+        &[
+            "commit",
+            "--quiet",
+            "--all",
+            "--amend",
+            "-m",
+            "In other words",
+        ],
+    );
+    scene.git("agent", &["push", "--quiet", "--force", "origin", "look"]);
+    desk.project(Do::Get(at("look")));
+    let data = desk.until("it can't get them", |d| {
+        let look = branch(d, "look").unwrap();
+        look.is_stuck() && look.work.is_none()
+    });
+    assert!(branch(&data, "look").unwrap().has_new());
+    desk.project(Do::Again(at("look")));
+    desk.until_told(
+        "“look” is here as its newest commit has it. What you had stays on rampe/look/1.",
+    );
+    assert_eq!(scene.read("work/look/look.txt"), "rewritten\n");
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+
+    desk.project(Do::Close(at("look")));
+    desk.until_told("The folder of “look” is removed.");
+    desk.until("it is not open here", |d| here(d, "look").is_none());
+    assert!(!scene.path("work/look").exists());
+}
+
+#[test]
+fn what_fits_no_release_can_be_opened_anyway() {
+    let scene = Scene::added();
+    scene.write("agent/rampe.toml", &manifest(&library()));
+    scene.push("look", "The library");
+    scene.publish("With engine one");
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.push("look", "Engine two");
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.open("look");
+    let data = desk.until("it says why", |d| failure(d, "look").is_some());
+    let (text, decision) = failure(&data, "look").unwrap();
+    assert!(text.starts_with("bin/lib isn't in git"), "{text}");
+    assert!(!text.contains("--anyway"), "{text}");
+    let Some(Decision::OpenAnyway(misfit)) = decision else {
+        panic!("{decision:?}");
+    };
+    let nearest = data.release(&misfit.nearest.unwrap()).unwrap();
+    assert_eq!(nearest.title, "With engine one");
+
+    desk.project(Do::Open {
+        at: at("look"),
+        anyway: true,
+    });
+    let data = desk.until("it is open", |d| {
+        let look = branch(d, "look").unwrap();
+        look.is_running() && look.work.is_none()
+    });
+    let look = branch(&data, "look").unwrap();
+    assert!(
+        look.remarks[0].contains("something else"),
+        "{:?}",
+        look.remarks
+    );
+    assert_eq!(look.problem, None);
+    assert_eq!(scene.read("work/look/bin/lib"), "engine one\n");
+    scene.close_editor(0);
+    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+}
+
+#[test]
+fn an_editor_that_fails_says_so_and_its_log_can_be_read() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "main").is_some());
+    desk.opened("main");
+    desk.project(Do::ShowLog(Some(at("main"))));
+    let printed = |d: &Snapshot| {
+        d.projects
+            .log
+            .as_ref()
+            .is_some_and(|(_, log)| log.contains("editing"))
+    };
+    let data = desk.until("the log is there", printed);
+    assert_eq!(data.projects.log.unwrap().0, at("main"));
+    scene.close_editor(3);
+    let data = desk.until("it has ended", |d| problem(d, "main").is_some());
+    let heading = "It ended with error 3".to_owned();
+    assert_eq!(problem(&data, "main"), Some(Problem::Ended { heading }));
+    desk.project(Do::ShowLog(None));
+    desk.until("nobody reads it", |d| d.projects.log.is_none());
+    // The next time it is forgotten.
+    let data = desk.opened("main");
+    assert_eq!(problem(&data, "main"), None);
+    scene.close_editor(0);
+}
+
+#[test]
+fn changes_go_by_themselves_only_if_somebody_wants_that() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.write("work/look/look.txt", "mine\n");
+    desk.until("the change shows", |d| {
+        branch(d, "look").unwrap().is_unsent()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(scene.sides(), Vec::<String>::new(), "nobody pressed Send");
+
+    // Also while the editor is open.
+    desk.project(Do::SetAuto(common::id("game"), true));
+    let data = desk.until("it went", |d| {
+        here(d, "look").is_some_and(|h| h.sent_to().is_some())
+    });
+    assert!(data.projects.all[0].auto);
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+
+    // What can't go says why, with what somebody can decide.
+    let file = fs::File::create(scene.path("work/look/big.bin")).unwrap();
+    file.set_len(50_000_001).unwrap();
+    let data = desk.until("it says why", |d| {
+        here(d, "look").is_some_and(|h| h.not_sent.is_some())
+    });
+    let (why, decision) = here(&data, "look").unwrap().not_sent.clone().unwrap();
+    assert!(why.contains("big.bin (50 MB)"), "{why}");
+    assert!(matches!(decision, Some(Decision::SendLarge(_))));
+    desk.project(Do::Send {
+        at: at("look"),
+        words: String::new(),
+        large: true,
+    });
+    let data = desk.until("it went", |d| !branch(d, "look").unwrap().is_unsent());
+    assert_eq!(here(&data, "look").unwrap().not_sent, None);
+
+    // Switched off, nothing goes.
+    desk.project(Do::SetAuto(common::id("game"), false));
+    desk.until("it is off", |d| !d.projects.all[0].auto);
+    let before = scene.git("game.git", &["rev-parse", "rampe/look/1"]);
+    scene.write("work/look/look.txt", "later\n");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        scene.git("game.git", &["rev-parse", "rampe/look/1"]),
+        before
+    );
+    scene.close_editor(0);
+}
+
+#[test]
+fn git_has_to_know_who_somebody_is() {
+    let scene = Scene::added();
+    let config = "store/projects/game/repository";
+    scene.git(config, &["config", "--remove-section", "user"]);
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.close_editor(0);
+    scene.write("work/look/look.txt", "mine\n");
+    desk.until("the change shows", |d| {
+        branch(d, "look").unwrap().is_unsent()
+    });
+    desk.send_words("look", "Mine");
+    let data = desk.until("it says why", |d| failure(d, "look").is_some());
+    let advice = rampe_ui::project::advice(&failure(&data, "look").unwrap().0);
+    let words = &advice.words;
+    assert!(words.starts_with("Git doesn't know who you are"), "{words}");
+    assert_eq!(
+        advice.commands,
+        [
+            "git config --global user.name \"Your Name\"",
+            "git config --global user.email \"you@example.com\""
+        ]
+    );
+    assert_eq!(scene.sides(), Vec::<String>::new());
+}
+
+#[test]
+fn what_a_command_does_shows_up_too() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    let mut other = scene.desk();
+    other.until("the project is read", |d| branch(d, "look").is_some());
+    other.opened("look");
+    desk.until("it is open", |d| branch(d, "look").unwrap().is_running());
+    scene.write("work/look/look.txt", "mine\n");
+    scene.close_editor(0);
+    let data = desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    assert!(!branch(&data, "look").unwrap().is_running());
+    other.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        here(d, "look").unwrap().sent_to().is_some()
+    });
+    other.project(Do::Remove(common::id("game")));
+    desk.until("the project is gone", |d| d.projects.all.is_empty());
+}
+
+#[test]
+fn a_window_that_closes_leaves_the_editor_open() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    assert!(!desk.engine.is_sending());
+    let begin = Instant::now();
+    desk.engine.stop_all();
+    desk.engine.finish();
+    assert!(begin.elapsed() < Duration::from_secs(3));
+    // Nothing begins any more.
+    desk.open("main");
+    drop(desk);
+
+    let mut next = scene.desk();
+    let data = next.until("it is still open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running())
+    });
+    assert!(here(&data, "main").is_none());
+    scene.write("work/look/look.txt", "mine\n");
+    scene.close_editor(0);
+    let data = next.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    assert!(branch(&data, "look").unwrap().is_unsent());
+}
+
+#[test]
+fn a_silent_repository_doesnt_hide_what_happens_here() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    drop(desk);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let settings = scene.path("store/projects/game/project.toml");
+    let before = fs::read_to_string(&settings).unwrap();
+    let url = scene.url().to_string();
+    let away = format!("https://127.0.0.1:{port}/game.git");
+    fs::write(&settings, before.replace(&url, &away)).unwrap();
+    scene.git(
+        "store/projects/game/repository",
+        &["remote", "set-url", "origin", &away],
+    );
+    let fast = quickly();
+    let mut desk = scene.desk_with(rampe_ui::engine::ProjectsPace {
+        network: Pace {
+            fetch: Some(Duration::from_millis(100)),
+            network: Duration::from_secs(8),
+            ..fast.network
+        },
+        ..fast
+    });
+    desk.until("the project is read", |d| here(d, "look").is_some());
+    let begin = Instant::now();
+    scene.write("work/look/look.txt", "mine\n");
+    desk.until("the change shows", |d| {
+        branch(d, "look").unwrap().is_unsent()
+    });
+    assert!(begin.elapsed() < Duration::from_secs(4));
+    let data = desk.until("it says that nobody answers", |d| {
+        d.projects.all[0].unasked.is_some()
+    });
+    assert!(branch(&data, "look").unwrap().is_unsent());
+    scene.close_editor(0);
+}
+
+#[test]
+fn a_store_without_projects_asks_nobody_for_a_git() {
+    let scene = Scene::new();
+    let shell = scene.path("noisy");
+    let asked = scene.path("asked");
+    common::write_program(&shell, &format!("touch '{}'\neval \"$3\"", asked.display()));
+    let pace = rampe_ui::engine::Pace {
+        projects: quickly(),
+        ..common::patiently()
+    };
+    let mut desk = Desk::with_shell(scene.machine.root(), pace, shell);
+    desk.until("it is read", |d| {
+        !matches!(d.library, rampe_ui::model::Library::Opening)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!asked.exists());
+    assert!(!Store::exists(&scene.path("elsewhere")));
+}
+
+#[test]
+fn a_project_that_cant_be_read_hides_no_other() {
+    let scene = Scene::added();
+    scene.write("store/projects/broken/project.toml", "url = 1");
+    let mut desk = scene.desk();
+    let data = desk.until("the other one is there", |d| {
+        branch(d, "look").is_some() && d.projects.problem.is_some()
+    });
+    let problem = data.projects.problem.unwrap();
+    assert!(problem.starts_with("broken: "), "{problem}");
+    fs::remove_dir_all(scene.path("store/projects/broken")).unwrap();
+    desk.until("it is gone", |d| d.projects.problem.is_none());
+}
+
+/// Such as after a merge that somebody else has still to make.
+#[test]
+fn a_new_folder_says_where_the_changes_from_before_are() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.write("work/look/look.txt", "mine\n");
+    desk.until("the change shows", |d| {
+        branch(d, "look").unwrap().is_unsent()
+    });
+    desk.send_words("look", "Mine");
+    scene.close_editor(0);
+    desk.until("it is sent and closed", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.work.is_none() && here(d, "look").unwrap().sent_to().is_some()
+    });
+    desk.project(Do::Close(at("look")));
+    desk.until("the folder is gone", |d| here(d, "look").is_none());
+    let data = desk.opened("look");
+    let remarks = &branch(&data, "look").unwrap().remarks;
+    assert!(remarks[0].contains("rampe/look/1"), "{remarks:?}");
+    scene.close_editor(0);
+}

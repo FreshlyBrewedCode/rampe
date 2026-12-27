@@ -13,6 +13,7 @@ use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::{MadeHere, Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
 
+use crate::project::{Do, Projects};
 use crate::repository::{Repository, Secret};
 use crate::settings::{Changing, PolicyChange, Saving};
 
@@ -34,6 +35,7 @@ pub struct Snapshot {
     pub storage: Vec<Place>,
     /// The log of the run somebody is looking at.
     pub log: Option<(Id, String)>,
+    pub projects: Projects,
 }
 
 impl Default for Snapshot {
@@ -46,6 +48,7 @@ impl Default for Snapshot {
             runs: Ok(Vec::new()),
             storage: Vec::new(),
             log: None,
+            projects: Projects::default(),
         }
     }
 }
@@ -1070,6 +1073,7 @@ pub enum Intent {
     ChangePolicy(Where, PolicyChange),
     /// Which run's log to keep reading.
     ShowLog(Option<Id>),
+    Project(Do),
 }
 
 /// Something that was done or didn't work, to be told once.
@@ -1152,7 +1156,7 @@ pub fn sentence(text: &str) -> String {
 }
 
 /// Backticks are for terminals.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut open = false;
     let quoted = text.chars().map(|c| match c {
         '`' => {

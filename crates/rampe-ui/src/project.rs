@@ -1,0 +1,647 @@
+//! What the window shows of projects and their branches, as plain data and words.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use jiff::Timestamp;
+use rampe_core::Misfit;
+use rampe_core::model::Id;
+use rampe_core::project::{Address, Change, ChangeKind, HowToOpen, LARGE, NewCommit, Worktree};
+
+use crate::model::{self, count, sentence};
+
+/// A branch counts as current for this long after its last commit.
+const CURRENT: i64 = 14 * 24 * 60 * 60;
+
+/// How many branches are listed that aren't open here, before the older ones are asked for.
+const FEWEST: usize = 5;
+const MOST: usize = 20;
+
+/// A branch of a project.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct At {
+    pub project: Id,
+    pub branch: String,
+}
+
+impl At {
+    pub fn new(project: &Id, branch: &str) -> Self {
+        At {
+            project: project.clone(),
+            branch: branch.to_owned(),
+        }
+    }
+}
+
+/// All projects, by name, and what goes on with them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Projects {
+    pub all: Vec<Project>,
+    pub adding: Option<Adding>,
+    /// Why the last address was not added.
+    pub not_added: Option<NotAdded>,
+    /// Why there are none to show, or not all.
+    pub problem: Option<String>,
+    /// What the program of a branch prints, if somebody is looking at that.
+    pub log: Option<(At, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adding {
+    pub name: Id,
+    pub url: String,
+    /// How far it is, once that can be said.
+    pub how_far: Option<String>,
+    pub stopping: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotAdded {
+    pub url: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub name: Id,
+    pub url: String,
+    /// Where the folders of its branches are.
+    pub dir: PathBuf,
+    /// Whether changes go out without a press.
+    pub auto: bool,
+    /// Something is being done with the project as a whole.
+    pub busy: bool,
+    /// Why the repository could not be asked the last time.
+    pub unasked: Option<String>,
+    /// When it answered last.
+    pub asked: Option<Timestamp>,
+    /// Why what is here can't be read.
+    pub problem: Option<String>,
+    /// Those that are open here first, and then the newest.
+    pub branches: Vec<Branch>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    pub at: At,
+    /// Its last commit in the repository. None if the repository doesn't have it any more.
+    pub tip: Option<Tip>,
+    /// The app's words for opening it, or why that can't be done. None while nobody knows.
+    pub how: Option<HowToOpen>,
+    /// Its folder on this computer.
+    pub here: Option<Here>,
+    pub work: Option<Work>,
+    /// How far that is over the network.
+    pub how_far: Option<String>,
+    /// Why the last thing that somebody asked for didn't work.
+    pub problem: Option<Problem>,
+    /// What to know about how it was opened.
+    pub remarks: Vec<String>,
+    /// How often this window has seen its program end.
+    pub ended: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tip {
+    pub commit: String,
+    pub subject: String,
+    pub author: String,
+    pub committed: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Here {
+    pub tree: Worktree,
+    /// Some of the commits that aren't in it, the newest first.
+    pub new: Vec<NewCommit>,
+    /// The files that change here with them.
+    pub new_files: Vec<Change>,
+    /// When something last went to the side branch that it is on, if git still knows.
+    pub sent: Option<Timestamp>,
+    /// Why its changes didn't go by themselves, although they should, and what can be decided.
+    pub not_sent: Option<(String, Option<Decision>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Work {
+    Opening { step: String, stopping: bool },
+    Sending,
+    Getting,
+    StartingAgain,
+    Removing,
+}
+
+impl Work {
+    /// What it is, in a sentence.
+    pub fn explain(&self) -> String {
+        match self {
+            Work::Opening { stopping: true, .. } => "Stopping.".into(),
+            Work::Opening { step, .. } if step.is_empty() => "Opening.".into(),
+            Work::Opening { step, .. } => sentence(step),
+            Work::Sending => "Sending.".into(),
+            Work::Getting => "Getting the new commits.".into(),
+            Work::StartingAgain => "Starting again.".into(),
+            Work::Removing => "Removing the folder.".into(),
+        }
+    }
+
+    pub fn failed(&self) -> &'static str {
+        match self {
+            Work::Opening { .. } => "It didn't open",
+            Work::Sending => "It wasn't sent",
+            Work::Getting => "The new commits didn't come in",
+            Work::StartingAgain => "It didn't start again",
+            Work::Removing => "The folder is still there",
+        }
+    }
+}
+
+/// What a person can say after a refusal, so that the same works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Open a branch although no release has a file that fits to it.
+    OpenAnyway(Misfit),
+    /// Send also these files that are over the limit, each with its size.
+    SendLarge(Vec<(String, u64)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Failed {
+        heading: &'static str,
+        text: String,
+        decision: Option<Decision>,
+    },
+    /// The same places were changed on both sides. Nothing was touched.
+    Conflict { files: Vec<String> },
+    /// The program that it was opened with ended with an error.
+    Ended { heading: String },
+}
+
+impl Branch {
+    /// Whether there is something here that nobody else has.
+    pub fn is_unsent(&self) -> bool {
+        self.here.as_ref().is_some_and(|h| h.tree.has_unsent())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.here.as_ref().is_some_and(|h| h.tree.running)
+    }
+
+    /// Whether the branch has something that isn't here.
+    pub fn has_new(&self) -> bool {
+        let here = self.here.as_ref();
+        here.is_some_and(|h| !h.tree.gone && (h.tree.new > 0 || h.tree.rewritten))
+    }
+
+    /// Whether its last commits were replaced while there are own ones here. Then there is nothing
+    /// to join them with.
+    pub fn is_stuck(&self) -> bool {
+        let here = self.here.as_ref();
+        here.is_some_and(|h| h.tree.rewritten && h.tree.own > 0 && !h.tree.gone)
+    }
+
+    /// The text on the main button.
+    pub fn label(&self) -> String {
+        match &self.how {
+            Some(Ok(label)) => label.clone(),
+            _ => "Open".into(),
+        }
+    }
+
+    /// What is being done with it, in a sentence.
+    pub fn doing(&self) -> Option<String> {
+        let doing = self.work.as_ref()?.explain();
+        Some(match &self.how_far {
+            Some(how_far) => format!("{} · {how_far}", doing.trim_end_matches('.')),
+            None => doing,
+        })
+    }
+
+    /// Why it can't be opened, whatever somebody does here.
+    pub fn cannot_open(&self) -> Option<String> {
+        match &self.how {
+            Some(Err(why)) => Some(sentence(&format!("this branch {why}"))),
+            _ => None,
+        }
+    }
+
+    pub fn age(&self) -> Option<Timestamp> {
+        self.tip.as_ref().map(|tip| tip.committed)
+    }
+
+    /// Below its name in the list.
+    pub fn second(&self, now: Timestamp) -> String {
+        match (&self.work, &self.tip) {
+            (Some(_), _) => {
+                let doing = self.doing().unwrap_or_default();
+                doing.trim_end_matches('.').to_owned()
+            }
+            (None, Some(tip)) => format!("{} · {}", model::ago(tip.committed, now), tip.subject),
+            (None, None) => "not in the repository any more".into(),
+        }
+    }
+
+    /// The marks in the list, for whoever has it read aloud.
+    pub fn marks(&self) -> Vec<&'static str> {
+        [
+            (self.is_running(), "open now"),
+            (self.is_unsent(), "changes not sent"),
+            (self.has_new(), "new commits"),
+        ]
+        .into_iter()
+        .filter_map(|(is, word)| is.then_some(word))
+        .collect()
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        let subject = self.tip.as_ref().map(|tip| tip.subject.to_lowercase());
+        self.at.branch.to_lowercase().contains(&query)
+            || subject.is_some_and(|subject| subject.contains(&query))
+    }
+}
+
+impl Here {
+    /// The side branch that has the changes here, if all of them went out and nobody has taken
+    /// them over yet.
+    pub fn sent_to(&self) -> Option<&str> {
+        let tree = &self.tree;
+        let is_there = tree.own > 0 && !tree.has_unsent();
+        tree.side.as_deref().filter(|_| is_there)
+    }
+
+    /// What waits to go, in a few words.
+    pub fn waiting(&self) -> Option<String> {
+        let files = self.tree.changed.len();
+        match (files, self.tree.unsent) {
+            (0, 0) => None,
+            (0, commits) => Some(format!(
+                "{} not sent yet.",
+                match commits {
+                    1 => "1 commit is".to_owned(),
+                    n => format!("{n} commits are"),
+                }
+            )),
+            (files, _) => Some(count(files, "changed file")),
+        }
+    }
+}
+
+/// Changed files that are only sent if somebody says so, each with its size.
+pub fn large(tree: &Worktree) -> Vec<(String, u64)> {
+    let size = |path: &str| std::fs::symlink_metadata(tree.dir.join(path)).ok();
+    let changed = tree.changed.iter();
+    let sizes = changed.filter_map(|c| Some((c.path.clone(), size(&c.path)?.len())));
+    sizes.filter(|(_, size)| *size > LARGE).collect()
+}
+
+pub fn kind(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Changed => "changed",
+        ChangeKind::Removed => "removed",
+    }
+}
+
+impl Projects {
+    pub fn project(&self, name: &Id) -> Option<&Project> {
+        self.all.iter().find(|project| project.name == *name)
+    }
+
+    pub fn branch(&self, at: &At) -> Option<&Branch> {
+        let project = self.project(&at.project)?;
+        project.branches.iter().find(|branch| branch.at == *at)
+    }
+
+    pub fn branches(&self) -> impl Iterator<Item = &Branch> {
+        self.all.iter().flat_map(|project| &project.branches)
+    }
+
+    /// The usual name for a project from there, or that with a number if it is taken.
+    pub fn free_name(&self, url: &Address) -> Id {
+        let usual = || "project".parse().ok();
+        let wanted: Id = match url.name().ok().or_else(usual) {
+            Some(wanted) => wanted,
+            None => unreachable!("`project` is a name"),
+        };
+        let numbered = (2..1000).filter_map(|n| format!("{wanted}-{n}").parse().ok());
+        std::iter::once(wanted.clone())
+            .chain(numbered)
+            .find(|name| self.project(name).is_none())
+            .unwrap_or(wanted)
+    }
+}
+
+impl Project {
+    /// Which branches to list, and how many older ones there are besides those. The ones that are
+    /// open here are always there. What somebody searches for can be anywhere.
+    pub fn listed(&self, query: &str, with_older: bool, now: Timestamp) -> (Vec<&Branch>, usize) {
+        let searching = !query.trim().is_empty();
+        let matching = self.branches.iter().filter(|b| b.matches(query));
+        if searching || with_older {
+            return (matching.collect(), 0);
+        }
+        let (here, others): (Vec<_>, Vec<_>) = matching.partition(|b| b.here.is_some());
+        let is_current = |branch: &&&Branch| {
+            let age = branch.age().map(|at| now.duration_since(at).as_secs());
+            age.is_some_and(|age| age < CURRENT)
+        };
+        // The newest are first.
+        let current = others.iter().take_while(is_current).count();
+        let shown = current.clamp(FEWEST, MOST).min(others.len());
+        // One more line takes no more room than the one that says that it is missing.
+        let shown = match others.len() - shown {
+            1 => others.len(),
+            _ => shown,
+        };
+        let older = others.len() - shown;
+        (
+            here.into_iter()
+                .chain(others.into_iter().take(shown))
+                .collect(),
+            older,
+        )
+    }
+}
+
+/// The branches of a project in the order of the list.
+pub fn arrange(
+    tips: impl IntoIterator<Item = (String, Tip)>,
+    mut here: BTreeMap<String, Here>,
+    project: &Id,
+) -> Vec<Branch> {
+    let branch = |name: &str, tip, here| Branch {
+        at: At::new(project, name),
+        tip,
+        how: None,
+        here,
+        work: None,
+        how_far: None,
+        problem: None,
+        remarks: Vec::new(),
+        ended: 0,
+    };
+    let mut branches: Vec<_> = tips
+        .into_iter()
+        .map(|(name, tip)| branch(&name, Some(tip), here.remove(&name)))
+        .collect();
+    branches.extend(
+        here.into_iter()
+            .map(|(name, here)| branch(&name, None, Some(here))),
+    );
+    branches.sort_by_key(|b| (b.here.is_none(), std::cmp::Reverse(b.age())));
+    branches
+}
+
+/// What a person asked for on this page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// Clone a repository. Only after a person agreed to what the question says.
+    Add {
+        name: Id,
+        url: Address,
+        /// Where the folders of its branches go, if not to the usual place.
+        dir: Option<PathBuf>,
+    },
+    StopAdding,
+    Remove(Id),
+    /// Whether changes go without a press.
+    SetAuto(Id, bool),
+    /// Ask the repository now what is new.
+    Ask(Id),
+    /// `anyway` also if no release has the files that fit.
+    Open {
+        at: At,
+        anyway: bool,
+    },
+    StopOpening(At),
+    Send {
+        at: At,
+        words: String,
+        /// Also files that git keeps for ever and that are large.
+        large: bool,
+    },
+    Get(At),
+    Again(At),
+    Close(At),
+    /// Which program's output to keep reading.
+    ShowLog(Option<At>),
+}
+
+/// A problem in the window's own words where core's would send somebody to a terminal.
+pub fn explain(text: &str, decision: Option<&Decision>) -> String {
+    match decision {
+        Some(Decision::OpenAnyway(Misfit { file, why, .. })) => format!(
+            "{} isn't in git, and no release has one that fits this branch: {why}.",
+            file
+        ),
+        Some(Decision::SendLarge(files)) => {
+            let named = files
+                .iter()
+                .map(|(path, size)| format!("{path} ({})", model::bytes(*size)));
+            format!(
+                "Nothing was sent, because of large files: {}. Everybody who gets this repository gets them, for ever. If they don't belong there, take them out of the folder or name them in “.gitignore”.",
+                named.collect::<Vec<_>>().join(", ")
+            )
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// What core says, with the lines apart that it wants in a terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Advice {
+    pub words: String,
+    pub commands: Vec<String>,
+    /// What comes after them, such as git's own words.
+    pub more: String,
+}
+
+pub fn advice(text: &str) -> Advice {
+    let mut advice = Advice::default();
+    for line in text.lines() {
+        let words = match (line.strip_prefix("  "), advice.commands.is_empty()) {
+            (Some(line), _) => {
+                // The end of a sentence that isn't one.
+                let line = line.trim();
+                let line = line.strip_suffix('.').unwrap_or(line);
+                advice.commands.push(line.to_owned());
+                continue;
+            }
+            (None, true) => &mut advice.words,
+            (None, false) => &mut advice.more,
+        };
+        if !words.is_empty() {
+            words.push('\n');
+        }
+        words.push_str(line);
+    }
+    advice.more = match advice.more.is_empty() {
+        true => String::new(),
+        false => sentence(&advice.more),
+    };
+    advice
+}
+
+/// How far git is with the remote, without its words for what it does. Nothing about steps that
+/// come before anything moves.
+pub fn how_far(line: &str) -> Option<String> {
+    let (what, rest) = line.split_once(": ")?;
+    let (percent, rest) = rest.trim_start().split_once('%')?;
+    percent.parse::<u8>().ok()?;
+    match what {
+        "Receiving objects"
+        | "Writing objects"
+        | "Downloading LFS objects"
+        | "Uploading LFS objects" => {
+            let size = rest.split_once("), ").map(|(_, size)| size);
+            let size = size.and_then(|size| size.split([',', '|']).next());
+            let size = size
+                .map(str::trim)
+                .filter(|size| size.starts_with(|c: char| c.is_ascii_digit()));
+            Some(match size {
+                Some(size) => format!("{percent}%, {size}"),
+                None => format!("{percent}%"),
+            })
+        }
+        "Resolving deltas" => Some(format!("unpacking, {percent}%")),
+        _ => None,
+    }
+}
+
+/// The paragraphs of the question what adding a project means, in the words of core. The address
+/// is one of its own, and is said if it is the one.
+pub fn question(url: &Address) -> Vec<(String, bool)> {
+    let text = rampe_core::project::Projects::question(url);
+    let paragraphs = text.split("\n\n").map(str::trim);
+    paragraphs
+        .map(|text| match text == url.as_str() {
+            true => (text.to_owned(), true),
+            false => (model::quoted(text), false),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::SignedDuration;
+
+    use super::*;
+
+    fn now() -> Timestamp {
+        "2026-12-27T12:00:00Z".parse().unwrap()
+    }
+
+    /// With one branch for each of these ages in days.
+    fn project(name: &str, days: impl IntoIterator<Item = i64>) -> Project {
+        let name: Id = name.parse().unwrap();
+        let tip = |days: i64| Tip {
+            commit: "0".repeat(40),
+            subject: format!("Study of day {days}"),
+            author: "Agent".into(),
+            committed: now() - SignedDuration::from_hours(24 * days),
+        };
+        let days = days.into_iter();
+        let tips = days.enumerate().map(|(n, d)| (format!("b{n}"), tip(d)));
+        Project {
+            branches: arrange(tips, BTreeMap::new(), &name),
+            name,
+            url: String::new(),
+            dir: PathBuf::new(),
+            auto: false,
+            busy: false,
+            unasked: None,
+            asked: None,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn old_branches_dont_drown_the_current_ones() {
+        let counts = |days: Vec<i64>| {
+            let project = project("game", days);
+            let (shown, older) = project.listed("", false, now());
+            assert_eq!(project.listed("", true, now()).0.len(), shown.len() + older);
+            (shown.len(), older)
+        };
+        // Those of two weeks, but never a list that is nearly empty or endless.
+        assert_eq!(counts([1, 2, 3, 4, 5, 6, 7, 40, 50, 60].into()), (7, 3));
+        assert_eq!(counts([1, 40, 50, 60, 70, 80, 90].into()), (5, 2));
+        assert_eq!(counts(vec![1; 50]), (20, 30));
+        // A line that says "1 older branch" would take the room of that branch.
+        assert_eq!(counts([1, 40, 50, 60, 70, 80].into()), (6, 0));
+        assert_eq!(counts(vec![]), (0, 0));
+    }
+
+    #[test]
+    fn a_search_goes_through_names_and_subjects_of_all() {
+        let project = project("game", 1..40);
+        let found = |query| {
+            let (shown, older) = project.listed(query, false, now());
+            assert_eq!(older, 0);
+            shown.len()
+        };
+        assert_eq!(found("DAY 39"), 1);
+        assert_eq!(found(" b38 "), 1);
+        assert_eq!(found("nothing"), 0);
+    }
+
+    #[test]
+    fn a_second_project_of_the_same_name_gets_a_number() {
+        let url: Address = "https://example.com/somebody/game.git".parse().unwrap();
+        let mut projects = Projects::default();
+        assert_eq!(projects.free_name(&url).as_str(), "game");
+        projects.all = vec![project("game", []), project("game-2", [])];
+        assert_eq!(projects.free_name(&url).as_str(), "game-3");
+    }
+
+    #[test]
+    fn what_belongs_into_a_terminal_is_told_from_the_words() {
+        let found = advice(
+            "Git has no login. Run this once:\n  git ls-remote https://example.com/game.git\ngit could not get it: No.\nNever.",
+        );
+        assert_eq!(found.words, "Git has no login. Run this once:");
+        assert_eq!(
+            found.commands,
+            ["git ls-remote https://example.com/game.git"]
+        );
+        assert_eq!(found.more, "Git could not get it: No.\nNever.");
+        let end = advice("Tell it once:\n  git config --global user.name \"Your Name\".");
+        assert_eq!(
+            end.commands,
+            ["git config --global user.name \"Your Name\""]
+        );
+        assert_eq!(end.more, "");
+        let plain = advice("Nobody is there.\nTry later.");
+        assert_eq!(plain.words, "Nobody is there.\nTry later.");
+        assert_eq!((plain.commands.len(), &*plain.more), (0, ""));
+    }
+
+    #[test]
+    fn how_far_it_is_has_no_words_of_git() {
+        for (line, wanted) in [
+            (
+                "Receiving objects:  45% (450/1000), 12.00 MiB | 3.00 MiB/s",
+                Some("45%, 12.00 MiB"),
+            ),
+            ("Receiving objects:   1% (1/100)", Some("1%")),
+            (
+                "Writing objects: 100% (3/3), 280 bytes | 280.00 KiB/s, done.",
+                Some("100%, 280 bytes"),
+            ),
+            ("Writing objects: 100% (3/3), done.", Some("100%")),
+            (
+                "Uploading LFS objects:  50% (1/2), 12 MB | 3 MB/s",
+                Some("50%, 12 MB"),
+            ),
+            ("Resolving deltas:  30% (3/10)", Some("unpacking, 30%")),
+            ("remote: Compressing objects:  45% (9/20)", None),
+            ("Enumerating objects: 7, done.", None),
+            ("Receiving objects: many% (1/2)", None),
+            ("", None),
+        ] {
+            assert_eq!(how_far(line).as_deref(), wanted, "{line}");
+        }
+    }
+}

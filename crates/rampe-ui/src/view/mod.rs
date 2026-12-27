@@ -2,6 +2,7 @@
 //! what is selected, what is being typed.
 
 mod parts;
+mod projects;
 mod releases;
 mod runs;
 mod settings;
@@ -41,6 +42,8 @@ use rampe_core::store::ReleaseRef;
 use crate::model::{self, Intent, Library, Mood, Notice, Release, Run, Snapshot, Where};
 use crate::repository::Standing;
 use parts::Offer;
+use projects::Board;
+pub use projects::Pick;
 use releases::Row;
 
 /// `KeyBinding::new` panics on GPUI's `secondary-` alias, so name the platform's key here.
@@ -62,6 +65,7 @@ actions!(
         Previous,
         FindRelease,
         ShowReleases,
+        ShowProjects,
         ShowRuns,
         ShowStorage,
         ShowSettings,
@@ -76,9 +80,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Previous, Some("Rows")),
         KeyBinding::new(shortcut!("f"), FindRelease, None),
         KeyBinding::new(shortcut!("1"), ShowReleases, None),
-        KeyBinding::new(shortcut!("2"), ShowRuns, None),
-        KeyBinding::new(shortcut!("3"), ShowStorage, None),
-        KeyBinding::new(shortcut!("4"), ShowSettings, None),
+        KeyBinding::new(shortcut!("2"), ShowProjects, None),
+        KeyBinding::new(shortcut!("3"), ShowRuns, None),
+        KeyBinding::new(shortcut!("4"), ShowStorage, None),
+        KeyBinding::new(shortcut!("5"), ShowSettings, None),
         KeyBinding::new(shortcut!(","), ShowSettings, None),
         KeyBinding::new(shortcut!("s"), SaveNote, None),
     ]);
@@ -87,13 +92,15 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Releases,
+    Projects,
     Runs,
     Storage,
     Settings,
 }
 
-const SECTIONS: [(Section, &str); 4] = [
+const SECTIONS: [(Section, &str); 5] = [
     (Section::Releases, "Releases"),
+    (Section::Projects, "Projects"),
     (Section::Runs, "Runs"),
     (Section::Storage, "Storage"),
     (Section::Settings, "Settings"),
@@ -163,6 +170,7 @@ pub struct Launcher {
     /// The last key, click or scrolling.
     touched: Option<Instant>,
     form: settings::Form,
+    board: Board,
     closing: bool,
     /// The window itself, for shortcuts on a page that nothing has the keyboard of.
     focus: FocusHandle,
@@ -224,6 +232,7 @@ impl Launcher {
             writing: None,
             touched: None,
             form: settings::Form::new(window, cx),
+            board: Board::new(window, cx),
             closing: false,
             rows_focus: cx.focus_handle(),
             releases_scroll: VirtualListScrollHandle::new(),
@@ -264,9 +273,11 @@ impl Launcher {
         let follows = run(&self.data) != run(&data) || self.is_log_at_end();
         let note = self.note_of.as_ref().map(|(run, _)| run.clone());
         self.writing = note.filter(|_| self.is_note_focused(window, cx));
+        self.compare_projects(&data, window, cx);
         self.data = data;
         self.follow_rename();
         self.arrange(cx);
+        self.arrange_projects(cx);
         if let Some(link) = self.link.take() {
             self.open(link, window, cx);
         }
@@ -274,6 +285,7 @@ impl Launcher {
             self.log_scroll.scroll_to_bottom();
         }
         cx.notify();
+        self.sync_projects(window, cx);
         if !self.is_readable() {
             // It says so, and what was selected and is being typed is still there afterwards.
             return;
@@ -305,7 +317,7 @@ impl Launcher {
         let on_screen = match self.section {
             Section::Releases => self.release.as_ref() == Some(&run.release),
             Section::Runs => self.run.as_ref() == Some(&run.id),
-            Section::Storage | Section::Settings => false,
+            Section::Projects | Section::Storage | Section::Settings => false,
         };
         let title = &run.title;
         let (text, bad) = match run.mood() {
@@ -635,7 +647,9 @@ impl Launcher {
             }
             // What had the keyboard isn't on the screen any more.
             match section {
-                Section::Releases | Section::Runs => self.rows_focus.focus(window, cx),
+                Section::Releases | Section::Projects | Section::Runs => {
+                    self.rows_focus.focus(window, cx);
+                }
                 Section::Storage | Section::Settings => self.focus.focus(window, cx),
             }
         }
@@ -643,7 +657,9 @@ impl Launcher {
         self.sync_settings(window, cx);
         self.writing = None;
         self.follow_log();
+        self.follow_program();
         self.sync_note(window, cx);
+        self.sync_words(window, cx);
         cx.notify();
     }
 
@@ -673,11 +689,6 @@ impl Launcher {
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        fn next<T: Clone + PartialEq>(all: &[T], now: Option<&T>, by: isize) -> Option<T> {
-            let at = all.iter().position(|one| Some(one) == now);
-            let to = at.map_or(0, |at| at.saturating_add_signed(by));
-            all.get(to.min(all.len().saturating_sub(1))).cloned()
-        }
         match self.section {
             Section::Releases => {
                 let all: Vec<_> = self.rows.iter().filter_map(|r| self.row_id(r)).collect();
@@ -691,6 +702,7 @@ impl Launcher {
                     self.show_run(id, window, cx);
                 }
             }
+            Section::Projects => self.step_branch(by, window, cx),
             Section::Storage | Section::Settings => {}
         }
     }
@@ -703,7 +715,7 @@ impl Launcher {
                 let run = self.latest_run().filter(|run| run.shows_log());
                 run.map(|run| run.id.clone())
             }
-            Section::Storage | Section::Settings => None,
+            Section::Projects | Section::Storage | Section::Settings => None,
         };
         if self.log_of != shown {
             self.log_of = shown.clone();
@@ -745,7 +757,7 @@ impl Launcher {
             // Nobody has seen anything of the app in a build. Its own page has a note all the same.
             Section::Releases => self.latest_run().filter(|run| !run.is_build()),
             Section::Runs => self.data.run(self.run.as_ref()?),
-            Section::Storage | Section::Settings => None,
+            Section::Projects | Section::Storage | Section::Settings => None,
         };
         run.filter(|r| !r.is_running() && r.from.is_none())
     }
@@ -791,12 +803,7 @@ impl Launcher {
         if self.closing {
             return;
         }
-        let now = cx.background_executor().now();
-        let at_it = |at: Instant| now.saturating_duration_since(at) < AT_IT;
-        let busy = self.touched.is_some_and(at_it)
-            || self.is_typing(window, cx)
-            || window.has_active_dialog(cx);
-        match busy {
+        match self.is_busy(window, cx) {
             false => self.show_note(run, window, cx),
             true if self.is_noted(&run) => {}
             true => {
@@ -863,7 +870,10 @@ impl Launcher {
     fn is_typing(&self, window: &Window, cx: &App) -> bool {
         let searching =
             self.section == Section::Releases && self.search.focus_handle(cx).is_focused(window);
-        searching || self.is_note_focused(window, cx) || self.form.is_focused(window, cx)
+        searching
+            || self.is_note_focused(window, cx)
+            || self.form.is_focused(window, cx)
+            || self.section == Section::Projects && self.board.is_focused(window, cx)
     }
 
     fn leave_text(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -949,6 +959,7 @@ impl Launcher {
                     .pr_4()
                     .gap_2()
                     .children(self.later_chip(cx))
+                    .children(self.later_branch_chip(cx))
                     .children(self.running_chip(cx)),
             )
     }
@@ -965,23 +976,21 @@ impl Launcher {
         let label = format!("{}{more} ended", run.title);
         let run = run.id.clone();
         Some(
-            Button::new("later")
-                .ghost()
-                .small()
-                .accessibility_label(format!("{label}, write a note"))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .max_w(px(340.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(parts::icon(
-                            Lucide::NotebookPen,
-                            cx.theme().muted_foreground,
-                        ))
-                        .child(div().truncate().child(label)),
-                )
+            parts::chip("later", Lucide::NotebookPen, label, "write a note", cx)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_note(run.clone(), window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The same for a branch with changes.
+    fn later_branch_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (label, at) = self.later_branch()?;
+        Some(
+            parts::chip("later-branch", Lucide::Pencil, label, "send it", cx)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_words(at.clone(), window, cx);
                 }))
                 .into_any_element(),
         )
@@ -1151,6 +1160,7 @@ impl Launcher {
             Library::Opening => Some(div().into_any_element()),
             // The way to a first build server is there too.
             Library::Missing(_) if self.section == Section::Settings => None,
+            Library::Missing(_) if self.section == Section::Projects => None,
             Library::Missing(path) => {
                 let place = format!(
                     "Releases will be kept in {}. To get them from another computer, open the invite link of its build server, or paste it in Settings. To publish the first one here, run:",
@@ -1284,6 +1294,13 @@ impl Launcher {
     }
 }
 
+/// The one that is `by` places away from `now`, or the first.
+fn next<T: Clone + PartialEq>(all: &[T], now: Option<&T>, by: isize) -> Option<T> {
+    let at = all.iter().position(|one| Some(one) == now);
+    let to = at.map_or(0, |at| at.saturating_add_signed(by));
+    all.get(to.min(all.len().saturating_sub(1))).cloned()
+}
+
 fn is_selected(release: &Release, selected: Option<&ReleaseRef>) -> bool {
     Some(&release.id) == selected
 }
@@ -1295,6 +1312,7 @@ impl Render for Launcher {
             Some(nothing) => nothing,
             None => match self.section {
                 Section::Releases => self.releases_page(cx),
+                Section::Projects => self.projects_page(cx),
                 Section::Runs => self.runs_page(cx),
                 Section::Storage => self.storage_page(cx),
                 Section::Settings => self.settings_page(cx),
@@ -1307,11 +1325,22 @@ impl Render for Launcher {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &FindRelease, window, cx| {
-                this.go(Section::Releases, window, cx);
-                this.search.update(cx, |s, cx| s.focus(window, cx));
+                // Where there is a list of branches, somebody looks for one of those.
+                let branches = this.section == Section::Projects;
+                let search = match branches && !this.data.projects.all.is_empty() {
+                    true => this.board.search.clone(),
+                    false => {
+                        this.go(Section::Releases, window, cx);
+                        this.search.clone()
+                    }
+                };
+                search.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ShowReleases, window, cx| {
                 this.go(Section::Releases, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowProjects, window, cx| {
+                this.go(Section::Projects, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowRuns, window, cx| {
                 this.go(Section::Runs, window, cx);

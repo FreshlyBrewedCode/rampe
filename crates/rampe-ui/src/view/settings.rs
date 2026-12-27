@@ -1350,7 +1350,7 @@ impl Launcher {
 }
 
 /// What something is, and below it what it does.
-fn described(title: impl Into<SharedString>, about: impl AsRef<str>, cx: &App) -> Div {
+pub(super) fn described(title: impl Into<SharedString>, about: impl AsRef<str>, cx: &App) -> Div {
     v_flex()
         .w_full()
         .gap_0p5()
@@ -1369,7 +1369,7 @@ fn source_name(name: impl Into<SharedString>) -> Div {
 }
 
 /// Whether a source answers, in words that say what is wrong if it doesn't.
-fn standing(id: SharedString, icon: AnyElement, text: String, cx: &App) -> Div {
+pub(super) fn standing(id: SharedString, icon: AnyElement, text: String, cx: &App) -> Div {
     h_flex()
         .w_full()
         .items_start()
@@ -1419,7 +1419,7 @@ fn setting(cx: &App) -> Div {
 }
 
 /// A setting: what it is, what it does, and what to press for it.
-fn row(
+pub(super) fn row(
     title: impl Into<SharedString>,
     about: impl AsRef<str>,
     control: impl IntoElement,

@@ -1,0 +1,1089 @@
+//! Projects: one thread looks at them again and again, a second one asks their repositories and
+//! sends what goes by itself, and each thing that somebody asks for has one of its own. So nobody
+//! sees old files because a repository doesn't answer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use rampe_core::login::SearchPath;
+use rampe_core::model::Id;
+use rampe_core::project::{
+    self as core, Address, Got, HowToOpen, Offered, Opened, Opening, Patience, Sending, Watched,
+    Watcher, Worktree,
+};
+use rampe_core::run::{self, Outcome};
+use rampe_core::store::Store;
+use rampe_core::{Error, Kind, Result};
+
+use super::{Flag, LAST_RUNS, LOG_LINES, Wake, locked, words};
+use crate::model;
+use crate::project::{
+    self, Adding, At, Decision, Do, Here, NotAdded, Problem, Project, Projects, Tip, Work,
+};
+
+/// New commits that are listed. There can be hundreds, and nobody reads those here.
+const NEW_SHOWN: usize = 8;
+
+/// How often a program that has ended is asked again whether something that it started goes on.
+const LET_GO: usize = 5;
+
+/// What was fetched so short a time ago may still be on its way into the clone.
+const FRESH: i64 = 5;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// Between two looks at the files.
+    pub look: Duration,
+    /// Between two looks at whether something is due over the network.
+    pub care: Duration,
+    /// How often a repository is asked, and how soon changes go by themselves.
+    pub network: core::Pace,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace {
+            look: Duration::from_millis(1500),
+            care: Duration::from_secs(3),
+            network: core::Pace::default(),
+        }
+    }
+}
+
+/// How to reach the two threads, and what they share.
+#[derive(Clone)]
+pub(super) struct Threads {
+    look: mpsc::Sender<()>,
+    ask: mpsc::Sender<Id>,
+    /// The `PATH` with this person's git. Locked while the shell is asked for it.
+    path: Arc<Mutex<Option<SearchPath>>>,
+}
+
+pub(super) struct Nudged {
+    look: mpsc::Receiver<()>,
+    ask: mpsc::Receiver<Id>,
+}
+
+impl Threads {
+    pub fn new() -> (Self, Nudged) {
+        let (look, looks) = mpsc::channel();
+        let (ask, asks) = mpsc::channel();
+        let threads = Threads {
+            look,
+            ask,
+            path: Arc::default(),
+        };
+        let nudged = Nudged {
+            look: looks,
+            ask: asks,
+        };
+        (threads, nudged)
+    }
+}
+
+/// What this window knows of the projects, and what it is doing with them.
+#[derive(Default)]
+pub(super) struct Live {
+    known: BTreeMap<Id, Known>,
+    /// Why they can't be read.
+    problem: Option<String>,
+    /// Counts what this window has done, so that a look from before that doesn't undo it.
+    clock: u64,
+    /// When this window last did something with a project or a branch.
+    done: BTreeMap<(Id, Option<String>), u64>,
+    working: BTreeMap<At, (Work, Flag)>,
+    /// How far the work with a branch is over the network.
+    how_far: BTreeMap<At, String>,
+    failed: BTreeMap<At, Failed>,
+    remarks: BTreeMap<At, Vec<String>>,
+    ended: BTreeMap<At, u64>,
+    adding: Option<(Adding, Flag)>,
+    not_added: Option<NotAdded>,
+    /// Projects that something is being done with as a whole.
+    busy: BTreeSet<Id>,
+    asked: BTreeMap<Id, Asked>,
+    log: Option<At>,
+    /// The window closes. Nothing begins by itself any more.
+    stop: Flag,
+    /// The second thread is at it.
+    caring: bool,
+}
+
+/// A project as it was at the last look.
+#[derive(Clone, Debug, PartialEq)]
+struct Known {
+    project: core::Project,
+    problem: Option<String>,
+    asked: Option<Timestamp>,
+    tips: Vec<(String, Tip)>,
+    /// By commit.
+    how: BTreeMap<String, HowToOpen>,
+    trees: BTreeMap<String, Tree>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Tree {
+    here: Here,
+    how: HowToOpen,
+}
+
+/// What came of the second thread's work.
+#[derive(Default, PartialEq)]
+struct Asked {
+    error: Option<String>,
+    not_sent: BTreeMap<String, (String, Option<Decision>)>,
+}
+
+struct Failed {
+    problem: Problem,
+    /// What it was about.
+    work: Option<Work>,
+    /// The commits here and in the repository when it happened.
+    between: (Option<String>, Option<String>),
+}
+
+/// What came of something that somebody asked for.
+enum Done {
+    Nothing,
+    Say(String),
+    Conflict(Vec<String>),
+    Program(Opened),
+}
+
+impl Known {
+    fn tip(&self, branch: &str) -> Option<&Tip> {
+        let mut tips = self.tips.iter();
+        Some(&tips.find(|(name, _)| name == branch)?.1)
+    }
+}
+
+impl Live {
+    /// Whether something goes on that shouldn't be broken off when the window closes.
+    pub fn is_changing(&self) -> bool {
+        let mut working = self.working.values();
+        !self.busy.is_empty() || working.any(|(work, _)| !matches!(work, Work::Opening { .. }))
+    }
+
+    fn is_beginning(&self) -> bool {
+        let mut working = self.working.values();
+        self.caring
+            || self.adding.is_some()
+            || working.any(|(work, _)| matches!(work, Work::Opening { .. }))
+    }
+
+    fn tree(&self, at: &At) -> Option<&Tree> {
+        self.known.get(&at.project)?.trees.get(&at.branch)
+    }
+
+    fn between(&self, at: &At) -> (Option<String>, Option<String>) {
+        let known = self.known.get(&at.project);
+        let tip = known.and_then(|known| known.tip(&at.branch));
+        let here = self.tree(at).and_then(|tree| tree.here.tree.commit.clone());
+        (here, tip.map(|tip| tip.commit.clone()))
+    }
+
+    /// Notes that this window has done something with a project or one of its branches.
+    fn touch(&mut self, project: &Id, branch: Option<&str>) {
+        self.clock += 1;
+        let key = (project.clone(), branch.map(str::to_owned));
+        self.done.insert(key, self.clock);
+    }
+
+    fn is_newer(&self, began: u64, project: &Id, branch: Option<&str>) -> bool {
+        let key = (project.clone(), branch.map(str::to_owned));
+        self.done.get(&key).is_some_and(|at| *at > began)
+    }
+
+    /// Takes over what a look has found that began at `began`. Says whether that is new.
+    fn learn(&mut self, began: u64, mut found: BTreeMap<Id, Known>) -> bool {
+        for (name, old) in &self.known {
+            if self.is_newer(began, name, None) {
+                match found.get_mut(name) {
+                    Some(new) => new.project = old.project.clone(),
+                    None => drop(found.insert(name.clone(), old.clone())),
+                }
+            }
+            let Some(new) = found.get_mut(name) else {
+                continue;
+            };
+            for (branch, tree) in &old.trees {
+                if self.is_newer(began, name, Some(branch)) {
+                    new.trees.insert(branch.clone(), tree.clone());
+                }
+            }
+            let undone = |branch: &str| {
+                self.is_newer(began, name, Some(branch)) && !old.trees.contains_key(branch)
+            };
+            new.trees.retain(|branch, _| !undone(branch));
+        }
+        // One that was removed here while somebody looked.
+        found.retain(|name, _| self.known.contains_key(name) || !self.is_newer(began, name, None));
+        if self.known == found {
+            return false;
+        }
+        let before = std::mem::replace(&mut self.known, found);
+        for (name, known) in &before {
+            for (branch, tree) in &known.trees {
+                let at = At::new(name, branch);
+                self.note_end(&at, tree.here.tree.running);
+                let now = self.tree(&at).map(|tree| tree.here.tree.running);
+                if now.is_some_and(|now| now != tree.here.tree.running) {
+                    // For whoever has looked at this branch meanwhile and saw it before that.
+                    self.touch(name, Some(branch));
+                }
+            }
+        }
+        self.forget_solved();
+        true
+    }
+
+    /// Takes over how one folder is, from a look that began at `began`.
+    fn set_tree(&mut self, began: u64, at: &At, mut tree: Option<Tree>) {
+        // Two looks can overlap the end of a program. It ends once.
+        if self.is_newer(began, &at.project, Some(&at.branch))
+            && let Some(known) = self.tree(at).map(|tree| tree.here.tree.running)
+            && let Some(tree) = &mut tree
+        {
+            tree.here.tree.running = known;
+        }
+        self.touch(&at.project, Some(&at.branch));
+        let Some(known) = self.known.get_mut(&at.project) else {
+            return;
+        };
+        let before = match tree {
+            Some(tree) => known.trees.insert(at.branch.clone(), tree),
+            None => known.trees.remove(&at.branch),
+        };
+        let was_running = before.is_some_and(|tree| tree.here.tree.running);
+        self.note_end(at, was_running);
+        self.forget_solved();
+    }
+
+    fn note_end(&mut self, at: &At, was_running: bool) {
+        let tree = self.tree(at);
+        if was_running && tree.is_some_and(|tree| !tree.here.tree.running) {
+            *self.ended.entry(at.clone()).or_default() += 1;
+        }
+    }
+
+    /// Something else than a press here can have solved a problem.
+    fn forget_solved(&mut self) {
+        let failed = std::mem::take(&mut self.failed);
+        let stays = |at: &At, failed: &Failed| {
+            let tree = self.tree(at).map(|tree| &tree.here.tree);
+            match (&failed.problem, &failed.work) {
+                (Problem::Conflict { .. }, _) => self.between(at) == failed.between,
+                (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
+                (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
+                (_, Some(_)) => tree.is_some(),
+            }
+        };
+        self.failed = failed
+            .into_iter()
+            .filter(|(at, failed)| stays(at, failed))
+            .collect();
+    }
+
+    /// Everything there is to show, without the log.
+    pub fn shown(&self) -> Projects {
+        Projects {
+            all: self
+                .known
+                .iter()
+                .map(|(name, k)| self.show(name, k))
+                .collect(),
+            adding: self.adding.as_ref().map(|(adding, stop)| Adding {
+                stopping: stop.load(Ordering::Relaxed),
+                ..adding.clone()
+            }),
+            not_added: self.not_added.clone(),
+            problem: self.problem.clone(),
+            log: None,
+        }
+    }
+
+    fn show(&self, name: &Id, known: &Known) -> Project {
+        let asked = self.asked.get(name);
+        let trees = known.trees.iter().map(|(branch, tree)| {
+            let mut here = tree.here.clone();
+            let not_sent = asked.and_then(|asked| asked.not_sent.get(branch));
+            let counts = known.project.auto && here.tree.has_unsent();
+            here.not_sent = not_sent.filter(|_| counts).cloned();
+            (branch.clone(), here)
+        });
+        let mut branches = project::arrange(known.tips.iter().cloned(), trees.collect(), name);
+        for branch in &mut branches {
+            let at = &branch.at;
+            branch.how = match (known.trees.get(&at.branch), &branch.tip) {
+                (Some(tree), _) => Some(tree.how.clone()),
+                (None, Some(tip)) => known.how.get(&tip.commit).cloned(),
+                (None, None) => None,
+            };
+            branch.work = self.working.get(at).map(|(work, stop)| match work {
+                Work::Opening { step, .. } => Work::Opening {
+                    step: step.clone(),
+                    stopping: stop.load(Ordering::Relaxed),
+                },
+                work => work.clone(),
+            });
+            branch.how_far = self.how_far.get(at).cloned();
+            branch.problem = self.failed.get(at).map(|failed| failed.problem.clone());
+            branch.remarks = self.remarks.get(at).cloned().unwrap_or_default();
+            branch.ended = self.ended.get(at).copied().unwrap_or_default();
+        }
+        Project {
+            name: name.clone(),
+            url: known.project.url.to_string(),
+            dir: known.project.dir.clone(),
+            auto: known.project.auto,
+            busy: self.busy.contains(name),
+            unasked: asked.and_then(|asked| asked.error.clone()),
+            asked: known.asked,
+            problem: known.problem.clone(),
+            branches,
+        }
+    }
+}
+
+/// That of a person who waits. The second thread can have the same repository for a while.
+fn patience(stop: &AtomicBool) -> Patience<'_> {
+    Patience {
+        lock: Duration::from_secs(90),
+        ..Patience::of_a_person(stop)
+    }
+}
+
+/// How a folder is, with what the page shows of it. `before` is what was known of it.
+fn tree(
+    projects: &core::Projects,
+    worktree: Worktree,
+    before: Option<&Tree>,
+    patience: Patience<'_>,
+) -> Tree {
+    let is_same = |old: &&Tree| {
+        let old = &old.here.tree;
+        (&old.commit, old.new, old.rewritten)
+            == (&worktree.commit, worktree.new, worktree.rewritten)
+    };
+    let is_behind = worktree.new > 0 || worktree.rewritten;
+    let (new, new_files) = match before.filter(is_same) {
+        _ if !is_behind => (Vec::new(), Vec::new()),
+        // The same number can be of other commits, after somebody rewrote the branch.
+        Some(old) if !worktree.rewritten => (old.here.new.clone(), old.here.new_files.clone()),
+        _ => {
+            let new = projects.new_commits(&worktree, NEW_SHOWN, patience);
+            let files = projects.new_files(&worktree, patience);
+            (new.unwrap_or_default(), files.unwrap_or_default())
+        }
+    };
+    Tree {
+        how: projects.how_to_open_tree(&worktree),
+        here: Here {
+            sent: projects.sent_at(&worktree),
+            tree: worktree,
+            new,
+            new_files,
+            not_sent: None,
+        },
+    }
+}
+
+/// Everything about a project. The branches are listed again only when somebody has asked for them.
+fn know(
+    projects: &core::Projects,
+    watched: Watched,
+    before: Option<&Known>,
+    patience: Patience<'_>,
+) -> Known {
+    let Watched {
+        project,
+        worktrees,
+        error,
+    } = watched;
+    let name = project.name.clone();
+    let asked = projects.fetched(&name);
+    let now = Timestamp::now();
+    let is_fresh = asked.is_none_or(|at| now.duration_since(at).as_secs().abs() < FRESH);
+    let mut known = Known {
+        project,
+        problem: error.map(|error| model::plain(&model::sentence(&error))),
+        asked,
+        tips: Vec::new(),
+        how: BTreeMap::new(),
+        trees: BTreeMap::new(),
+    };
+    for seen in worktrees {
+        let old = before.and_then(|before| before.trees.get(&seen.worktree.branch));
+        let branch = seen.worktree.branch.clone();
+        let tree = match old {
+            // Somebody is at work in the folder, and the look only repeats what it saw before that.
+            // What is known here can be newer. An end counts when the changes are read with it.
+            Some(old) if seen.busy => old.clone(),
+            _ => tree(projects, seen.worktree, old, patience),
+        };
+        known.trees.insert(branch, tree);
+    }
+    if let Some(before) = before.filter(|before| before.asked == asked && !is_fresh) {
+        known.tips.clone_from(&before.tips);
+        known.how.clone_from(&before.how);
+        return known;
+    }
+    match projects.branches(&name, patience) {
+        Ok(branches) => {
+            let tips = branches.into_iter().map(|branch| {
+                let tip = Tip {
+                    commit: branch.commit,
+                    subject: model::plain(&branch.subject),
+                    author: model::plain(&branch.author),
+                    committed: branch.committed,
+                };
+                (branch.branch, tip)
+            });
+            known.tips = tips.collect();
+        }
+        Err(e) => known.problem = Some(words(&e)),
+    }
+    let commits: BTreeSet<&str> = known.tips.iter().map(|(_, tip)| &*tip.commit).collect();
+    let before = before.map(|before| &before.how);
+    let mut asked = Vec::new();
+    for commit in commits {
+        match before.and_then(|before| before.get(commit)) {
+            Some(how) => drop(known.how.insert(commit.to_owned(), how.clone())),
+            None => asked.push(commit),
+        }
+    }
+    // Without it the button says only “Open”.
+    let how = projects.how_to_open(&name, &asked, patience);
+    known.how.extend(how.unwrap_or_default());
+    known
+}
+
+/// Projects on a store, made again when the store or the `PATH` is another one.
+#[derive(Default)]
+struct Kept(Option<(SearchPath, core::Projects)>);
+
+impl super::Work {
+    pub(super) fn follow_projects(&self, nudged: Nudged, alive: &Weak<()>) {
+        let (work, still) = (self.clone(), alive.clone());
+        let Nudged { look, ask } = nudged;
+        thread::spawn(move || work.look_at_projects(&look, &still));
+        let (work, still) = (self.clone(), alive.clone());
+        thread::spawn(move || work.care_for_projects(&ask, &still));
+    }
+
+    fn look_again(&self) {
+        let _ = self.projects.look.send(());
+    }
+
+    /// With this person's git. `fresh` if a program is going to have that `PATH`.
+    fn open_projects(&self, stop: &Flag, fresh: bool) -> Result<core::Projects> {
+        let store = Store::open(&self.root)?;
+        Ok(core::Projects::new(store, self.path_of_git(stop, fresh)))
+    }
+
+    fn path_of_git(&self, stop: &Flag, fresh: bool) -> SearchPath {
+        let known = &self.projects.path;
+        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*known {
+            Some(path) if !fresh => path.clone(),
+            _ => {
+                let path = self.search_path(stop);
+                // One that was broken off says nothing.
+                if !stop.load(Ordering::Relaxed) {
+                    *known = Some(path.clone());
+                }
+                path
+            }
+        }
+    }
+
+    /// None if there are no projects. Then nobody has to look for a git either.
+    fn kept_projects<'a>(&self, kept: &'a mut Kept) -> Result<Option<&'a core::Projects>> {
+        let there = Store::exists(&self.root)
+            && core::Projects::are_there(&match &kept.0 {
+                Some((_, projects)) => projects.store().clone(),
+                None => Store::open(&self.root)?,
+            })?;
+        if !there {
+            kept.0 = None;
+            return Ok(None);
+        }
+        let path = self.path_of_git(&Flag::default(), false);
+        if kept.0.as_ref().is_none_or(|(old, _)| *old != path) {
+            let store = Store::open(&self.root)?;
+            kept.0 = Some((path.clone(), core::Projects::new(store, path)));
+        }
+        Ok(kept.0.as_ref().map(|(_, projects)| projects))
+    }
+
+    // Looking
+
+    fn look_at_projects(&self, nudged: &mpsc::Receiver<()>, alive: &Weak<()>) {
+        let mut kept = Kept::default();
+        let mut watcher = Watcher::new(core::Pace {
+            // The other thread does that.
+            quiet: Duration::MAX,
+            fetch: None,
+            network: self.pace.projects.network.network,
+        });
+        while alive.strong_count() > 0 {
+            let changed = match self.look_once(&mut kept, &mut watcher) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    let problem = Some(words(&e));
+                    let live = &mut locked(&self.live).projects;
+                    std::mem::replace(&mut live.problem, problem.clone()) != problem
+                }
+            };
+            if changed {
+                self.wake(Wake::Show);
+            }
+            let _ = nudged.recv_timeout(self.pace.projects.look);
+            while nudged.try_recv().is_ok() {}
+        }
+    }
+
+    fn look_once(&self, kept: &mut Kept, watcher: &mut Watcher) -> Result<bool> {
+        let (began, before) = {
+            let live = &locked(&self.live).projects;
+            (live.clock, live.known.clone())
+        };
+        let mut found = BTreeMap::new();
+        let mut problem = None;
+        if let Some(projects) = self.kept_projects(kept)? {
+            let unreadable = projects.unreadable()?.into_iter();
+            let unreadable = unreadable.map(|(name, e)| format!("{name}: {}", words(&e)));
+            let unreadable: Vec<_> = unreadable.collect();
+            problem = (!unreadable.is_empty()).then(|| unreadable.join("\n"));
+            let stop = AtomicBool::new(false);
+            let patience = patience(&stop);
+            for watched in watcher.look(projects, &stop)? {
+                let name = watched.project.name.clone();
+                let known = know(projects, watched, before.get(&name), patience);
+                found.insert(name, known);
+            }
+        }
+        let live = &mut locked(&self.live).projects;
+        let is_new = std::mem::replace(&mut live.problem, problem.clone()) != problem;
+        Ok(live.learn(began, found) || is_new)
+    }
+
+    /// Asks the repositories now and then, and sends where somebody has switched that on.
+    fn care_for_projects(&self, asked: &mpsc::Receiver<Id>, alive: &Weak<()>) {
+        let mut kept = Kept::default();
+        let mut watcher = Watcher::new(self.pace.projects.network);
+        while alive.strong_count() > 0 {
+            let stop = {
+                let live = &mut locked(&self.live).projects;
+                live.caring = !live.stop.load(Ordering::Relaxed);
+                live.stop.clone()
+            };
+            // Why it can't be read the other thread says.
+            let projects = self.kept_projects(&mut kept).ok().flatten();
+            let looked = projects.map(|projects| watcher.look(projects, &stop));
+            let changed = {
+                let live = &mut locked(&self.live).projects;
+                live.caring = false;
+                match looked {
+                    Some(Ok(all)) if !stop.load(Ordering::Relaxed) => live.hear(all),
+                    _ => false,
+                }
+            };
+            if changed {
+                self.wake(Wake::Show);
+            }
+            self.look_again();
+            let mut next = asked.recv_timeout(self.pace.projects.care).ok();
+            while let Some(project) = next {
+                watcher.ask_now(&project);
+                next = asked.try_recv().ok();
+            }
+        }
+    }
+
+    /// What the program of a branch has printed, if somebody is looking at that.
+    pub(super) fn program_log(&self) -> Option<(At, String)> {
+        let (at, path) = {
+            let live = &locked(&self.live).projects;
+            let at = live.log.clone()?;
+            let path = live.tree(&at)?.here.tree.log.clone()?;
+            (at, path)
+        };
+        let log = run::end_of_log(&path, LOG_LINES).ok()?;
+        Some((at, model::plain(&log)))
+    }
+
+    /// Before the window closes: breaks off what has only begun. A program that was opened goes on.
+    pub(super) fn stop_projects(&self) {
+        let begin = Instant::now();
+        loop {
+            {
+                let live = &locked(&self.live).projects;
+                live.stop.store(true, Ordering::Relaxed);
+                if let Some((_, stop)) = &live.adding {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                let working = live.working.values();
+                for (_, stop) in working.filter(|(work, _)| matches!(work, Work::Opening { .. })) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                if !live.is_beginning() || begin.elapsed() >= LAST_RUNS {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Doing
+
+    pub(super) fn project(&self, what: Do) {
+        match what {
+            Do::ShowLog(at) => {
+                locked(&self.live).projects.log = at;
+                self.wake(Wake::Show);
+            }
+            Do::StopAdding => {
+                if let Some((_, stop)) = &locked(&self.live).projects.adding {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                self.wake(Wake::Show);
+            }
+            Do::StopOpening(at) => {
+                let live = locked(&self.live);
+                if let Some((Work::Opening { .. }, stop)) = live.projects.working.get(&at) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                drop(live);
+                self.wake(Wake::Show);
+            }
+            Do::Add { name, url, dir } => self.add_project(name, url, dir),
+            Do::Remove(name) => self.with_project(name, |_, projects, name| {
+                let stop = AtomicBool::new(false);
+                projects.remove(name, patience(&stop))?;
+                Ok(Some(format!("{name} is removed from this computer.")))
+            }),
+            Do::SetAuto(name, auto) => self.with_project(name, move |work, projects, name| {
+                let stop = AtomicBool::new(false);
+                let project = projects.set_auto(name, auto, patience(&stop))?;
+                let live = &mut locked(&work.live).projects;
+                live.touch(name, None);
+                if let Some(known) = live.known.get_mut(name) {
+                    known.project = project;
+                }
+                Ok(None)
+            }),
+            Do::Ask(name) => self.with_project(name, |work, projects, name| {
+                let stop = locked(&work.live).projects.stop.clone();
+                projects.fetch(name, patience(&stop))?;
+                locked(&work.live)
+                    .projects
+                    .asked
+                    .entry(name.clone())
+                    .or_default()
+                    .error = None;
+                let _ = work.projects.ask.send(name.clone());
+                Ok(None)
+            }),
+            Do::Open { at, anyway } => {
+                let work = Work::Opening {
+                    step: String::new(),
+                    stopping: false,
+                };
+                self.with_branch(at, work, move |work, projects, at, patience| {
+                    work.open_branch(projects, at, anyway, patience)
+                });
+            }
+            Do::Send { at, words, large } => {
+                self.with_branch(at, Work::Sending, move |_, projects, at, patience| {
+                    let sending = Sending {
+                        message: Some(&words),
+                        large,
+                    };
+                    let sent = projects.send(&at.project, &at.branch, sending, patience)?;
+                    Ok(match (sent.pushed, sent.message_unused) {
+                        (true, false) => Done::Nothing,
+                        (true, true) => Done::Say(
+                            "It is sent. What you wrote didn't go with it, because everything had its words already.".into(),
+                        ),
+                        (false, _) => Done::Say("There was nothing new to send.".into()),
+                    })
+                })
+            }
+            Do::Get(at) => self.with_branch(at, Work::Getting, |_, projects, at, patience| {
+                let got = projects.get_new(&at.project, &at.branch, patience)?;
+                Ok(match got {
+                    Got::Unchanged => Done::Say("There is nothing new.".into()),
+                    Got::Moved => Done::Say("The new commits are here.".into()),
+                    Got::Merged => {
+                        Done::Say("The new commits are here, together with your changes.".into())
+                    }
+                    Got::Conflict { files } => Done::Conflict(files),
+                    // The page says so as long as it is like that.
+                    Got::Rewritten { .. } => Done::Nothing,
+                })
+            }),
+            Do::Again(at) => self.with_branch(at, Work::StartingAgain, |_, projects, at, patience| {
+                let again = projects.again(&at.project, &at.branch, patience)?;
+                let branch = &at.branch;
+                Ok(Done::Say(match again.new {
+                    true => format!(
+                        "“{branch}” is here as its newest commit has it. What you had stays on {}.",
+                        again.before
+                    ),
+                    false => format!("“{branch}” was like that already."),
+                }))
+            }),
+            Do::Close(at) => self.with_branch(at, Work::Removing, |_, projects, at, patience| {
+                let closed = projects.close(&at.project, &at.branch, patience)?;
+                let branch = &at.branch;
+                Ok(Done::Say(match closed.was_there {
+                    true => format!("The folder of “{branch}” is removed."),
+                    false => format!(
+                        "The folder of “{branch}” wasn't there any more. If you moved it, it is where you put it."
+                    ),
+                }))
+            }),
+        }
+    }
+
+    fn add_project(&self, name: Id, url: Address, dir: Option<PathBuf>) {
+        let stop = Flag::default();
+        {
+            let live = &mut locked(&self.live).projects;
+            if live.adding.is_some() || live.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            live.not_added = None;
+            let adding = Adding {
+                name: name.clone(),
+                url: url.to_string(),
+                how_far: None,
+                stopping: false,
+            };
+            live.adding = Some((adding, stop.clone()));
+        }
+        self.wake(Wake::Show);
+        self.aside(move |work| {
+            let progress = |line: &str| {
+                if let Some(how_far) = project::how_far(line) {
+                    let live = &mut locked(&work.live).projects;
+                    if let Some((adding, _)) = &mut live.adding {
+                        adding.how_far = Some(how_far);
+                    }
+                    work.wake(Wake::Show);
+                }
+            };
+            let added = work.open_projects(&stop, true).and_then(|projects| {
+                let patience = patience(&stop).telling(&progress);
+                let project = projects.add(&url, Some(name), dir.as_deref(), patience)?;
+                let watched = Watched {
+                    project,
+                    worktrees: Vec::new(),
+                    error: None,
+                };
+                // It is there now, whoever wanted to stop.
+                let stop = AtomicBool::new(false);
+                let patience = Patience {
+                    stop: &stop,
+                    ..patience
+                };
+                Ok(know(&projects, watched, None, patience))
+            });
+            {
+                let live = &mut locked(&work.live).projects;
+                live.adding = None;
+                match added {
+                    Ok(known) => {
+                        let name = known.project.name.clone();
+                        live.touch(&name, None);
+                        live.known.insert(name, known);
+                    }
+                    // Who stopped it needn't hear that it stopped.
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    Err(e) => {
+                        live.not_added = Some(NotAdded {
+                            url: url.to_string(),
+                            reason: words(&e),
+                        });
+                    }
+                }
+            }
+            // The store may be new.
+            work.wake(Wake::Read);
+            work.look_again();
+        });
+    }
+
+    /// Does something with a whole project. One thing at a time.
+    fn with_project(
+        &self,
+        name: Id,
+        what: impl FnOnce(&Self, &core::Projects, &Id) -> Result<Option<String>> + Send + 'static,
+    ) {
+        if !locked(&self.live).projects.busy.insert(name.clone()) {
+            return;
+        }
+        self.wake(Wake::Show);
+        self.aside(move |work| {
+            let done = work.open_projects(&Flag::default(), false);
+            let done = done.and_then(|projects| {
+                let done = what(work, &projects, &name);
+                let is_gone = projects.get(&name).is_err_and(|e| e.kind == Kind::NotFound);
+                if is_gone {
+                    let live = &mut locked(&work.live).projects;
+                    live.touch(&name, None);
+                    live.known.remove(&name);
+                }
+                done
+            });
+            locked(&work.live).projects.busy.remove(&name);
+            match done {
+                Ok(None) => {}
+                Ok(Some(text)) => work.tell(text, false),
+                Err(e) => work.tell(words(&e), true),
+            }
+            work.wake(Wake::Show);
+            work.look_again();
+        });
+    }
+
+    /// Does something with a branch. One thing at a time, but several branches at once.
+    fn with_branch(
+        &self,
+        at: At,
+        doing: Work,
+        what: impl FnOnce(&Self, &core::Projects, &At, Patience<'_>) -> Result<Done> + Send + 'static,
+    ) {
+        let stop = Flag::default();
+        let is_opening = matches!(doing, Work::Opening { .. });
+        {
+            let live = &mut locked(&self.live).projects;
+            // A double click is one.
+            if live.working.contains_key(&at) || live.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            live.failed.remove(&at);
+            if is_opening {
+                live.remarks.remove(&at);
+            }
+            let working = (doing.clone(), stop.clone());
+            live.working.insert(at.clone(), working);
+        }
+        self.wake(Wake::Show);
+        self.aside(move |work| {
+            let hold = is_opening.then(|| work.hold());
+            let progress = |line: &str| {
+                if let Some(how_far) = project::how_far(line) {
+                    let live = &mut locked(&work.live).projects;
+                    live.how_far.insert(at.clone(), how_far);
+                    work.wake(Wake::Show);
+                }
+            };
+            let done = work.open_projects(&stop, is_opening).map(|projects| {
+                let patience = patience(&stop).telling(&progress);
+                let done = what(work, &projects, &at, patience);
+                (done, projects)
+            });
+            drop(hold);
+            let (done, projects) = match done {
+                Ok((done, projects)) => (done, Some(projects)),
+                Err(e) => (Err(e), None),
+            };
+            let began = work.clock();
+            let now = projects.as_ref().and_then(|p| work.look_at_branch(p, &at));
+            let mut program = None;
+            {
+                let live = &mut locked(&work.live).projects;
+                if let Some(mut tree) = now {
+                    // It may have ended already, and that is noticed below.
+                    let began = match (&done, &mut tree) {
+                        (Ok(Done::Program(_)), Some(tree)) => {
+                            tree.here.tree.running = true;
+                            live.clock
+                        }
+                        _ => began,
+                    };
+                    live.set_tree(began, &at, tree);
+                }
+                live.working.remove(&at);
+                live.how_far.remove(&at);
+                let between = live.between(&at);
+                let failed = |live: &mut Live, problem| {
+                    let work = Some(doing.clone());
+                    let failed = Failed {
+                        problem,
+                        work,
+                        between,
+                    };
+                    live.failed.insert(at.clone(), failed);
+                };
+                match done {
+                    Ok(Done::Nothing) => {}
+                    Ok(Done::Say(text)) => work.tell(text, false),
+                    Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
+                    Ok(Done::Program(opened)) => {
+                        let remarks = opened.remarks().iter();
+                        let remarks = remarks.map(|r| model::plain(&model::sentence(r)));
+                        live.remarks.insert(at.clone(), remarks.collect());
+                        program = Some(opened);
+                    }
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    Err(e) => {
+                        let problem = problem(&doing, &e, live.tree(&at));
+                        failed(live, problem);
+                    }
+                }
+            }
+            work.wake(Wake::Show);
+            work.look_again();
+            if let (Some(program), Some(projects)) = (program, projects) {
+                work.watch_program(&projects, &at, program);
+            }
+        });
+    }
+
+    fn clock(&self) -> u64 {
+        locked(&self.live).projects.clock
+    }
+
+    /// How its folder is now, or that there is none. Nothing if that can't be said.
+    fn look_at_branch(&self, projects: &core::Projects, at: &At) -> Option<Option<Tree>> {
+        let stop = AtomicBool::new(false);
+        let patience = patience(&stop);
+        match projects.status(&at.project, &at.branch, patience) {
+            Ok(worktree) => {
+                // Everything is asked again. It is once, and somebody has just changed it.
+                Some(Some(tree(projects, worktree, None, patience)))
+            }
+            Err(e) if e.kind == Kind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    fn open_branch(
+        &self,
+        projects: &core::Projects,
+        at: &At,
+        anyway: bool,
+        patience: Patience<'_>,
+    ) -> Result<Done> {
+        let offered = Offered {
+            tell: &|line| {
+                let live = &mut locked(&self.live).projects;
+                live.how_far.remove(at);
+                if let Some((work, _)) = live.working.get_mut(at) {
+                    *work = Work::Opening {
+                        step: model::plain(line),
+                        stopping: false,
+                    };
+                }
+                self.wake(Wake::Show);
+            },
+            go_on: &|| match patience.stop.load(Ordering::Relaxed) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            },
+        };
+        let opening = Opening { anyway };
+        let opened = projects.open(&at.project, &at.branch, opening, &offered, patience)?;
+        Ok(Done::Program(opened))
+    }
+
+    /// Until it ends. Nobody stops it from here: it can have something in it that isn't saved.
+    fn watch_program(&self, projects: &core::Projects, at: &At, program: Opened) {
+        let outcome = program.wait(&AtomicBool::new(false));
+        let mut began = self.clock();
+        let mut now = self.look_at_branch(projects, at);
+        // A git that another thread starts just now has the program's lock too, for a moment.
+        for _ in 0..LET_GO {
+            if !matches!(&now, Some(Some(tree)) if tree.here.tree.running) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            began = self.clock();
+            now = self.look_at_branch(projects, at);
+        }
+        {
+            let live = &mut locked(&self.live).projects;
+            if let Some(tree) = now {
+                live.set_tree(began, at, tree);
+            }
+            // What it started can go on without it.
+            let is_running = live.tree(at).is_some_and(|tree| tree.here.tree.running);
+            if let Some(heading) = outcome
+                .ok()
+                .and_then(|o| bad_end(&o))
+                .filter(|_| !is_running)
+            {
+                let failed = Failed {
+                    problem: Problem::Ended { heading },
+                    work: None,
+                    between: live.between(at),
+                };
+                live.failed.insert(at.clone(), failed);
+            }
+        }
+        self.wake(Wake::Show);
+        self.look_again();
+    }
+}
+
+impl Live {
+    /// Takes over what the second thread has found.
+    fn hear(&mut self, all: Vec<Watched>) -> bool {
+        let asked = all.into_iter().map(|watched| {
+            let not_sent = watched.worktrees.into_iter().filter_map(|seen| {
+                let why = model::plain(&model::sentence(&seen.not_sent?));
+                let decision = large(&seen.worktree);
+                let why = project::explain(&why, decision.as_ref());
+                Some((seen.worktree.branch, (why, decision)))
+            });
+            let asked = Asked {
+                error: watched.error.map(|e| model::plain(&model::sentence(&e))),
+                not_sent: not_sent.collect(),
+            };
+            (watched.project.name, asked)
+        });
+        let asked = asked.collect();
+        std::mem::replace(&mut self.asked, asked) != self.asked
+    }
+}
+
+/// `now` is how the folder is after that.
+fn problem(doing: &Work, e: &Error, now: Option<&Tree>) -> Problem {
+    let decision = match doing {
+        Work::Opening { .. } => e.misfit().cloned().map(Decision::OpenAnyway),
+        Work::Sending if e.kind == Kind::Invalid => now.and_then(|now| large(&now.here.tree)),
+        _ => None,
+    };
+    Problem::Failed {
+        heading: doing.failed(),
+        text: project::explain(&words(e), decision.as_ref()),
+        decision,
+    }
+}
+
+/// What core refuses to send unless somebody says so. It looks at that before anything else that
+/// can be wrong with the files.
+fn large(tree: &Worktree) -> Option<Decision> {
+    let files = project::large(tree);
+    (!files.is_empty()).then_some(Decision::SendLarge(files))
+}
+
+/// How a program ended that didn't end well. Somebody who stops it has done that on purpose.
+fn bad_end(outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Exited { code: 0 } | Outcome::Running | Outcome::Lost => None,
+        Outcome::Exited { code } => Some(format!("It ended with error {code}")),
+        Outcome::Killed { signal: 2 | 9 | 15 } => None,
+        Outcome::Killed { signal } => Some(format!("It crashed with signal {signal}")),
+        Outcome::Failed { error } => Some(model::sentence(error)),
+    }
+}

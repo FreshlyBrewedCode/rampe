@@ -309,11 +309,12 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
-            MenuItem::action("Find a Release", view::FindRelease),
+            MenuItem::action("Find", view::FindRelease),
             MenuItem::action("Save Note", view::SaveNote),
         ]),
         Menu::new("View").items([
             MenuItem::action("Releases", view::ShowReleases),
+            MenuItem::action("Projects", view::ShowProjects),
             MenuItem::action("Runs", view::ShowRuns),
             MenuItem::action("Storage", view::ShowStorage),
             MenuItem::action("Settings", view::ShowSettings),
