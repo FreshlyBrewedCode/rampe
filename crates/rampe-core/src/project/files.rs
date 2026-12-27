@@ -78,7 +78,7 @@ struct Candidate {
 /// What `made_from` names, as git calls it in some commit.
 type Content = Vec<Option<String>>;
 
-fn hash_of(path: &Path) -> Result<Option<String>> {
+pub(super) fn hash_of(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         _ => return Ok(None),

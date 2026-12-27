@@ -9,13 +9,15 @@
 //!
 //! - Everything is committed before anything else is put in its place, and a commit stays in the
 //!   clone until the project is removed.
-//! - Before Rampe changes files in a worktree it writes down from where to where. If that is
-//!   interrupted, the next command goes on if every file is clearly one of the two versions, and
-//!   otherwise names what it found.
+//! - Before Rampe changes files in a worktree it writes down from where to where, and what was in
+//!   each. The new ones trade places with the old ones, and each old one is looked at once more
+//!   before it goes. If that is interrupted, the next command goes on.
+//! - What somebody saves meanwhile is merged, or goes next to the worktree under its name.
 //! - Whoever works on a worktree holds its `lock`. The program that it was opened with holds
 //!   `running`.
 
 mod address;
+mod closing;
 mod files;
 mod get;
 mod git;
@@ -23,7 +25,9 @@ mod moving;
 mod names;
 mod open;
 mod send;
+mod swap;
 mod tree;
+mod undone;
 mod watch;
 
 use std::collections::BTreeMap;
@@ -44,12 +48,13 @@ use crate::model::Id;
 use crate::store::{ReleaseRef, Store};
 
 pub use address::Address;
+pub use closing::{Agreed, Closed, OnlyHere, described};
 pub use files::{Fit, Placed};
 pub use get::{Again, Got};
 pub use git::Patience;
 pub use open::{Offered, Opened, Opening};
 pub use send::{LARGE, Sending, Sent};
-pub use tree::{Change, ChangeKind, Worktree};
+pub use tree::{Change, ChangeKind, Worktree, kept_text};
 pub use watch::{Pace, Seen, Watched, Watcher};
 
 use git::{Call, Git, text};
@@ -61,6 +66,15 @@ const HEADS: &str = "refs/heads/";
 
 /// What of each side branch was sent, by its name. No other program looks there.
 const SENT: &str = "refs/rampe/sent/";
+
+/// How the clone is set up besides where it comes from. Git would tidy up in the background, while
+/// somebody works in the same clone, and version 2.54.0 loses commits that way.
+const SETTINGS: [(&str, &str); 3] = [
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+    // A large file in a small fetch is written as it comes, and git says how far it is.
+    ("fetch.unpackLimit", "1"),
+];
 
 /// Where each branch of the remote goes in the clone. The `+` is about what is known here of
 /// somebody else's branch, which they may have rewritten.
@@ -105,18 +119,6 @@ pub struct BranchRelease {
     #[serde(flatten)]
     pub name: ReleaseRef,
     pub title: String,
-}
-
-/// What came of closing a worktree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Closed {
-    pub branch: String,
-    pub dir: PathBuf,
-    /// Not if the directory was gone before. Somebody can have moved it somewhere else.
-    pub was_there: bool,
-    /// What git ignores there and what went with it. A directory with nothing else in it is one
-    /// name.
-    pub ignored: Vec<String>,
 }
 
 /// All projects of a store, and the git to look after them with.
@@ -337,12 +339,13 @@ impl Projects {
         let init = init.into_iter().chain([repository.as_os_str()]);
         anywhere.run(init)?.or(Kind::Io, "make a repository")?;
         let call = self.git.nowhere(patience).in_repository(&repository);
-        for (setting, value) in [
+        let of_this = [
             ("remote.origin.url", url.as_str()),
             // For everybody else who uses git in a worktree.
             ("remote.origin.fetch", REFSPEC),
             ("remote.origin.followRemoteHEAD", "never"),
-        ] {
+        ];
+        for (setting, value) in of_this.into_iter().chain(SETTINGS) {
             let done = call.run(["config", setting, value])?;
             done.or(Kind::Io, "write its configuration")?;
         }
@@ -375,7 +378,24 @@ impl Projects {
         let held = Held::take(&path, patience);
         // It can go while somebody waits.
         self.get(name)?;
-        held?.ok_or_else(busy)
+        let held = held?.ok_or_else(busy)?;
+        for (setting, value) in self.missing_settings(name) {
+            let repository = self.repository(name);
+            let call = self.git.nowhere(*patience).in_repository(&repository);
+            let done = call.run(["config", setting, value])?;
+            done.or(Kind::Io, "write the configuration of the clone")?;
+        }
+        Ok(held)
+    }
+
+    /// What a clone lacks that an earlier Rampe has made.
+    fn missing_settings(&self, name: &Id) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let config = fs::read_to_string(self.repository(name).join("config")).unwrap_or_default();
+        let config: String = config.split_whitespace().collect();
+        SETTINGS.into_iter().filter(move |(setting, value)| {
+            let (section, key) = setting.split_once('.').unwrap_or_default();
+            !config.contains(&format!("[{section}]{key}={value}"))
+        })
     }
 
     /// Asks the remote for its branches. Changes no worktree. Returns the names that this disk
@@ -520,12 +540,20 @@ impl Projects {
         branch: &str,
         patience: Patience<'_>,
     ) -> Result<Tree<'_>> {
-        let missing = || {
-            Error::not_found(format!(
-                "`{branch}` of `{0}` is not open here, `rampe project open {0} {branch}` does that",
-                project.name
-            ))
-        };
+        self.finish_closing(project, branch, patience)?;
+        if self.missing_settings(&project.name).next().is_some() {
+            drop(self.hold(&project.name, &patience)?);
+        }
+        self.take_tree(project, branch, patience)
+    }
+
+    fn take_tree(
+        &self,
+        project: &Project,
+        branch: &str,
+        patience: Patience<'_>,
+    ) -> Result<Tree<'_>> {
+        let missing = || not_open(project, branch);
         let home = self.tree_home(&project.name, branch);
         Record::read(&home)?.ok_or_else(missing)?;
         let lock = Held::take(&home.join("lock"), &patience)?.ok_or_else(busy)?;
@@ -552,24 +580,25 @@ impl Projects {
         records.iter().map(look).collect()
     }
 
-    /// Removes the worktree of a branch, if all that was made in it was sent. The side branch
-    /// stays, here and at the remote.
-    pub fn close(&self, name: &Id, branch: &str, patience: Patience<'_>) -> Result<Closed> {
-        let project = self.get(name)?;
-        let mut tree = self.hold_tree(&project, branch, patience)?;
-        tree.check_closable(patience)?;
-        tree.close(patience)
-    }
-
-    /// Removes a project with its clone and all worktrees, if all that was made in them was sent.
-    pub fn remove(&self, name: &Id, patience: Patience<'_>) -> Result<Vec<Closed>> {
+    /// Removes a project with its clone and all worktrees, if all that was made in them was sent
+    /// and somebody has agreed to what [`before_closing`](Projects::before_closing) says.
+    pub fn remove(
+        &self,
+        name: &Id,
+        agreed: Agreed<'_>,
+        patience: Patience<'_>,
+    ) -> Result<Vec<Closed>> {
         let project = self.get(name)?;
         let mut trees = Vec::new();
+        for branch in self.open_branches(name)? {
+            self.finish_closing(&project, &branch, patience)?;
+        }
         for record in self.records(name)? {
             trees.push(self.hold_tree(&project, &record.branch, patience)?);
         }
         for tree in &mut trees {
-            tree.check_closable(patience)?;
+            let all = tree.check_closable(patience)?;
+            agreed.check(tree, &all)?;
         }
         let shared = self.hold(name, &patience)?;
         if self.records(name)?.len() != trees.len() {
@@ -578,7 +607,8 @@ impl Projects {
         self.check_removable(&project, &trees, patience)?;
         let mut closed: Vec<Closed> = Vec::new();
         for tree in &mut trees {
-            let done = tree.close(patience);
+            let done = tree.close(agreed, patience);
+            let done = tree.telling(done);
             closed.push(done.map_err(|e| {
                 let names: Vec<_> = closed.iter().map(|c| c.branch.as_str()).collect();
                 match names.is_empty() {
@@ -700,6 +730,13 @@ fn said_branches(said: &str) -> Vec<(String, String)> {
 /// Whether this is the full name of a commit. What a release says there is only text.
 fn is_commit(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn not_open(project: &Project, branch: &str) -> Error {
+    Error::not_found(format!(
+        "`{branch}` of `{0}` is not open here, `rampe project open {0} {branch}` does that",
+        project.name
+    ))
 }
 
 fn not_a_branch(project: &Project, branch: &str) -> Error {

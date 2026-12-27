@@ -15,7 +15,7 @@ use rampe_core::error::Kind;
 use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    Address, Offered, Opening, Pace, Patience, Projects, Sending, Watched, Watcher,
+    Address, Agreed, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched, Watcher,
 };
 use rampe_core::store::Store;
 
@@ -428,4 +428,72 @@ fn a_look_leaves_out_what_cant_be_read() {
     assert_eq!(scene.look(&mut Watcher::new(pace(None))).worktrees.len(), 1);
     let unreadable = scene.projects.unreadable().unwrap();
     assert_eq!(unreadable[0].0.as_str(), "broken");
+}
+
+#[test]
+fn an_old_version_doesnt_go_by_itself() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(scene.path("agent/a.txt"), "theirs\n").unwrap();
+    scene.push("Theirs");
+    let got = scene.projects.get_new(&id(), "main", patience()).unwrap();
+    assert_eq!(got, Got::Moved);
+    scene.projects.set_auto(&id(), true, patience()).unwrap();
+    let mut watcher = Watcher::new(Pace {
+        quiet: Duration::ZERO,
+        ..pace(None)
+    });
+    // An editor that still had the file of before.
+    fs::write(dir.join("a.txt"), "a\nmine\n").unwrap();
+    let seen = scene.look(&mut watcher);
+    let why = seen.worktrees[0].not_sent.clone().unwrap();
+    assert!(
+        why.contains("a.txt") && why.contains("If it is meant so"),
+        "{why}"
+    );
+    assert_eq!(scene.sides(), 0);
+    // Whoever says so sends it, and it isn't said again.
+    let sent = scene
+        .projects
+        .send(&id(), "main", Sending::default(), patience())
+        .unwrap();
+    assert_eq!((sent.pushed, sent.remarks.len()), (true, 1));
+    fs::write(dir.join("a.txt"), "a\nmine\nmore\n").unwrap();
+    let seen = scene.look(&mut watcher);
+    assert_eq!(seen.worktrees[0].not_sent, None);
+    assert_eq!(seen.worktrees[0].worktree.unsent, 0);
+}
+
+#[test]
+fn only_what_somebody_has_agreed_to_goes() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(scene.path("agent/.gitignore"), "*.cache\n").unwrap();
+    scene.push("Ignore some");
+    scene.projects.get_new(&id(), "main", patience()).unwrap();
+    let before = |branch| scene.projects.before_closing(&id(), branch, patience());
+    assert_eq!(before(Some("main")).unwrap(), []);
+    fs::write(dir.join("one.cache"), "1").unwrap();
+    let shown = before(None).unwrap();
+    assert_eq!(shown, before(Some("main")).unwrap());
+    assert_eq!(
+        (shown.len(), shown[0].path.as_str(), shown[0].size),
+        (1, "one.cache", 1)
+    );
+    let close = |agreed| scene.projects.close(&id(), "main", agreed, patience());
+    // Something new that they weren't shown.
+    fs::write(dir.join("two.cache"), "2").unwrap();
+    let error = close(Agreed::To(&shown)).unwrap_err();
+    assert_eq!(error.kind, Kind::Busy);
+    assert!(error.message.contains("two.cache"), "{error}");
+    assert!(!error.message.contains("one.cache"), "{error}");
+    let error = scene.projects.remove(&id(), Agreed::To(&shown), patience());
+    assert!(error.unwrap_err().message.contains("two.cache"));
+    fs::remove_file(dir.join("two.cache")).unwrap();
+    assert_eq!(close(Agreed::To(&shown)).unwrap().ignored, ["one.cache"]);
+    assert!(!dir.exists());
+    scene
+        .projects
+        .remove(&id(), Agreed::To(&[]), patience())
+        .unwrap();
 }

@@ -77,6 +77,7 @@ impl Projects {
             )));
         }
         let mut remarks = Vec::new();
+        self.finish_closing(&project, branch, patience)?;
         let known = Record::read(&self.tree_home(name, branch))?;
         (offered.tell)("asking the repository what is new");
         // An editor should not have to wait for a network that isn't there.
@@ -108,11 +109,9 @@ impl Projects {
         if is_new || !tree.dir().is_dir() {
             (offered.tell)(&format!("making {}", tree.dir().display()));
         }
-        tree.make(patience)?;
-        tree.settle(patience)?;
-        let state = tree.state_to_open(patience)?;
-        let (manifest, launch) = tree.manifest()?;
-        remarks.extend(tree.place_files(&manifest, &state, opening.anyway, offered, patience)?);
+        let done = tree.make_ready(opening, offered, patience);
+        let (launch, more) = tree.telling(done)?;
+        remarks.extend(more);
         if patience.has_stopped() {
             return Err(Error::unreachable(
                 "it was stopped before the program started",
@@ -125,6 +124,31 @@ impl Projects {
 }
 
 impl Tree<'_> {
+    /// Everything that has to be there before the program starts.
+    fn make_ready(
+        &mut self,
+        opening: Opening,
+        offered: &Offered<'_>,
+        patience: Patience<'_>,
+    ) -> Result<(Launch, Vec<String>)> {
+        let mut remarks = Vec::new();
+        // Closing it can have been interrupted while it had another name.
+        self.settle(patience)?;
+        self.make(patience)?;
+        if let Some(count) = self.arrived.filter(|count| *count > 0) {
+            remarks.push(format!(
+                "getting its new commits was interrupted before, and their {count} files are here now"
+            ));
+        }
+        let state = self.state_to_open(patience)?;
+        let (manifest, launch) = self.manifest()?;
+        remarks.extend(self.place_files(&manifest, &state, opening.anyway, offered, patience)?);
+        if !self.kept.is_empty() {
+            remarks.push(super::tree::kept_text(&self.kept));
+        }
+        Ok((launch, remarks))
+    }
+
     /// What was sent for this branch from here or by others and isn't in it, for somebody who gets
     /// a new worktree and misses their changes.
     fn sent_elsewhere(&self, refs: &Refs, patience: Patience<'_>) -> Result<Option<String>> {

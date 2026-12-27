@@ -1,116 +1,260 @@
 //! Changing the files of a worktree as a whole, from one commit to another.
 //!
-//! Git does it. Rampe writes down before that what it is about to do, and believes neither that
-//! note nor how git says it ended: on a full disk git ends well with files that are cut off. So
-//! Rampe looks at every file that differs between the two commits. If each is one of the two
-//! versions, it can go on or leave it, whoever was interrupted. If one is something else, it can be
-//! somebody's work, and only a person knows. Then nothing is changed and the file is named.
+//! Git writes the new files into a directory of Rampe's own next to the worktree. There Rampe
+//! looks whether all of them are what they should be, and only then they trade places with the old
+//! ones, one after the other. So a git that goes on by itself, a full disk or somebody who presses
+//! Ctrl-C leaves the worktree alone, and every file in it is the old one, the new one or
+//! somebody's work.
+//!
+//! Whoever is interrupted in the middle has left a plan with what was there and what comes. The
+//! next one goes on from it.
+//!
+//! What somebody saves meanwhile is merged into the new file. If git can't do that, it goes into a
+//! directory next to the worktree, and whoever asked hears of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
+use std::fs;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
 use crate::worktree::as_a_mac_reads;
 
-use super::git::{Answer, Call, Patience, text};
+use super::git::{Apart, Call, Patience, in_the_way, text};
 use super::names::Side;
-use super::tree::{ChangeKind, Moving, State, Tree, check_place, shown, some_of, state};
-use super::{gone, there};
+use super::swap::{self, Found, QUIET, found, put, trade, wait_until_quiet};
+use super::tree::{ChangeKind, Moving, State, Tree, admin_of, check_place, state};
+use super::{busy, gone};
 
 /// Files that git gets in one command.
 const AT_ONCE: usize = 200;
 
-/// What git knows about a file: `100644`, `100755` or `120000`, and the name of what is in it.
-type Content = (String, String);
+/// How often somebody can be faster with the same file.
+const ATTEMPTS: usize = 20;
 
-/// A file that the two commits don't have in the same way.
-struct Differing {
-    name: Vec<u8>,
-    before: Option<Content>,
-    after: Option<Content>,
-    /// Another name goes that is the same file on this disk, because it can't tell upper from
-    /// lower case. So what is there can still have that name.
-    renamed: bool,
+/// Larger files are not merged.
+const LARGEST_MERGE: u64 = 20_000_000;
+
+const PLAN: &str = "moving.json";
+
+/// What git knows about a file: `100644`, `100755` or `120000`, and the name of what is in it.
+pub(super) type Object = (String, String);
+
+/// The name of a file as git has it. It needn't be text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub(super) struct Name(Vec<u8>);
+
+impl From<Name> for String {
+    fn from(name: Name) -> Self {
+        hex::encode(name.0)
+    }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Version {
-    Before,
-    After,
-    /// Both commits have it, and it isn't there or is empty. Git removes a file before it writes
-    /// the next version. Nobody's work is in it.
-    Missing,
-    Other,
+impl TryFrom<String> for Name {
+    type Error = hex::FromHexError;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        hex::decode(text).map(Name)
+    }
+}
+
+impl Name {
+    pub fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.0))
+    }
+}
+
+/// A file that the two commits don't have in the same way.
+pub(super) struct Differing {
+    pub name: Name,
+    pub before: Option<Object>,
+    pub after: Option<Object>,
+}
+
+pub(super) fn is_module(object: &Option<Object>) -> bool {
+    object.as_ref().is_some_and(|object| object.0 == "160000")
+}
+
+/// What has to be done to one file. With what is in it, as in [`Found::File`].
+#[derive(Debug, Serialize, Deserialize)]
+struct Step {
+    name: Name,
+    before: Option<String>,
+    after: Option<String>,
+    /// It was called this, which is the same name on this disk, because it can't tell upper from
+    /// lower case.
+    was: Option<Name>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Plan {
+    from: Option<String>,
+    to: String,
+    steps: Vec<Step>,
+    /// All files are what they should be. Who changes one of them after that changes the new one.
+    is_done: bool,
+}
+
+/// What became of a file of somebody's and the new version of it.
+enum Merged {
+    /// Everything new is in it already.
+    Has,
+    Both(Vec<u8>),
+    /// Both have changed the same, or it is nothing that git merges.
+    No,
+}
+
+/// What is known of the files that were taken out of the worktree.
+#[derive(Default)]
+struct Taken {
+    /// Where they are, by step.
+    files: BTreeMap<usize, Vec<PathBuf>>,
+    count: usize,
+    /// What Rampe has put together for a step.
+    merged: BTreeMap<usize, String>,
+    /// Somebody's files that are in one of those.
+    done: BTreeSet<(PathBuf, String)>,
+}
+
+impl Taken {
+    /// What somebody has left who was interrupted.
+    fn left_in(old: &Path) -> Result<Self> {
+        let mut taken = Taken::default();
+        for name in disk::names(old)? {
+            let step = name.split('.').next().and_then(|step| step.parse().ok());
+            let files = taken.files.entry(step.ok_or_else(busy)?).or_default();
+            files.push(old.join(name));
+            taken.count += 1;
+        }
+        Ok(taken)
+    }
+
+    /// All that a step can have taken out of the worktree. If it was interrupted, the last one can
+    /// still be `new`, where the new file was.
+    fn of(&self, step: usize, new: PathBuf) -> Vec<PathBuf> {
+        let mut files = self.files.get(&step).cloned().unwrap_or_default();
+        files.push(new);
+        files
+    }
+}
+
+/// Git's own lock on the index of a worktree. While Rampe has it, nobody commits, switches or
+/// merges there.
+struct IndexLock {
+    index: PathBuf,
+}
+
+/// What Rampe writes into it. Nobody else does, and it is only taken by whoever has the lock of the
+/// worktree. So one that is there with this is from a Rampe that was killed.
+const MARK: &[u8] = b"rampe";
+
+impl IndexLock {
+    fn path(index: &Path) -> PathBuf {
+        index.with_file_name("index.lock")
+    }
+
+    fn is_ours(path: &Path) -> bool {
+        disk::read_small(path, MARK.len() as u64).is_ok_and(|bytes| bytes == MARK)
+    }
+
+    fn take(admin: &Path, patience: Patience<'_>) -> Result<Self> {
+        let lock = IndexLock {
+            index: admin.join("index"),
+        };
+        let path = Self::path(&lock.index);
+        // Whoever uses git in the worktree is done in a moment.
+        let end = Instant::now() + patience.lock.min(Duration::from_secs(10));
+        loop {
+            match fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    file.write_all(MARK).at(&path)?;
+                    return Ok(lock);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if Self::is_ours(&path) {
+                        return Ok(lock);
+                    }
+                    if Instant::now() >= end || patience.has_stopped() {
+                        return Err(Error::busy(in_the_way(&path.display().to_string())));
+                    }
+                }
+                Err(e) => return Err(e).at(&path),
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Puts another index in place.
+    fn replace(&self, by: &Path) -> Result<()> {
+        let bytes = fs::read(by).at(by)?;
+        disk::replace(&self.index, &bytes)
+    }
+
+    /// Removes one of a Rampe that was killed.
+    fn clear(admin: &Path) {
+        let path = Self::path(&admin.join("index"));
+        if Self::is_ours(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if let Some(admin) = self.index.parent() {
+            Self::clear(admin);
+        }
+    }
+}
+
+/// Where Rampe has files for a moment. On the same disk as the worktree, and not in it, where an
+/// editor would look at them.
+pub(super) fn stage_of(dir: &Path) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.with_file_name(format!(".{name}.rampe"))
+}
+
+/// Where somebody's files go that can't stay in the worktree. No worktree gets such a name.
+pub(super) fn kept_of(dir: &Path) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.with_file_name(format!("{name} (kept)"))
+}
+
+/// All files that are kept next to a worktree.
+pub(super) fn kept_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk(&kept_of(dir), &mut files);
+    files.sort();
+    files
+}
+
+/// Everything below a directory that is none itself.
+pub(super) fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            true => walk(&entry.path(), files),
+            false => files.push(entry.path()),
+        }
+    }
 }
 
 impl Tree<'_> {
     /// Makes the worktree what `to` says, on the side branch with that number. Whoever calls this
-    /// has seen that it has no changes. Git leaves everything as it is if a file is in the way that
-    /// it doesn't know, also an ignored one.
+    /// has seen that it has no changes. Nothing is changed if a file is in the way that git
+    /// doesn't know, also an ignored one.
     pub fn go(&mut self, to: Moving, patience: Patience<'_>) -> Result<()> {
-        let side = Side::new(&self.record.branch, to.number).name();
-        // A new name must not be one that is there.
-        let create = if to.again { "-b" } else { "-B" };
-        let target = to.to.clone();
         self.record.moving = Some(to);
         self.save()?;
-        let args = ["checkout", "--quiet", "--no-track", "--no-overwrite-ignore"];
-        let args = args.into_iter().chain([create, &side, &target, "--"]);
-        let done = self.call(patience).run(args)?;
-        self.look_again(&done, patience)
-    }
-
-    /// Sees what git has come to that was to change the files. If all of it is there, that is so
-    /// whatever git said, and if nothing is, git has refused.
-    pub fn look_again(&mut self, done: &Answer, patience: Patience<'_>) -> Result<()> {
-        let still = AtomicBool::new(false);
-        let patience = Patience {
-            stop: &still,
-            ..patience
-        };
-        let state = state(&self.call(patience))?;
-        if done.is_success() && self.is_there(&state) {
-            return self.arrived();
-        }
-        let failed = done.error(Kind::Busy, "change the files");
-        match self.go_on(done.code() == Some(1), patience) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(failed),
-            Err(e) if done.has_words() => Err(Error::new(e.kind, format!("{failed}\n{e}"))),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Whether the worktree is what the note says, with nothing changed in it.
-    fn is_there(&self, state: &State) -> bool {
-        let is_there = |moving: &Moving| {
-            let side = Side::new(&self.record.branch, moving.number).name();
-            state.commit.as_ref() == Some(&moving.to) && state.head == Some(side)
-        };
-        self.record.moving.as_ref().is_some_and(is_there)
-            && state.changed.is_empty()
-            && state.nested.is_empty()
-            && state.unmerged.is_empty()
-    }
-
-    fn arrived(&mut self) -> Result<()> {
-        if let Some(moving) = self.record.moving.take() {
-            self.record.number = moving.number;
-            self.got(moving.base);
-        }
-        self.save()
-    }
-
-    /// Notes that the worktree has this commit of the branch.
-    fn got(&mut self, base: String) {
-        self.record.bases.retain(|known| *known != base);
-        self.record.bases.push(base);
+        self.go_on(true, patience).map(|_| ())
     }
 
     /// Goes on where somebody was interrupted.
@@ -119,37 +263,42 @@ impl Tree<'_> {
             self.settle_file(placing)?;
             self.save()?;
         }
+        if self.record.closing {
+            self.reopen()?;
+        }
         if check_place(self.dir(), &self.repository).is_err() {
             // There are no files that could be somebody's. Opening makes it anew.
             return Ok(());
         }
-        if self.record.closing {
-            self.bring_back(patience)?;
-        }
-        self.go_on(false, patience).map(|_| ())
+        // One that is new has nothing that anybody could take for something else.
+        let is_known = |moving: &Moving| moving.from.is_some();
+        let is_known = self.record.moving.as_ref().is_some_and(is_known);
+        self.arrived = self.go_on(false, patience)?.filter(|_| is_known);
+        Ok(())
     }
 
-    /// Everything in it was sent when closing it began. Since then somebody can have worked in it,
-    /// so what went comes back, and whoever wants to close it looks at all of it again.
-    fn bring_back(&mut self, patience: Patience<'_>) -> Result<()> {
-        let state = state(&self.call(patience))?;
-        let is_gone = |path: &Path| fs::symlink_metadata(self.dir().join(path)).is_err();
-        let went = state.changed.iter();
-        let went = went.filter(|(path, kind)| *kind == ChangeKind::Removed && is_gone(path));
-        let went: Vec<&[u8]> = went.map(|(path, _)| path.as_os_str().as_bytes()).collect();
-        self.write("HEAD", &went, patience)?;
-        self.record.closing = false;
-        self.save()
-    }
-
-    /// Finishes what the note says, or drops it if nothing was changed yet or somebody has gone on
-    /// with git. Says whether the worktree is where it was going. `refused` is that git has just
-    /// said no: then what is neither version is what it didn't want to write over.
-    fn go_on(&mut self, refused: bool, patience: Patience<'_>) -> Result<bool> {
+    /// Does what the note says, or drops it if nothing was changed yet or somebody has gone on
+    /// with git. `is_new` is that nobody has begun with it.
+    pub fn go_on(&mut self, is_new: bool, patience: Patience<'_>) -> Result<Option<usize>> {
+        let admin = admin_of(self.dir(), &self.repository).ok_or_else(busy)?;
         let Some(moving) = self.record.moving.clone() else {
-            return Ok(true);
+            // Whoever was ended right after the last step has left these.
+            IndexLock::clear(&admin);
+            self.clear_stage()?;
+            return Ok(None);
         };
+        // From here on nobody else can change what git knows about the worktree. If this ends with
+        // an error, they can again, because it can need them.
+        let index = IndexLock::take(&admin, patience)?;
+        swap::at("locked", self.dir());
         let state = state(&self.call(patience))?;
+        let plan = self.read_plan(&moving)?;
+        if let Some(trouble) = state.trouble(&self.record.branch, &self.home) {
+            if is_new {
+                self.drop_note(&moving, None, patience)?;
+            }
+            return Err(Error::busy(format!("{}: {trouble}", self.dir().display())));
+        }
         let side = Side::new(&self.record.branch, moving.number);
         let here = state.head.as_deref();
         let here = here.and_then(|head| Side::parse(head, &self.record.branch));
@@ -162,62 +311,78 @@ impl Tree<'_> {
             && here.is_some()
             && (tip.is_none() || tip == head || tip == Some(&moving.to));
         if !has_arrived && !is_before {
-            // Somebody has committed or switched since, and that stays.
-            let known = |kind: &ChangeKind| *kind != ChangeKind::Added;
-            let changed = state.changed.iter().filter(|(_, kind)| known(kind));
-            let changed = changed.map(|(path, _)| path).chain(&state.unmerged);
-            let changed: Vec<_> = changed.map(|path| shown(path)).collect();
-            if !changed.is_empty() {
-                return Err(Error::busy(format!(
-                    "getting the files of `{}` was interrupted, and somebody has used git in {} since. Rampe can't tell whose changes these are: {}. Commit them with git if they are yours, or take them back with `git restore`",
+            if is_new {
+                self.drop_note(&moving, None, patience)?;
+                return Err(busy());
+            }
+            let has_begun = plan.is_some() || moving.from.is_none();
+            self.let_go(moving, plan, &state, here.as_ref(), has_begun, patience)?;
+            return Ok(None);
+        }
+        let mut plan = match plan {
+            Some(plan) => plan,
+            None if is_new || moving.from.is_none() => {
+                match self.prepare(&moving, &admin, patience) {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        self.clear_stage()?;
+                        if moving.from.is_some() {
+                            self.drop_note(&moving, head, patience)?;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            None => {
+                // It had changed nothing.
+                self.drop_note(&moving, head, patience)?;
+                return Ok(None);
+            }
+        };
+        if plan.is_done && !has_arrived && self.has_an_old_one(&plan)? {
+            // Somebody has used git to go somewhere else and back, and has the old files again.
+            plan.is_done = false;
+        }
+        // It has begun, so it doesn't stop for anybody.
+        let still = AtomicBool::new(false);
+        let patience = Patience {
+            stop: &still,
+            ..patience
+        };
+        let needs_git = !(has_arrived && moving.from.is_some());
+        let tip = needs_git.then(|| tip.map_or("", String::as_str));
+        let done = self.carry_out(&mut plan, &moving, &admin, &index, tip, patience);
+        done.map_err(|e| {
+            Error::new(
+                e.kind,
+                format!(
+                    "the files of `{}` in {} are not all there: {e}. The next command for it goes on",
                     self.record.branch,
-                    self.dir().display(),
-                    some_of(changed)
-                )));
+                    self.dir().display()
+                ),
+            )
+        })?;
+        if let Some(moving) = self.record.moving.take() {
+            self.record.number = moving.number;
+            if let Some(from) = moving.from {
+                self.record.note_change(from, moving.to);
             }
-            if let Some(here) = here {
-                self.record.number = here.number();
-            }
-            return self.drop_note(moving, head, patience).map(|()| false);
+            self.got(moving.base);
         }
-        let mut files = self.differing(&moving, patience)?;
-        let versions = self.versions(&files, &moving, patience)?;
-        let has = |wanted: Version| versions.contains(&wanted);
-        // An empty file can also be what git didn't want to write over.
-        let has_missing = !refused && has(Version::Missing);
-        let has_begun = has_arrived || has(Version::After) || has_missing;
-        if !has_begun && (refused || !has(Version::Other)) {
-            return self.drop_note(moving, head, patience).map(|()| false);
-        }
-        self.refuse_others(&files, &versions)?;
-        self.finish_files(&mut files, &versions, &moving.to, patience)?;
-        let versions = self.versions(&files, &moving, patience)?;
-        self.refuse_others(&files, &versions)?;
-        if let Some(at) = versions.iter().position(|one| *one != Version::After) {
-            return Err(Error::new(
-                Kind::Io,
-                format!("{} could not be changed", files[at].shown()),
-            ));
-        }
-        let reference = side.reference();
-        // Only from where it was when Rampe looked. Without a name that means nowhere.
-        let was = tip.map_or("", String::as_str);
-        let call = self.call(patience);
-        for args in [
-            &["update-ref", &reference, &moving.to, was][..],
-            &["symbolic-ref", "HEAD", &reference],
-            // Only what git knows about the files. It is quiet about those that differ.
-            &["reset", "--quiet", "--mixed"],
-        ] {
-            call.run(args)?
-                .or(Kind::Io, "go on where it was interrupted")?;
-        }
-        self.arrived().map(|()| true)
+        self.save()?;
+        self.clear_stage()?;
+        Ok(Some(plan.steps.len()))
+    }
+
+    /// Notes that the worktree has this commit of the branch.
+    fn got(&mut self, base: String) {
+        self.record.bases.retain(|known| *known != base);
+        self.record.bases.push(base);
     }
 
     fn drop_note(
         &mut self,
-        moving: Moving,
+        moving: &Moving,
         head: Option<&String>,
         patience: Patience<'_>,
     ) -> Result<()> {
@@ -225,261 +390,828 @@ impl Tree<'_> {
         if let Some(head) = head
             && self.is_ancestor(&moving.base, head, patience)?
         {
-            self.got(moving.base);
+            self.got(moving.base.clone());
         }
-        self.save()
+        self.save()?;
+        self.clear_stage()
     }
 
-    fn refuse_others(&self, files: &[Differing], versions: &[Version]) -> Result<()> {
-        let others = files.iter().zip(versions);
-        let others = others.filter(|(_, version)| **version == Version::Other);
-        let others: Vec<_> = others.map(|(file, _)| file.shown()).collect();
-        if others.is_empty() {
-            return Ok(());
+    /// Somebody has committed or switched since, and that stays. What they have committed can have
+    /// files in it that were half way, so [`send`](Tree::send) looks at those.
+    fn let_go(
+        &mut self,
+        moving: Moving,
+        plan: Option<Plan>,
+        state: &State,
+        here: Option<&Side>,
+        has_begun: bool,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let known = |kind: &ChangeKind| *kind != ChangeKind::Added;
+        let changed = state.changed.iter().filter(|(_, kind)| known(kind));
+        let changed: Vec<_> = changed.map(|(path, _)| path).collect();
+        if !changed.is_empty() {
+            return Err(Error::busy(format!(
+                "getting the files of `{}` was interrupted, and somebody has used git in {} since. Rampe can't tell whose changes these are: {}. Commit them with git if they are yours, or take them back with `git restore`",
+                self.record.branch,
+                self.dir().display(),
+                self.named(changed)
+            )));
         }
-        Err(Error::busy(format!(
-            "getting the files of `{}` was interrupted in {}, and what is there now is neither the version before nor the one after: {}. Move it somewhere else if there is work of yours in it, and delete it if not. The next command then goes on",
-            self.record.branch,
-            self.dir().display(),
-            some_of(others)
-        )))
+        let taken = Taken::left_in(&self.stage().join("old"))?;
+        for (at, step) in plan.iter().flat_map(|plan| plan.steps.iter().enumerate()) {
+            for file in taken.of(at, self.new_file(step)) {
+                let content = found(&file)?;
+                let is_known = |one: &Option<String>| one.as_ref().is_some_and(|c| content.is(c));
+                if content != Found::Nothing && !is_known(&step.before) && !is_known(&step.after) {
+                    self.set_aside(&file, step.name.path())?;
+                }
+            }
+        }
+        if let Some(here) = here {
+            self.record.number = here.number();
+        }
+        if has_begun {
+            self.record.half.push(moving.clone());
+        }
+        self.drop_note(&moving, state.commit.as_ref(), patience)
+    }
+
+    // The plan
+
+    fn stage(&self) -> PathBuf {
+        stage_of(self.dir())
+    }
+
+    /// Where git writes the new files.
+    fn new_files(&self) -> PathBuf {
+        self.stage().join("new")
+    }
+
+    fn new_file(&self, step: &Step) -> PathBuf {
+        self.new_files().join(step.name.path())
+    }
+
+    fn clear_stage(&self) -> Result<()> {
+        let plan = self.home.join(PLAN);
+        gone(fs::remove_file(&plan), &plan)?;
+        let stage = self.stage();
+        gone(disk::remove_tree(&stage), &stage)
+    }
+
+    fn read_plan(&self, moving: &Moving) -> Result<Option<Plan>> {
+        let path = self.home.join(PLAN);
+        if !disk::is_there(&path)? {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).at(&path)?;
+        let plan: Plan = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", path.display())))?;
+        Ok((plan.from == moving.from && plan.to == moving.to).then_some(plan))
+    }
+
+    fn write_plan(&self, plan: &Plan) -> Result<()> {
+        let bytes = serde_json::to_vec(plan)
+            .map_err(|e| Error::new(Kind::Io, format!("can't write {PLAN}: {e}")))?;
+        disk::replace(&self.home.join(PLAN), &bytes)
+    }
+
+    /// Lets git write the files that are other ones in the new commit, and the index that belongs
+    /// to them.
+    fn write_new(&self, moving: &Moving, admin: &Path, patience: Patience<'_>) -> Result<()> {
+        let (stage, files) = (self.stage(), self.new_files());
+        gone(disk::remove_tree(&files), &files)?;
+        fs::create_dir_all(&files).at(&files)?;
+        let index = stage.join("index");
+        gone(fs::remove_file(&index), &index)?;
+        let now = admin.join("index");
+        if moving.from.is_some() && now.exists() {
+            // It knows which of the others have not changed.
+            fs::copy(&now, &index).at(&index)?;
+        }
+        let apart = Apart {
+            admin,
+            files: &files,
+            index: Some(&index),
+        };
+        let call = self.call(patience).apart(apart);
+        let from = self.before(moving, patience)?;
+        for args in [
+            &["read-tree", "--reset", &from][..],
+            &["read-tree", "-m", "-u", &from, &moving.to],
+        ] {
+            call.run(args)?.or(Kind::Io, "write the new files")?;
+        }
+        Ok(())
+    }
+
+    /// The commit before, or an empty tree for a new worktree.
+    fn before(&self, moving: &Moving, patience: Patience<'_>) -> Result<String> {
+        if let Some(from) = &moving.from {
+            return Ok(from.clone());
+        }
+        // Its name depends on the kind of repository.
+        let args = ["hash-object", "-w", "-t", "tree", "--stdin"];
+        let answer = self.call(patience).ask(args, Vec::new())?;
+        Ok(text(&answer.or(Kind::Io, "write the new files")?))
+    }
+
+    /// Everything that can go wrong before a file is touched.
+    fn prepare(&self, moving: &Moving, admin: &Path, patience: Patience<'_>) -> Result<Plan> {
+        self.clear_stage()?;
+        self.write_new(moving, admin, patience)?;
+        let differing = self.differing(moving, patience)?;
+        let files = self.new_files();
+        // On a full disk git ends well with files that are cut off.
+        let index = self.stage().join("index");
+        let apart = self.call(patience).apart(Apart {
+            admin,
+            files: &files,
+            index: Some(&index),
+        });
+        let after = differing
+            .iter()
+            .filter_map(|file| Some((&file.name, file.after.as_ref()?)));
+        let bad = not_as_in(&apart, &files, after, &moving.to)?;
+        if !bad.is_empty() {
+            return Err(Error::new(
+                Kind::Io,
+                format!(
+                    "git could not write all of the new files, so nothing was changed: {}. Is the disk full?",
+                    self.named(bad)
+                ),
+            ));
+        }
+        let mut steps = self.steps(&differing)?;
+        self.refuse_in_the_way(&steps)?;
+        for step in &mut steps {
+            if step.after.is_some() {
+                step.after = content_of(&files, &step.name)?;
+            }
+            if step.before.is_some() {
+                let name = step.was.as_ref().unwrap_or(&step.name);
+                step.before = content_of(self.dir(), name)?;
+            }
+        }
+        if let Some(from) = &moving.from {
+            // Git can have been told to overlook what somebody does to a file.
+            let before = differing
+                .iter()
+                .filter_map(|file| Some((&file.name, file.before.as_ref()?)));
+            let bad = not_as_in(&self.call(patience), self.dir(), before, from)?;
+            // And all of it is as it was a moment ago.
+            let state = state(&self.call(patience))?;
+            self.refuse_changes(&state)?;
+            if !bad.is_empty() {
+                return Err(Error::busy(format!(
+                    "these files are not as they were committed, although git says nothing about that: {}. Somebody can have told it to overlook them, with `git update-index`",
+                    self.named(bad)
+                )));
+            }
+        }
+        let plan = Plan {
+            from: moving.from.clone(),
+            to: moving.to.clone(),
+            steps,
+            is_done: false,
+        };
+        self.write_plan(&plan)?;
+        swap::at("planned", self.dir());
+        Ok(plan)
     }
 
     fn differing(&self, moving: &Moving, patience: Patience<'_>) -> Result<Vec<Differing>> {
         let call = self.call(patience);
-        let empty;
-        let from = match &moving.from {
-            Some(from) => from,
-            None => {
-                // The name of the empty tree depends on the kind of repository.
-                let answer = call.ask(["hash-object", "-t", "tree", "--stdin"], Vec::new())?;
-                empty = text(&answer.or(Kind::Io, "compare two commits")?);
-                &empty
-            }
-        };
-        let args = ["diff-tree", "-r", "-z", "--no-renames", "--raw"];
-        let args = args.into_iter().chain(["--no-abbrev", from, &moving.to]);
-        let out = call.run(args)?.or(Kind::Io, "compare two commits")?;
-        let parts: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        let from = self.before(moving, patience)?;
         let mut files = Vec::new();
-        for &[about, name] in parts.as_chunks::<2>().0 {
-            // `:<mode> <mode> <hash> <hash> <letter>`
-            let about = String::from_utf8_lossy(about);
-            let about: Vec<_> = about.trim_start_matches(':').split(' ').collect();
-            let [mode, new_mode, hash, new_hash, _] = about[..] else {
-                return Err(Error::new(
-                    Kind::Io,
-                    "git compares in a way that this Rampe doesn't know",
-                ));
-            };
+        for mut file in differences(&call, &from, &moving.to)? {
             // Submodules are left alone.
-            let content = |mode: &str, hash: &str| {
-                let is_file = !matches!(mode, "000000" | "160000");
-                is_file.then(|| (mode.to_owned(), hash.to_owned()))
-            };
-            let (before, after) = (content(mode, hash), content(new_mode, new_hash));
-            if before.is_some() || after.is_some() {
-                files.push(Differing {
-                    name: name.to_owned(),
-                    before,
-                    after,
-                    renamed: false,
-                });
+            for side in [&mut file.before, &mut file.after] {
+                if is_module(side) {
+                    *side = None;
+                }
+            }
+            if file.before.is_some() || file.after.is_some() {
+                files.push(file);
             }
         }
-        self.join_names(&mut files);
         Ok(files)
     }
 
-    /// `Look.txt` that goes and `look.txt` that comes are one file for the usual disk of a Mac.
-    /// Taken for two, one would be removed after the other was written.
-    fn join_names(&self, files: &mut Vec<Differing>) {
-        let folded = |file: &Differing| as_a_mac_reads(&String::from_utf8_lossy(&file.name));
-        let going = files.iter().enumerate();
-        let going = going.filter(|(_, file)| file.after.is_none() && file.before.is_some());
-        let going: BTreeMap<String, usize> = going.map(|(at, file)| (folded(file), at)).collect();
-        let mut joined = Vec::new();
-        for at in 0..files.len() {
-            if files[at].before.is_some() || files[at].after.is_none() {
-                continue;
-            }
-            let Some(&other) = going.get(&folded(&files[at])) else {
-                continue;
+    /// A step for each file, those first that only go. `Look.txt` that goes and `look.txt` that
+    /// comes are one file for the usual disk of a Mac, and one step.
+    fn steps(&self, files: &[Differing]) -> Result<Vec<Step>> {
+        let folded = |name: &Name| as_a_mac_reads(&String::from_utf8_lossy(&name.0));
+        let which = |name: &Name| {
+            let meta = fs::symlink_metadata(self.dir().join(name.path())).ok()?;
+            Some((meta.dev(), meta.ino()))
+        };
+        let going = files.iter().filter(|file| file.after.is_none());
+        let going: BTreeMap<String, &Name> =
+            going.map(|file| (folded(&file.name), &file.name)).collect();
+        let mut joined = BTreeSet::new();
+        let mut steps = Vec::new();
+        for file in files.iter().filter(|file| file.after.is_some()) {
+            let old = going.get(&folded(&file.name)).copied();
+            let is_one = |old: &&Name| {
+                file.before.is_none() && which(old).is_some() && which(old) == which(&file.name)
             };
-            let which = |name: &[u8]| {
-                let meta = self.meta_of(name)?;
-                Some((meta.dev(), meta.ino()))
-            };
-            let one = which(&files[at].name);
-            if one.is_some() && one == which(&files[other].name) {
-                files[at].before = files[other].before.clone();
-                files[at].renamed = true;
-                joined.push(other);
-            }
-        }
-        let mut at = 0;
-        files.retain(|_| {
-            at += 1;
-            !joined.contains(&(at - 1))
-        });
-    }
-
-    fn path(&self, name: &[u8]) -> PathBuf {
-        self.dir().join(OsStr::from_bytes(name))
-    }
-
-    /// What is there under a name that git has, if no link leads to it.
-    fn meta_of(&self, name: &[u8]) -> Option<Metadata> {
-        let path = self.path(name);
-        let above = path.ancestors().skip(1);
-        for dir in above.take_while(|dir| *dir != self.dir()) {
-            if !fs::symlink_metadata(dir).ok()?.is_dir() {
-                return None;
-            }
-        }
-        fs::symlink_metadata(path).ok()
-    }
-
-    /// Which version each of these files is now.
-    fn versions(
-        &self,
-        files: &[Differing],
-        moving: &Moving,
-        patience: Patience<'_>,
-    ) -> Result<Vec<Version>> {
-        let call = self.call(patience);
-        let found: Vec<_> = files.iter().map(|file| self.meta_of(&file.name)).collect();
-        let mut hashes = BTreeMap::new();
-        let plain = files.iter().zip(&found);
-        let plain: Vec<&[u8]> = plain
-            .filter(|(_, meta)| meta.as_ref().is_some_and(Metadata::is_file))
-            .map(|(file, _)| file.name.as_slice())
-            .collect();
-        for names in plain.chunks(AT_ONCE) {
-            let args = ["hash-object", "--"].map(OsStr::new).into_iter();
-            let answer = call.run(args.chain(names.iter().map(|name| OsStr::from_bytes(name))))?;
-            let out = text(&answer.or(Kind::Io, "read the files")?);
-            hashes.extend(names.iter().copied().zip(out.lines().map(str::to_owned)));
-        }
-        let mut versions = Vec::new();
-        for (file, meta) in files.iter().zip(&found) {
-            let now = match meta {
-                Some(meta) if meta.is_symlink() => {
-                    let path = self.path(&file.name);
-                    let target = fs::read_link(&path).at(&path)?;
-                    let target = target.as_os_str().as_bytes().to_vec();
-                    let answer = call.ask(["hash-object", "--stdin"], target)?;
-                    let hash = text(&answer.or(Kind::Io, "read a link")?);
-                    Some(("120000".to_owned(), hash))
-                }
-                Some(meta) if meta.is_file() => {
-                    let is_program = meta.permissions().mode() & 0o100 != 0;
-                    let mode = if is_program { "100755" } else { "100644" };
-                    let hash = hashes.remove(file.name.as_slice()).unwrap_or_default();
-                    Some((mode.to_owned(), hash))
-                }
-                // If a file was there or comes there, a directory is what is in the way.
-                Some(_) if file.after.is_some() => {
-                    versions.push(Version::Other);
-                    continue;
-                }
-                _ => None,
-            };
-            let is_empty = meta.as_ref().is_none_or(|m| m.is_file() && m.len() == 0);
-            versions.push(if now == file.after && !file.renamed {
-                Version::After
-            } else if now == file.before {
-                Version::Before
-            } else if now == file.after {
-                // Only its name is still the other one.
-                Version::Missing
-            } else if is_empty && file.after.is_some() {
-                Version::Missing
-            } else if self.is_written(&call, file, &moving.to, &file.after)? {
-                Version::After
-            } else if let Some(from) = &moving.from
-                && self.is_written(&call, file, from, &file.before)?
-            {
-                Version::Before
-            } else {
-                Version::Other
+            let was = old.filter(is_one);
+            joined.extend(was);
+            steps.push(Step {
+                name: file.name.clone(),
+                before: (file.before.is_some() || was.is_some()).then(String::new),
+                after: Some(String::new()),
+                was: was.cloned(),
             });
         }
-        Ok(versions)
+        let gone = files.iter().filter(|file| file.after.is_none());
+        let gone = gone.filter(|file| !joined.contains(&file.name));
+        let gone = gone.map(|file| Step {
+            name: file.name.clone(),
+            before: Some(String::new()),
+            after: None,
+            was: None,
+        });
+        Ok(gone.chain(steps).collect())
     }
 
-    /// Whether a file is byte for byte what git writes for it. Some would be another one if
-    /// somebody committed them, such as one with line ends that git would change.
-    fn is_written(
-        &self,
-        call: &Call<'_>,
-        file: &Differing,
-        commit: &str,
-        content: &Option<Content>,
-    ) -> Result<bool> {
-        let path = self.path(&file.name);
-        let is_file = self.meta_of(&file.name).is_some_and(|meta| meta.is_file());
-        if !is_file || content.as_ref().is_none_or(|(mode, _)| mode == "120000") {
-            return Ok(false);
+    /// Fails if something is where a new file comes, and it isn't one that goes.
+    fn refuse_in_the_way(&self, steps: &[Step]) -> Result<()> {
+        let goes = steps.iter().filter(|step| step.before.is_some());
+        let goes: BTreeSet<&Path> = goes
+            .map(|step| step.was.as_ref().unwrap_or(&step.name).path())
+            .collect();
+        let mut found = BTreeSet::new();
+        for step in steps.iter().filter(|step| step.before.is_none()) {
+            let name = step.name.path();
+            for above in name.ancestors() {
+                if above.as_os_str().is_empty() || goes.contains(above) {
+                    continue;
+                }
+                let path = self.dir().join(above);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.is_dir() => {
+                        found.insert(above.to_owned());
+                    }
+                    Ok(_) if above == name => {
+                        let mut files = Vec::new();
+                        walk(&path, &mut files);
+                        let inside = files.iter().map(|file| self.inside(file));
+                        found.extend(inside.filter(|f| !goes.contains(f)).map(Path::to_owned));
+                    }
+                    _ => {}
+                }
+            }
         }
-        let object = [commit.as_bytes(), b":", &file.name].concat();
-        let args = ["cat-file", "--filters"].map(OsStr::new);
-        let answer = call.run(args.into_iter().chain([OsStr::from_bytes(&object)]))?;
-        Ok(answer.is_success() && answer.out == fs::read(&path).at(&path)?)
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(Error::busy(format!(
+            "the new commits bring files where others are that git ignores or doesn't know: {}. Nothing was changed. Move them somewhere else, and try again",
+            self.named(&found)
+        )))
     }
 
-    /// Does what git didn't get to. Each file is one that git can write again.
-    fn finish_files(
-        &self,
-        files: &mut [Differing],
-        versions: &[Version],
-        to: &str,
+    // The files
+
+    fn carry_out(
+        &mut self,
+        plan: &mut Plan,
+        moving: &Moving,
+        admin: &Path,
+        index: &IndexLock,
+        tip: Option<&str>,
         patience: Patience<'_>,
     ) -> Result<()> {
-        let left = files.iter_mut().zip(versions);
-        let left = left.filter(|(_, version)| **version != Version::After);
-        let mut write = Vec::new();
-        for (file, _) in left {
-            let path = self.path(&file.name);
-            // Git writes it anew, under the new name.
-            file.renamed = false;
-            if file.after.is_some() {
-                write.push(file.name.as_slice());
-            } else if self.meta_of(&file.name).is_some() {
-                gone(fs::remove_file(&path), &path)?;
-                let above = path.ancestors().skip(1);
-                for dir in above.take_while(|dir| *dir != self.dir()) {
-                    if fs::remove_dir(dir).is_err() {
-                        break;
+        let old = self.stage().join("old");
+        let mut taken = Taken::left_in(&old)?;
+        if !plan.is_done {
+            fs::create_dir_all(&old).at(&old)?;
+            if !self.has_all_new(plan, &mut taken)? {
+                self.write_new(moving, admin, patience)?;
+            }
+            for (at, step) in plan.steps.iter().enumerate() {
+                match step.after.is_some() {
+                    true => self.bring(at, step, moving, &mut taken, patience)?,
+                    false => self.take_away(at, step, &mut taken)?,
+                }
+            }
+            self.make_modules(moving, patience)?;
+            plan.is_done = true;
+            self.write_plan(plan)?;
+        }
+        swap::at("changed", self.dir());
+        if let Some(tip) = tip {
+            let new = self.stage().join("index");
+            let apart = Apart {
+                admin,
+                files: self.dir(),
+                index: Some(&new),
+            };
+            // So that git needn't read the new files at every look. It ends badly if somebody has
+            // changed one, and that is no error.
+            let call = self.call(patience).apart(apart);
+            call.run(["update-index", "-q", "--refresh"])?;
+            index.replace(&new)?;
+            let reference = Side::new(&self.record.branch, moving.number).reference();
+            let call = self.call(patience);
+            for args in [
+                // Only from where it was when Rampe looked. Without a name that means nowhere.
+                &["update-ref", &reference, &moving.to, tip][..],
+                &["symbolic-ref", "HEAD", &reference],
+            ] {
+                call.run(args)?.or(Kind::Io, "go to the new commit")?;
+            }
+        }
+        // Somebody can have had an old file open and still be at it.
+        std::thread::sleep(QUIET);
+        for (at, step) in plan.steps.iter().enumerate() {
+            self.look_after(at, step, moving, &mut taken, patience)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a file is as it was before.
+    fn has_an_old_one(&self, plan: &Plan) -> Result<bool> {
+        for step in &plan.steps {
+            let now = self.found(step.was.as_ref().unwrap_or(&step.name))?;
+            let is_old = match &step.before {
+                Some(before) => now.is(before),
+                None => now == Found::Nothing,
+            };
+            if is_old {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether git's new files are there for all that is still to be done. Who was interrupted
+    /// while two files traded places has left the old one there.
+    fn has_all_new(&self, plan: &Plan, taken: &mut Taken) -> Result<bool> {
+        let mut has_all = self.stage().join("index").exists();
+        for (at, step) in plan.steps.iter().enumerate() {
+            let Some(after) = &step.after else { continue };
+            let new = self.new_file(step);
+            let content = found(&new)?;
+            if content.is(after) {
+                continue;
+            }
+            if content != Found::Nothing {
+                fs::rename(&new, self.keep(at, taken)).at(&new)?;
+            }
+            has_all = has_all && self.found(&step.name)?.is(after);
+        }
+        Ok(has_all)
+    }
+
+    /// What is in the worktree under this name. Nothing if a link leads to it.
+    fn found(&self, name: &Name) -> Result<Found> {
+        let mut above = PathBuf::new();
+        let parent = name.path().parent().unwrap_or(Path::new(""));
+        for part in parent.components() {
+            above.push(part);
+            let meta = fs::symlink_metadata(self.dir().join(&above));
+            if !meta.is_ok_and(|meta| meta.is_dir()) {
+                return Ok(Found::Nothing);
+            }
+        }
+        found(&self.dir().join(name.path()))
+    }
+
+    /// Puts the new version of a file in its place.
+    fn bring(
+        &mut self,
+        at: usize,
+        step: &Step,
+        moving: &Moving,
+        taken: &mut Taken,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let new = self.new_file(step);
+        let here = self.dir().join(step.name.path());
+        let after = step.after.as_deref().unwrap_or_default();
+        for _ in 0..ATTEMPTS {
+            let now = self.found(&step.name)?;
+            swap::at("before", &here);
+            if step.was.is_some() && now != Found::Nothing && !has_this_name(&here) {
+                let keep = self.keep(at, taken);
+                fs::rename(&here, &keep).at(&here)?;
+                put(&keep, &here)?;
+                continue;
+            }
+            match &now {
+                now if now.is(after) => return Ok(()),
+                Found::Nothing => {
+                    self.clear_the_way(step.name.path())?;
+                    let parent = here.parent().unwrap_or(self.dir());
+                    fs::create_dir_all(parent).at(parent)?;
+                    if put(&new, &here)? {
+                        return Ok(());
+                    }
+                }
+                Found::File(content) if Some(content) == step.before.as_ref() => {
+                    if trade(&new, &here, &self.keep(at, taken))? {
+                        return Ok(());
+                    }
+                }
+                Found::File(content) if content.starts_with("l:") => {
+                    self.set_aside(&here, step.name.path())?;
+                }
+                Found::File(content) => {
+                    wait_until_quiet(&here);
+                    let mine = self.stage().join("mine");
+                    let _ = fs::copy(&here, &mine);
+                    if found(&here)? != now || !found(&mine)?.is(content) {
+                        continue;
+                    }
+                    match self.merge(step, &mine, moving, patience)? {
+                        Merged::Has => return Ok(()),
+                        Merged::Both(bytes) => {
+                            let keep = self.put_merged(at, step, &bytes, content, taken)?;
+                            if let Some(keep) = keep {
+                                taken.done.insert((keep, content.clone()));
+                                return Ok(());
+                            }
+                        }
+                        Merged::No => self.set_aside(&here, step.name.path())?,
+                    }
+                }
+                Found::Other => {
+                    // Directories that nothing is in are nobody's work.
+                    disk::remove_empty(&here);
+                    if found(&here)? != Found::Nothing {
+                        self.set_aside(&here, step.name.path())?;
                     }
                 }
             }
         }
-        self.write(to, &write, patience)
+        Err(Error::busy(format!(
+            "somebody writes {} again and again",
+            here.display()
+        )))
     }
 
-    /// Writes files as they are in a commit, whatever is there.
-    fn write(&self, commit: &str, names: &[&[u8]], patience: Patience<'_>) -> Result<()> {
-        if names.is_empty() {
+    fn take_away(&mut self, at: usize, step: &Step, taken: &mut Taken) -> Result<()> {
+        let here = self.dir().join(step.name.path());
+        swap::at("before", &here);
+        if !matches!(self.found(&step.name)?, Found::File(_)) {
             return Ok(());
         }
-        let list = self.home.join("list");
-        disk::write_synced(&list, &names.join(&b"\0"[..]))?;
-        let mut from_file = OsString::from("--pathspec-from-file=");
-        from_file.push(&list);
-        let source = format!("--source={commit}");
-        let args = ["restore", "--staged", "--worktree", &source];
-        let args = args.into_iter().chain(["--pathspec-file-nul"]);
-        let args = args.map(OsStr::new).chain([from_file.as_os_str()]);
-        let done = self.call(patience).run(args)?;
-        let there = there(fs::remove_file(&list)).at(&list);
-        done.or(Kind::Io, "write the files")?;
-        there.map(|_| ())
+        let keep = self.keep(at, taken);
+        if let Err(e) = fs::rename(&here, &keep)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e).at(&here);
+        }
+        let above = here.ancestors().skip(1);
+        for dir in above.take_while(|dir| *dir != self.dir()) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// A free name for something that a step takes out of the worktree.
+    fn keep(&self, at: usize, taken: &mut Taken) -> PathBuf {
+        let old = self.stage().join("old");
+        loop {
+            taken.count += 1;
+            let path = old.join(format!("{at}.{}", taken.count));
+            if fs::symlink_metadata(&path).is_err() {
+                taken.files.entry(at).or_default().push(path.clone());
+                return path;
+            }
+        }
+    }
+
+    /// Looks once more at what a step took out of the worktree. If somebody has saved into it, that
+    /// goes into the new file, or to where the person finds it.
+    fn look_after(
+        &mut self,
+        at: usize,
+        step: &Step,
+        moving: &Moving,
+        taken: &mut Taken,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let here = self.dir().join(step.name.path());
+        let is_known = |content: &Found| {
+            let mut known = step.before.iter().chain(&step.after);
+            known.any(|one| content.is(one))
+        };
+        for _ in 0..ATTEMPTS {
+            swap::at("after", &here);
+            let mut left = Vec::new();
+            for file in taken.of(at, self.new_file(step)) {
+                let content = found(&file)?;
+                let Found::File(name) = &content else {
+                    continue;
+                };
+                if is_known(&content) || taken.done.contains(&(file.clone(), name.clone())) {
+                    gone(fs::remove_file(&file), &file)?;
+                } else {
+                    left.push((file, name.clone()));
+                }
+            }
+            if left.is_empty() {
+                return Ok(());
+            }
+            for (file, content) in left {
+                wait_until_quiet(&file);
+                if !found(&file)?.is(&content) {
+                    continue;
+                }
+                let now = self.found(&step.name)?;
+                if now.is(&content) {
+                    taken.done.insert((file, content));
+                    continue;
+                }
+                // Whatever is there is what Rampe has put there.
+                let is_ours = step.after.as_ref().is_some_and(|after| now.is(after))
+                    || taken.merged.get(&at).is_some_and(|merged| now.is(merged));
+                let bytes = match self.merge(step, &file, moving, patience)? {
+                    // It was done before an interruption.
+                    Merged::Both(bytes) if fs::read(&here).is_ok_and(|now| now == bytes) => {
+                        taken.done.insert((file, content));
+                        continue;
+                    }
+                    Merged::Both(bytes) if is_ours => bytes,
+                    Merged::Has if is_ours => fs::read(&file).at(&file)?,
+                    _ => {
+                        self.set_aside(&file, step.name.path())?;
+                        continue;
+                    }
+                };
+                let keep = self.put_merged(at, step, &bytes, &content, taken)?;
+                if let Some(keep) = keep {
+                    if let Found::File(before) = now {
+                        taken.done.insert((keep, before));
+                    }
+                    taken.done.insert((file, content));
+                }
+            }
+        }
+        Err(Error::busy(format!(
+            "somebody writes {} again and again",
+            here.display()
+        )))
+    }
+
+    /// Merges a file of somebody's, which was made from the old version, with the new one.
+    fn merge(
+        &self,
+        step: &Step,
+        mine: &Path,
+        moving: &Moving,
+        patience: Patience<'_>,
+    ) -> Result<Merged> {
+        let (Some(before), Some(after), Some(from)) = (&step.before, &step.after, &moving.from)
+        else {
+            return Ok(Merged::No);
+        };
+        let is_link = |content: &str| content.starts_with("l:");
+        let meta = fs::symlink_metadata(mine).at(mine)?;
+        if is_link(before) || is_link(after) || !meta.is_file() || meta.len() > LARGEST_MERGE {
+            return Ok(Merged::No);
+        }
+        let call = self.call(patience);
+        // Somebody can have said that lines mean nothing in it.
+        let args = ["check-attr", "-z", "merge", "--"].map(OsStr::new);
+        let said = call.run(args.into_iter().chain([step.name.path().as_os_str()]))?;
+        let said = said.or(Kind::Io, "ask how to merge a file")?;
+        let how = said.split(|b| *b == 0).nth(2).unwrap_or_default();
+        if !matches!(how, b"unspecified" | b"set" | b"text") {
+            return Ok(Merged::No);
+        }
+        let was = step.was.as_ref().unwrap_or(&step.name);
+        let stage = self.stage();
+        let mut files = Vec::new();
+        for (file, commit, name, content) in [
+            ("base", from, was, before),
+            ("theirs", &moving.to, &step.name, after),
+        ] {
+            let object = [commit.as_bytes(), b":", &name.0].concat();
+            let args = ["cat-file", "--filters"].map(OsStr::new);
+            let answer = call.run(args.into_iter().chain([OsStr::from_bytes(&object)]))?;
+            let path = stage.join(file);
+            fs::write(&path, answer.out).at(&path)?;
+            // The part before the hash says whether it is a program.
+            if !found(&path)?.is(&content.replacen("x:", "f:", 1)) {
+                return Ok(Merged::No);
+            }
+            files.push(path);
+        }
+        let args = ["merge-file", "-p", "--"].map(OsStr::new);
+        let args = args
+            .into_iter()
+            .chain([mine.as_os_str()])
+            .chain(files.iter().map(|path| path.as_os_str()));
+        let answer = call.run(args)?;
+        for file in files {
+            fs::remove_file(&file).at(&file)?;
+        }
+        if answer.code() != Some(0) {
+            return Ok(Merged::No);
+        }
+        Ok(match answer.out == fs::read(mine).at(mine)? {
+            true => Merged::Has,
+            false => Merged::Both(answer.out),
+        })
+    }
+
+    /// Puts what was merged with `mine` in the place of what is there. Where that is now, or
+    /// nothing if there was no file any more.
+    fn put_merged(
+        &self,
+        at: usize,
+        step: &Step,
+        bytes: &[u8],
+        mine: &str,
+        taken: &mut Taken,
+    ) -> Result<Option<PathBuf>> {
+        let here = self.dir().join(step.name.path());
+        // Nobody may take one that is cut off for a file of somebody's.
+        let half = self.stage().join("merged");
+        disk::write_synced(&half, bytes)?;
+        let is_program = |content: &Option<String>| content.as_deref().map(|c| c.starts_with("x:"));
+        let is_program = is_program(&step.after) == Some(true)
+            || (mine.starts_with("x:") && is_program(&step.before) == Some(false));
+        let mode = if is_program { 0o755 } else { 0o644 };
+        fs::set_permissions(&half, fs::Permissions::from_mode(mode)).at(&half)?;
+        let content = found(&half)?;
+        let new = self.keep(at, taken);
+        fs::rename(&half, &new).at(&new)?;
+        swap::at("merged", &here);
+        let keep = self.keep(at, taken);
+        if !trade(&new, &here, &keep)? {
+            gone(fs::remove_file(&new), &new)?;
+            return Ok(None);
+        }
+        if let Found::File(content) = content {
+            taken.merged.insert(at, content);
+        }
+        Ok(Some(keep))
+    }
+
+    /// Whatever is a file, or leads somewhere else, where a directory has to be.
+    fn clear_the_way(&mut self, name: &Path) -> Result<()> {
+        let mut above = PathBuf::new();
+        for part in name.parent().unwrap_or(Path::new("")).components() {
+            above.push(part);
+            let path = self.dir().join(&above);
+            if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                self.set_aside(&path, &above)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves something of somebody's next to the worktree, under the name that it had there.
+    pub fn set_aside(&mut self, path: &Path, name: &Path) -> Result<()> {
+        wait_until_quiet(path);
+        let top = kept_of(self.dir());
+        for number in 1.. {
+            // The first ones have the names that they had. Those after them go into a directory
+            // with a number.
+            let to = match number {
+                1 => top.join(name),
+                n => top.join(n.to_string()).join(name),
+            };
+            let parent = to.parent().unwrap_or(&top);
+            match fs::create_dir_all(parent) {
+                Err(e) if number > 1000 => return Err(e).at(parent),
+                Err(_) => continue,
+                Ok(()) => {}
+            }
+            if fs::symlink_metadata(path).is_err() {
+                // Whoever saved it has removed it again.
+                break;
+            }
+            if put(path, &to)? {
+                self.kept.push(to);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Git has a directory for each submodule, also if nobody has set it up.
+    fn make_modules(&self, moving: &Moving, patience: Patience<'_>) -> Result<()> {
+        let from = self.before(moving, patience)?;
+        for file in differences(&self.call(patience), &from, &moving.to)? {
+            let path = self.dir().join(file.name.path());
+            // If something else is there, git says so.
+            match (is_module(&file.before), is_module(&file.after)) {
+                (_, true) => drop(fs::create_dir_all(&path)),
+                (true, false) => drop(fs::remove_dir(&path)),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
-impl Differing {
-    fn shown(&self) -> String {
-        shown(Path::new(OsStr::from_bytes(&self.name)))
+/// Whether a file has this name, also where another case is the same.
+fn has_this_name(path: &Path) -> bool {
+    let entries = path.parent().and_then(|dir| fs::read_dir(dir).ok());
+    let mut names = entries.into_iter().flatten().flatten();
+    names.any(|entry| Some(entry.file_name().as_os_str()) == path.file_name())
+}
+
+fn content_of(dir: &Path, name: &Name) -> Result<Option<String>> {
+    match found(&dir.join(name.path()))? {
+        Found::File(content) => Ok(Some(content)),
+        // What was just looked at.
+        _ => Err(busy()),
     }
+}
+
+/// All that two commits don't have in the same way.
+pub(super) fn differences(call: &Call<'_>, from: &str, to: &str) -> Result<Vec<Differing>> {
+    let args = ["diff-tree", "-r", "-z", "--no-renames", "--raw"];
+    let args = args.into_iter().chain(["--no-abbrev", from, to]);
+    let out = call.run(args)?.or(Kind::Io, "compare two commits")?;
+    let parts: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    let mut files = Vec::new();
+    for &[about, name] in parts.as_chunks::<2>().0 {
+        // `:<mode> <mode> <hash> <hash> <letter>`
+        let about = String::from_utf8_lossy(about);
+        let about: Vec<_> = about.trim_start_matches(':').split(' ').collect();
+        let [mode, new_mode, hash, new_hash, _] = about[..] else {
+            return Err(Error::new(
+                Kind::Io,
+                "git compares in a way that this Rampe doesn't know",
+            ));
+        };
+        let object =
+            |mode: &str, hash: &str| (mode != "000000").then(|| (mode.to_owned(), hash.to_owned()));
+        files.push(Differing {
+            name: Name(name.to_owned()),
+            before: object(mode, hash),
+            after: object(new_mode, new_hash),
+        });
+    }
+    Ok(files)
+}
+
+/// What git calls the content of these files in a directory. None for one that isn't there.
+pub(super) fn hashes(call: &Call<'_>, dir: &Path, names: &[&Path]) -> Result<Vec<Option<String>>> {
+    let mut found = vec![None; names.len()];
+    let mut plain = Vec::new();
+    for (at, name) in names.iter().enumerate() {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => {
+                let target = fs::read_link(&path).at(&path)?;
+                let target = target.as_os_str().as_bytes().to_vec();
+                let answer = call.ask(["hash-object", "--stdin"], target)?;
+                found[at] = Some(text(&answer.or(Kind::Io, "read a link")?));
+            }
+            Ok(meta) if meta.is_file() => plain.push(at),
+            _ => {}
+        }
+    }
+    for some in plain.chunks(AT_ONCE) {
+        let args = ["hash-object", "--"].map(OsStr::new).into_iter();
+        let answer = call.run(args.chain(some.iter().map(|at| names[*at].as_os_str())))?;
+        let out = text(&answer.or(Kind::Io, "read the files")?);
+        for (at, hash) in some.iter().zip(out.lines()) {
+            found[*at] = Some(hash.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// The files that are not what a commit has.
+fn not_as_in<'n>(
+    call: &Call<'_>,
+    dir: &Path,
+    files: impl Iterator<Item = (&'n Name, &'n Object)>,
+    commit: &str,
+) -> Result<Vec<PathBuf>> {
+    let files: Vec<_> = files.collect();
+    let names: Vec<&Path> = files.iter().map(|(name, _)| name.path()).collect();
+    let mut bad = Vec::new();
+    for ((name, (_, wanted)), hash) in files.iter().zip(hashes(call, dir, &names)?) {
+        if hash.as_ref() == Some(wanted) {
+            continue;
+        }
+        // Some would be another one if somebody committed them, such as one with line ends that
+        // git would change. Then it has to be byte for byte what git writes for it.
+        let mut object = OsString::from(format!("{commit}:"));
+        object.push(name.path());
+        let args = ["cat-file", "--filters"].map(OsStr::new);
+        let answer = call.run(args.into_iter().chain([object.as_os_str()]))?;
+        let path = dir.join(name.path());
+        let is_it = hash.is_some()
+            && answer.is_success()
+            && fs::read(&path).is_ok_and(|bytes| bytes == answer.out);
+        if !is_it {
+            bad.push(name.path().to_owned());
+        }
+    }
+    Ok(bad)
 }

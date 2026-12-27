@@ -1,6 +1,6 @@
 //! One worktree: what is written down about it, how it is, making it and removing it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -16,13 +16,20 @@ use crate::files as disk;
 
 use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
+use super::moving::kept_files;
 use super::names::{Side, directory};
-use super::{Closed, Held, Project, Projects, Refs, gone};
+use super::{Held, Project, Projects, Refs, gone};
 
 const RECORD: &str = "tree.json";
 
 /// Most names of files in a message.
-const MOST_NAMED: usize = 5;
+const MOST_NAMED: usize = 10;
+
+/// All of them, if there are more.
+const NAMED: &str = "files.txt";
+
+/// How many of the last changes from one commit to another are remembered.
+const MOST_CHANGES: usize = 20;
 
 /// `tree.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +48,18 @@ pub(super) struct Record {
     /// Everything in it was sent, and it is being removed.
     #[serde(default)]
     pub closing: bool,
+    /// Rampe has looked at all of it once more, and nothing of it is needed any more.
+    #[serde(default)]
+    pub closed: bool,
+    /// Changes of the files that somebody has used git in the middle of.
+    #[serde(default)]
+    pub half: Vec<Moving>,
+    /// The last commits that it went from and to. A program can still have the files of the former.
+    #[serde(default)]
+    pub changes: Vec<(String, String)>,
+    /// Files that somebody has sent although they have nothing of the last changes, and was told.
+    #[serde(default)]
+    pub told: BTreeSet<String>,
     /// What came from a release, by where it is in the worktree.
     #[serde(default)]
     pub placed: BTreeMap<String, Placed>,
@@ -79,6 +98,21 @@ impl Record {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| Error::new(Kind::Io, format!("can't write {RECORD}: {e}")))?;
         disk::replace(&home.join(RECORD), &bytes)
+    }
+
+    pub fn remove(home: &Path) -> Result<()> {
+        for name in [NAMED, super::open::LOG, super::open::LOG_BEFORE, RECORD] {
+            let path = home.join(name);
+            gone(fs::remove_file(&path), &path)?;
+        }
+        Ok(())
+    }
+
+    pub fn note_change(&mut self, from: String, to: String) {
+        self.changes.push((from, to));
+        self.told.clear();
+        let more = self.changes.len().saturating_sub(MOST_CHANGES);
+        self.changes.drain(..more);
     }
 
     /// The commits that are not the person's.
@@ -132,6 +166,9 @@ pub struct Worktree {
     pub log: Option<PathBuf>,
     /// Why Rampe can't do anything with it as it is.
     pub trouble: Option<String>,
+    /// Files of the person's that Rampe has put next to the worktree, because the branch has
+    /// changed the same. They are named until somebody removes them there.
+    pub kept: Vec<PathBuf>,
 }
 
 impl Worktree {
@@ -150,8 +187,18 @@ pub(super) struct State {
     pub changed: Vec<(PathBuf, ChangeKind)>,
     /// Repositories in the worktree. Git would send only that they are there.
     pub nested: Vec<PathBuf>,
+    /// Submodules in which somebody has changed something.
+    pub modules: Vec<PathBuf>,
     /// Both sides of a merge that somebody has to finish.
     pub unmerged: Vec<PathBuf>,
+}
+
+impl State {
+    /// All that isn't as it was in the last commit.
+    pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        let changed = self.changed.iter().map(|(path, _)| path);
+        changed.chain(&self.nested).chain(&self.modules)
+    }
 }
 
 /// Reads `git status --porcelain=v2 --branch -z --no-renames`.
@@ -182,9 +229,13 @@ fn parse_status(out: &[u8]) -> Result<State> {
             b"1 " => {
                 // `XY sub mH mI mW hH hI path`
                 let parts: Vec<_> = rest.splitn(8, |b| *b == b' ').collect();
-                let [state_of, _, _, _, now, _, _, name] = parts[..] else {
+                let [state_of, module, _, _, now, _, _, name] = parts[..] else {
                     return Err(strange());
                 };
+                if module.starts_with(b"S") && module != b"S..." && now != b"000000" {
+                    state.modules.push(path(name));
+                    continue;
+                }
                 let kind = match (state_of.first(), now) {
                     (_, b"000000") => ChangeKind::Removed,
                     (Some(b'A'), _) => ChangeKind::Added,
@@ -279,18 +330,42 @@ pub(super) fn shown(path: &Path) -> String {
     crate::archive::shown(path)
 }
 
-/// Some names for a message.
-pub(super) fn some_of(paths: impl IntoIterator<Item = String>) -> String {
-    let names: Vec<_> = paths.into_iter().collect();
-    let more = match names.len().saturating_sub(MOST_NAMED) {
+/// The first few, where nobody needs all of them.
+pub(super) fn some_of(names: impl IntoIterator<Item = String>) -> String {
+    let names: Vec<_> = names.into_iter().collect();
+    let more = match names.len().saturating_sub(5) {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    format!("{}{more}", names[..names.len().min(MOST_NAMED)].join(", "))
+    format!("{}{more}", names[..names.len().min(5)].join(", "))
+}
+
+/// Names of files for a message. If there are many, all of them are in a file in `home`.
+pub(super) fn named(home: &Path, paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
+    let names: Vec<_> = paths.into_iter().map(|path| shown(path.as_ref())).collect();
+    let some = names[..names.len().min(MOST_NAMED)].join(", ");
+    let more = names.len().saturating_sub(MOST_NAMED);
+    if more == 0 {
+        return some;
+    }
+    let all = home.join(NAMED);
+    match disk::replace(&all, (names.join("\n") + "\n").as_bytes()) {
+        Ok(()) => format!("{some} and {more} more, {} has them all", all.display()),
+        Err(_) => format!("{some} and {more} more"),
+    }
+}
+
+/// Where files of a person's are now, and what that is about.
+pub fn kept_text(files: &[PathBuf]) -> String {
+    let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+    format!(
+        "the branch and you have changed the same, so your files are next to the folder: {}. Take from them what you need. Putting one back as it is would undo what the branch has changed in it",
+        files.join(", ")
+    )
 }
 
 /// Where the clone has what it knows about the worktree in this directory, if it is one of its own.
-fn admin_of(dir: &Path, repository: &Path) -> Option<PathBuf> {
+pub(super) fn admin_of(dir: &Path, repository: &Path) -> Option<PathBuf> {
     let said = disk::read_small(&dir.join(".git"), 64 * 1024).ok()?;
     let said = String::from_utf8(said).ok()?;
     let admin = said.strip_prefix("gitdir: ")?.trim_end();
@@ -311,11 +386,16 @@ fn moved_to(dir: &Path, repository: &Path, branch: &str) -> Option<PathBuf> {
         };
         let read = |name: &str| fs::read_to_string(admin.join(name)).unwrap_or_default();
         // Git writes down the new place some day. A side branch can be only in one worktree.
-        let (place, head) = (read("gitdir"), read("HEAD"));
-        let head = head.trim_end().strip_prefix("ref: refs/heads/");
-        head.is_some_and(|head| Side::parse(head, branch).is_some())
-            || Path::new(place.trim_end()) == dir.join(".git")
+        let place = read("gitdir");
+        is_on_side(&admin, branch) || Path::new(place.trim_end()) == dir.join(".git")
     })
+}
+
+/// Whether what the clone knows about a worktree is about one for this branch.
+fn is_on_side(admin: &Path, branch: &str) -> bool {
+    let head = fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+    let head = head.trim_end().strip_prefix("ref: refs/heads/");
+    head.is_some_and(|head| Side::parse(head, branch).is_some())
 }
 
 fn moved(dir: &Path, now: &Path) -> String {
@@ -394,21 +474,31 @@ pub(super) fn look(
         files: record.placed.clone(),
         log: log.exists().then_some(log),
         trouble: None,
+        kept: kept_files(&record.dir),
     };
     if let Err(trouble) = check_place(&record.dir, &repository) {
+        if record.closing {
+            tree.trouble = record.trouble();
+            return Ok(tree);
+        }
         let now = moved_to(&record.dir, &repository, &record.branch);
         tree.trouble = Some(now.map_or(trouble, |now| moved(&record.dir, &now)));
         return Ok(tree);
     }
     let call = projects.git.nowhere(patience).in_tree(&record.dir);
     let state = state(&call)?;
-    tree.trouble = record.trouble().or_else(|| state.trouble(&record.branch));
+    tree.trouble = record
+        .trouble()
+        .or_else(|| state.trouble(&record.branch, &home));
     tree.side = (state.head.clone()).filter(|head| Side::parse(head, &record.branch).is_some());
     tree.commit = state.commit.clone();
     let nested = state.nested.iter().map(|path| (path, ChangeKind::Added));
+    let modules = state.modules.iter();
+    let modules = modules.map(|path| (path, ChangeKind::Changed));
     let changed = state.changed.iter().map(|(path, kind)| (path, *kind));
     tree.changed = changed
         .chain(nested)
+        .chain(modules)
         .map(|(path, kind)| Change {
             path: path.to_string_lossy().into_owned(),
             kind,
@@ -460,7 +550,7 @@ impl Record {
     fn trouble(&self) -> Option<String> {
         let what = match (&self.moving, self.closing) {
             (Some(_), _) => "getting its files was interrupted, and some can look like changes",
-            (_, true) => "closing it was interrupted, and files can be missing",
+            (_, true) => "closing it was interrupted",
             _ => return None,
         };
         Some(format!("{what}. The next command for it sees to that"))
@@ -469,11 +559,11 @@ impl Record {
 
 impl State {
     /// Why nothing can be done with a worktree that somebody is in the middle of changing with git.
-    fn trouble(&self, branch: &str) -> Option<String> {
+    pub fn trouble(&self, branch: &str, home: &Path) -> Option<String> {
         if !self.unmerged.is_empty() {
             return Some(format!(
                 "a merge in it isn't finished, git has both sides of {}. Finish it or take it back with git",
-                some_of(self.unmerged.iter().map(|path| shown(path)))
+                named(home, &self.unmerged)
             ));
         }
         match &self.head {
@@ -497,6 +587,10 @@ pub(super) struct Tree<'a> {
     pub record: Record,
     pub lock: Held,
     pub repository: PathBuf,
+    /// Files of the person's that this one has put next to the worktree.
+    pub kept: Vec<PathBuf>,
+    /// How many files came that somebody else had begun to get.
+    pub arrived: Option<usize>,
 }
 
 impl<'a> Tree<'a> {
@@ -514,7 +608,13 @@ impl<'a> Tree<'a> {
             record,
             lock,
             repository: projects.repository(&project.name),
+            kept: Vec::new(),
+            arrived: None,
         }
+    }
+
+    pub fn named(&self, paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
+        named(&self.home, paths)
     }
 
     pub fn dir(&self) -> &Path {
@@ -563,11 +663,49 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Whoever hears that something didn't work also hears where Rampe has put files of theirs.
+    pub fn telling<T>(&self, done: Result<T>) -> Result<T> {
+        done.map_err(|e| match self.kept.is_empty() {
+            true => e,
+            false => {
+                let words = format!("{e}\n{}", kept_text(&self.kept));
+                Error {
+                    message: words,
+                    ..e
+                }
+            }
+        })
+    }
+
+    /// Changes in a submodule go to its own remote, and Rampe doesn't know that.
+    pub fn refuse_modules(&self, state: &State) -> Result<()> {
+        if state.modules.is_empty() {
+            return Ok(());
+        }
+        Err(Error::busy(format!(
+            "there are changes in submodules, and Rampe doesn't send those: {}. Commit and push them there with git, and then commit the submodule here. Or put it back with `git submodule update`",
+            self.named(&state.modules)
+        )))
+    }
+
+    /// The person's changes have to be in a commit before the files change.
+    pub fn refuse_changes(&self, state: &State) -> Result<()> {
+        self.refuse_modules(state)?;
+        if state.commit.is_some() && state.all().next().is_none() {
+            return Ok(());
+        }
+        let (name, branch) = (&self.project.name, &self.record.branch);
+        Err(Error::busy(format!(
+            "there are changes that were not sent: {}. Send them first with `rampe project send {name} {branch}`",
+            self.named(state.all())
+        )))
+    }
+
     /// How it is, for whoever holds it. Fails if nothing can be done with it.
     pub fn check(&self, patience: Patience<'_>) -> Result<(State, Side)> {
-        check_place(self.dir(), &self.repository).map_err(Error::unavailable)?;
+        self.check_place(patience)?;
         let state = state(&self.call(patience))?;
-        if let Some(trouble) = state.trouble(&self.record.branch) {
+        if let Some(trouble) = state.trouble(&self.record.branch, &self.home) {
             return Err(Error::busy(format!("{}: {trouble}", self.dir().display())));
         }
         let head = state.head.as_deref().unwrap_or_default();
@@ -588,7 +726,7 @@ impl<'a> Tree<'a> {
         Ok((own, count(&call, from, &known)?))
     }
 
-    fn is_all_sent(&self, commit: &str, refs: &Refs, patience: Patience<'_>) -> Result<bool> {
+    pub fn is_all_sent(&self, commit: &str, refs: &Refs, patience: Patience<'_>) -> Result<bool> {
         Ok(self.own(commit, refs, patience)?.1 == 0)
     }
 
@@ -644,6 +782,10 @@ impl<'a> Tree<'a> {
                 again: false,
             }),
             closing: false,
+            closed: false,
+            half: Vec::new(),
+            changes: Vec::new(),
+            told: BTreeSet::new(),
             placed: BTreeMap::new(),
             placing: None,
         };
@@ -654,7 +796,7 @@ impl<'a> Tree<'a> {
 
     /// Git's part of a renamed worktree is still in the clone and has only room for one, so a new
     /// one in the old place would share it.
-    fn refuse_moved(&self) -> Result<()> {
+    pub fn refuse_moved(&self) -> Result<()> {
         match moved_to(self.dir(), &self.repository, &self.record.branch) {
             None => Ok(()),
             Some(now) => Err(Error::unavailable(moved(self.dir(), &now))),
@@ -663,7 +805,7 @@ impl<'a> Tree<'a> {
 
     /// Whether its directory is one that nobody has put anything into: it isn't there, or has only
     /// what git starts with.
-    fn is_untouched(&self) -> Result<bool> {
+    pub fn is_untouched(&self) -> Result<bool> {
         match fs::read_dir(self.dir()) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e).at(self.dir()),
@@ -680,21 +822,19 @@ impl<'a> Tree<'a> {
 
     /// Makes the worktree if it isn't there: a new one, one whose making was interrupted, or one
     /// whose directory somebody has removed. The latter comes back as it was sent or committed.
-    pub fn make(&mut self, patience: Patience<'_>) -> Result<bool> {
+    pub fn make(&mut self, patience: Patience<'_>) -> Result<()> {
         if check_place(self.dir(), &self.repository).is_ok() {
-            return Ok(false);
+            return Ok(());
         }
         self.refuse_moved()?;
         if !self.is_untouched()? {
-            check_place(self.dir(), &self.repository).map_err(Error::unavailable)?;
+            self.check_place(patience)?;
         }
         let _shared = self.projects.hold(&self.project.name, &patience)?;
         let repository = self.repository.clone();
         let call = self.projects.git.nowhere(patience);
         let call = call.in_repository(&repository).holding(&self.lock.0);
-        // Forgets what git may still know about it. If it knows nothing, it says so.
-        let forget = ["worktree", "remove", "--force", "--force", "--"].map(OsStr::new);
-        call.run(forget.into_iter().chain([self.record.dir.as_os_str()]))?;
+        self.forget()?;
         let dot = self.dir().join(".git");
         gone(fs::remove_file(&dot), &dot)?;
         gone(fs::remove_dir(self.dir()), self.dir())?;
@@ -724,7 +864,6 @@ impl<'a> Tree<'a> {
             base,
             again: false,
         });
-        self.record.closing = false;
         self.save()?;
         let mut args: Vec<&OsStr> = args.map(OsStr::new).to_vec();
         if is_new {
@@ -734,196 +873,41 @@ impl<'a> Tree<'a> {
         args.push(OsStr::new(if is_new { &tip } else { &name }));
         call.run(args)?.or(Kind::Io, "make the worktree")?;
         // Only now the files, which can take long. If that ends early, it can go on.
-        let call = self.call(patience);
-        let done = call.run(["reset", "--quiet", "--hard"])?;
-        self.look_again(&done, patience)?;
-        Ok(true)
+        self.go_on(true, patience).map(|_| ())
     }
 
-    /// Fails while there is something in it that was never sent, or that git wouldn't remove.
-    pub fn check_closable(&mut self, patience: Patience<'_>) -> Result<()> {
-        self.refuse_running()?;
-        self.refuse_moved()?;
-        let branch = self.record.branch.clone();
-        let name = self.project.name.clone();
-        let refuse = |what: String| {
-            Err(Error::busy(format!(
-                "`{branch}` can't be closed, {what}. `rampe project send {name} {branch}` sends it"
-            )))
+    /// What the clone knows about this worktree, also if the directory is gone or has no `.git`.
+    pub fn admin(&self) -> Option<PathBuf> {
+        let all = self.repository.join("worktrees");
+        let all = fs::read_dir(all).ok()?.flatten().map(|entry| entry.path());
+        let all: Vec<_> = all.collect();
+        let place = |admin: &Path| {
+            let place = fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
+            admin.join(place.trim_end())
         };
-        let refs = self.projects.refs(&self.project.name, patience)?;
-        if check_place(self.dir(), &self.repository).is_err() {
-            // Somebody has removed the files. Their commits are still in the clone.
-            if !self.is_untouched()? {
-                let what = check_place(self.dir(), &self.repository);
-                let more = match self.record.closing {
-                    true => {
-                        ". Closing it was interrupted, and what is left there can be removed by hand"
-                    }
-                    false => "",
-                };
-                return what.map_err(|e| Error::unavailable(e + more));
-            }
-            let name = Side::new(&branch, self.record.number).name();
-            let commit = refs.local.get(&name).cloned();
-            let own = |commit: String| self.own(&commit, &refs, patience);
-            let (_, unsent) = commit.map_or(Ok((0, 0)), own)?;
-            return match unsent {
-                0 => Ok(()),
-                n => refuse(format!(
-                    "its files are gone, and {n} commits were never sent"
-                )),
-            };
-        }
-        self.settle(patience)?;
-        let (state, _) = self.check(patience)?;
-        let changed = state
-            .changed
-            .iter()
-            .map(|(path, _)| path)
-            .chain(&state.nested);
-        let changed: Vec<_> = changed.map(|path| shown(path)).collect();
-        if !changed.is_empty() {
-            return refuse(format!(
-                "it has changes that were not sent: {}",
-                some_of(changed)
-            ));
-        }
-        let head = state.commit.unwrap_or_default();
-        match self.own(&head, &refs, patience)?.1 {
-            0 => {}
-            1 => return refuse("a commit in it was never sent".to_owned()),
-            n => return refuse(format!("{n} commits in it were never sent")),
-        }
-        self.refuse_repositories(patience)
+        let is_it = |admin: &PathBuf| place(admin) == self.dir().join(".git");
+        // Git can have written down another place for it. A person can have a worktree of their
+        // own for a side branch, and that is there.
+        let can_be =
+            |admin: &PathBuf| is_on_side(admin, &self.record.branch) && !place(admin).exists();
+        let found = all.iter().find(|a| is_it(a));
+        found.or_else(|| all.iter().find(|a| can_be(a))).cloned()
     }
 
-    /// What is in a repository inside of this one, nobody has sent, and git would name only the
-    /// directory. Git itself removes no worktree with submodules.
-    fn refuse_repositories(&self, patience: Patience<'_>) -> Result<()> {
-        let branch = &self.record.branch;
-        let mut found = Vec::new();
-        for name in self.ignored(patience)? {
-            find_repositories(&self.dir().join(name), &mut found).at(self.dir())?;
+    /// Lets git forget the worktree. It does nothing to the directory, in which somebody can have
+    /// something by now.
+    pub fn forget(&self) -> Result<()> {
+        if let Some(admin) = self.admin() {
+            gone(disk::remove_tree(&admin), &admin)?;
+            // As git does it after the last one.
+            let _ = fs::remove_dir(self.repository.join("worktrees"));
         }
-        if !found.is_empty() {
-            let names = found.iter().map(|dir| shown(self.inside(dir)));
-            return Err(Error::busy(format!(
-                "`{branch}` can't be closed, there are repositories in it that git ignores, and they would be removed with all that is in them: {}. Move them somewhere else first",
-                some_of(names)
-            )));
-        }
-        let listed = self.call(patience).run(["ls-files", "-z", "--stage"])?;
-        let listed = listed.or(Kind::Io, "list its files")?;
-        let modules = listed.split(|b| *b == 0);
-        let modules = modules.filter(|line| line.starts_with(b"160000 "));
-        let modules = modules.filter_map(|line| line.splitn(2, |b| *b == b'\t').nth(1));
-        let modules = modules.map(|name| Path::new(OsStr::from_bytes(name)));
-        let modules: Vec<_> = modules
-            .filter(|name| self.dir().join(name).join(".git").exists())
-            .map(shown)
-            .collect();
-        let admin = admin_of(self.dir(), &self.repository);
-        if modules.is_empty() && !admin.is_some_and(|admin| admin.join("modules").exists()) {
-            return Ok(());
-        }
-        let modules = match modules.is_empty() {
-            true => "submodules".to_owned(),
-            false => format!("submodules ({})", some_of(modules)),
-        };
-        Err(Error::busy(format!(
-            "`{branch}` can't be closed, somebody has set up {modules} in it, and Rampe doesn't look into those. Save what you changed there, remove the folder {} yourself, and close it again",
-            self.dir().display()
-        )))
+        Ok(())
     }
 
-    fn inside<'p>(&self, path: &'p Path) -> &'p Path {
+    pub fn inside<'p>(&self, path: &'p Path) -> &'p Path {
         path.strip_prefix(self.dir()).unwrap_or(path)
     }
-
-    /// What git ignores in it. A directory with nothing else in it is one name.
-    fn ignored(&self, patience: Patience<'_>) -> Result<Vec<PathBuf>> {
-        let args = ["ls-files", "-z", "--others", "--ignored"];
-        let args = args.into_iter().chain(["--exclude-standard"]);
-        let args = args.chain(["--directory", "--no-empty-directory"]);
-        let out = self.call(patience).run(args)?;
-        let out = out.or(Kind::Io, "list what it ignores")?;
-        let names = out.split(|b| *b == 0).filter(|name| !name.is_empty());
-        Ok(names
-            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
-            .collect())
-    }
-
-    /// Removes it. Whoever calls this has asked [`check_closable`](Tree::check_closable).
-    pub fn close(&mut self, patience: Patience<'_>) -> Result<Closed> {
-        // All of it is there, or came from there. Nobody can tell once the record is gone.
-        let refs = self.projects.refs(&self.project.name, patience)?;
-        for (name, commit) in &refs.local {
-            if let Some(side) = Side::parse(name, &self.record.branch)
-                && refs.sent.get(name) != Some(commit)
-                && self.is_all_sent(commit, &refs, patience)?
-            {
-                self.note_sent(&side, commit, patience)?;
-            }
-        }
-        let is_here = check_place(self.dir(), &self.repository).is_ok();
-        let mut ignored = Vec::new();
-        let mut args = ["worktree", "remove"].map(OsStr::new).to_vec();
-        if is_here {
-            let names = self.ignored(patience)?;
-            ignored = names
-                .iter()
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect();
-            self.record.closing = true;
-            self.save()?;
-        } else {
-            args.push(OsStr::new("--force"));
-        }
-        args.extend([OsStr::new("--"), self.record.dir.as_os_str()]);
-        let call = self.repository_call(patience);
-        let done = call.run(args)?;
-        if is_here {
-            // Without force, git looks once more before it starts.
-            done.or(Kind::Busy, "remove the worktree")?;
-            if self.dir().exists() {
-                return Err(Error::busy(format!(
-                    "{} is still there, although git has removed it. Something new must be in it",
-                    self.dir().display()
-                )));
-            }
-        }
-        for name in [RECORD, super::open::LOG, super::open::LOG_BEFORE] {
-            let path = self.home.join(name);
-            gone(fs::remove_file(&path), &path)?;
-        }
-        Ok(Closed {
-            branch: self.record.branch.clone(),
-            dir: self.record.dir.clone(),
-            was_there: is_here,
-            ignored,
-        })
-    }
-}
-
-/// The directories that git takes for a repository, in `path` or below it.
-fn find_repositories(path: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
-    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-    if !is_dir(path) {
-        return Ok(());
-    }
-    let has = |name: &str| path.join(name).exists();
-    if has(".git") || (has("HEAD") && is_dir(&path.join("objects")) && is_dir(&path.join("refs"))) {
-        found.push(path.to_owned());
-        return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            find_repositories(&entry.path(), found)?;
-        }
-    }
-    Ok(())
 }
 
 /// The time that a file was changed last and its size, to see whether somebody is still at it.
@@ -965,7 +949,15 @@ mod tests {
         );
         assert_eq!(state.nested, [PathBuf::from("nested")]);
         assert_eq!(state.unmerged, [PathBuf::from("both of")]);
-        assert!(state.trouble("a").unwrap().contains("both of"));
+        let home = tempfile::tempdir().unwrap();
+        let trouble = state.trouble("a", home.path()).unwrap();
+        assert!(trouble.contains("both of"));
+
+        let module = entry(".M", "160000", "sub").replace("N...", "S.M.");
+        let staged = entry("A.", "160000", "new").replace("N...", "S...");
+        let state = parse_status((module + &staged).as_bytes()).unwrap();
+        assert_eq!(state.modules, [PathBuf::from("sub")]);
+        assert_eq!(state.changed, [(PathBuf::from("new"), ChangeKind::Added)]);
 
         let detached = parse_status(b"# branch.oid (initial)\0# branch.head (detached)\0").unwrap();
         assert_eq!((detached.commit, detached.head), (None, None));

@@ -10,7 +10,8 @@ use clap::Subcommand;
 use rampe_core::login::{self, SearchPath};
 use rampe_core::model::Id;
 use rampe_core::project::{
-    Address, Branch, Closed, Got, Offered, Opening, Patience, Project, Projects, Sending, Worktree,
+    Address, Agreed, Branch, Closed, Got, Offered, OnlyHere, Opening, Patience, Project, Projects,
+    Sending, Worktree, described as sizes, kept_text,
 };
 use rampe_core::run::Outcome;
 use rampe_core::store::Store;
@@ -98,14 +99,24 @@ pub enum Command {
     },
     /// Whether the window sends changes by itself when files have been quiet for a while.
     Auto { name: Id, switch: Switch },
-    /// Remove the worktree of a branch. Not while something in it was never sent.
+    /// Remove the worktree of a branch. Not while something in it was never sent. Asks if there is
+    /// something that git ignores.
     Close {
         name: Id,
         #[arg(allow_hyphen_values = true)]
         branch: String,
+        /// Also what git ignores, whatever it is.
+        #[arg(long)]
+        yes: bool,
     },
-    /// Remove a project with its clone and its worktrees. Not while something was never sent.
-    Remove { name: Id },
+    /// Remove a project with its clone and its worktrees. Not while something was never sent. Asks
+    /// if there is something that git ignores.
+    Remove {
+        name: Id,
+        /// Also what git ignores, whatever it is.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub fn project(store: &Store, command: Command, json: bool) -> Result<(Output, u8)> {
@@ -144,7 +155,7 @@ pub fn project(store: &Store, command: Command, json: bool) -> Result<(Output, u
             );
             Output::new(json!(project), text).and("done", &"added")
         }
-        Ready::Other(command) => return execute(&projects, command, &signals.stop, patience),
+        Ready::Other(command) => return execute(&projects, command, &signals, patience, json),
     };
     Ok((output, 0))
 }
@@ -190,8 +201,9 @@ impl From<Add> for Ready {
 fn execute(
     projects: &Projects,
     command: Command,
-    stop: &AtomicBool,
+    signals: &Signals,
     patience: Patience<'_>,
+    json: bool,
 ) -> Result<(Output, u8)> {
     let output = match command {
         Command::Add { .. } => unreachable!("done before"),
@@ -215,7 +227,7 @@ fn execute(
             name,
             branch,
             anyway,
-        } => return open(projects, &name, &branch, anyway, stop, patience),
+        } => return open(projects, &name, &branch, anyway, &signals.stop, patience),
         Command::Send {
             name,
             branch,
@@ -240,6 +252,10 @@ fn execute(
                 ),
                 false => text,
             };
+            for remark in &sent.remarks {
+                eprintln!("{}", output::printable(&output::continued(remark)));
+            }
+            let text = text + &kept(&sent.kept);
             let done = if sent.pushed { "sent" } else { "unchanged" };
             Output::new(json!(sent), text).and("done", &done)
         }
@@ -286,14 +302,32 @@ fn execute(
             };
             Output::new(json!(project), text)
         }
-        Command::Close { name, branch } => {
-            let closed = projects.close(&name, &branch, patience)?;
+        Command::Close { name, branch, yes } => {
+            let agreed = match yes {
+                true => Vec::new(),
+                false => agree(projects, &name, Some(&branch), signals, patience, json)?,
+            };
+            let agreed = if yes {
+                Agreed::ToAll
+            } else {
+                Agreed::To(&agreed)
+            };
+            let closed = projects.close(&name, &branch, agreed, patience)?;
             Output::new(json!(closed), closed_text(&closed))
                 .and("project", &name)
                 .and("done", &"closed")
         }
-        Command::Remove { name } => {
-            let closed = projects.remove(&name, patience)?;
+        Command::Remove { name, yes } => {
+            let agreed = match yes {
+                true => Vec::new(),
+                false => agree(projects, &name, None, signals, patience, json)?,
+            };
+            let agreed = if yes {
+                Agreed::ToAll
+            } else {
+                Agreed::To(&agreed)
+            };
+            let closed = projects.remove(&name, agreed, patience)?;
             let mut text: String = closed.iter().map(closed_text).collect();
             text += &format!("removed the project `{name}`. What was sent is at the remote\n");
             let json = json!({"project": name, "done": "removed", "closed": closed});
@@ -301,6 +335,36 @@ fn execute(
         }
     };
     Ok((output, 0))
+}
+
+/// Asks whether what is nowhere else may go. Nothing is asked if there is nothing like that.
+fn agree(
+    projects: &Projects,
+    name: &Id,
+    branch: Option<&str>,
+    signals: &Signals,
+    patience: Patience<'_>,
+    json: bool,
+) -> Result<Vec<OnlyHere>> {
+    let all = projects.before_closing(name, branch, patience)?;
+    if all.is_empty() {
+        return Ok(all);
+    }
+    let what = format!(
+        "this was never sent, because git ignores it or it is a repository of its own: {}",
+        sizes(&all)
+    );
+    if json || !std::io::stdin().is_terminal() {
+        return Err(Error::busy(format!(
+            "{what}. Nothing was removed. With --yes it goes too"
+        )));
+    }
+    // Ctrl-C ends the question.
+    signals.let_go();
+    let question = format!("{what}\n\nRemove it from this computer?");
+    let answer = ask(&output::printable(&question), json);
+    signals.hold();
+    answer.map(|()| all)
 }
 
 fn described(project: &Project) -> String {
@@ -426,9 +490,22 @@ fn status(
         if trees.is_empty() {
             text += &format!("{}: nothing is open\n", project.name);
         }
-        text.extend(trees.iter().map(tree_text));
+        let mut shown = Vec::new();
+        for tree in &trees {
+            let ignored = projects.only_here(&project.name, &tree.branch, patience)?;
+            text += &tree_text(tree);
+            if !ignored.is_empty() {
+                text += &format!(
+                    "  only on this computer, git ignores it: {}\n",
+                    some_sizes(&ignored)
+                );
+            }
+            let mut json = json!(tree);
+            json["ignored"] = json!(ignored);
+            shown.push(json);
+        }
         let mut json = json!(project);
-        json["worktrees"] = json!(trees);
+        json["worktrees"] = json!(shown);
         json["error"] = json!(error);
         documents.push(json);
     }
@@ -443,6 +520,22 @@ fn status(
         json!({"projects": documents, "unreadable": unreadable}),
         text,
     ))
+}
+
+fn some_sizes(all: &[OnlyHere]) -> String {
+    let some = &all[..all.len().min(MOST_NAMED)];
+    match all.len() - some.len() {
+        0 => sizes(some),
+        more => format!("{} and {more} more, --json names them all", sizes(some)),
+    }
+}
+
+/// Where Rampe has put files of the person's.
+fn kept(files: &[PathBuf]) -> String {
+    match files.is_empty() {
+        true => String::new(),
+        false => format!("{}\n", kept_text(files)),
+    }
 }
 
 /// A few lines about a worktree.
@@ -494,6 +587,9 @@ fn tree_text(tree: &Worktree) -> String {
             "{} on the branch, `rampe project get {project} {branch}` brings them in",
             counted(new, "new commit")
         )),
+    }
+    if !tree.kept.is_empty() {
+        line(&kept_text(&tree.kept));
     }
     let files: BTreeMap<_, _> = tree.files.iter().collect();
     for (to, placed) in files {
@@ -556,7 +652,13 @@ fn closed_text(closed: &Closed) -> String {
             names.join(", ")
         );
     }
-    text
+    if !closed.saved_since.is_empty() {
+        text += &format!(
+            "somebody has saved something in {dir} since, and that is still there: {}\n",
+            closed.saved_since.join(", ")
+        );
+    }
+    text + &kept(&closed.kept)
 }
 
 fn open(

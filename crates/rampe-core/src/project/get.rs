@@ -8,7 +8,7 @@ use crate::model::Id;
 use super::git::{Patience, text};
 use super::names::Side;
 use super::send::check_identity;
-use super::tree::{Moving, State, Tree, shown, some_of};
+use super::tree::{Moving, Tree};
 use super::{Projects, is_commit, not_a_branch};
 
 /// What came of getting.
@@ -44,9 +44,17 @@ impl Projects {
     pub fn get_new(&self, name: &Id, branch: &str, patience: Patience<'_>) -> Result<Got> {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
-        tree.settle(patience)?;
-        self.fetch_for(name, branch, None, patience)?;
-        tree.get(patience)
+        // It still has the files of before in its memory, and would save them over the new ones.
+        if tree.is_running()? {
+            return Err(Error::busy(format!(
+                "`{branch}` is still open. Close it first, then get the new commits"
+            )));
+        }
+        let done = tree.settle(patience).and_then(|_| {
+            self.fetch_for(name, branch, None, patience)?;
+            tree.get(patience)
+        });
+        tree.telling(done)
     }
 
     /// Fetches, and puts the worktree on a new side branch at the tip of its branch. The one before
@@ -55,31 +63,15 @@ impl Projects {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
         tree.refuse_running()?;
-        tree.settle(patience)?;
-        self.fetch_for(name, branch, None, patience)?;
-        tree.again(patience)
+        let done = tree.settle(patience).and_then(|_| {
+            self.fetch_for(name, branch, None, patience)?;
+            tree.again(patience)
+        });
+        tree.telling(done)
     }
 }
 
 impl Tree<'_> {
-    /// The person's changes have to be in a commit before the files change.
-    fn refuse_changes(&self, state: &State) -> Result<String> {
-        let changed = state
-            .changed
-            .iter()
-            .map(|(path, _)| path)
-            .chain(&state.nested);
-        let changed: Vec<_> = changed.map(|path| shown(path)).collect();
-        let (name, branch) = (&self.project.name, &self.record.branch);
-        match (&state.commit, changed.is_empty()) {
-            (Some(head), true) => Ok(head.clone()),
-            _ => Err(Error::busy(format!(
-                "there are changes that were not sent: {}. Send them first with `rampe project send {name} {branch}`",
-                some_of(changed)
-            ))),
-        }
-    }
-
     fn get(&mut self, patience: Patience<'_>) -> Result<Got> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         let branch = self.record.branch.clone();
@@ -91,9 +83,15 @@ impl Tree<'_> {
         let (state, side) = self.check(patience)?;
         let there = state.commit.clone().unwrap_or_default();
         if self.is_ancestor(&tip, &there, patience)? {
-            return Ok(Got::Unchanged);
+            // What somebody else has begun to get is there only now.
+            return Ok(match self.arrived {
+                None => Got::Unchanged,
+                Some(_) if self.own(&there, &refs, patience)?.0 == 0 => Got::Moved,
+                Some(_) => Got::Merged,
+            });
         }
-        let head = self.refuse_changes(&state)?;
+        self.refuse_changes(&state)?;
+        let head = there;
         let moving = |to: String| Moving {
             from: Some(head.clone()),
             to,
@@ -160,7 +158,8 @@ impl Tree<'_> {
             return Err(not_a_branch(&self.project, &branch));
         };
         let (state, side) = self.check(patience)?;
-        let head = self.refuse_changes(&state)?;
+        self.refuse_changes(&state)?;
+        let head = state.commit.unwrap_or_default();
         let before = side.name();
         if head == tip {
             return Ok(Again {

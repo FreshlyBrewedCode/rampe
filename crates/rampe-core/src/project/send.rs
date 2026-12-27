@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -47,6 +47,11 @@ pub struct Sent {
     pub pushed: bool,
     /// The person's words went nowhere, because there was nothing new to commit with them.
     pub message_unused: bool,
+    /// What they should know besides, such as new files that somebody else had begun to get.
+    pub remarks: Vec<String>,
+    /// Files of the person's that this has put next to the worktree, see
+    /// [`Worktree::kept`](super::Worktree::kept).
+    pub kept: Vec<PathBuf>,
 }
 
 impl Projects {
@@ -59,18 +64,62 @@ impl Projects {
         sending: Sending<'_>,
         patience: Patience<'_>,
     ) -> Result<Sent> {
+        self.send_as(name, branch, sending, true, patience)
+    }
+
+    /// Without `is_asked` nobody hears of a remark, so what needs one isn't sent.
+    pub(super) fn send_as(
+        &self,
+        name: &Id,
+        branch: &str,
+        sending: Sending<'_>,
+        is_asked: bool,
+        patience: Patience<'_>,
+    ) -> Result<Sent> {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
-        tree.settle(patience)?;
-        tree.send(sending, patience)
+        let done = tree
+            .settle(patience)
+            .and_then(|_| tree.send(sending, is_asked, patience));
+        tree.telling(done)
     }
 }
 
 impl Tree<'_> {
-    pub fn send(&mut self, sending: Sending<'_>, patience: Patience<'_>) -> Result<Sent> {
+    fn send(
+        &mut self,
+        sending: Sending<'_>,
+        is_asked: bool,
+        patience: Patience<'_>,
+    ) -> Result<Sent> {
         let (state, side) = self.check(patience)?;
+        self.refuse_modules(&state)?;
         let mut head = state.commit.clone().ok_or_else(super::busy)?;
         let mut files = 0;
+        let refs = self.projects.refs(&self.project.name, patience)?;
+        self.refuse_half(&head, patience)?;
+        let old = self.old_again(&state, &refs, patience)?;
+        let mut remarks = Vec::new();
+        if let Some(count) = self.arrived.filter(|count| *count > 0) {
+            remarks.push(format!(
+                "getting the new commits of `{}` was interrupted before, and its {count} files are here now",
+                self.record.branch
+            ));
+        }
+        if !old.is_empty() {
+            let told = old.iter().map(|path| shown(path));
+            self.record.told.extend(told);
+            let old = format!(
+                "nothing is left of what the branch has changed last in {}. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again",
+                self.named(old)
+            );
+            if !is_asked {
+                return Err(Error::busy(format!(
+                    "this isn't sent by itself, because {old}. If it is meant so, send it"
+                )));
+            }
+            remarks.push(old);
+        }
         let words = sending.message.map(str::trim).filter(|m| !m.is_empty());
         if !state.changed.is_empty() || !state.nested.is_empty() {
             self.check_sendable(&state, sending.large)?;
@@ -115,7 +164,6 @@ impl Tree<'_> {
                 head = text(&now.or(Kind::Io, "read the new commit")?);
             }
         }
-        let refs = self.projects.refs(&self.project.name, patience)?;
         let (_, unsent) = self.own(&head, &refs, patience)?;
         let (side, pushed) = match unsent {
             0 => (side, false),
@@ -131,6 +179,8 @@ impl Tree<'_> {
                 (side, true)
             }
         };
+        self.record.half.clear();
+        self.save()?;
         Ok(Sent {
             project: self.project.name.clone(),
             branch: self.record.branch.clone(),
@@ -139,6 +189,8 @@ impl Tree<'_> {
             files,
             pushed,
             message_unused: words.is_some() && files == 0,
+            remarks,
+            kept: self.kept.clone(),
         })
     }
 
@@ -146,7 +198,7 @@ impl Tree<'_> {
         if !state.nested.is_empty() {
             return Err(Error::invalid(format!(
                 "{} has a repository of its own in it, and git would send only its name. Move it somewhere else",
-                some_of(state.nested.iter().map(|path| shown(path)))
+                self.named(&state.nested)
             )));
         }
         if large {
@@ -161,7 +213,7 @@ impl Tree<'_> {
         match large.is_empty() {
             true => Ok(()),
             false => Err(Error::invalid(format!(
-                "nothing was sent, because of files over {}: {}. Git keeps them for ever. Add them to `.gitignore`, or send them with --large",
+                "nothing was sent, because of files over {}: {}. Git keeps them for ever. --large sends them all the same. A file that you add to `.gitignore` is not sent and stays on this computer only, until the folder is closed",
                 size_text(LARGE),
                 large.join(", ")
             ))),

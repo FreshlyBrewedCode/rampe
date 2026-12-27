@@ -36,6 +36,9 @@ const OLDEST: (u32, u32) = (2, 38);
 /// program that opens a window about them each time.
 const REST: Duration = Duration::from_secs(60);
 
+/// How long git may take to say which version it is.
+const TRY_TIME: Duration = Duration::from_secs(20);
+
 /// How long git may take to end after it was asked to. It removes its own lock files then.
 const STOP_TIME: Duration = Duration::from_secs(5);
 
@@ -106,10 +109,6 @@ impl Answer {
         self.status.success()
     }
 
-    pub fn has_words(&self) -> bool {
-        !self.words.is_empty()
-    }
-
     /// What it printed, or an error with its own words after ours.
     pub fn or(self, kind: Kind, what: &str) -> Result<Vec<u8>> {
         match self.status.success() {
@@ -162,6 +161,17 @@ enum Place<'a> {
     /// repository that it only finds.
     Repository(&'a Path),
     Tree(&'a Path),
+    Apart(Apart<'a>),
+}
+
+/// What git knows about a worktree, together with files that are somewhere else.
+#[derive(Clone, Copy)]
+pub(super) struct Apart<'a> {
+    /// The directory in the clone that is about the worktree.
+    pub admin: &'a Path,
+    pub files: &'a Path,
+    /// In place of the index of the worktree.
+    pub index: Option<&'a Path>,
 }
 
 impl Git {
@@ -195,7 +205,7 @@ impl Git {
         }
         let is_apples = cfg!(target_os = "macos") && program == Path::new("/usr/bin/git");
         let tools = is_apples.then_some(Path::new("/usr/bin/xcode-select"));
-        let wrong = try_out(program, tools, self.path.dirs()).err();
+        let wrong = try_out(program, tools, self.path.dirs(), TRY_TIME).err();
         *tried = Some((Instant::now(), wrong.clone()));
         wrong.map_or(Ok(program), Err)
     }
@@ -228,6 +238,11 @@ impl<'a> Call<'a> {
         Call { place, ..self }
     }
 
+    pub fn apart(self, apart: Apart<'a>) -> Self {
+        let place = Place::Apart(apart);
+        Call { place, ..self }
+    }
+
     pub fn holding(self, lock: &'a File) -> Self {
         let held = Some(lock);
         Call { held, ..self }
@@ -247,10 +262,11 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// The worktree that it is in.
+    /// Where the files are.
     pub fn dir(&self) -> Option<&'a Path> {
         match self.place {
             Place::Tree(dir) => Some(dir),
+            Place::Apart(apart) => Some(apart.files),
             _ => None,
         }
     }
@@ -269,8 +285,25 @@ impl<'a> Call<'a> {
             Place::Nowhere => git.current_dir("/"),
             Place::Repository(dir) => git.current_dir(dir).arg("--git-dir").arg(dir),
             Place::Tree(dir) => git.current_dir(dir),
+            Place::Apart(apart) => {
+                if let Some(index) = apart.index {
+                    git.env("GIT_INDEX_FILE", index);
+                }
+                git.current_dir(apart.files)
+                    .arg("--git-dir")
+                    .arg(apart.admin)
+                    .arg("--work-tree")
+                    .arg(apart.files)
+                    // Nobody watches these files, and there is no submodule among them.
+                    .args(["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"])
+                    .args(["-c", "submodule.recurse=false"])
+            }
         };
         git.args(["--no-pager", "--literal-pathspecs"])
+            // Git would tidy up in the background, while the next command already works in the
+            // same clone. Version 2.54.0 loses commits that way. The clone is set up like this
+            // too, for whoever uses git in a worktree.
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             // Somebody can have switched off that git tells of new files. Then they would be lost.
             .args(["-c", "status.showUntrackedFiles=all"])
             // Slower than this for a minute is not coming.
@@ -462,7 +495,7 @@ fn how_to_install(words: &str) -> &'static str {
 
 /// Whether this is a git that projects can use. `tools` tells for the one that comes with a Mac
 /// whether there is anything behind it, and opens no window about that.
-fn try_out(program: &Path, tools: Option<&Path>, path: &OsStr) -> Result<()> {
+fn try_out(program: &Path, tools: Option<&Path>, path: &OsStr, limit: Duration) -> Result<()> {
     let wrong = |why: &str| {
         let hint = how_to_install(why);
         Err(Error::unavailable(format!(
@@ -475,7 +508,20 @@ fn try_out(program: &Path, tools: Option<&Path>, path: &OsStr) -> Result<()> {
     let run = |program: &Path, arg: &str| {
         let mut command = Command::new(program);
         command.arg(arg).env("PATH", path).stdin(Stdio::null());
-        command.output()
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.process_group(0).spawn()?;
+        let end = Instant::now() + limit;
+        while child.try_wait()?.is_none() {
+            if Instant::now() > end {
+                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                let _ = child.wait();
+                let seconds = limit.as_secs();
+                let why = format!("nothing for {seconds} seconds, so it was stopped");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        child.wait_with_output()
     };
     if let Some(tools) = tools
         && !run(tools, "-p").is_ok_and(|output| output.status.success())
@@ -508,9 +554,13 @@ fn try_out(program: &Path, tools: Option<&Path>, path: &OsStr) -> Result<()> {
 fn about_lock(words: &str) -> Option<String> {
     let (_, name) = words.split_once("Unable to create '")?;
     let (name, _) = name.split_once(".lock': File exists")?;
-    Some(format!(
-        "{name}.lock is in the way. A git that is at work there has made it, or one that was ended before it was done. If no git is at work there and this doesn't go away, delete that file and try again."
-    ))
+    Some(in_the_way(&format!("{name}.lock")))
+}
+
+pub(super) fn in_the_way(lock: &str) -> String {
+    format!(
+        "{lock} is in the way. A git that is at work there has made it, or one that was ended before it was done. If no git is at work there and this doesn't go away, delete that file and try again."
+    )
 }
 
 /// Git can only use a login that it has already.
@@ -680,8 +730,10 @@ mod tests {
             path
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let try_out =
-            |git: &Path, tools: Option<&Path>| try_out(git, tools, &path).map_err(|e| e.message);
+        let try_out = |git: &Path, tools: Option<&Path>| {
+            let limit = Duration::from_secs(1);
+            try_out(git, tools, &path, limit).map_err(|e| e.message)
+        };
         let good = program("good", "echo 'git version 2.39.5 (Apple Git-154)'");
         assert_eq!(try_out(&good, None), Ok(()));
         let old = program("old", "echo git version 2.30.1");
@@ -696,6 +748,9 @@ mod tests {
         assert!(try_out(&window, Some(&no)).is_err());
         assert!(!mark.exists());
         assert_eq!(try_out(&good, Some(&yes)), Ok(()));
+        // One that hangs is not waited for.
+        let hangs = program("hangs", "sleep 60");
+        assert!(try_out(&hangs, None).unwrap_err().contains("stopped"));
     }
 
     #[test]
