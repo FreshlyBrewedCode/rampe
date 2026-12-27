@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{At, Error, Kind, Result};
+use crate::error::{At, Error, Kind, Misfit, Result};
 use crate::files as disk;
 use crate::manifest::{CheckoutFile, Manifest};
 use crate::model::{PlainPath, Target, size_text};
@@ -158,15 +158,16 @@ impl Tree<'_> {
                     (nearest, Fit::Other)
                 }
                 Err((why, nearest)) => {
-                    let nearest = nearest.map_or_else(String::new, |nearest| {
-                        format!(
-                            " with the nearest one, {}",
-                            ReleaseRef::from(&nearest.release)
-                        )
+                    let nearest = nearest.map(|nearest| ReleaseRef::from(&nearest.release));
+                    let with = nearest.as_ref().map_or_else(String::new, |nearest| {
+                        format!(" with the nearest one, {nearest}")
                     });
-                    return Err(Error::unavailable(format!(
-                        "{to} isn't in git, and no release has one that fits: {why}. `rampe sync` asks for new releases, and --anyway opens it{nearest}"
-                    )));
+                    let error = Error::unavailable(format!(
+                        "{to} isn't in git, and no release has one that fits: {why}. `rampe sync` asks for new releases, and --anyway opens it{with}"
+                    ));
+                    let file = to.to_string();
+                    let misfit = Some(Box::new(Misfit { file, why, nearest }));
+                    return Err(Error { misfit, ..error });
                 }
             };
             let name = ReleaseRef::from(&candidate.release);

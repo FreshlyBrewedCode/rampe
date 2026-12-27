@@ -23,6 +23,7 @@ mod get;
 mod git;
 mod moving;
 mod names;
+mod news;
 mod open;
 mod send;
 mod swap;
@@ -52,7 +53,8 @@ pub use closing::{Agreed, Closed, OnlyHere, described, going_text};
 pub use files::{Fit, Placed};
 pub use get::{Again, Got};
 pub use git::Patience;
-pub use open::{Offered, Opened, Opening};
+pub use news::NewCommit;
+pub use open::{HowToOpen, Offered, Opened, Opening};
 pub use send::{LARGE, Sending, Sent};
 pub use tree::{Change, ChangeKind, Worktree, kept_text};
 pub use watch::{Pace, Seen, Watched, Watcher};
@@ -205,6 +207,11 @@ impl Projects {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Whether somebody has added any. Without a git, for whoever would only look for one then.
+    pub fn are_there(store: &Store) -> Result<bool> {
+        Ok(!disk::names(&store.root().join("projects"))?.is_empty())
     }
 
     fn home(&self) -> PathBuf {
@@ -450,6 +457,12 @@ impl Projects {
                 "the repository has a branch whose name this disk can't tell from `{branch}`, because they differ only in upper and lower case or in how a letter is written. One of the two needs another name"
             ))),
         }
+    }
+
+    /// When the remote was asked last, by whoever did that.
+    pub fn fetched(&self, name: &Id) -> Option<Timestamp> {
+        let meta = fs::metadata(self.repository(name).join("FETCH_HEAD")).ok()?;
+        disk::modified(&meta)
     }
 
     fn refs(&self, name: &Id, patience: Patience<'_>) -> Result<Refs> {

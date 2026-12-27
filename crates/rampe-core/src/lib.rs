@@ -95,4 +95,4 @@ pub mod sync;
 pub mod token;
 pub mod worktree;
 
-pub use error::{Error, Kind, Result, TokenTrouble};
+pub use error::{Error, Kind, Misfit, Result, TokenTrouble};

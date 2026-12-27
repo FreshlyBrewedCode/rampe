@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use rampe_core::error::Kind;
 use rampe_core::login::SearchPath;
-use rampe_core::model::Id;
+use rampe_core::model::{Id, Target};
 use rampe_core::project::{
-    Address, Agreed, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched, Watcher,
+    Address, Agreed, ChangeKind, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched,
+    Watcher,
 };
 use rampe_core::store::Store;
 
@@ -483,4 +484,144 @@ fn only_what_somebody_has_agreed_to_goes() {
         .projects
         .remove(&id(), Agreed::To(&[]), patience())
         .unwrap();
+}
+
+/// A manifest that says how to open its branch on `target`.
+fn manifest(target: &str, more: &str) -> String {
+    format!(
+        "[app]\nid = \"game\"\nname = \"Game\"\n[build.{target}]\noutput = \"out\"\n\
+         [[action]]\nid = \"play\"\nlabel = \"Play\"\nrun.{target}.command = [\"app\"]\n{more}"
+    )
+}
+
+fn checkout(target: &str) -> String {
+    format!("[checkout]\nlabel = \"Open in Godot\"\nopen.{target}.command = [\"tools/edit\"]\n")
+}
+
+#[test]
+fn a_commit_says_how_it_is_opened() {
+    let scene = Scene::new();
+    let here = Target::current();
+    let here = here.as_str();
+    let foreign = match here {
+        "macos-arm64" => "linux-x86_64",
+        _ => "macos-arm64",
+    };
+    let mut commits = Vec::new();
+    for text in [
+        manifest(here, &checkout(here)),
+        manifest(here, ""),
+        manifest(foreign, &checkout(foreign)),
+        "[app\n".to_owned(),
+        "#".repeat(1024 * 1024 + 1),
+    ] {
+        fs::write(scene.path("agent/rampe.toml"), text).unwrap();
+        scene.push("Another manifest");
+        commits.push(git(&scene.path("agent"), &["rev-parse", "HEAD"]));
+    }
+    commits.push(git(&scene.path("agent"), &["rev-parse", "HEAD~5"]));
+    scene.projects.fetch(&id(), patience()).unwrap();
+    let unknown = "0a".repeat(20);
+    let mut asked: Vec<&str> = commits.iter().map(String::as_str).collect();
+    asked.extend([unknown.as_str(), "--all", "HEAD\nHEAD"]);
+    let how = scene
+        .projects
+        .how_to_open(&id(), &asked, patience())
+        .unwrap();
+    assert_eq!(how.len(), commits.len(), "nothing about what isn't here");
+    assert_eq!(how[&commits[0]], Ok("Open in Godot".to_owned()));
+    let whys = [
+        "has no [checkout]",
+        &format!("has no [checkout.open.{here}]"),
+        "can't be read",
+        "far too long",
+        "has no rampe.toml at its top",
+    ];
+    for (commit, why) in commits[1..].iter().zip(whys) {
+        let said = how[commit].as_ref().unwrap_err();
+        assert!(said.contains(why), "{why}: {said}");
+    }
+    let nothing = scene.projects.how_to_open(&id(), &[], patience());
+    assert!(nothing.unwrap().is_empty());
+
+    // In a worktree it is what the files say now, whatever is in the commit.
+    let dir = scene.make();
+    let how = || {
+        let tree = scene.projects.status(&id(), "main", patience()).unwrap();
+        scene.projects.how_to_open_tree(&tree)
+    };
+    assert!(how().unwrap_err().contains("larger than"));
+    fs::write(dir.join("rampe.toml"), manifest(here, &checkout(here))).unwrap();
+    assert_eq!(how(), Ok("Open in Godot".to_owned()));
+    fs::remove_file(dir.join("rampe.toml")).unwrap();
+    assert!(how().unwrap_err().contains("has no rampe.toml"));
+}
+
+#[test]
+fn a_page_can_say_what_is_new_and_when_something_went_out() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    let status = || scene.projects.status(&id(), "main", patience()).unwrap();
+    let new = || {
+        let new = scene.projects.new_commits(&status(), 2, patience());
+        let subjects = new.unwrap().into_iter().map(|c| (c.author, c.subject));
+        subjects.collect::<Vec<_>>()
+    };
+    let sent_at = || scene.projects.sent_at(&status());
+    assert_eq!((sent_at(), new()), (None, Vec::new()));
+    fs::write(dir.join("mine.txt"), "mine\n").unwrap();
+    let send = || {
+        let sent = scene
+            .projects
+            .send(&id(), "main", Sending::default(), patience());
+        sent.unwrap()
+    };
+    assert!(send().pushed);
+    let last = sent_at().unwrap();
+    // Nothing more goes out, so that stays the last time.
+    assert!(!send().pushed);
+    assert_eq!(sent_at(), Some(last));
+
+    // The person's own commits are not among the new ones.
+    let subjects = ["One", "Two | with a bar", "Three"];
+    for subject in subjects {
+        fs::write(scene.path("agent/b.txt"), subject).unwrap();
+        scene.push(subject);
+    }
+    assert_eq!(new(), [], "nobody has asked the remote");
+    scene.projects.fetch(&id(), patience()).unwrap();
+    assert!(scene.projects.fetched(&id()).is_some());
+    let agent = |subject: &str| ("Agent".to_owned(), subject.to_owned());
+    assert_eq!(new(), [agent("Three"), agent("Two | with a bar")]);
+    assert_eq!(status().new, 3);
+    let files = || {
+        let files = scene.projects.new_files(&status(), patience()).unwrap();
+        let files = files.into_iter().map(|file| (file.path, file.kind));
+        files.collect::<Vec<_>>()
+    };
+    // Not what the person has added.
+    let added = |path: &str| (path.to_owned(), ChangeKind::Added);
+    assert_eq!(files(), [added("b.txt")]);
+    let get = || scene.projects.get_new(&id(), "main", patience()).unwrap();
+    assert_eq!(get(), Got::Merged);
+    assert_eq!((new(), files()), (Vec::new(), Vec::new()));
+
+    // One without own commits, and names that git would put into quotes.
+    scene
+        .projects
+        .send(&id(), "main", Sending::default(), patience())
+        .unwrap();
+    scene.projects.again(&id(), "main", patience()).unwrap();
+    fs::remove_file(scene.path("agent/b.txt")).unwrap();
+    fs::write(scene.path("agent/a.txt"), "other\n").unwrap();
+    fs::write(scene.path("agent/ä\tc"), "").unwrap();
+    scene.push("All kinds");
+    scene.projects.fetch(&id(), patience()).unwrap();
+    let file = |path: &str, kind| (path.to_owned(), kind);
+    let kinds = [
+        file("a.txt", ChangeKind::Changed),
+        file("b.txt", ChangeKind::Removed),
+        file("ä\tc", ChangeKind::Added),
+    ];
+    assert_eq!(files(), kinds);
 }
