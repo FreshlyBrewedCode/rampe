@@ -92,6 +92,8 @@ impl Tree<'_> {
         }
         self.refuse_changes(&state)?;
         let head = there;
+        // Once it is merged, nobody can tell any more what is missing.
+        self.refuse_half(&head, "changed", patience)?;
         let moving = |to: String| Moving {
             from: Some(head.clone()),
             to,

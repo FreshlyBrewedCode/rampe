@@ -61,6 +61,9 @@ pub(super) struct Record {
     /// With what git calls the version that the branch had then.
     #[serde(default)]
     pub noticed: BTreeMap<String, String>,
+    /// Remarks about something that was sent, for as long as nobody has heard them.
+    #[serde(default)]
+    pub unsaid: Vec<String>,
     /// What came from a release, by where it is in the worktree.
     #[serde(default)]
     pub placed: BTreeMap<String, Placed>,
@@ -786,6 +789,7 @@ impl<'a> Tree<'a> {
             half: Vec::new(),
             changes: Vec::new(),
             noticed: BTreeMap::new(),
+            unsaid: Vec::new(),
             placed: BTreeMap::new(),
             placing: None,
         };

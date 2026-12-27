@@ -36,7 +36,8 @@ fn versions(call: &Call<'_>, from: &str, to: &str) -> Result<Versions> {
 impl Tree<'_> {
     /// Fails if files are half way between two commits, because somebody has committed them while
     /// Rampe was interrupted. Whoever took that over would undo what the other half is about.
-    pub fn refuse_half(&self, head: &str, patience: Patience<'_>) -> Result<()> {
+    /// `done` is what doesn't happen because of it.
+    pub fn refuse_half(&self, head: &str, done: &str, patience: Patience<'_>) -> Result<()> {
         let call = self.call(patience);
         for half in &self.record.half {
             let has = |commit: &str| self.is_ancestor(commit, head, patience);
@@ -69,11 +70,15 @@ impl Tree<'_> {
                 None => false,
             };
             let mut sides = Vec::new();
+            let mut only_mine = mine.clone();
             if has_base && !had_base {
                 sides.push((&half.base, &theirs, &mine));
+                // Of a file that both have changed, only one version can be asked for.
+                only_mine.retain(|name, _| !theirs.contains_key(name));
             }
-            if has_from && half.again && !(has_base && !had_base) {
-                sides.push((half.from.as_ref().unwrap_or(&half.base), &mine, &theirs));
+            if has_from && half.again {
+                let from = half.from.as_ref().unwrap_or(&half.base);
+                sides.push((from, &only_mine, &theirs));
             }
             for (commit, wanted, others) in sides {
                 let names: Vec<&Path> = wanted.keys().map(PathBuf::as_path).collect();
@@ -111,7 +116,7 @@ impl Tree<'_> {
                     continue;
                 };
                 return Err(Error::busy(format!(
-                    "nothing was sent, because somebody has used git in {} while the files of `{}` were half way between two commits, and now {what}. Then send again",
+                    "nothing was {done}, because somebody has used git in {} while the files of `{}` were half way between two commits, and now {what}. Then try again",
                     self.dir().display(),
                     self.record.branch,
                 )));

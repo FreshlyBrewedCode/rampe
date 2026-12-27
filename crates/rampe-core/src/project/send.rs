@@ -97,10 +97,10 @@ impl Tree<'_> {
         let mut head = state.commit.clone().ok_or_else(super::busy)?;
         let mut files = 0;
         let refs = self.projects.refs(&self.project.name, patience)?;
-        self.refuse_half(&head, patience)?;
+        self.refuse_half(&head, "sent", patience)?;
         self.refuse_inner(&head, patience)?;
         let old = self.old_again(&state, &refs, patience)?;
-        let mut remarks = Vec::new();
+        let mut remarks = self.record.unsaid.clone();
         if let Some(count) = self.arrived.filter(|count| *count > 0) {
             remarks.push(format!(
                 "getting the new commits of `{}` was interrupted before, and its {count} files are here now",
@@ -108,20 +108,24 @@ impl Tree<'_> {
             ));
         }
         if !old.is_empty() {
-            let noticed = old
-                .iter()
-                .map(|(path, object)| (shown(path), object.clone()));
-            self.record.noticed.extend(noticed);
-            let old = format!(
+            let words = format!(
                 "nothing is left of what the branch has changed last in {}. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again",
                 self.named(old.keys())
             );
             if !is_asked {
                 return Err(Error::busy(format!(
-                    "this isn't sent by itself, because {old}. If it is meant so, send it"
+                    "this isn't sent by itself, because {words}. If it is meant so, send it"
                 )));
             }
-            remarks.push(old);
+            let noticed = old
+                .iter()
+                .map(|(path, object)| (shown(path), object.clone()));
+            self.record.noticed.extend(noticed);
+            remarks.push(words);
+        }
+        if remarks != self.record.unsaid {
+            self.record.unsaid.clone_from(&remarks);
+            self.save()?;
         }
         let words = sending.message.map(str::trim).filter(|m| !m.is_empty());
         if !state.changed.is_empty() || !state.nested.is_empty() {
@@ -183,6 +187,9 @@ impl Tree<'_> {
             }
         };
         self.record.half.clear();
+        if is_asked {
+            self.record.unsaid.clear();
+        }
         self.save()?;
         Ok(Sent {
             project: self.project.name.clone(),

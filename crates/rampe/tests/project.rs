@@ -1883,6 +1883,26 @@ fn what_is_saved_while_files_change_is_merged_or_kept() {
         assert_eq!(changed.trim(), "M world.txt", "{point} {script}");
         fs::remove_file(scene.path("agent/once")).unwrap();
     }
+    // One program still writes into the old file, and an editor saves another one in its place.
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let world = format!("{tree}/world.txt");
+    scene.open("look", "true");
+    scene.write("agent/world.txt", new);
+    scene.push("Theirs");
+    let late = format!("echo late >> {stage}/new/world.txt; kill -9 $PPID");
+    let get = ["get", "game", "look"];
+    assert_eq!(
+        scene
+            .at_point("traded", "world.txt", &late, &get)
+            .status
+            .code(),
+        None
+    );
+    scene.write(&world, &format!("mine\n{old}"));
+    scene.json(0, &get);
+    assert_eq!(scene.read(&world), format!("mine\n{new}late\n"));
+
     // The same line, so nobody can merge that.
     for point in ["before", "traded", "after"] {
         let scene = Scene::new();
@@ -2039,6 +2059,31 @@ fn a_commit_that_undoes_something_is_not_sent() {
     scene.fails(8, &["send", "game", "look"], words);
     fs::remove_file(scene.path(&format!("{tree}/look.txt"))).unwrap();
     scene.json(0, &["send", "game", "look"]);
+
+    // What the person had is as good as gone from there, and then new commits come on top. After
+    // that it would be a change like any other.
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > a.txt; echo mine > look.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write("agent/world.txt", new);
+    scene.push("Theirs");
+    scene.kill_when("before", "look.txt", &["again", "game", "look"]);
+    fs::remove_file(scene.index_lock("look")).unwrap();
+    commit(&scene, &tree);
+    let error = scene.fails(8, &["get", "game", "look"], "newer ones: a.txt");
+    assert!(error.contains("nothing was changed"), "{error}");
+    // Somebody who merges them with git hears of it when they send.
+    let merge = ["merge", "--quiet", "--no-edit", "origin/look"];
+    scene.git(&tree, &merge);
+    let error = scene.fails(8, &["send", "game", "look"], "newer ones: a.txt");
+    let (_, way) = error.split_once("`git restore --source=").unwrap();
+    let source = format!("--source={}", way.split_once(' ').unwrap().0);
+    scene.git(&tree, &["restore", &source, "--", "a.txt"]);
+    scene.json(0, &["send", "game", "look"]);
+    scene.json(0, &["get", "game", "look"]);
+    assert_eq!(scene.read(&format!("{tree}/a.txt")), "mine\n");
+    assert_eq!(scene.read(&format!("{tree}/world.txt")), new);
 }
 
 /// All new files are there, and then somebody goes to another branch with git and comes back.
@@ -2150,6 +2195,17 @@ fn an_old_version_is_remarked_on_after_a_merge_and_a_rewritten_branch() {
     scene.json(0, &["again", "game", "look"]);
     scene.write(&format!("{}/world.txt", scene.tree("look")), &old);
     assert!(remarks().contains("changed last in world.txt"));
+
+    // Rampe is killed after it has sent that and before it has said so.
+    scene.write("agent/world.txt", &(new.to_owned() + "eight\n"));
+    scene.push("Theirs");
+    scene.json(0, &["again", "game", "look"]);
+    scene.write(&format!("{}/world.txt", scene.tree("look")), &old);
+    let send = ["send", "game", "look"];
+    let kill = "\"$REAL\" \"$@\"; kill -9 $PPID; exit";
+    assert_eq!(scene.with_git("push", kill, &send).status.code(), None);
+    assert!(remarks().contains("changed last in world.txt"));
+    assert_eq!(remarks(), "[]");
 }
 
 #[test]
@@ -2724,6 +2780,16 @@ fn a_project_that_cant_be_read_stops_no_other() {
     scene.fails(2, &["status", "broken"], "project.toml");
 }
 
+/// The files of a message. If there are many, it says where all of them are.
+fn all_names(said: &str) -> Vec<String> {
+    let all = said.strip_suffix(" has them all");
+    let all = all.map(|said| fs::read_to_string(said.rsplit(", ").next().unwrap()).unwrap());
+    match all {
+        Some(all) => all.lines().map(str::to_owned).collect(),
+        None => said.split(", ").map(str::to_owned).collect(),
+    }
+}
+
 /// A person, an agent and an editor who do whatever comes to their minds, and a Rampe that is
 /// killed now and then. After each step everything that the person has saved must be somewhere, and
 /// nothing that the agent has made may be undone.
@@ -2798,9 +2864,18 @@ impl Chance<'_> {
             "test -f \"$2\" && echo {line} >> \"$2\" && echo {line} >> '{}'",
             scene.path("saved").display()
         );
-        let what = match self.below(4) {
+        // A program that still has a file open that was just taken out of the worktree.
+        let late = format!(
+            "for f in '{}'/old/* \"$(dirname \"$2\")/../.look.rampe/new/${{2##*/}}\"; do \
+             if test $1 != before && test -f \"$f\"; then \
+             echo {line} >> \"$f\"; echo {line} >> '{}'; break; fi; done; {kill}",
+            scene.stage("look").display(),
+            scene.path("saved").display()
+        );
+        let what = match self.below(5) {
             0 | 1 => kill.to_owned(),
             2 => save,
+            3 => late,
             _ => format!("{{ {save}; }}; {kill}"),
         };
         let count = scene.path("count");
@@ -2838,6 +2913,9 @@ impl Chance<'_> {
                 self.settle("again");
             } else if said.contains("Send them first") || said.contains("sends it") {
                 self.settle("send");
+            } else if said.contains("so nothing was started") {
+                // Somebody has committed the folder before all of it was there.
+                self.settle("send");
             } else if said.contains("is not open here") {
                 self.settle("open");
             } else if said.contains("With --yes it goes too") {
@@ -2848,12 +2926,12 @@ impl Chance<'_> {
             } else if let Some((names, way)) = said.split_once(". `git restore --source=") {
                 let source = format!("--source={}", way.split_once(' ').unwrap().0);
                 let (_, names) = names.split_once("would undo newer ones: ").unwrap();
-                for name in names.split(", ") {
-                    self.scene.git(&tree, &["restore", &source, "--", name]);
+                for name in all_names(names) {
+                    self.scene.git(&tree, &["restore", &source, "--", &name]);
                 }
             } else if let Some((_, names)) = said.split_once("doesn't have any more: ") {
                 let (names, _) = names.split_once(". Delete them").unwrap();
-                for name in names.split(", ") {
+                for name in all_names(names) {
                     fs::remove_file(self.scene.path(&tree).join(name)).unwrap();
                 }
             } else if said.contains("Commit them with git if they are yours") {

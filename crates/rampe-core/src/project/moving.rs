@@ -826,7 +826,7 @@ impl Tree<'_> {
                     if found(&here)? != now || !found(&mine)?.is(content) {
                         continue;
                     }
-                    match self.merge(step, &mine, moving, patience)? {
+                    match self.merge(step, &mine, None, moving, patience)? {
                         Merged::Has => return Ok(()),
                         Merged::Both(bytes) => {
                             let keep = self.put_merged(at, step, &bytes, content, taken)?;
@@ -929,10 +929,13 @@ impl Tree<'_> {
                     taken.done.insert((file, content));
                     continue;
                 }
-                // Whatever is there is what Rampe has put there.
-                let is_ours = step.after.as_ref().is_some_and(|after| now.is(after))
-                    || taken.merged.get(&at).is_some_and(|merged| now.is(merged));
-                let bytes = match self.merge(step, &file, moving, patience)? {
+                // Whatever is there is what Rampe has put there. Something of somebody's can be in
+                // that already, from another file that they have saved.
+                let merged = taken.merged.get(&at).filter(|merged| now.is(merged));
+                let is_ours =
+                    merged.is_some() || step.after.as_ref().is_some_and(|after| now.is(after));
+                let merged = merged.map(String::as_str);
+                let bytes = match self.merge(step, &file, merged, moving, patience)? {
                     // It was done before an interruption.
                     Merged::Both(bytes) if fs::read(&here).is_ok_and(|now| now == bytes) => {
                         taken.done.insert((file, content));
@@ -960,11 +963,13 @@ impl Tree<'_> {
         )))
     }
 
-    /// Merges a file of somebody's, which was made from the old version, with the new one.
+    /// Merges a file of somebody's, which was made from the old version, with the new one. Or with
+    /// what is in the worktree, if that is what was `merged` before.
     fn merge(
         &self,
         step: &Step,
         mine: &Path,
+        merged: Option<&str>,
         moving: &Moving,
         patience: Patience<'_>,
     ) -> Result<Merged> {
@@ -1003,6 +1008,13 @@ impl Tree<'_> {
                 return Ok(Merged::No);
             }
             files.push(path);
+        }
+        if let Some(merged) = merged {
+            let theirs = stage.join("theirs");
+            fs::copy(self.dir().join(step.name.path()), &theirs).at(&theirs)?;
+            if !found(&theirs)?.is(merged) {
+                return Ok(Merged::No);
+            }
         }
         let args = ["merge-file", "-p", "--"].map(OsStr::new);
         let args = args

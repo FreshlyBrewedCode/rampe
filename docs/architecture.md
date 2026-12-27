@@ -478,7 +478,7 @@ Rampe can be killed at any time, a disk can be full, and an editor that Rampe kn
 
 - **After an interruption** the next command goes on with the plan, by the same rules, and says how many files came. Before a plan is written nothing has changed, so there is nothing to do.
 - **Git's lock on the index is Rampe's** for as long as files change, so nobody commits, switches or merges in between. After a kill it is still there. The next command of Rampe's takes it over, and git says what it always says about it.
-- **If somebody uses git all the same** while the files are half way, what they did counts. But their commit can have old versions of some files on top of the new commit. `send` compares each file of that change. If a commit would undo something, it names the files and the command that brings back the newer ones, or says which ones to delete because the newer commit doesn't have them, and sends nothing.
+- **If somebody uses git all the same** while the files are half way, what they did counts. But their commit can have old versions of some files on top of the new commit. `send` compares each file of that change, and `get` does before it merges, because nobody could tell afterwards. If a commit would undo something, it names the files and the command that brings back the newer ones, or says which ones to delete because the newer commit doesn't have them, and does nothing.
 - **An editor that saves its old version later** can't be stopped or told from a person who means it. So `send` looks whether nothing is left in a file of what the branch has changed last. It sends it and says so once, and again only when the branch has another version of that file. Sending by itself doesn't, and says why.
 - **`close`** renames the whole folder first and looks at it once more. If somebody has saved something in that moment, the folder comes back. What a program saves in the old place after that stays there and is named.
 
@@ -503,7 +503,7 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 - **Speak of stashes and other branches in `close`.** They stay in the clone and nothing is lost, but it doesn't say that they are there. `remove`, which would take them away, refuses.
 - **Tidy up clones.** It needs a moment in which nobody else uses the clone, or a git that is known to do it right.
 - **Know a person's deletion from a missing file.** If they delete a file while a change is interrupted, the next command brings the new version.
-- **Notice an old version that an editor has kept while the folder was closed and opened again.** Rampe remembers the last 20 changes of a worktree, and they go with it.
+- **Notice an old version that an editor has kept while the folder was closed and opened again.** Rampe remembers the last 20 changes of a worktree, and they go with it. One that is older than the last change and is saved while files change is merged like any other, so what came before that change can be missing from it.
 - **Protect a program that keeps a file open for longer** and goes on writing into it after the last look. Most editors open a file, write it and close it.
 - **Send to an address that is only for pushing** (`remote.origin.pushurl`) and is another repository. Rampe looks for the side branch where it fetches from, and says that it isn't there.
 
