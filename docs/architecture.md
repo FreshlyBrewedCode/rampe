@@ -478,8 +478,8 @@ Rampe can be killed at any time, a disk can be full, and an editor that Rampe kn
 
 - **After an interruption** the next command goes on with the plan, by the same rules, and says how many files came. Before a plan is written nothing has changed, so there is nothing to do.
 - **Git's lock on the index is Rampe's** for as long as files change, so nobody commits, switches or merges in between. After a kill it is still there. The next command of Rampe's takes it over, and git says what it always says about it.
-- **If somebody uses git all the same** while the files are half way, what they did counts. But their commit can have old versions of some files on top of the new commit. `send` compares each file of that change. If a commit would undo something, it names the files and the command that brings back the newer ones, and sends nothing.
-- **An editor that saves its old version later** can't be stopped or told from a person who means it. So `send` looks whether nothing is left in a file of what the branch has changed last. It sends it and says so. Sending by itself doesn't, and says why.
+- **If somebody uses git all the same** while the files are half way, what they did counts. But their commit can have old versions of some files on top of the new commit. `send` compares each file of that change. If a commit would undo something, it names the files and the command that brings back the newer ones, or says which ones to delete because the newer commit doesn't have them, and sends nothing.
+- **An editor that saves its old version later** can't be stopped or told from a person who means it. So `send` looks whether nothing is left in a file of what the branch has changed last. It sends it and says so once, and again only when the branch has another version of that file. Sending by itself doesn't, and says why.
 - **`close`** renames the whole folder first and looks at it once more. If somebody has saved something in that moment, the folder comes back. What a program saves in the old place after that stays there and is named.
 
 The tests kill Rampe before and after every call of git and at every point where it changes files. They save files at these points in the ways that editors do. A random run with fixed seeds mixes a person, an agent, plain git and kills, and looks after each step for every line that somebody has written.
@@ -494,7 +494,7 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 - **It asks nobody anything.** No terminal, no window for a password, and `ssh` in batch mode. What needs a login fails with what to do about it and then git's own words, and logins in addresses are masked in them.
 - **The limit is on silence.** A clone or a push may take as long as it gets on, and git is stopped with everything it started when nothing was heard for two minutes. `project add` shows git's progress. Opening a worktree that is there asks the remote for 20 seconds at most, and another Rampe is waited for 30 seconds.
 - **Git never tidies up a clone.** By itself it would do that in the background after some commands, and git 2.54.0 loses commits then: in 17 of 18 repositories with nothing but plain git, and in none without the tidying. So a clone has `maintenance.auto = false` and `gc.auto = 0`, which counts for everybody who uses git in it. One from an earlier Rampe gets them before the first command that writes. The price is that **a clone only grows**. `project remove` and `project add` make a small one.
-- **Submodules are left alone.** Changes in one belong to another remote, so `send` refuses, names it and says what to do.
+- **Submodules are left alone.** Changes in one belong to another remote, so `send` refuses, names it and says what to do. It also refuses a commit in which somebody has put a repository as it lies there: git takes only its name, and the agent would get an empty directory.
 
 ### What the first version doesn't do
 

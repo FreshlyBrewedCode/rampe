@@ -98,6 +98,7 @@ impl Tree<'_> {
         let mut files = 0;
         let refs = self.projects.refs(&self.project.name, patience)?;
         self.refuse_half(&head, patience)?;
+        self.refuse_inner(&head, patience)?;
         let old = self.old_again(&state, &refs, patience)?;
         let mut remarks = Vec::new();
         if let Some(count) = self.arrived.filter(|count| *count > 0) {
@@ -107,11 +108,13 @@ impl Tree<'_> {
             ));
         }
         if !old.is_empty() {
-            let told = old.iter().map(|path| shown(path));
-            self.record.told.extend(told);
+            let noticed = old
+                .iter()
+                .map(|(path, object)| (shown(path), object.clone()));
+            self.record.noticed.extend(noticed);
             let old = format!(
                 "nothing is left of what the branch has changed last in {}. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again",
-                self.named(old)
+                self.named(old.keys())
             );
             if !is_asked {
                 return Err(Error::busy(format!(

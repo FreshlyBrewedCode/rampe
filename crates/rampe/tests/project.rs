@@ -2026,6 +2026,19 @@ fn a_commit_that_undoes_something_is_not_sent() {
     fs::remove_file(scene.index_lock("look")).unwrap();
     commit(&scene, &tree);
     scene.fails(8, &["send", "game", "look"], "newer ones: a.txt");
+
+    // The newer commit doesn't have a file any more, so there is nothing to restore it from.
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "rm look.txt world.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.kill_when("before", "world.txt", &["again", "game", "look"]);
+    fs::remove_file(scene.index_lock("look")).unwrap();
+    commit(&scene, &tree);
+    let words = "doesn't have any more: look.txt. Delete them";
+    scene.fails(8, &["send", "game", "look"], words);
+    fs::remove_file(scene.path(&format!("{tree}/look.txt"))).unwrap();
+    scene.json(0, &["send", "game", "look"]);
 }
 
 /// All new files are there, and then somebody goes to another branch with git and comes back.
@@ -2097,6 +2110,46 @@ fn an_old_version_that_an_editor_saves_is_remarked_on() {
     scene.write(&format!("{tree}/old.txt"), "old\nmine\n");
     let sent = scene.json(0, &["send", "game", "look"]);
     assert_eq!(sent["remarks"], serde_json::json!([]));
+}
+
+#[test]
+fn an_old_version_is_remarked_on_after_a_merge_and_a_rewritten_branch() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let world = format!("{tree}/world.txt");
+    scene.open("look", "true");
+    let old = scene.read(&world);
+    let new = "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n";
+    scene.write("agent/world.txt", new);
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    let remarks = || scene.json(0, &["send", "game", "look"])["remarks"].to_string();
+    // It is in a commit of the person's already, and the next new commits are merged with that.
+    scene.write(&world, &format!("{old}mine\n"));
+    scene.git(&tree, &["commit", "--quiet", "--all", "-m", "By hand"]);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    assert!(remarks().contains("changed last in world.txt"));
+    // They mean it. It is said once, also when something else has come since.
+    scene.write("agent/look.txt", "theirs again\n");
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write(&world, &format!("{old}mine\nand mine\n"));
+    assert_eq!(remarks(), "[]");
+
+    // The commit that has brought the new version is in no branch any more.
+    let scene = Scene::new();
+    let remarks = || scene.json(0, &["send", "game", "look"])["remarks"].to_string();
+    scene.open("look", "true");
+    scene.write("agent/world.txt", new);
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    scene.git("agent", &["commit", "--quiet", "--amend", "-m", "Amended"]);
+    scene.git("agent", &["push", "--quiet", "--force", "origin", "look"]);
+    scene.json(0, &["again", "game", "look"]);
+    scene.write(&format!("{}/world.txt", scene.tree("look")), &old);
+    assert!(remarks().contains("changed last in world.txt"));
 }
 
 #[test]
@@ -2477,6 +2530,42 @@ fn submodules_have_a_way_out() {
     scene.json(0, &["remove", "game"]);
 }
 
+/// Git takes a repository inside for a submodule of which it knows only the commit.
+#[test]
+fn a_repository_that_somebody_has_committed_is_not_sent() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    let inner = format!("{tree}/inner");
+    scene.git(".", &["init", "--quiet", &inner]);
+    let empty = ["commit", "--quiet", "--allow-empty", "-m", "Inner"];
+    scene.git(&inner, &empty);
+    scene.git(&tree, &["add", "--all"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "By hand"]);
+    let before = scene.remote();
+    scene.fails(8, &["send", "game", "look"], "only the names: inner. Move");
+    assert_eq!(scene.remote(), before);
+    fs::rename(scene.path(&inner), scene.path("aside")).unwrap();
+    scene.git(&tree, &["rm", "--quiet", "--cached", "inner"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "Without it"]);
+    scene.json(0, &["send", "game", "look"]);
+    let names = ["ls-tree", "--name-only", "rampe/look/1"];
+    assert!(!scene.git("game.git", &names).contains("inner"));
+
+    // A submodule of the person's own says where it comes from.
+    let from = scene.path("aside");
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+    ];
+    let add = [&add[..], &[from.to_str().unwrap(), "real module"]].concat();
+    scene.git(&tree, &add);
+    scene.json(0, &["send", "game", "look"]);
+}
+
 #[test]
 fn a_lock_that_is_in_the_way_is_named() {
     let scene = Scene::new();
@@ -2761,6 +2850,11 @@ impl Chance<'_> {
                 let (_, names) = names.split_once("would undo newer ones: ").unwrap();
                 for name in names.split(", ") {
                     self.scene.git(&tree, &["restore", &source, "--", name]);
+                }
+            } else if let Some((_, names)) = said.split_once("doesn't have any more: ") {
+                let (names, _) = names.split_once(". Delete them").unwrap();
+                for name in names.split(", ") {
+                    fs::remove_file(self.scene.path(&tree).join(name)).unwrap();
                 }
             } else if said.contains("Commit them with git if they are yours") {
                 self.scene.git(&tree, &["add", "--all"]);

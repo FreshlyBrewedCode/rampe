@@ -1,6 +1,6 @@
 //! One worktree: what is written down about it, how it is, making it and removing it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -58,8 +58,9 @@ pub(super) struct Record {
     #[serde(default)]
     pub changes: Vec<(String, String)>,
     /// Files that somebody has sent although they have nothing of the last changes, and was told.
+    /// With what git calls the version that the branch had then.
     #[serde(default)]
-    pub told: BTreeSet<String>,
+    pub noticed: BTreeMap<String, String>,
     /// What came from a release, by where it is in the worktree.
     #[serde(default)]
     pub placed: BTreeMap<String, Placed>,
@@ -110,7 +111,6 @@ impl Record {
 
     pub fn note_change(&mut self, from: String, to: String) {
         self.changes.push((from, to));
-        self.told.clear();
         let more = self.changes.len().saturating_sub(MOST_CHANGES);
         self.changes.drain(..more);
     }
@@ -785,7 +785,7 @@ impl<'a> Tree<'a> {
             closed: false,
             half: Vec::new(),
             changes: Vec::new(),
-            told: BTreeSet::new(),
+            noticed: BTreeMap::new(),
             placed: BTreeMap::new(),
             placing: None,
         };
