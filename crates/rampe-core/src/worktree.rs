@@ -650,7 +650,7 @@ impl Below {
 /// for all of Unicode. Mac OS Extended leaves out some code points too. The standard library has no
 /// case folding. Going down, up and down again gives the same for whatever folding takes for equal,
 /// `ß` and `ss` too, and also for a few more, such as `ı` and `i`.
-fn as_a_mac_reads(name: &str) -> String {
+pub(crate) fn as_a_mac_reads(name: &str) -> String {
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
     let name: String = name
         .chars()

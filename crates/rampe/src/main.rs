@@ -6,6 +6,7 @@ mod downloads;
 mod github;
 mod network;
 mod output;
+mod project;
 mod token;
 mod version;
 #[cfg(feature = "ui")]
@@ -90,6 +91,9 @@ enum Command {
     /// What happened when releases were run.
     #[command(subcommand)]
     Runs(Runs),
+    /// Open branches of a git repository in an editor, and send changes back.
+    #[command(subcommand)]
+    Project(project::Command),
     /// How much is kept, and cleaning up.
     #[command(subcommand)]
     Storage(Storage),
@@ -420,6 +424,7 @@ fn execute(cli: Cli) -> Result<(Output, u8)> {
         Command::Serve(args) => return network::serve(store, args, cli.json),
         Command::Server(command) => network::server(&store, command)?,
         Command::Build(args) => building::build(&store, args, cli.json)?,
+        Command::Project(command) => return project::project(&store, command, cli.json),
         Command::Run(args) => return run(&store, args, cli.json),
         Command::Runs(Runs::List { app }) => {
             let mut listing = readable_runs(&store)?;

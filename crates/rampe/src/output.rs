@@ -120,7 +120,7 @@ fn with(value: &impl Serialize, more: Value) -> Value {
 const WIDEST: usize = 100;
 
 /// Columns as wide as their longest cell. Further lines of a cell come below it, after a bar.
-fn table(rows: Vec<Vec<String>>) -> String {
+pub fn table(rows: Vec<Vec<String>>) -> String {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let width = |column: usize| {
         let cells = rows.iter().filter_map(|row| row.get(column));

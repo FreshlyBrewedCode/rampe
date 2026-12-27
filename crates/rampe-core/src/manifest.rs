@@ -5,11 +5,13 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::archive::is_repository_name;
 use crate::error::{At, Error, Result};
 use crate::model::{
-    Action, App, BuildCommand, Id, PlainPath, RelativePath, SourceBuild, Target, Variant,
+    Action, App, BuildCommand, Id, Launch, PlainPath, RelativePath, SourceBuild, Target, Variant,
     check_actions, check_choices, check_line, check_variants,
 };
+use crate::worktree::as_a_mac_reads;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +24,80 @@ pub struct Manifest {
     #[serde(default, rename = "variant")]
     pub variants: Vec<Variant>,
     pub source: Option<Source>,
+    /// For people who open a branch of the repository. No release says anything about it.
+    pub checkout: Option<Checkout>,
+}
+
+/// `[checkout]`: how to open a worktree of the repository that the manifest is in, at its top.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkout {
+    /// What a button says that does it.
+    pub label: String,
+    /// The program is a file in the worktree and starts at its top.
+    pub open: BTreeMap<Target, Launch>,
+    #[serde(default, rename = "file")]
+    pub files: Vec<CheckoutFile>,
+}
+
+/// A file that git doesn't have, because it is compiled. A release has it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutFile {
+    pub target: Target,
+    /// Where it is in the build of a release.
+    pub from: RelativePath,
+    /// Where it goes in the worktree. Git has to ignore it there.
+    pub to: RelativePath,
+    /// The files and directories of the repository that it is made from.
+    pub made_from: Vec<RelativePath>,
+}
+
+impl Checkout {
+    fn check(&self, builds: &BTreeMap<Target, Build>) -> Result<()> {
+        check_line("the label in [checkout]", &self.label, 100)?;
+        if self.open.is_empty() {
+            return Err(Error::invalid(
+                "[checkout] doesn't say how to open it, add a [checkout.open.<target>]",
+            ));
+        }
+        let mut taken: Vec<(&Target, String)> = Vec::new();
+        for file in &self.files {
+            let (to, target) = (&file.to, &file.target);
+            let wrong = |what: &str| {
+                Error::invalid(format!("the [[checkout.file]] `{to}` for {target}: {what}"))
+            };
+            if !self.open.contains_key(target) {
+                return Err(wrong("there is no [checkout.open] for that"));
+            }
+            if !builds.contains_key(target) {
+                return Err(wrong(
+                    "there is no [build] for that, so no release has the file",
+                ));
+            }
+            for path in [&file.from, to].into_iter().chain(&file.made_from) {
+                PlainPath::try_from(path).map_err(|e| wrong(&e.message))?;
+            }
+            if to.as_str().split('/').any(is_repository_name) {
+                return Err(wrong("git takes a part of that for a repository"));
+            }
+            if file.made_from.is_empty() {
+                return Err(wrong(
+                    "`made_from` is empty. It says which releases have one that fits",
+                ));
+            }
+            // As a Mac compares names, so that the last one doesn't win there and here not.
+            let place = as_a_mac_reads(PlainPath::try_from(to)?.as_str()) + "/";
+            let is_same = |(other, there): &(&Target, String)| {
+                *other == target && (there.starts_with(&place) || place.starts_with(there))
+            };
+            if taken.iter().any(is_same) {
+                return Err(wrong("another one goes to the same place"));
+            }
+            taken.push((target, place));
+        }
+        Ok(())
+    }
 }
 
 /// How to make the payload for one target.
@@ -135,6 +211,9 @@ impl Manifest {
                     "[build.{target}] has no action, add an [action.run.{target}]"
                 )));
             }
+        }
+        if let Some(checkout) = &self.checkout {
+            checkout.check(&self.build)?;
         }
         match &self.source {
             Some(source) => source.says()?.check(&self.actions),
@@ -255,6 +334,111 @@ play = ["tools/islands", "solo"]
             let error = parse(source).unwrap_err();
             assert!(error.message.contains(expected), "{source}: {error}");
         }
+    }
+
+    const CHECKOUT: &str = r#"
+[checkout]
+label = "Open in Godot"
+[checkout.open.macos-arm64]
+command = ["tools/edit", "--quiet"]
+
+[[checkout.file]]
+target = "macos-arm64"
+from = "App/bin/libengine.dylib"
+to = "engine/bin/libengine.dylib"
+made_from = ["engine/native", "models"]
+"#;
+
+    #[test]
+    fn a_checkout_section_says_how_to_open_a_worktree() {
+        let manifest = Manifest::parse(&format!("{GOOD}{CHECKOUT}")).unwrap();
+        let checkout = manifest.checkout.unwrap();
+        let target = "macos-arm64".parse().unwrap();
+        assert_eq!(
+            checkout.open[&target].command.program.as_str(),
+            "tools/edit"
+        );
+        assert_eq!(checkout.files[0].made_from.len(), 2);
+        // The files are optional, and a label is not.
+        let (open, _) = CHECKOUT.split_once("[[checkout.file]]").unwrap();
+        assert!(Manifest::parse(&format!("{GOOD}{open}")).is_ok());
+
+        let file = &CHECKOUT[CHECKOUT.find("[[checkout.file]]").unwrap()..];
+        for (from, to, expected) in [
+            ("label = \"Open in Godot\"", "", "missing field `label`"),
+            ("Open in Godot", "", "is empty"),
+            ("Open in Godot", "a\\u001b[2J", "control characters"),
+            ("label =", "icon = \"x\"\nlabel =", "unknown field"),
+            (
+                "[checkout.open.macos-arm64]",
+                "[checkout.open.macos]",
+                "known target",
+            ),
+            (
+                "[checkout.open.macos-arm64]",
+                "[checkout.open.linux-x86_64]",
+                "no [checkout.open]",
+            ),
+            (
+                "[checkout.open.macos-arm64]\ncommand = [\"tools/edit\", \"--quiet\"]",
+                "open = {}",
+                "doesn't say how",
+            ),
+            (
+                "[\"tools/edit\", \"--quiet\"]",
+                "\"tools/edit\"",
+                "shell string",
+            ),
+            ("[\"tools/edit\", \"--quiet\"]", "[]", "at least a program"),
+            ("\"tools/edit\"", "\"/bin/sh\"", "relative path"),
+            ("\"tools/edit\"", "\"../edit\"", "relative path"),
+            (
+                "target = \"macos-arm64\"",
+                "target = \"linux-x86_64\"",
+                "no [checkout.open]",
+            ),
+            ("\"App/bin/", "\"/App/bin/", "relative path"),
+            ("\"App/bin/", "\"../App/bin/", "relative path"),
+            ("\"engine/bin/", "\"/engine/bin/", "relative path"),
+            ("\"engine/bin/", "\"../bin/", "relative path"),
+            ("\"engine/bin/", "\"engine/../../bin/", "relative path"),
+            ("\"engine/bin/", "\"engine/\\u202ebin/", "how text is shown"),
+            ("\"engine/bin/", "\".git/hooks/", "for a repository"),
+            ("\"engine/bin/", "\"engine/.GIT/", "for a repository"),
+            ("[\"engine/native\", \"models\"]", "[]", "is empty"),
+            ("\"models\"]", "\"../models\"]", "relative path"),
+            ("\"models\"]", "\"models\"]\nmode = 1", "unknown field"),
+            (
+                "[[checkout.file]]",
+                &format!("{file}\n[[checkout.file]]"),
+                "same place",
+            ),
+            (
+                "[[checkout.file]]",
+                &format!(
+                    "{}\n[[checkout.file]]",
+                    file.replace("engine/bin/", "Engine/BIN/")
+                ),
+                "same place",
+            ),
+            (
+                "[[checkout.file]]",
+                &format!(
+                    "{}\n[[checkout.file]]",
+                    file.replace("libengine.dylib\"\nmade", "libengine.dylib/x\"\nmade")
+                ),
+                "same place",
+            ),
+        ] {
+            assert!(CHECKOUT.contains(from), "{from}");
+            let text = format!("{GOOD}{}", CHECKOUT.replacen(from, to, 1));
+            let error = Manifest::parse(&text).expect_err(to);
+            assert!(error.message.contains(expected), "{from} → {to}: {error}");
+        }
+        // Another platform can open it, and there is no build with the file.
+        let linux = CHECKOUT.replace("macos-arm64", "linux-x86_64");
+        let error = Manifest::parse(&format!("{GOOD}{linux}")).unwrap_err();
+        assert!(error.message.contains("no [build]"), "{error}");
     }
 
     #[test]

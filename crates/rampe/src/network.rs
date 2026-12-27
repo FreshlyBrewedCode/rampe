@@ -398,7 +398,7 @@ fn confirm(source: &Added, json: bool) -> Result<()> {
     ask("Trust it?", json)
 }
 
-fn ask(question: &str, json: bool) -> Result<()> {
+pub fn ask(question: &str, json: bool) -> Result<()> {
     if json || !std::io::stdin().is_terminal() {
         return Err(Error::invalid("nobody is there to confirm this, add --yes"));
     }
