@@ -1,7 +1,7 @@
 //! The page of a branch: opening it, what changed there, sending it, and what is new.
 
 use gpui_kit::{
-    Context, Div, FontWeight, Role, TestSupportExt,
+    App, Context, Div, FontWeight, Role, TestSupportExt,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -283,6 +283,18 @@ impl Launcher {
             Problem::Failed {
                 heading,
                 text,
+                decision: Some(decision @ Decision::OpenAnyway(misfit)),
+            } => {
+                let from = misfit.made_from.iter().map(String::as_str);
+                let from = named(from, misfit.made_from.len());
+                let from = (!misfit.made_from.is_empty())
+                    .then(|| muted(format!("It is made from {from}."), cx).text_size(px(13.)));
+                calm(heading, "misfit", text.clone(), from, cx)
+                    .child(self.decision(&at, decision, cx))
+            }
+            Problem::Failed {
+                heading,
+                text,
                 decision,
             } => {
                 let shown = self.explained(heading, text, cx);
@@ -314,8 +326,7 @@ impl Launcher {
         self.way_out(branch, "This branch was rewritten", text, cx)
     }
 
-    /// For changes that can't be joined with the new commits here. Nobody did anything wrong and
-    /// nothing is lost, so it doesn't look like an error.
+    /// For changes that can't be joined with the new commits here.
     fn way_out(
         &self,
         branch: &Branch,
@@ -336,21 +347,13 @@ impl Launcher {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.start_again(at.clone(), window, cx);
             }));
-        parts::panel(cx)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
-                    .child(status("way-out", text, cx)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .child(again)
-                    .children(why_not.map(|why| muted(why, cx).text_size(px(13.)))),
-            )
+        calm(heading, "way-out", text, None, cx).child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .child(again)
+                .children(why_not.map(|why| muted(why, cx).text_size(px(13.)))),
+        )
     }
 
     /// The button that does it all the same.
@@ -679,6 +682,25 @@ fn named<'a>(names: impl Iterator<Item = &'a str>, all: usize) -> String {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
     }
+}
+
+/// A thing to decide where nobody did anything wrong and nothing is lost, so that it doesn't look
+/// like an error.
+fn calm(
+    heading: &'static str,
+    id: &'static str,
+    text: String,
+    below: Option<Div>,
+    cx: &App,
+) -> Div {
+    parts::panel(cx).child(
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+            .child(status(id, text, cx))
+            .children(below),
+    )
 }
 
 fn capital(text: &str) -> String {

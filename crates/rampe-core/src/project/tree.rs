@@ -96,7 +96,8 @@ impl Record {
     }
 
     pub fn remove(home: &Path) -> Result<()> {
-        for name in [NAMED, super::open::LOG, super::open::LOG_BEFORE, RECORD] {
+        let [log, before] = [super::open::LOG, super::open::LOG_BEFORE];
+        for name in [NAMED, log, before, super::draft::DRAFT, RECORD] {
             let path = home.join(name);
             gone(fs::remove_file(&path), &path)?;
         }

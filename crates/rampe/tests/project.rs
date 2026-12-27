@@ -1072,7 +1072,7 @@ fn compiled_files_come_from_a_release_that_fits() {
     scene.write("agent/native/lib.txt", "engine two\n");
     scene.push("Native");
     scene.json(0, &["get", "game", "look"]);
-    let error = scene.fails(5, &args, "made from the same native");
+    let error = scene.fails(5, &args, "made from what this branch has in native");
     assert!(error.contains(&first), "{error}");
     let anyway = scene.json(0, &["open", "game", "look", "--anyway"]);
     assert_eq!(anyway["files"]["bin/lib"]["fit"], "other");

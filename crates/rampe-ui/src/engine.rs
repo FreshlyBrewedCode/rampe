@@ -37,7 +37,7 @@ use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
     Step, Where,
 };
-use crate::project::At;
+use crate::project::{At, Do};
 use crate::repository::{self, Standing};
 use crate::settings::{PolicyChange, Saving};
 
@@ -759,6 +759,7 @@ impl Work {
                 let linked = store.source(&name)?;
                 self.save_policy(Some(&linked), change)?;
             }
+            Intent::Project(Do::KeepWords(at, words)) => self.keep_words(at, words),
             // `send` has done these.
             Intent::Play { .. }
             | Intent::Download(_)

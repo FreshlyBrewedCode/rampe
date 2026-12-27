@@ -433,7 +433,7 @@ made_from = ["engine/native", "models"]   # it fits where these are the same
 | --- | --- |
 | `projects/<name>/project.toml` in the store | The address, where the worktrees go, and whether changes are sent by themselves |
 | `projects/<name>/repository` | The clone, without files. All worktrees share it |
-| `projects/<name>/trees/<hash of the branch>/` | What Rampe knows about one worktree, its locks and the log of its program |
+| `projects/<name>/trees/<hash of the branch>/` | What Rampe knows about one worktree, its locks, the log of its program, and in `draft.txt` what was typed in the window and not sent |
 | `~/Rampe/<name>/<branch>` | The worktree. `--dir` puts it somewhere else |
 | `~/Rampe/<name>/.<branch>.rampe` | The files of a change [while it is made](#how-files-change). It is on the same disk, so that a file can take the place of another in one step |
 | `~/Rampe/<name>/<branch> (kept)` | Files of the person's that could not stay in the worktree. Rampe never removes them |

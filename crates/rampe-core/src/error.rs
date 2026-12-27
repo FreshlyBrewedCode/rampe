@@ -84,9 +84,23 @@ pub struct Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Misfit {
     pub file: String,
-    pub why: String,
+    pub why: NoFit,
+    /// What git calls the files that it is made from.
+    pub made_from: Vec<String>,
     /// The one that it is taken from then. Without one it is opened without the file.
     pub nearest: Option<ReleaseRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoFit {
+    /// This computer knows no release with a build for it.
+    Unknown,
+    /// There were some, and cleanup has removed their files.
+    Expired,
+    /// What the file is made from has changes here that nobody has committed.
+    Changed,
+    /// Each release was made from something else than what the branch has.
+    Other,
 }
 
 /// What a person could change about the token of a repository after an error.

@@ -625,3 +625,36 @@ fn a_page_can_say_what_is_new_and_when_something_went_out() {
     ];
     assert_eq!(files(), kinds);
 }
+
+#[test]
+fn words_are_kept_beside_the_folder_and_go_with_it() {
+    let scene = Scene::new();
+    let projects = &scene.projects;
+    // Without a folder there is nothing that they could be about.
+    projects.keep_draft(&id(), "main", "Early").unwrap();
+    assert_eq!(projects.draft(&id(), "main").unwrap(), None);
+    scene.make();
+    let words = "Warmer,\n\nand a lämp ";
+    projects.keep_draft(&id(), "main", words).unwrap();
+    assert_eq!(
+        projects.draft(&id(), "main").unwrap().as_deref(),
+        Some(words)
+    );
+    // They are no change of the person's.
+    let status = projects.status(&id(), "main", patience()).unwrap();
+    assert!(status.changed.is_empty());
+    let long = "x".repeat(300 * 1024);
+    let error = projects.keep_draft(&id(), "main", &long).unwrap_err();
+    assert_eq!(error.kind, Kind::Invalid);
+    assert_eq!(
+        projects.draft(&id(), "main").unwrap().as_deref(),
+        Some(words)
+    );
+    projects.keep_draft(&id(), "main", " \n").unwrap();
+    assert_eq!(projects.draft(&id(), "main").unwrap(), None);
+    projects.keep_draft(&id(), "main", words).unwrap();
+    projects
+        .close(&id(), "main", Agreed::To(&[]), patience())
+        .unwrap();
+    assert_eq!(projects.draft(&id(), "main").unwrap(), None);
+}

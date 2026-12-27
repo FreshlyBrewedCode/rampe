@@ -18,6 +18,7 @@
 
 mod address;
 mod closing;
+mod draft;
 mod files;
 mod get;
 mod git;
@@ -322,7 +323,7 @@ impl Projects {
         let is_text = dir
             .to_str()
             .is_some_and(|dir| !dir.chars().any(char::is_control));
-        if !is_text || dir.starts_with(self.store.root()) {
+        if !is_text || is_inside(&dir, self.store.root())? {
             return Err(Error::invalid(
                 "the worktrees can't be there: use a directory outside of Rampe's own, with a name that is plain text",
             ));
@@ -798,6 +799,18 @@ fn there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 /// For removing something that may not be there.
+/// Whether a place, which needn't exist, is in a directory that does. However it is written: a link
+/// can lead there, and some disks take another case for the same name.
+fn is_inside(place: &Path, dir: &Path) -> Result<bool> {
+    let same = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    let dir = same(fs::metadata(dir).at(dir)?);
+    let Some(real) = place.ancestors().find_map(|p| fs::canonicalize(p).ok()) else {
+        return Ok(false);
+    };
+    let mut metas = real.ancestors().filter_map(|p| fs::metadata(p).ok());
+    Ok(metas.any(|meta| same(meta) == dir))
+}
+
 fn gone(done: io::Result<()>, path: &Path) -> Result<()> {
     match done {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -808,6 +821,28 @@ fn gone(done: io::Result<()>, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_is_inside_however_it_is_written() {
+        let top = tempfile::tempdir().unwrap();
+        let path = |name: &str| top.path().join(name);
+        fs::create_dir_all(path("store/deep")).unwrap();
+        fs::create_dir(path("other")).unwrap();
+        std::os::unix::fs::symlink(path("store/deep"), path("link")).unwrap();
+        let is_inside = |name: &str| super::is_inside(&path(name), &path("store")).unwrap();
+        for name in [
+            "store",
+            "store/new/x",
+            "link",
+            "link/new/x",
+            "other/../store/new",
+        ] {
+            assert!(is_inside(name), "{name}");
+        }
+        for name in ["other", "other/store", "new/x", "store-2/x", "store/../new"] {
+            assert!(!is_inside(name), "{name}");
+        }
+    }
 
     #[test]
     fn what_a_fetch_has_heard_of_is_read() {

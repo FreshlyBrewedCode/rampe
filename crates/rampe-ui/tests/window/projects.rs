@@ -1,8 +1,8 @@
 //! Branches of a repository on this computer: adding it, opening, sending, and what comes back.
 
 use jiff::{SignedDuration, Timestamp};
-use rampe_core::Misfit;
 use rampe_core::project::{Change, ChangeKind};
+use rampe_core::{Misfit, NoFit};
 use rampe_ui::project::{Branch, Decision, Do, Here, NotAdded, Problem, Tip};
 use rampe_ui::view::Pick;
 
@@ -85,10 +85,10 @@ impl<'a> Yard<'a> {
     }
 }
 
-/// What was asked for about projects, without looking at logs.
+/// What was asked for about projects, without looking at logs and keeping what is typed.
 fn done(asked: Vec<Intent>) -> Vec<Do> {
     let what = asked.into_iter().filter_map(|intent| match intent {
-        Intent::Project(Do::ShowLog(_)) => None,
+        Intent::Project(Do::ShowLog(_) | Do::KeepWords(..)) => None,
         Intent::Project(what) => Some(what),
         _ => None,
     });
@@ -409,11 +409,14 @@ fn a_refusal_that_a_person_can_overrule_has_a_button(cx: &mut TestAppContext) {
     };
     let misfit = Misfit {
         file: "bin/lib".into(),
-        why: "none was made from the same native".into(),
+        why: NoFit::Other,
+        made_from: vec!["native".into(), "modules/water".into()],
         nearest: None,
     };
     let anyway = Decision::OpenAnyway(misfit);
     yard.pretend(|b| b.problem = failed("It didn't open", anyway));
+    // Nobody did anything wrong.
+    assert!(yard.screen.has("misfit") && !yard.screen.has("trouble"));
     yard.screen.click("open-anyway");
     let open = Do::Open {
         at: at("look"),
@@ -559,4 +562,70 @@ fn an_editor_that_fails_shows_what_it_printed(cx: &mut TestAppContext) {
     let log = yard.screen.label("log");
     assert!(log.contains("editing "), "{log}");
     assert_eq!(yard.screen.notices(), 0, "the page says it");
+}
+
+/// The words that were given to the engine to keep.
+fn kept(asked: &[Intent]) -> Vec<&str> {
+    let words = asked.iter().filter_map(|intent| match intent {
+        Intent::Project(Do::KeepWords(of, words)) if *of == at("look") => Some(words.as_str()),
+        _ => None,
+    });
+    words.collect()
+}
+
+#[gpui_kit::test]
+fn typed_words_are_there_after_the_window_was_closed(cx: &mut TestAppContext) {
+    let scene = {
+        let mut yard = Yard::changed(cx);
+        yard.screen.click("words-area");
+        yard.screen.type_text("Half a");
+        yard.screen.asked.take();
+        // A crash can come any time, so nobody has to close it for that.
+        yard.screen
+            .cx
+            .executor()
+            .advance_clock(Duration::from_secs(2));
+        let asked = yard.screen.asked.take();
+        assert_eq!(kept(&asked), ["Half a"]);
+        yard.screen.type_text(" sentence");
+        assert_eq!(kept(&yard.screen.unsaved()), ["Half a sentence"]);
+        let close = app::closer(yard.desk.engine.clone(), yard.screen.launcher.clone());
+        yard.screen
+            .with(|window, cx| assert!(close(window, cx), "and nobody is asked"));
+        yard.scene
+    };
+    let mut yard = Yard::open(cx, scene);
+    yard.screen.click("branch-game/look");
+    assert_eq!(yard.screen.unsaved(), []);
+    yard.screen.click("send-changes");
+    assert_eq!(yard.pass_on(), [send("Half a sentence")]);
+    yard.wait("it is sent", |d| branch(d, "look").unwrap().said == 1);
+    let words = yard
+        .scene
+        .git("game.git", &["log", "-1", "--format=%s", "rampe/look/1"]);
+    assert_eq!(words, "Half a sentence");
+    yard.screen.with(|w, cx| w.press(&shortcut("1"), cx));
+    assert_eq!(yard.screen.unsaved(), [], "they aren't kept once more");
+    assert_eq!(
+        yard.scene.projects().draft(&id("game"), "look").unwrap(),
+        None
+    );
+}
+
+#[gpui_kit::test]
+fn words_that_nobody_sees_dont_go_along(cx: &mut TestAppContext) {
+    let mut yard = Yard::changed(cx);
+    yard.screen.click("words-area");
+    yard.screen.type_text("Not yet");
+    yard.data.projects.all[0].auto = true;
+    let data = yard.data.clone();
+    yard.screen.show(&data);
+    assert!(!yard.screen.has("words-area"));
+    yard.screen.click("send-changes");
+    assert_eq!(yard.asked(), [send("")]);
+    yard.data.projects.all[0].auto = false;
+    let data = yard.data.clone();
+    yard.screen.show(&data);
+    yard.screen.click("send-changes");
+    assert_eq!(yard.asked(), [send("Not yet")]);
 }

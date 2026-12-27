@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
-use rampe_core::Misfit;
 use rampe_core::project::{Change, ChangeKind, Fit, NewCommit, Placed, Worktree};
+use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::Library;
 use rampe_ui::project::{
     Adding, At, Branch, Decision, Here, NotAdded, Problem, Project, Projects, Tip, Work,
@@ -57,6 +57,7 @@ fn branch(name: &str, subject: &str, minutes: i64) -> Branch {
         problem: None,
         remarks: Vec::new(),
         ended: 0,
+        said: 0,
     }
 }
 
@@ -85,6 +86,7 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
         new: Vec::new(),
         new_files: Vec::new(),
         sent: None,
+        draft: None,
         not_sent: None,
     });
     branch
@@ -246,8 +248,15 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         .find(|release| release.title.starts_with("Painted garden"));
     let misfit = Decision::OpenAnyway(Misfit {
         file: "bin/libgarden.dylib".into(),
-        why: "none was made from the same native".into(),
+        why: NoFit::Other,
+        made_from: vec!["native".into(), "modules/water".into()],
         nearest: nearest.map(|release| release.id.clone()),
+    });
+    let unknown = Decision::OpenAnyway(Misfit {
+        file: "bin/libgarden.dylib".into(),
+        why: NoFit::Unknown,
+        made_from: vec!["native".into()],
+        nearest: None,
     });
     let large = Decision::SendLarge(vec![("captures/evening.mov".into(), 184_000_000)]);
     let explain = |decision: &Decision| rampe_ui::project::explain("", Some(decision));
@@ -334,7 +343,11 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "110-branch-misfit",
             &|b| {
                 let text = explain(&misfit);
-                b.problem = Some(failed("It didn't open", &text, Some(misfit.clone())));
+                b.problem = Some(failed(
+                    "No release fits this branch yet",
+                    &text,
+                    Some(misfit.clone()),
+                ));
             },
             still,
         ),
@@ -527,6 +540,18 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         "135-branch-trouble",
         &|b| {
             tree(b).tree.trouble = Some("the folder /home/demo/Rampe/garden/lantern-light has another name now, /home/demo/Rampe/garden/lantern-old. Give it back the one that it had".into());
+        },
+        still,
+    ));
+    scenes.push(page(
+        "136-branch-no-release",
+        &|b| {
+            let text = explain(&unknown);
+            b.problem = Some(failed(
+                "No release fits this branch yet",
+                &text,
+                Some(unknown.clone()),
+            ));
         },
         still,
     ));

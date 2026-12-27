@@ -545,7 +545,9 @@ impl Launcher {
 
     /// What was typed and not saved, for whoever closes the window.
     pub fn unsaved(&self) -> Vec<Intent> {
-        self.unsaved_notes().chain(self.form.unsaved()).collect()
+        let words = self.unkept_words().into_iter().map(Intent::Project);
+        let others = self.form.unsaved().chain(words);
+        self.unsaved_notes().chain(others).collect()
     }
 
     fn unsaved_notes(&self) -> impl Iterator<Item = Intent> {

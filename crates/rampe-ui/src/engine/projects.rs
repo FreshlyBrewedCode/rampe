@@ -63,6 +63,8 @@ pub(super) struct Threads {
     ask: mpsc::Sender<Id>,
     /// The `PATH` with this person's git. Locked while the shell is asked for it.
     path: Arc<Mutex<Option<SearchPath>>>,
+    /// Held while words are written, so that the last ones stay.
+    writing: Arc<Mutex<()>>,
 }
 
 pub(super) struct Nudged {
@@ -78,6 +80,7 @@ impl Threads {
             look,
             ask,
             path: Arc::default(),
+            writing: Arc::default(),
         };
         let nudged = Nudged {
             look: looks,
@@ -103,6 +106,9 @@ pub(super) struct Live {
     failed: BTreeMap<At, Failed>,
     remarks: BTreeMap<At, Vec<String>>,
     ended: BTreeMap<At, u64>,
+    /// Typed words that aren't on the disk yet.
+    typed: BTreeMap<At, String>,
+    said: BTreeMap<At, u64>,
     adding: Option<(Adding, Flag)>,
     not_added: Option<NotAdded>,
     /// Projects that something is being done with as a whole.
@@ -222,6 +228,12 @@ impl Live {
             };
             new.trees.retain(|branch, _| !undone(branch));
         }
+        // The press that adds one shows it, with everything else that this changes.
+        if let Some((adding, _)) = &self.adding
+            && !self.known.contains_key(&adding.name)
+        {
+            found.remove(&adding.name);
+        }
         // One that was removed here while somebody looked.
         found.retain(|name, _| self.known.contains_key(name) || !self.is_newer(began, name, None));
         if self.known == found {
@@ -336,6 +348,7 @@ impl Live {
             branch.problem = self.failed.get(at).map(|failed| failed.problem.clone());
             branch.remarks = self.remarks.get(at).cloned().unwrap_or_default();
             branch.ended = self.ended.get(at).copied().unwrap_or_default();
+            branch.said = self.said.get(at).copied().unwrap_or_default();
         }
         Project {
             name: name.clone(),
@@ -382,6 +395,7 @@ fn tree(
             (new.unwrap_or_default(), files.unwrap_or_default())
         }
     };
+    let draft = projects.draft(&worktree.project, &worktree.branch);
     Tree {
         how: projects.how_to_open_tree(&worktree),
         here: Here {
@@ -389,6 +403,8 @@ fn tree(
             tree: worktree,
             new,
             new_files,
+            // Nobody can do anything about one that can't be read.
+            draft: draft.ok().flatten(),
             not_sent: None,
         },
     }
@@ -428,6 +444,22 @@ fn know(
             _ => tree(projects, seen.worktree, old, patience),
         };
         known.trees.insert(branch, tree);
+    }
+    // Somebody is at work in these, and the watcher hasn't seen them before that. It leaves them out.
+    for branch in projects.open_branches(&name).unwrap_or_default() {
+        if known.trees.contains_key(&branch) {
+            continue;
+        }
+        let found = match before {
+            // One that is new is still being made.
+            Some(before) => before.trees.get(&branch).cloned(),
+            None => {
+                let now = projects.status(&name, &branch, patience).ok();
+                let whole = now.filter(|now| now.trouble.is_none());
+                whole.map(|now| tree(projects, now, None, patience))
+            }
+        };
+        known.trees.extend(found.map(|tree| (branch, tree)));
     }
     if let Some(before) = before.filter(|before| before.asked == asked && !is_fresh) {
         known.tips.clone_from(&before.tips);
@@ -700,13 +732,32 @@ impl super::Work {
                     work.open_branch(projects, at, anyway, patience)
                 });
             }
+            Do::KeepWords(at, words) => {
+                // In the order in which they come. Who writes them takes the last.
+                locked(&self.live).projects.typed.insert(at.clone(), words);
+                self.aside(move |work| work.write_words(&at));
+            }
             Do::Send { at, words, large } => {
-                self.with_branch(at, Work::Sending, move |_, projects, at, patience| {
+                self.with_branch(at, Work::Sending, move |work, projects, at, patience| {
+                    let commit = |live: &Live| live.tree(at)?.here.tree.commit.clone();
+                    let before = commit(&locked(&work.live).projects);
                     let sending = Sending {
                         message: Some(&words),
                         large,
                     };
-                    let sent = projects.send(&at.project, &at.branch, sending, patience)?;
+                    let sent = projects.send(&at.project, &at.branch, sending, patience);
+                    let is_said = match &sent {
+                        Ok(sent) => sent.files > 0,
+                        // It can have been committed all the same, and then the words are in it.
+                        Err(_) => {
+                            let now = projects.status(&at.project, &at.branch, patience);
+                            now.is_ok_and(|now| now.commit.is_some() && now.commit != before)
+                        }
+                    };
+                    if is_said {
+                        work.forget_words(projects, at, &words);
+                    }
+                    let sent = sent?;
                     Ok(match (sent.pushed, sent.message_unused) {
                         (true, false) => Done::Nothing,
                         (true, true) => Done::Say(
@@ -750,6 +801,49 @@ impl super::Work {
                     ),
                 }))
             }),
+        }
+    }
+
+    /// Keeps what was typed last about a branch, for the next window.
+    pub(super) fn keep_words(&self, at: At, words: String) {
+        locked(&self.live).projects.typed.insert(at.clone(), words);
+        self.write_words(&at);
+    }
+
+    fn write_words(&self, at: &At) {
+        let writing = &self.projects.writing;
+        let _one = writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(typed) = locked(&self.live).projects.typed.remove(at) else {
+            return;
+        };
+        let projects = self.open_projects(&Flag::default(), false);
+        let kept = projects.and_then(|p| p.keep_draft(&at.project, &at.branch, &typed));
+        if let Err(e) = kept {
+            let text = format!(
+                "What you typed about “{}” is only in this window. {}",
+                at.branch,
+                words(&e)
+            );
+            self.tell(text, true);
+        }
+    }
+
+    /// These words are in a commit now. Others that were typed since stay.
+    fn forget_words(&self, projects: &core::Projects, at: &At, said: &str) {
+        let writing = &self.projects.writing;
+        let _one = writing.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let live = &mut locked(&self.live).projects;
+            *live.said.entry(at.clone()).or_default() += 1;
+            if live.typed.get(at).is_some_and(|typed| typed.trim() == said) {
+                live.typed.remove(at);
+            }
+        }
+        let kept = projects.draft(&at.project, &at.branch).ok().flatten();
+        if kept.is_some_and(|kept| kept.trim() == said)
+            && let Err(e) = projects.drop_draft(&at.project, &at.branch)
+        {
+            self.tell(words(&e), true);
         }
     }
 
@@ -1064,7 +1158,10 @@ fn problem(doing: &Work, e: &Error, now: Option<&Tree>) -> Problem {
         _ => None,
     };
     Problem::Failed {
-        heading: doing.failed(),
+        heading: match &decision {
+            Some(Decision::OpenAnyway(_)) => "No release fits this branch yet",
+            _ => doing.failed(),
+        },
         text: project::explain(&words(e), decision.as_ref()),
         decision,
     }

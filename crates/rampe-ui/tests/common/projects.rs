@@ -85,7 +85,8 @@ impl Scene {
     }
 
     pub fn url(&self) -> Address {
-        let url = self.path("game.git");
+        // As the window writes it, also where the temporary directory is behind a link.
+        let url = fs::canonicalize(self.path("game.git")).unwrap();
         url.to_str().unwrap().parse().unwrap()
     }
 

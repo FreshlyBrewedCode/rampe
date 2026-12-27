@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
-use rampe_core::Misfit;
 use rampe_core::model::Id;
 use rampe_core::project::{Address, Change, ChangeKind, HowToOpen, LARGE, NewCommit, Worktree};
+use rampe_core::{Misfit, NoFit};
 
 use crate::model::{self, count, sentence};
 
@@ -99,6 +99,8 @@ pub struct Branch {
     pub remarks: Vec<String>,
     /// How often this window has seen its program end.
     pub ended: u64,
+    /// How often words from this window have gone into a commit.
+    pub said: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +120,8 @@ pub struct Here {
     pub new_files: Vec<Change>,
     /// When something last went to the side branch that it is on, if git still knows.
     pub sent: Option<Timestamp>,
+    /// What was typed about the changes before this window was open, or in it.
+    pub draft: Option<String>,
     /// Why its changes didn't go by themselves, although they should, and what can be decided.
     pub not_sent: Option<(String, Option<Decision>)>,
 }
@@ -381,6 +385,7 @@ pub fn arrange(
         problem: None,
         remarks: Vec::new(),
         ended: 0,
+        said: 0,
     };
     let mut branches: Vec<_> = tips
         .into_iter()
@@ -416,6 +421,8 @@ pub enum Do {
         anyway: bool,
     },
     StopOpening(At),
+    /// What was typed about the changes and isn't sent. Empty to forget what was there.
+    KeepWords(At, String),
     Send {
         at: At,
         words: String,
@@ -432,10 +439,20 @@ pub enum Do {
 /// A problem in the window's own words where core's would send somebody to a terminal.
 pub fn explain(text: &str, decision: Option<&Decision>) -> String {
     match decision {
-        Some(Decision::OpenAnyway(Misfit { file, why, .. })) => format!(
-            "{} isn't in git, and no release has one that fits this branch: {why}.",
-            file
-        ),
+        Some(Decision::OpenAnyway(Misfit { file, why, .. })) => match why {
+            NoFit::Other => format!(
+                "This branch needs its own {file}, and no release has it yet. Ask whoever works on it to publish one."
+            ),
+            NoFit::Changed => format!(
+                "What {file} is made from has changed here, so no release can have the one that fits. Send your changes, and ask whoever works on this branch to publish one with them."
+            ),
+            NoFit::Unknown => format!(
+                "This branch needs {file} from a release, and this computer knows none that has it. Ask whoever works on it to publish one, or where its releases are."
+            ),
+            NoFit::Expired => format!(
+                "This branch needs {file} from a release, and the files of those that had it were cleaned up here. Ask whoever works on it to publish a new one."
+            ),
+        },
         Some(Decision::SendLarge(files)) => {
             let named = files
                 .iter()

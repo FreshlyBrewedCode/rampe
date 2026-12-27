@@ -5,10 +5,11 @@ mod branch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Role, ScrollHandle,
-    ScrollStrategy, SharedString, Subscription, TestSupportExt, Window,
+    ScrollStrategy, SharedString, Subscription, Task, TestSupportExt, Window,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, VirtualListScrollHandle, WindowExt,
@@ -32,6 +33,9 @@ use super::parts::{self, Question, fact, mono, muted, part};
 use super::{AT_IT, Launcher, Section, settings};
 use crate::model::{self, Intent, Notice};
 use crate::project::{self, Advice, At, Branch, Do, Problem, Project};
+
+/// Typed words that nobody goes on with for this long are kept for the next window.
+const WORDS_REST: Duration = Duration::from_secs(1);
 
 const PROJECT_HEIGHT: f32 = 36.;
 const BRANCH_HEIGHT: f32 = 50.;
@@ -64,8 +68,12 @@ pub(super) struct Board {
     words_of: Option<At>,
     /// What was typed and isn't sent.
     drafts: BTreeMap<At, String>,
-    /// The words that somebody has sent, with the commit that the folder was at then.
-    sending: BTreeMap<At, (String, Option<String>)>,
+    /// The same as it is on the disk, for each branch with a folder.
+    kept: BTreeMap<At, String>,
+    /// Keeps the drafts when nobody types any more.
+    keep_later: Task<()>,
+    /// The words that somebody has sent, and how many had gone into a commit before.
+    sending: BTreeMap<At, (String, u64)>,
     lines: Vec<Line>,
     scroll: VirtualListScrollHandle,
     /// Projects whose older branches are listed too.
@@ -123,6 +131,7 @@ impl Board {
                                 true => drop(this.board.drafts.remove(&at)),
                                 false => drop(this.board.drafts.insert(at, text)),
                             }
+                            this.keep_words_later(cx);
                         }
                     }
                     InputEvent::PressEnter {
@@ -144,6 +153,8 @@ impl Board {
             words,
             words_of: None,
             drafts: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            keep_later: Task::ready(()),
             sending: BTreeMap::new(),
             lines: Vec::new(),
             scroll: VirtualListScrollHandle::new(),
@@ -260,17 +271,34 @@ impl Launcher {
     pub(super) fn sync_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let projects = &self.data.projects;
         let board = &mut self.board;
-        // What was committed has its words. If it wasn't, they stay for another attempt.
-        let drafts = &mut board.drafts;
-        board.sending.retain(|at, (words, commit)| {
-            let here = projects.branch(at).and_then(|branch| branch.here.as_ref());
-            let waits = here.is_some_and(|here| here.tree.commit == *commit);
-            if !waits && drafts.get(at) == Some(words) {
-                drafts.remove(at);
+        // They go with the folder. One that can't be read right now is still there.
+        let is_there = |at: &At| projects.branch(at).is_none_or(|b| b.here.is_some());
+        board.drafts.retain(|at, _| is_there(at));
+        board.kept.retain(|at, _| is_there(at));
+        for branch in projects.branches() {
+            // From the window before this one. After that, this one knows better.
+            if let Some(here) = &branch.here
+                && !board.kept.contains_key(&branch.at)
+            {
+                let draft = here.draft.clone().unwrap_or_default();
+                if !draft.is_empty() {
+                    board.drafts.insert(branch.at.clone(), draft.clone());
+                }
+                board.kept.insert(branch.at.clone(), draft);
             }
-            waits
+        }
+        // What was committed has its words. If it wasn't, they stay for another attempt.
+        let (drafts, kept) = (&mut board.drafts, &mut board.kept);
+        board.sending.retain(|at, (words, said)| {
+            let went = projects
+                .branch(at)
+                .is_some_and(|branch| branch.said > *said);
+            if went && drafts.get(at) == Some(words) {
+                drafts.remove(at);
+                kept.insert(at.clone(), String::new());
+            }
+            !went && is_there(at)
         });
-        board.drafts.retain(|at, _| projects.branch(at).is_some());
         board
             .pressed
             .retain(|name, _| projects.project(name).is_some_and(|p| p.busy));
@@ -384,6 +412,36 @@ impl Launcher {
 
     // The words
 
+    /// A crash loses what was typed since the last pause.
+    fn keep_words_later(&mut self, cx: &mut Context<Self>) {
+        self.board.keep_later = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WORDS_REST).await;
+            let _ = this.update(cx, |this, _| this.keep_words());
+        });
+    }
+
+    fn keep_words(&mut self) {
+        for what in self.unkept_words() {
+            if let Do::KeepWords(at, words) = &what {
+                self.board.kept.insert(at.clone(), words.clone());
+            }
+            self.do_project(what);
+        }
+    }
+
+    /// What isn't on the disk as it was typed.
+    pub(super) fn unkept_words(&self) -> Vec<Do> {
+        let board = &self.board;
+        let words = board.kept.iter().map(|(at, kept)| {
+            let typed = board.drafts.get(at).map_or("", String::as_str);
+            (at, kept, typed)
+        });
+        words
+            .filter(|(_, kept, typed)| kept != typed)
+            .map(|(at, _, typed)| Do::KeepWords(at.clone(), typed.to_owned()))
+            .collect()
+    }
+
     /// The branch whose page has a field for words now.
     fn branch_for_words(&self) -> Option<&At> {
         let branch = self.picked_branch()?;
@@ -457,12 +515,18 @@ impl Launcher {
     fn send_changes(&mut self, at: &At, large: bool, window: &mut Window, cx: &mut Context<Self>) {
         let branch = self.data.projects.branch(at);
         let branch = branch.filter(|b| b.work.is_none() && b.is_unsent());
-        let Some(here) = branch.and_then(|branch| branch.here.as_ref()) else {
+        let Some(branch) = branch else {
             return;
         };
-        let words = self.board.drafts.get(at).cloned().unwrap_or_default();
-        let sending = (words.clone(), here.tree.commit.clone());
-        self.board.sending.insert(at.clone(), sending);
+        // Where changes go by themselves there is no field, and nobody would see what goes along.
+        let project = self.data.projects.project(&at.project);
+        let words = match project.is_some_and(|p| p.auto) {
+            true => String::new(),
+            false => self.board.drafts.get(at).cloned().unwrap_or_default(),
+        };
+        let said = branch.said;
+        self.keep_words();
+        self.board.sending.insert(at.clone(), (words.clone(), said));
         if self.board.words.focus_handle(cx).is_focused(window) {
             self.rows_focus.focus(window, cx);
         }
