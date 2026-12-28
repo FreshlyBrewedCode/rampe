@@ -1,5 +1,5 @@
 name: macos
-# Hosted macOS minutes are limited: only by hand, or for a push whose last commit says [macos].
+# It takes long, so it runs only by hand, or for a push whose last commit says [macos].
 on:
   workflow_dispatch:
   push:
@@ -13,7 +13,8 @@ jobs:
   app:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
     runs-on: macos-26
-    timeout-minutes: 20
+    # The tests are slow there.
+    timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       CARGO_INCREMENTAL: "0"
@@ -45,6 +46,13 @@ jobs:
       - name: tests
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time cargo test --release --workspace --locked --no-fail-fast
+      # Homebrew's git comes first on this machine. A person's Mac has Apple's.
+      - name: tests of projects with Apple's git
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: |
+          export PATH="/usr/bin:$PATH"
+          git --version
+          time cargo test --release --workspace --locked --no-fail-fast --test project
       - name: pictures on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time SHOT_PROFILE=release scripts/shot proof/pictures

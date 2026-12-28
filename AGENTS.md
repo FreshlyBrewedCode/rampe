@@ -27,4 +27,4 @@ nix develop -c scripts/check     # fmt, clippy with warnings denied, tests. Befo
 - No real names, emails, tokens or tailnet hostnames in the repository, issues or PRs.
 - Pin exact versions of pre-1.0 dependencies. Read the installed version's docs instead of assuming an API.
 - Visual changes: render them, look at the screenshots in light and dark, attach them to the PR.
-- Hosted macOS minutes are limited. Run macOS jobs on demand, not on every push.
+- macOS jobs take long. Run them on demand, not on every push.

@@ -199,9 +199,16 @@ RAMPE_TEST_APPLICATIONS="$trial/apps" "$trial/install-rampe"
 check "refused" [ $? = 1 ]
 check "nothing installed" [ -z "$(ls -A "$trial/apps")" ]
 
-say "Projects, with the git, the sh and the disk of this machine"
+say "Projects, with Apple's git, the sh and the disk of this machine"
 began=$SECONDS
+# A hosted machine has Homebrew's git first, and most people have only Apple's. The app asks the
+# login shell for its PATH, whichever that is, and hasn't needed a git before.
+export PATH="/usr/bin:$PATH"
+for profile in .zprofile .zshrc .bash_profile .bashrc; do
+  echo 'export PATH="/usr/bin:$PATH"' >>"$HOME/$profile"
+done
 git --version; which -a git; xcode-select -p
+check "it is Apple's git" grep -q "Apple Git" <<<"$(git --version)"
 yard="$RUNNER_TEMP/a yard"; side=rampe/lamp/1; tree="$HOME/Rampe/garden/lamp"
 as_agent() { git -C "$yard/agent" -c user.name=Agent -c user.email=agent@example.com "$@"; }
 push() { as_agent add --all && as_agent commit --quiet -m "$1" && as_agent push --quiet origin HEAD; }
@@ -247,6 +254,11 @@ has_name() { ls "$tree" | grep -qx "$1"; }
 sent() { git -C "$yard/garden.git" "$@"; }
 "$bin" project open garden lamp & opening=$!
 check "its program runs" eventually lamp_is '["running"]' True
+# Every git writes down its version. Only the window looks at the files now, and that all the time.
+git config --global trace2.normalTarget "$yard/trace"; sleep 5
+git config --global --unset trace2.normalTarget
+versions() { sed -n 's/.* version \([0-9].*\)/git version \1/p' "$yard/trace" | sort -u; }
+check "the window has the same git" [ "$(versions)" = "$(git --version)" ]
 echo warm >"$tree/lamp.txt"
 mv "$tree/Stone.txt" "$tree/between" && mv "$tree/between" "$tree/stone.txt"
 check "what was changed is seen, also a name in another case" eventually lamp_is '["changed"].__len__()' 3

@@ -70,6 +70,7 @@ impl Launcher {
             }))
             .children(gone)
             .children(problem.map(|p| self.problem(branch, p, cx)))
+            .children(here.and_then(|here| kept(here, cx)))
             .children(branch.is_stuck().then(|| self.rewritten(branch, cx)))
             .children(here.and_then(|here| self.changes(branch, here, auto, cx)))
             .children(here.and_then(|here| self.sent(branch, here, auto, cx)))
@@ -263,9 +264,9 @@ impl Launcher {
                 )
                 .item(
                     item(with("Remove folder…"), Lucide::Trash, why_not.is_none()).on_click(
-                        move |_, window, cx| {
-                            remove.update(cx, |this, cx| {
-                                this.remove_folder(remove_at.clone(), window, cx);
+                        move |_, _, cx| {
+                            remove.update(cx, |this, _| {
+                                this.do_project(Do::AskToClose(remove_at.clone()));
                             });
                         },
                     ),
@@ -300,6 +301,13 @@ impl Launcher {
                 let shown = self.explained(heading, text, cx);
                 shown.children(decision.as_ref().map(|d| self.decision(&at, d, cx)))
             }
+            Problem::Sent { remarks } => calm(
+                "Look at what you have sent",
+                "sent-remarks",
+                remarks.join("\n"),
+                None,
+                cx,
+            ),
             Problem::Conflict { files } => {
                 let named = named(files.iter().map(String::as_str), files.len());
                 let side = side_of(branch);
@@ -572,28 +580,27 @@ impl Launcher {
         let more = here.tree.new.saturating_sub(here.new.len());
         let getting = branch.work == Some(Work::Getting);
         let changed = !here.tree.changed.is_empty();
-        // It can't know which of them somebody has open, so it names them.
-        let editor = branch.is_running().then(|| {
-            let files = here.new_files.iter().map(|file| file.path.as_str());
-            let named = named(files, here.new_files.len());
-            let text = format!(
-                "This changes files under the open editor: {named}. Save there first. When it asks afterwards, reload, or it writes the old ones back."
-            );
-            status("under-the-editor", text, cx)
-        });
+        let is_open = branch.is_running();
         let at = branch.at.clone();
         let get = Button::new("get-new")
             .outline()
             .label("Get new commits")
             .loading(getting)
-            .disabled(changed || branch.work.is_some() || here.tree.trouble.is_some())
+            .disabled(changed || is_open || branch.work.is_some() || here.tree.trouble.is_some())
             .on_click(cx.listener(move |this, _, _, _| {
                 this.do_project(Do::Get(at.clone()));
             }));
-        let text = match (getting, changed) {
-            (true, _) => branch.doing(),
-            (_, true) => Some("Send your changes first. Then these come in beside them.".into()),
-            _ => None,
+        let text = match (getting, changed, is_open) {
+            (true, ..) => branch.doing(),
+            (_, true, true) => {
+                Some("Send your changes and close the editor first, then get them.".into())
+            }
+            (_, true, false) => {
+                Some("Send your changes first. Then these come in beside them.".into())
+            }
+            // It still has the files of before, and would save them over the new ones.
+            (_, false, true) => Some("Close the editor first, then get them.".into()),
+            (_, false, false) => None,
         };
         let heading = match here.tree.new {
             0 => "New commits".to_owned(),
@@ -611,7 +618,6 @@ impl Launcher {
                         this.child(muted(format!("and {more} more"), cx))
                     }),
             )
-            .children(editor.filter(|_| !changed))
             .child(
                 h_flex()
                     .w_full()
@@ -667,6 +673,35 @@ impl Launcher {
                 }),
         )
     }
+}
+
+/// The person's files that couldn't stay where they were, as long as they are there.
+fn kept(here: &Here, cx: &App) -> Option<Div> {
+    let kept = &here.tree.kept;
+    let first = kept.first()?.clone();
+    let beside = here.tree.dir.parent();
+    let names = kept.iter().take(NAMED).map(|path| {
+        let name = beside.and_then(|beside| path.strip_prefix(beside).ok());
+        let name = name.unwrap_or(path).display().to_string();
+        mono(name, cx).w_full()
+    });
+    let names: Vec<_> = names.collect();
+    let more = kept.len() - names.len();
+    let below = v_flex()
+        .w_full()
+        .gap_1p5()
+        .pt_2()
+        .children(names)
+        .when(more > 0, |this| {
+            this.child(muted(format!("and {more} more"), cx))
+        });
+    let text = "The branch and you have changed the same files. The folder has them as the branch does, and yours are beside it. Take from them what you need, and remove them then. Putting one back as it is would undo what the branch has changed in it.";
+    let show = Button::new("show-kept")
+        .outline()
+        .label(SHOW_FOLDER)
+        .on_click(move |_, _, cx| cx.reveal_path(&first));
+    let heading = "Some files of yours are beside the folder";
+    Some(calm(heading, "kept", text.into(), Some(below), cx).child(h_flex().child(show)))
 }
 
 /// The branch in the repository that has what was changed here.

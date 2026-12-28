@@ -1,9 +1,11 @@
 //! Branches of a repository on this computer: adding it, opening, sending, and what comes back.
 
+use std::fs;
+
 use jiff::{SignedDuration, Timestamp};
 use rampe_core::project::{Change, ChangeKind};
 use rampe_core::{Misfit, NoFit};
-use rampe_ui::project::{Branch, Decision, Do, Here, NotAdded, Problem, Tip};
+use rampe_ui::project::{Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Removable, Tip};
 use rampe_ui::view::Pick;
 
 use super::scene::{Scene, at, branch, here};
@@ -67,6 +69,28 @@ impl<'a> Yard<'a> {
             self.desk.engine.send(intent);
         }
         done(all)
+    }
+
+    /// Waits for what the engine wants a decision about, and shows it.
+    #[track_caller]
+    fn question(&mut self) -> Leaving {
+        for _ in 0..3000 {
+            if let Some(leaving) = self.desk.leaving.pop() {
+                self.ask(&leaving);
+                return leaving;
+            }
+            self.desk.listen();
+        }
+        panic!("never: {:?}", self.desk.told);
+    }
+
+    fn ask(&mut self, leaving: &Leaving) {
+        let launcher = self.screen.launcher.clone();
+        self.screen.with(|window, cx| {
+            launcher.update(cx, |view, cx| {
+                view.ask_to_remove(leaving.clone(), window, cx);
+            });
+        });
     }
 
     fn asked(&mut self) -> Vec<Do> {
@@ -280,7 +304,6 @@ fn a_branch_goes_out_and_comes_back(cx: &mut TestAppContext) {
     let has_new = |d: &Snapshot| branch(d, "look").is_some_and(|b| b.has_new());
     yard.wait("a new commit", has_new);
     yard.screen.click("branch-game/look");
-    assert!(!yard.screen.has("under-the-editor"));
     yard.screen.click("get-new");
     assert_eq!(yard.pass_on(), [Do::Get(at("look"))]);
     yard.wait("it is here", |d| {
@@ -341,25 +364,37 @@ fn what_an_editor_leaves_takes_nobody_away_from_typing(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn new_commits_name_the_files_under_an_open_editor(cx: &mut TestAppContext) {
+fn new_commits_wait_until_the_editor_is_closed(cx: &mut TestAppContext) {
     let mut yard = Yard::changed(cx);
-    let new = |b: &mut Branch| {
+    yard.pretend(|b| {
         tree(b).tree.new = 2;
-        tree(b).new_files = vec![Change {
-            path: "scenes/garden.tscn".into(),
-            kind: ChangeKind::Changed,
-        }];
-    };
-    yard.pretend(new);
-    // They would have to be joined with something that is nowhere yet.
+        tree(b).tree.running = true;
+    });
+    let line = |yard: &mut Yard<'_>| yard.screen.label("get-state");
     assert!(yard.screen.disabled("get-new"));
-    assert!(yard.screen.label("get-state").contains("Send your changes"));
-    yard.pretend(|b| tree(b).tree.changed.clear());
-    assert!(!yard.screen.disabled("get-new") && !yard.screen.has("under-the-editor"));
-    yard.pretend(|b| tree(b).tree.running = true);
-    let line = yard.screen.label("under-the-editor");
-    assert!(line.contains("scenes/garden.tscn"), "{line}");
-    // It is said, and not forbidden.
+    let words = line(&mut yard);
+    assert_eq!(
+        words,
+        "Send your changes and close the editor first, then get them."
+    );
+    // They would have to be joined with something that is nowhere yet.
+    yard.pretend(|b| tree(b).tree.running = false);
+    assert!(yard.screen.disabled("get-new"));
+    assert!(line(&mut yard).contains("Send your changes first"));
+    yard.pretend(|b| {
+        tree(b).tree.running = true;
+        tree(b).tree.changed.clear();
+    });
+    assert!(yard.screen.disabled("get-new"));
+    yard.screen.click("get-new");
+    assert_eq!(yard.asked(), []);
+    assert_eq!(line(&mut yard), "Close the editor first, then get them.");
+    // Once it is closed, there is nothing more to do first.
+    yard.pretend(|b| {
+        tree(b).tree.running = false;
+        b.ended += 1;
+    });
+    assert!(!yard.screen.disabled("get-new") && !yard.screen.has("get-state"));
     yard.screen.click("get-new");
     assert_eq!(yard.asked(), [Do::Get(at("look"))]);
 }
@@ -494,20 +529,41 @@ fn a_folder_goes_only_with_everything_sent_and_after_a_question(cx: &mut TestApp
         branch(d, "look").is_some_and(|b| b.work.is_none())
             && here(d, "look").is_some_and(|h| h.sent_to().is_some())
     });
+    fs::create_dir(yard.scene.path("work/look/out")).unwrap();
+    yard.scene.write("work/look/out/cache.txt", "12345");
+    let folder = Removable::Folder(at("look"));
     from_menu(&mut yard.screen, 5);
-    yard.screen.click("cancel");
+    assert_eq!(yard.pass_on(), [Do::AskToClose(at("look"))]);
+    let leaving = yard.question();
+    assert_eq!(leaving.target, folder);
+    let words = yard.screen.label("question");
+    assert!(words.contains("never sent"), "{words}");
+    assert!(words.ends_with("out/, 5 B"), "{words}");
+    // Whoever types something else and presses Enter hasn't decided that.
+    yard.screen.with(|window, cx| window.press("enter", cx));
     assert_eq!(yard.asked(), []);
-    from_menu(&mut yard.screen, 5);
-    yard.screen.click("ok");
-    assert_eq!(yard.pass_on(), [Do::Close(at("look"))]);
+    assert!(!yard.screen.has("question"));
+    // Nobody is called back from another page.
+    yard.screen.click("branch-game/main");
+    yard.ask(&leaving);
+    assert!(!yard.screen.has("question"));
+    yard.screen.click("branch-game/look");
+    yard.ask(&leaving);
+    yard.screen.click("remove");
+    assert_eq!(yard.pass_on(), [Do::Close(at("look"), leaving.files)]);
     yard.wait("the folder is gone", |d| {
         branch(d, "look").is_some_and(|b| b.here.is_none() && b.work.is_none())
     });
     assert!(!yard.scene.path("work/look").exists());
     yard.screen.click("project-game");
     yard.screen.click("remove-project");
-    yard.screen.click("ok");
-    assert_eq!(yard.asked(), [Do::Remove(id("game"))]);
+    assert_eq!(yard.pass_on(), [Do::AskToRemove(id("game"))]);
+    let leaving = yard.question();
+    assert_eq!(leaving.target, Removable::Project(id("game")));
+    let words = yard.screen.label("question");
+    assert!(words.ends_with("everything you have sent."), "{words}");
+    yard.screen.click("remove");
+    assert_eq!(yard.asked(), [Do::Remove(id("game"), Vec::new())]);
 }
 
 #[gpui_kit::test]

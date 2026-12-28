@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use jiff::Timestamp;
 use rampe_core::model::Id;
-use rampe_core::project::{Address, Change, ChangeKind, HowToOpen, LARGE, NewCommit, Worktree};
+use rampe_core::project::{
+    Address, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Worktree, kept_text,
+};
 use rampe_core::{Misfit, NoFit};
 
 use crate::model::{self, count, sentence};
@@ -116,8 +118,6 @@ pub struct Here {
     pub tree: Worktree,
     /// Some of the commits that aren't in it, the newest first.
     pub new: Vec<NewCommit>,
-    /// The files that change here with them.
-    pub new_files: Vec<Change>,
     /// When something last went to the side branch that it is on, if git still knows.
     pub sent: Option<Timestamp>,
     /// What was typed about the changes before this window was open, or in it.
@@ -128,10 +128,15 @@ pub struct Here {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
-    Opening { step: String, stopping: bool },
+    Opening {
+        step: String,
+        stopping: bool,
+    },
     Sending,
     Getting,
     StartingAgain,
+    /// Looking what would go with the folder, for the question about that.
+    Looking,
     Removing,
 }
 
@@ -145,6 +150,7 @@ impl Work {
             Work::Sending => "Sending.".into(),
             Work::Getting => "Getting the new commits.".into(),
             Work::StartingAgain => "Starting again.".into(),
+            Work::Looking => "Looking at what is in the folder.".into(),
             Work::Removing => "Removing the folder.".into(),
         }
     }
@@ -155,7 +161,7 @@ impl Work {
             Work::Sending => "It wasn't sent",
             Work::Getting => "The new commits didn't come in",
             Work::StartingAgain => "It didn't start again",
-            Work::Removing => "The folder is still there",
+            Work::Looking | Work::Removing => "The folder is still there",
         }
     }
 }
@@ -178,6 +184,8 @@ pub enum Problem {
     },
     /// The same places were changed on both sides. Nothing was touched.
     Conflict { files: Vec<String> },
+    /// The changes went out, and there is something to know about them.
+    Sent { remarks: Vec<String> },
     /// The program that it was opened with ended with an error.
     Ended { heading: String },
 }
@@ -410,7 +418,10 @@ pub enum Do {
         dir: Option<PathBuf>,
     },
     StopAdding,
-    Remove(Id),
+    /// Look what would go with a project, and ask about that.
+    AskToRemove(Id),
+    /// With these files, which the question has shown.
+    Remove(Id, Vec<OnlyHere>),
     /// Whether changes go without a press.
     SetAuto(Id, bool),
     /// Ask the repository now what is new.
@@ -431,9 +442,114 @@ pub enum Do {
     },
     Get(At),
     Again(At),
-    Close(At),
+    /// Look what would go with the folder, and ask about that.
+    AskToClose(At),
+    /// With these files, which the question has shown.
+    Close(At, Vec<OnlyHere>),
     /// Which program's output to keep reading.
     ShowLog(Option<At>),
+}
+
+/// What somebody wants to have removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removable {
+    Folder(At),
+    Project(Id),
+}
+
+/// Something that can be removed, as far as anybody can see before that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaving {
+    pub target: Removable,
+    /// What goes with it and is nowhere else.
+    pub files: Vec<OnlyHere>,
+}
+
+/// The question before something is removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub heading: String,
+    pub paragraphs: Vec<String>,
+    /// What goes with it and is nowhere else, the largest first.
+    pub files: Vec<(String, u64)>,
+    pub button: &'static str,
+}
+
+/// `folders` is how many branches of the project are open here.
+pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
+    let (heading, text, button) = match &leaving.target {
+        Removable::Folder(at) => (
+            format!("Remove the folder of “{}”?", at.branch),
+            "Everything you changed was sent, so that stays in the repository. The branch can be opened again.".to_owned(),
+            "Remove folder",
+        ),
+        Removable::Project(name) => {
+            let folders = match folders {
+                0 => String::new(),
+                1 => " and the folder of its branch".into(),
+                n => format!(" and the folders of its {n} branches"),
+            };
+            let text = format!(
+                "This removes the copy of the repository{folders}. The repository itself stays as it is, with everything you have sent."
+            );
+            let heading = format!("Remove {name} from this computer?");
+            (heading, text, "Remove")
+        }
+    };
+    let name = |file: &OnlyHere| match &leaving.target {
+        Removable::Folder(_) => file.path.clone(),
+        Removable::Project(_) => format!("{}: {}", file.branch, file.path),
+    };
+    let files = leaving.files.iter().map(|file| (name(file), file.size));
+    let mut files: Vec<_> = files.collect();
+    files.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    let mut paragraphs = vec![text];
+    let size: u64 = files.iter().map(|(_, size)| size).sum();
+    paragraphs.extend(match files.len() {
+        0 => None,
+        1 => Some("This was never sent, because the repository leaves it out, and it goes too. Is there something in it that you still need?".to_owned()),
+        _ => Some(format!("These were never sent, because the repository leaves them out, and they go too, {} in all. Is there something in them that you still need?", model::bytes(size))),
+    });
+    Removal {
+        heading,
+        paragraphs,
+        files,
+        button,
+    }
+}
+
+/// What is still there after a folder was removed. Nobody else says it once the folder is gone.
+pub fn left_behind(closed: &[Closed]) -> Option<String> {
+    let since = closed
+        .iter()
+        .filter(|closed| !closed.saved_since.is_empty());
+    let since = since.map(|closed| {
+        format!(
+            "Something was saved in {} meanwhile, and that is still there: {}.",
+            closed.dir.display(),
+            closed.saved_since.join(", ")
+        )
+    });
+    let kept: Vec<_> = closed.iter().flat_map(|closed| &closed.kept).collect();
+    let kept = (!kept.is_empty()).then(|| {
+        let kept = kept.iter().map(|path| path.display().to_string());
+        let kept: Vec<_> = kept.collect();
+        format!(
+            "Files of yours from before are still there: {}.",
+            kept.join(", ")
+        )
+    });
+    let all: Vec<_> = since.chain(kept).collect();
+    (!all.is_empty()).then(|| all.join(" "))
+}
+
+/// Without core's words about the files that it has kept next to a folder. The page shows those as
+/// long as they are there.
+pub fn without_kept(text: &str) -> String {
+    let about = kept_text(&[]);
+    let about = about.split_once(": ").map_or(&*about, |(about, _)| about);
+    let lines = text.lines().filter(|line| !line.starts_with(about));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// A problem in the window's own words where core's would send somebody to a terminal.
@@ -611,6 +727,63 @@ mod tests {
         assert_eq!(projects.free_name(&url).as_str(), "game");
         projects.all = vec![project("game", []), project("game-2", [])];
         assert_eq!(projects.free_name(&url).as_str(), "game-3");
+    }
+
+    #[test]
+    fn a_question_names_what_goes_the_largest_first() {
+        let name: Id = "game".parse().unwrap();
+        let one = |path: &str, size| OnlyHere {
+            branch: "look".into(),
+            path: path.into(),
+            size,
+        };
+        let ask = |target: &Removable, files: &[OnlyHere]| {
+            let (target, files) = (target.clone(), files.to_vec());
+            removal(&Leaving { target, files }, 2)
+        };
+        let folder = Removable::Folder(At::new(&name, "look"));
+        let found = ask(&folder, &[]);
+        assert_eq!((found.paragraphs.len(), found.files.len()), (1, 0));
+        let files = [one("a.txt", 0), one("out/", 1_500_000_000)];
+        let found = ask(&folder, &files);
+        let wanted = [("out/".to_owned(), 1_500_000_000), ("a.txt".into(), 0)];
+        assert_eq!(found.files, wanted);
+        assert!(found.paragraphs[1].contains("1.5 GB in all"));
+        let project = Removable::Project(name);
+        let found = ask(&project, &files);
+        assert!(found.paragraphs[0].contains("the folders of its 2 branches"));
+        assert_eq!(found.files[1].0, "look: a.txt");
+    }
+
+    #[test]
+    fn what_is_left_after_a_folder_is_named() {
+        let closed = Closed {
+            branch: "look".into(),
+            dir: "/work/look".into(),
+            was_there: true,
+            ignored: vec!["out/".into()],
+            saved_since: Vec::new(),
+            kept: Vec::new(),
+        };
+        assert_eq!(left_behind(std::slice::from_ref(&closed)), None);
+        let left = Closed {
+            saved_since: vec!["late.txt".into()],
+            kept: vec!["/work/look (kept)/a.txt".into()],
+            ..closed.clone()
+        };
+        assert_eq!(
+            left_behind(&[closed, left]).unwrap(),
+            "Something was saved in /work/look meanwhile, and that is still there: late.txt. Files of yours from before are still there: /work/look (kept)/a.txt."
+        );
+    }
+
+    #[test]
+    fn what_the_page_shows_itself_is_said_once() {
+        let kept = kept_text(&["/work/look (kept)/a.txt".into()]);
+        assert_eq!(without_kept(&kept), "");
+        let all = format!("nobody is there\n{kept}");
+        assert_eq!(without_kept(&all), "nobody is there");
+        assert_eq!(without_kept("one\n  two"), "one\n  two");
     }
 
     #[test]

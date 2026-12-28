@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rampe_core::login::SearchPath;
 use rampe_core::model::Target;
@@ -15,7 +15,7 @@ use rampe_core::project::{self, Address, Patience};
 use rampe_core::publish;
 use rampe_ui::engine::{Pace, ProjectsPace};
 use rampe_ui::model::Snapshot;
-use rampe_ui::project::{At, Branch, Do, Here};
+use rampe_ui::project::{At, Branch, Do, Here, Leaving, Removable};
 
 use crate::common::{Desk, Machine, id, patiently, write_program};
 
@@ -238,6 +238,33 @@ impl Desk {
             at: at(branch),
             words: words.to_owned(),
             large: false,
+        });
+    }
+
+    /// What the question about removing something is about.
+    #[track_caller]
+    pub fn asked(&mut self, target: &Removable) -> Leaving {
+        self.project(match target.clone() {
+            Removable::Folder(at) => Do::AskToClose(at),
+            Removable::Project(name) => Do::AskToRemove(name),
+        });
+        let start = Instant::now();
+        while self.leaving.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{:?}", self.told);
+            self.listen();
+        }
+        let leaving = self.leaving.remove(0);
+        assert_eq!(leaving.target, *target);
+        leaving
+    }
+
+    /// Removes the folder of a branch with what the question has shown.
+    #[track_caller]
+    pub fn close_folder(&mut self, branch: &str) {
+        let leaving = self.asked(&Removable::Folder(at(branch)));
+        self.project(Do::Close(at(branch), leaving.files));
+        self.until("the folder is gone", |d| {
+            self::branch(d, branch).is_some_and(|b| b.here.is_none() && b.work.is_none())
         });
     }
 

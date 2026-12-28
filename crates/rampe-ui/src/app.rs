@@ -145,6 +145,9 @@ async fn follow_engine(
                     match event {
                         engine::Event::Changed(snapshot) => last = Some(snapshot),
                         engine::Event::Notice(notice) => view.tell(notice, window, cx),
+                        engine::Event::Leaving(leaving) => {
+                            view.ask_to_remove(leaving, window, cx);
+                        }
                     }
                 }
                 if let Some(snapshot) = last {

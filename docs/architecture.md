@@ -516,7 +516,7 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 
 `Watcher::look` in `rampe-core` is for a timer. It says how all worktrees are, and does at most one thing over the network: it asks one remote for news, each once a minute, or sends one worktree where `project auto` is on and no file has changed for 15 seconds. It waits for no lock. A remote that is silent costs a minute, and what gets on may take longer, so it needs a thread of its own. If many files have a new time without new content, git would read all of them at every look, so a slow look lets git write the times down, at most every five minutes. A project whose `project.toml` can't be read stops no other: `Projects::unreadable` names it. After a failure it waits longer each time, up to a quarter of an hour. While something is in the way, such as a large file, it says so and sends nothing. **Without a window nothing is sent by itself.**
 
-`Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` and `new_files` say what `get` would bring and which files it would change. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
+`Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` says what `get` would bring. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
 
 ## Runs and reports
 

@@ -115,6 +115,7 @@ fn until(events: &Receiver<Event>, fits: impl Fn(&Snapshot) -> bool) -> Snapshot
             Ok(Event::Changed(data)) if fits(&data) => return *data,
             Ok(Event::Changed(data)) => last = Some(data),
             Ok(Event::Notice(notice)) => println!("{}", notice.text),
+            Ok(Event::Leaving(_)) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }

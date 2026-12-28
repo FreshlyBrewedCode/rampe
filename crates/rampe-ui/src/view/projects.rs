@@ -32,7 +32,7 @@ use rampe_core::project::Address;
 use super::parts::{self, Question, fact, mono, muted, part};
 use super::{AT_IT, Launcher, Section, settings};
 use crate::model::{self, Intent, Notice};
-use crate::project::{self, Advice, At, Branch, Do, Problem, Project};
+use crate::project::{self, Advice, At, Branch, Do, Leaving, Problem, Project, Removable};
 
 /// Typed words that nobody goes on with for this long are kept for the next window.
 const WORDS_REST: Duration = Duration::from_secs(1);
@@ -563,6 +563,7 @@ impl Launcher {
         let question = Question {
             heading: format!("Add the project “{name}”?"),
             paragraphs: project::question(&url),
+            files: Vec::new(),
             button: ("add", "Trust and add"),
         };
         let send = self.send.clone();
@@ -597,38 +598,47 @@ impl Launcher {
         );
     }
 
-    fn remove_folder(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
-        let send = self.send.clone();
-        parts::confirm(
-            format!("Remove the folder of “{}”?", at.branch),
-            "Everything you changed was sent, so that stays in the repository. Files that aren't part of it, such as caches of the editor, go too. The branch can be opened again.".into(),
-            "Remove folder",
-            move |_, _| send(Intent::Project(Do::Close(at.clone()))),
-            window,
-            cx,
-        );
-    }
-
-    fn remove_project(&self, name: Id, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.data.projects.project(&name);
-        let here = project.iter().flat_map(|p| &p.branches);
-        let folders = here.filter(|b| b.here.is_some()).count();
-        let folders = match folders {
-            0 => String::new(),
-            1 => " and the folder of its branch".into(),
-            n => format!(" and the folders of its {n} branches"),
+    /// Asks whether something can go, now that it is known what goes with it. Whoever has gone
+    /// somewhere else meanwhile isn't called back.
+    pub fn ask_to_remove(&mut self, leaving: Leaving, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = match &leaving.target {
+            Removable::Folder(at) => Pick::Branch(at.clone()),
+            Removable::Project(name) => Pick::Project(name.clone()),
         };
+        let is_there = self.section == Section::Projects && self.board.pick == Some(pick);
+        if !is_there || window.has_active_dialog(cx) {
+            return;
+        }
+        let folders = match &leaving.target {
+            Removable::Folder(_) => 1,
+            Removable::Project(name) => {
+                let project = self.data.projects.project(name);
+                let here = project.iter().flat_map(|p| &p.branches);
+                here.filter(|b| b.here.is_some()).count()
+            }
+        };
+        let question = project::removal(&leaving, folders);
+        let Leaving { target, files } = leaving;
         let send = self.send.clone();
-        parts::confirm(
-            format!("Remove {name} from this computer?"),
-            format!(
-                "This removes the copy of the repository{folders}. The repository itself stays as it is, with everything you have sent."
-            ),
-            "Remove",
-            move |_, _| send(Intent::Project(Do::Remove(name.clone()))),
-            window,
-            cx,
-        );
+        let done = move |_: &mut Window, _: &mut App| {
+            // Exactly what was shown. If there is more by now, core refuses.
+            let files = files.clone();
+            send(Intent::Project(match &target {
+                Removable::Folder(at) => Do::Close(at.clone(), files),
+                Removable::Project(name) => Do::Remove(name.clone(), files),
+            }));
+        };
+        let question = Question {
+            heading: question.heading,
+            paragraphs: question
+                .paragraphs
+                .into_iter()
+                .map(|p| (p, false))
+                .collect(),
+            files: question.files,
+            button: ("remove", question.button),
+        };
+        parts::confirm_question(question, done, window, cx);
     }
 
     // The page
@@ -1059,8 +1069,8 @@ impl Launcher {
                             .outline()
                             .label("Remove from this computer…")
                             .disabled(why_not.is_some() || project.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_project(remove.clone(), window, cx);
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.do_project(Do::AskToRemove(remove.clone()));
                             })),
                     )
                     .children(

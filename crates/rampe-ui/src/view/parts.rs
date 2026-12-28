@@ -394,6 +394,7 @@ pub fn confirm_building(
     let ask = Question {
         heading: format!("Allow building releases {whose}?"),
         paragraphs: paragraphs.map(|text| (text, false)).collect(),
+        files: Vec::new(),
         button: ("allow", "Allow building"),
     };
     confirm_question(ask, move |_, _| done(question.clone()), window, cx);
@@ -404,11 +405,13 @@ pub struct Question {
     pub heading: String,
     /// Each with whether it is something to compare letter by letter, such as an address.
     pub paragraphs: Vec<(String, bool)>,
+    /// What it is about, each with its size, below that.
+    pub files: Vec<(String, u64)>,
     /// The id and the text of the button that agrees.
     pub button: (&'static str, &'static str),
 }
 
-/// Asks for a decision about what may run here. As in [`confirm_source`], the Enter key only closes
+/// Asks for a decision that needs some reading. As in [`confirm_source`], the Enter key only closes
 /// it, and the button that stands out changes nothing.
 pub fn confirm_question(
     question: Question,
@@ -425,7 +428,16 @@ pub fn confirm_question(
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, window, cx| {
         let paragraphs = question.paragraphs.iter();
-        let whole: Vec<_> = paragraphs.clone().map(|(text, _)| text.as_str()).collect();
+        let files = question.files.iter();
+        let size = |size: u64| match size {
+            0 => "empty".to_owned(),
+            size => model::bytes(size),
+        };
+        let files = files.map(|(path, bytes)| (path.clone(), size(*bytes)));
+        let files: Vec<_> = files.collect();
+        let whole = paragraphs.clone().map(|(text, _)| text.clone());
+        let named = files.iter().map(|(path, size)| format!("{path}, {size}"));
+        let whole: Vec<_> = whole.chain(named).collect();
         let whole = whole.join("\n");
         let paragraphs = paragraphs.map(|(text, exact)| match exact {
             true => mono(text.clone(), cx)
@@ -434,6 +446,16 @@ pub fn confirm_question(
             false => div().w_full().child(text.clone()),
         });
         let paragraphs: Vec<_> = paragraphs.collect();
+        let files = files.into_iter().map(|(path, size)| {
+            let path = mono(path, cx).text_color(cx.theme().foreground);
+            h_flex()
+                .w_full()
+                .gap_4()
+                .items_start()
+                .child(path.flex_1().min_w_0())
+                .child(div().flex_none().text_size(px(13.)).child(size))
+        });
+        let files: Vec<_> = files.collect();
         let done = done.clone();
         let highest = (window.viewport_size().height - px(220.)).max(px(120.));
         let (id, label) = question.button;
@@ -455,7 +477,10 @@ pub fn confirm_question(
                             .w_full()
                             .gap_3()
                             .text_color(cx.theme().muted_foreground)
-                            .children(paragraphs),
+                            .children(paragraphs)
+                            .when(!files.is_empty(), |this| {
+                                this.child(v_flex().w_full().gap_1p5().children(files))
+                            }),
                     ),
             )
             .footer(

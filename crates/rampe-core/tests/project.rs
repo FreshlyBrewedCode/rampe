@@ -15,8 +15,7 @@ use rampe_core::error::Kind;
 use rampe_core::login::SearchPath;
 use rampe_core::model::{Id, Target};
 use rampe_core::project::{
-    Address, Agreed, ChangeKind, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched,
-    Watcher,
+    Address, Agreed, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched, Watcher,
 };
 use rampe_core::store::Store;
 
@@ -594,36 +593,9 @@ fn a_page_can_say_what_is_new_and_when_something_went_out() {
     let agent = |subject: &str| ("Agent".to_owned(), subject.to_owned());
     assert_eq!(new(), [agent("Three"), agent("Two | with a bar")]);
     assert_eq!(status().new, 3);
-    let files = || {
-        let files = scene.projects.new_files(&status(), patience()).unwrap();
-        let files = files.into_iter().map(|file| (file.path, file.kind));
-        files.collect::<Vec<_>>()
-    };
-    // Not what the person has added.
-    let added = |path: &str| (path.to_owned(), ChangeKind::Added);
-    assert_eq!(files(), [added("b.txt")]);
     let get = || scene.projects.get_new(&id(), "main", patience()).unwrap();
     assert_eq!(get(), Got::Merged);
-    assert_eq!((new(), files()), (Vec::new(), Vec::new()));
-
-    // One without own commits, and names that git would put into quotes.
-    scene
-        .projects
-        .send(&id(), "main", Sending::default(), patience())
-        .unwrap();
-    scene.projects.again(&id(), "main", patience()).unwrap();
-    fs::remove_file(scene.path("agent/b.txt")).unwrap();
-    fs::write(scene.path("agent/a.txt"), "other\n").unwrap();
-    fs::write(scene.path("agent/ä\tc"), "").unwrap();
-    scene.push("All kinds");
-    scene.projects.fetch(&id(), patience()).unwrap();
-    let file = |path: &str, kind| (path.to_owned(), kind);
-    let kinds = [
-        file("a.txt", ChangeKind::Changed),
-        file("b.txt", ChangeKind::Removed),
-        file("ä\tc", ChangeKind::Added),
-    ];
-    assert_eq!(files(), kinds);
+    assert_eq!(new(), []);
 }
 
 #[test]

@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
-use rampe_core::project::{Change, ChangeKind, Fit, NewCommit, Placed, Worktree};
+use rampe_core::project::{Change, ChangeKind, Fit, NewCommit, OnlyHere, Placed, Worktree};
 use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::Library;
 use rampe_ui::project::{
-    Adding, At, Branch, Decision, Here, NotAdded, Problem, Project, Projects, Tip, Work,
+    Adding, At, Branch, Decision, Here, Leaving, NotAdded, Problem, Project, Projects, Removable,
+    Tip, Work,
 };
 use rampe_ui::view::Pick;
 
@@ -82,9 +83,9 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
             files: Default::default(),
             log: Some("/home/demo/open.log".into()),
             trouble: None,
+            kept: Vec::new(),
         },
         new: Vec::new(),
-        new_files: Vec::new(),
         sent: None,
         draft: None,
         not_sent: None,
@@ -232,10 +233,6 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
                 committed: ago(*minutes),
             })
             .collect();
-        here.new_files = vec![
-            change("scenes/garden/lantern.tscn", ChangeKind::Changed),
-            change("scripts/wind.gd", ChangeKind::Added),
-        ];
     };
     let failed = |heading, text: &str, decision| Problem::Failed {
         heading,
@@ -382,14 +379,6 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         ),
         page("114-branch-more", &sent, |window, cx| {
             window.click("more-of-branch", cx);
-        }),
-        page("115-branch-remove", &sent, |window, cx| {
-            window.click("more-of-branch", cx);
-            window.render_frame(cx);
-            for _ in 0..5 {
-                window.press("down", cx);
-            }
-            window.press("enter", cx);
         }),
         page(
             "116-branch-again",
@@ -553,6 +542,90 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
                 Some(unknown.clone()),
             ));
         },
+        still,
+    ));
+    let only_here = |branch: &str, path: &str, size| OnlyHere {
+        branch: branch.into(),
+        path: path.into(),
+        size,
+    };
+    let removing = |name, target: Removable, files: Vec<OnlyHere>| {
+        let pick = match &target {
+            Removable::Folder(at) => Pick::Branch(at.clone()),
+            Removable::Project(name) => Pick::Project(name.clone()),
+        };
+        let leaving = Leaving { target, files };
+        let mut scene = scene(name, of(garden(sent)), None, still);
+        scene.look = Box::new(move |view, window, cx| {
+            view.show_pick(pick.clone(), window, cx);
+            // This is called once more when the data is there.
+            gpui_kit::component::WindowExt::close_all_dialogs(window, cx);
+            view.ask_to_remove(leaving.clone(), window, cx);
+        });
+        scene
+    };
+    let caches = vec![
+        only_here("lantern-light", ".godot/", 1_240_000_000),
+        only_here("lantern-light", "notes/lantern colours.txt", 2_300),
+        only_here("lantern-light", "captures/evening.mov", 184_000_000),
+    ];
+    let folder_of_first = || Removable::Folder(first.clone());
+    scenes.push(removing("115-branch-remove", folder_of_first(), Vec::new()));
+    scenes.push(removing(
+        "137-branch-remove-files",
+        folder_of_first(),
+        caches.clone(),
+    ));
+    let mut all = caches;
+    all.push(only_here("pond", ".godot/", 960_000_000));
+    scenes.push(removing(
+        "138-project-remove",
+        Removable::Project(game()),
+        all,
+    ));
+    scenes.push(page(
+        "139-branch-kept",
+        &|b| {
+            changed(b);
+            let kept = folder().join("lantern-light (kept)");
+            tree(b).tree.kept = vec![
+                kept.join("scenes/garden/lantern.tscn"),
+                kept.join("textures/moss_albedo.png"),
+            ];
+        },
+        still,
+    ));
+    scenes.push(page(
+        "140-branch-sent-remarks",
+        &|b| {
+            sent(b);
+            let remark = "Nothing is left of what the branch has changed last in scenes/garden/lantern.tscn. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again.";
+            b.problem = Some(Problem::Sent {
+                remarks: vec![remark.into()],
+            });
+        },
+        still,
+    ));
+    scenes.push(page(
+        "141-branch-new-changed-open",
+        &|b| {
+            new(b);
+            changed(b);
+            tree(b).tree.running = true;
+        },
+        still,
+    ));
+    let mut old = garden(|b| {
+        changed(b);
+        tree(b).sent = Some(ago(6));
+        let why = "This isn't sent by itself, because nothing is left of what the branch has changed last in scenes/garden/lantern.tscn. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again. If it is meant so, send it.";
+        tree(b).not_sent = Some((why.into(), None));
+    });
+    old.auto = true;
+    scenes.push(scene(
+        "142-branch-old-version",
+        of(old),
+        Some(Pick::Branch(first.clone())),
         still,
     ));
     // An editor ends while somebody searches among the releases.

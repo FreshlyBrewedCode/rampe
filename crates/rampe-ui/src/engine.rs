@@ -37,7 +37,7 @@ use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
     Step, Where,
 };
-use crate::project::{At, Do};
+use crate::project::{At, Do, Leaving};
 use crate::repository::{self, Standing};
 use crate::settings::{PolicyChange, Saving};
 
@@ -105,6 +105,8 @@ impl Default for Pace {
 pub enum Event {
     Changed(Box<Snapshot>),
     Notice(Notice),
+    /// Somebody wants to remove this, and can decide about it now.
+    Leaving(Leaving),
 }
 
 /// What the window holds. Watching and following end with the last one.

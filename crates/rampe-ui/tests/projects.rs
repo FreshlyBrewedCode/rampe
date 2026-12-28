@@ -9,10 +9,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::Desk;
-use rampe_core::project::{ChangeKind, Pace};
+use rampe_core::project::{ChangeKind, OnlyHere, Pace};
 use rampe_core::store::Store;
 use rampe_ui::model::Snapshot;
-use rampe_ui::project::{Decision, Do, Problem, Work};
+use rampe_ui::project::{Decision, Do, Problem, Removable, Work};
 use scene::{Scene, at, branch, here, library, manifest, quickly};
 
 fn problem(data: &Snapshot, name: &str) -> Option<Problem> {
@@ -62,7 +62,7 @@ fn a_project_is_added_and_its_branches_are_there() {
     let data = desk.until("it is refused", |d| d.projects.not_added.is_some());
     let reason = data.projects.not_added.unwrap().reason;
     assert!(reason.contains("already"), "{reason}");
-    desk.project(Do::Remove(common::id("game")));
+    desk.project(Do::Remove(common::id("game"), Vec::new()));
     desk.until_told("game is removed from this computer.");
     desk.until("it is gone", |d| d.projects.all.is_empty());
     assert!(!scene.path("store/projects/game").exists());
@@ -184,21 +184,28 @@ fn new_commits_come_when_somebody_asks_for_them() {
     assert!(look.has_new() && !look.is_stuck());
     let new = look.here.as_ref().unwrap();
     assert_eq!(new.new[0].subject, "A fourth");
-    // Whoever has it open in the editor has to know.
-    let files: Vec<_> = new.new_files.iter().map(|file| &*file.path).collect();
-    assert_eq!(files, ["world.txt"]);
     assert!(
         !scene.read("work/look/world.txt").contains("four"),
         "nobody asked for it"
     );
     assert_eq!(look.tip.as_ref().unwrap().subject, "A fourth");
 
-    // Also while the editor is open.
+    // Not while the editor is open, which would save the old ones over them.
+    desk.project(Do::Get(at("look")));
+    let data = desk.until("it is refused", |d| failure(d, "look").is_some());
+    let (text, _) = failure(&data, "look").unwrap();
+    assert!(text.contains("Close it first"), "{text}");
+    assert!(!scene.read("work/look/world.txt").contains("four"));
+    assert!(branch(&data, "look").unwrap().has_new());
+    scene.close_editor(0);
+    desk.until("it has ended", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.has_new()
+    });
     desk.project(Do::Get(at("look")));
     desk.until_told("The new commits are here.");
     assert!(scene.read("work/look/world.txt").contains("four"));
-    let data = desk.until("they are here", |d| !branch(d, "look").unwrap().has_new());
-    assert!(branch(&data, "look").unwrap().is_running());
+    desk.until("they are here", |d| !branch(d, "look").unwrap().has_new());
 
     // Both have changed the same line. Nothing here is touched, and the page can say it.
     scene.write("work/look/world.txt", "mine\n");
@@ -232,7 +239,6 @@ fn new_commits_come_when_somebody_asks_for_them() {
     });
     desk.project(Do::Get(at("look")));
     desk.until("they are here", |d| !branch(d, "look").unwrap().has_new());
-    scene.close_editor(0);
 }
 
 #[test]
@@ -251,11 +257,20 @@ fn somebody_can_start_again_and_remove_a_folder() {
     assert_eq!(heading, "It didn't start again");
     scene.close_editor(0);
     desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
-    desk.project(Do::Close(at("look")));
-    desk.until("it is refused", |d| {
+    // It is said before anybody is asked something, and also if nobody has looked.
+    let is_refused = |d: &Snapshot| {
         let heading = "The folder is still there";
         matches!(problem(d, "look"), Some(Problem::Failed { heading: h, .. }) if h == heading)
-    });
+    };
+    for what in [
+        Do::AskToClose(at("look")),
+        Do::Close(at("look"), Vec::new()),
+    ] {
+        desk.project(what);
+        desk.until("it begins", |d| branch(d, "look").unwrap().work.is_some());
+        desk.until("it is refused", is_refused);
+    }
+    assert!(desk.leaving.is_empty());
     assert_eq!(scene.read("work/look/look.txt"), "mine\n");
 
     // Somebody rewrites the branch while there are own commits here.
@@ -289,10 +304,123 @@ fn somebody_can_start_again_and_remove_a_folder() {
     assert_eq!(scene.read("work/look/look.txt"), "rewritten\n");
     assert_eq!(scene.sides(), ["rampe/look/1"]);
 
-    desk.project(Do::Close(at("look")));
+    let folder = Removable::Folder(at("look"));
+    assert_eq!(desk.asked(&folder).files, []);
+    desk.project(Do::Close(at("look"), Vec::new()));
     desk.until_told("The folder of “look” is removed.");
     desk.until("it is not open here", |d| here(d, "look").is_none());
     assert!(!scene.path("work/look").exists());
+}
+
+/// Git ignores them, so nobody else has them.
+#[test]
+fn what_was_never_sent_goes_only_if_it_was_shown() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.close_editor(0);
+    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    let one = |path: &str, size| OnlyHere {
+        branch: "look".into(),
+        path: path.into(),
+        size,
+    };
+    fs::create_dir(scene.path("work/look/out")).unwrap();
+    scene.write("work/look/out/cache.txt", "12345");
+    let folder = Removable::Folder(at("look"));
+    let shown = desk.asked(&folder).files;
+    assert_eq!(shown, [one("out/", 5)]);
+    assert!(scene.path("work/look/out/cache.txt").exists());
+
+    // Something else came while the question was open.
+    fs::create_dir(scene.path("work/look/bin")).unwrap();
+    scene.write("work/look/bin/mine.txt", "mine\n");
+    desk.project(Do::Close(at("look"), shown.clone()));
+    let data = desk.until("it is refused", |d| failure(d, "look").is_some());
+    let (text, _) = failure(&data, "look").unwrap();
+    assert!(text.contains("nowhere else: bin"), "{text}");
+    assert!(!text.contains("out"), "{text}");
+    // The same for the whole project.
+    let game = common::id("game");
+    desk.project(Do::Remove(game.clone(), shown));
+    desk.until_told("nowhere else: bin");
+    assert_eq!(scene.read("work/look/bin/mine.txt"), "mine\n");
+    assert_eq!(scene.read("work/look/out/cache.txt"), "12345");
+
+    let mut shown = desk.asked(&Removable::Project(game.clone())).files;
+    shown.sort();
+    assert_eq!(shown, [one("bin/", 5), one("out/", 5)]);
+    desk.project(Do::Remove(game, shown));
+    desk.until("it is gone", |d| d.projects.all.is_empty());
+    assert!(!scene.path("work/look").exists());
+}
+
+/// A program that had an old version open can have saved it over the new one.
+#[test]
+fn an_old_version_goes_only_with_a_press_and_a_word_about_it() {
+    let scene = Scene::added();
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    desk.opened("look");
+    scene.close_editor(0);
+    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    let old = scene.read("work/look/look.txt");
+    scene.write("agent/look.txt", "from the agent\n");
+    scene.push("look", "Other words");
+    desk.project(Do::Get(at("look")));
+    desk.until_told("The new commits are here.");
+    desk.project(Do::SetAuto(common::id("game"), true));
+    scene.write("work/look/look.txt", &old);
+    let data = desk.until("it says why", |d| {
+        here(d, "look").is_some_and(|h| h.not_sent.is_some())
+    });
+    let (why, _) = here(&data, "look").unwrap().not_sent.clone().unwrap();
+    assert!(why.contains("look.txt"), "{why}");
+    assert_eq!(scene.sides(), Vec::<String>::new());
+    desk.send_words("look", "");
+    let data = desk.until("it is sent", |d| problem(d, "look").is_some());
+    let Some(Problem::Sent { remarks }) = problem(&data, "look") else {
+        panic!("{data:#?}");
+    };
+    assert_eq!(remarks.len(), 1);
+    assert!(remarks[0].starts_with("Nothing is left of what the branch has changed last"));
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+    // The next one has nothing to say, and then the page doesn't either.
+    desk.project(Do::SetAuto(common::id("game"), false));
+    desk.until("it is off", |d| !d.projects.all[0].auto);
+    scene.write("work/look/look.txt", "warmer\n");
+    desk.until("it has changed", |d| branch(d, "look").unwrap().is_unsent());
+    desk.send_words("look", "");
+    desk.until("it is sent", |d| {
+        !branch(d, "look").unwrap().is_unsent() && problem(d, "look").is_none()
+    });
+}
+
+#[test]
+fn files_that_were_put_aside_are_named_as_long_as_they_are_there() {
+    let scene = Scene::added();
+    fs::create_dir_all(scene.path("work/look (kept)")).unwrap();
+    scene.write("work/look (kept)/look.txt", "mine\n");
+    let mut desk = scene.desk();
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    let data = desk.opened("look");
+    let kept = &here(&data, "look").unwrap().tree.kept;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].ends_with("look (kept)/look.txt"));
+    // Once is enough.
+    assert_eq!(branch(&data, "look").unwrap().remarks, Vec::<String>::new());
+    scene.close_editor(0);
+    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
+    desk.close_folder("look");
+    desk.until_told("Files of yours from before are still there: ");
+    assert_eq!(scene.read("work/look (kept)/look.txt"), "mine\n");
+    desk.opened("look");
+    scene.close_editor(0);
+    fs::remove_dir_all(scene.path("work/look (kept)")).unwrap();
+    desk.until("they are gone", |d| {
+        here(d, "look").is_some_and(|h| h.tree.kept.is_empty())
+    });
 }
 
 #[test]
@@ -460,7 +588,7 @@ fn what_a_command_does_shows_up_too() {
     desk.until("it is sent", |d| {
         here(d, "look").unwrap().sent_to().is_some()
     });
-    other.project(Do::Remove(common::id("game")));
+    other.project(Do::Remove(common::id("game"), Vec::new()));
     desk.until("the project is gone", |d| d.projects.all.is_empty());
 }
 
@@ -581,10 +709,7 @@ fn a_new_folder_says_where_the_changes_from_before_are() {
         let look = branch(d, "look").unwrap();
         look.ended == 1 && look.work.is_none() && here(d, "look").unwrap().sent_to().is_some()
     });
-    desk.project(Do::Close(at("look")));
-    desk.until("the folder is gone", |d| {
-        branch(d, "look").is_some_and(|b| b.here.is_none() && b.work.is_none())
-    });
+    desk.close_folder("look");
     let data = desk.opened("look");
     let remarks = &branch(&data, "look").unwrap().remarks;
     assert!(remarks[0].contains("rampe/look/1"), "{remarks:?}");
@@ -658,10 +783,7 @@ fn typed_words_stay_until_they_are_in_a_commit() {
     assert_eq!(kept().as_deref(), Some("And a lamp"));
 
     // They go with the folder, and nothing brings that back.
-    desk.project(Do::Close(at("look")));
-    desk.until("the folder is gone", |d| {
-        branch(d, "look").is_some_and(|b| b.here.is_none() && b.work.is_none())
-    });
+    desk.close_folder("look");
     assert_eq!(kept(), None);
     desk.engine
         .perform(rampe_ui::model::Intent::Project(Do::KeepWords(

@@ -14,17 +14,18 @@ use jiff::Timestamp;
 use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    self as core, Address, Got, HowToOpen, Offered, Opened, Opening, Patience, Sending, Watched,
-    Watcher, Worktree,
+    self as core, Address, Agreed, Closed, Got, HowToOpen, Offered, Opened, Opening, Patience,
+    Sending, Watched, Watcher, Worktree,
 };
 use rampe_core::run::{self, Outcome};
 use rampe_core::store::Store;
 use rampe_core::{Error, Kind, Result};
 
-use super::{Flag, LAST_RUNS, LOG_LINES, Wake, locked, words};
+use super::{Event, Flag, LAST_RUNS, LOG_LINES, Wake, locked, words};
 use crate::model;
 use crate::project::{
-    self, Adding, At, Decision, Do, Here, NotAdded, Problem, Project, Projects, Tip, Work,
+    self, Adding, At, Decision, Do, Here, Leaving, NotAdded, Problem, Project, Projects, Removable,
+    Tip, Work,
 };
 
 /// New commits that are listed. There can be hundreds, and nobody reads those here.
@@ -159,6 +160,10 @@ enum Done {
     Nothing,
     Say(String),
     Conflict(Vec<String>),
+    /// It is sent, with something to know about that.
+    Sent(Vec<String>),
+    /// Somebody can decide about this now.
+    Ask(Leaving),
     Program(Opened),
 }
 
@@ -291,6 +296,8 @@ impl Live {
             let tree = self.tree(at).map(|tree| &tree.here.tree);
             match (&failed.problem, &failed.work) {
                 (Problem::Conflict { .. }, _) => self.between(at) == failed.between,
+                // Until somebody does something else.
+                (Problem::Sent { .. }, _) => tree.is_some(),
                 (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
                 (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
                 (_, Some(_)) => tree.is_some(),
@@ -385,14 +392,13 @@ fn tree(
             == (&worktree.commit, worktree.new, worktree.rewritten)
     };
     let is_behind = worktree.new > 0 || worktree.rewritten;
-    let (new, new_files) = match before.filter(is_same) {
-        _ if !is_behind => (Vec::new(), Vec::new()),
+    let new = match before.filter(is_same) {
+        _ if !is_behind => Vec::new(),
         // The same number can be of other commits, after somebody rewrote the branch.
-        Some(old) if !worktree.rewritten => (old.here.new.clone(), old.here.new_files.clone()),
+        Some(old) if !worktree.rewritten => old.here.new.clone(),
         _ => {
             let new = projects.new_commits(&worktree, NEW_SHOWN, patience);
-            let files = projects.new_files(&worktree, patience);
-            (new.unwrap_or_default(), files.unwrap_or_default())
+            new.unwrap_or_default()
         }
     };
     let draft = projects.draft(&worktree.project, &worktree.branch);
@@ -402,7 +408,6 @@ fn tree(
             sent: projects.sent_at(&worktree),
             tree: worktree,
             new,
-            new_files,
             // Nobody can do anything about one that can't be read.
             draft: draft.ok().flatten(),
             not_sent: None,
@@ -696,10 +701,17 @@ impl super::Work {
                 self.wake(Wake::Show);
             }
             Do::Add { name, url, dir } => self.add_project(name, url, dir),
-            Do::Remove(name) => self.with_project(name, |_, projects, name| {
+            Do::AskToRemove(name) => self.with_project(name, |_, projects, name| {
                 let stop = AtomicBool::new(false);
-                projects.remove(name, patience(&stop))?;
-                Ok(Some(format!("{name} is removed from this computer.")))
+                let files = projects.before_closing(name, None, patience(&stop))?;
+                let target = Removable::Project(name.clone());
+                Ok(Done::Ask(Leaving { target, files }))
+            }),
+            Do::Remove(name, files) => self.with_project(name, move |work, projects, name| {
+                let stop = AtomicBool::new(false);
+                let closed = projects.remove(name, Agreed::To(&files), patience(&stop))?;
+                let text = format!("{name} is removed from this computer.");
+                Ok(work.removed(text, &closed))
             }),
             Do::SetAuto(name, auto) => self.with_project(name, move |work, projects, name| {
                 let stop = AtomicBool::new(false);
@@ -709,7 +721,7 @@ impl super::Work {
                 if let Some(known) = live.known.get_mut(name) {
                     known.project = project;
                 }
-                Ok(None)
+                Ok(Done::Nothing)
             }),
             Do::Ask(name) => self.with_project(name, |work, projects, name| {
                 let stop = locked(&work.live).projects.stop.clone();
@@ -721,7 +733,7 @@ impl super::Work {
                     .or_default()
                     .error = None;
                 let _ = work.projects.ask.send(name.clone());
-                Ok(None)
+                Ok(Done::Nothing)
             }),
             Do::Open { at, anyway } => {
                 let work = Work::Opening {
@@ -758,13 +770,20 @@ impl super::Work {
                         work.forget_words(projects, at, &words);
                     }
                     let sent = sent?;
-                    Ok(match (sent.pushed, sent.message_unused) {
-                        (true, false) => Done::Nothing,
-                        (true, true) => Done::Say(
-                            "It is sent. What you wrote didn't go with it, because everything had its words already.".into(),
+                    let text = match (sent.pushed, sent.message_unused) {
+                        (true, false) => None,
+                        (true, true) => Some(
+                            "It is sent. What you wrote didn't go with it, because everything had its words already.",
                         ),
-                        (false, _) => Done::Say("There was nothing new to send.".into()),
-                    })
+                        (false, _) => Some("There was nothing new to send."),
+                    };
+                    if sent.remarks.is_empty() {
+                        return Ok(text.map_or(Done::Nothing, |text| Done::Say(text.into())));
+                    }
+                    if let Some(text) = text {
+                        work.tell(text.into(), false);
+                    }
+                    Ok(Done::Sent(spoken(&sent.remarks)))
                 })
             }
             Do::Get(at) => self.with_branch(at, Work::Getting, |_, projects, at, patience| {
@@ -791,16 +810,43 @@ impl super::Work {
                     false => format!("“{branch}” was like that already."),
                 }))
             }),
-            Do::Close(at) => self.with_branch(at, Work::Removing, |_, projects, at, patience| {
-                let closed = projects.close(&at.project, &at.branch, patience)?;
-                let branch = &at.branch;
-                Ok(Done::Say(match closed.was_there {
-                    true => format!("The folder of “{branch}” is removed."),
-                    false => format!(
-                        "The folder of “{branch}” wasn't there any more. If you moved it, it is where you put it."
-                    ),
-                }))
-            }),
+            Do::AskToClose(at) => {
+                self.with_branch(at, Work::Looking, |_, projects, at, patience| {
+                    let branch = Some(&*at.branch);
+                    let files = projects.before_closing(&at.project, branch, patience)?;
+                    let target = Removable::Folder(at.clone());
+                    Ok(Done::Ask(Leaving { target, files }))
+                });
+            }
+            Do::Close(at, files) => {
+                self.with_branch(at, Work::Removing, move |work, projects, at, patience| {
+                    let agreed = Agreed::To(&files);
+                    let closed = projects.close(&at.project, &at.branch, agreed, patience)?;
+                    let branch = &at.branch;
+                    let text = match closed.was_there {
+                        true => format!("The folder of “{branch}” is removed."),
+                        false => format!(
+                            "The folder of “{branch}” wasn't there any more. If you moved it, it is where you put it."
+                        ),
+                    };
+                    Ok(work.removed(text, &[closed]))
+                });
+            }
+        }
+    }
+
+    fn ask_about(&self, leaving: Leaving) {
+        let _ = self.events.try_send(Event::Leaving(leaving));
+    }
+
+    /// What to say after something was removed. If files are left, that stays until it is read.
+    fn removed(&self, text: String, closed: &[Closed]) -> Done {
+        match project::left_behind(closed) {
+            Some(left) => {
+                self.tell(format!("{text} {left}"), true);
+                Done::Nothing
+            }
+            None => Done::Say(text),
         }
     }
 
@@ -919,7 +965,7 @@ impl super::Work {
     fn with_project(
         &self,
         name: Id,
-        what: impl FnOnce(&Self, &core::Projects, &Id) -> Result<Option<String>> + Send + 'static,
+        what: impl FnOnce(&Self, &core::Projects, &Id) -> Result<Done> + Send + 'static,
     ) {
         if !locked(&self.live).projects.busy.insert(name.clone()) {
             return;
@@ -939,8 +985,9 @@ impl super::Work {
             });
             locked(&work.live).projects.busy.remove(&name);
             match done {
-                Ok(None) => {}
-                Ok(Some(text)) => work.tell(text, false),
+                Ok(Done::Say(text)) => work.tell(text, false),
+                Ok(Done::Ask(leaving)) => work.ask_about(leaving),
+                Ok(_) => {}
                 Err(e) => work.tell(words(&e), true),
             }
             work.wake(Wake::Show);
@@ -993,6 +1040,7 @@ impl super::Work {
             let began = work.clock();
             let now = projects.as_ref().and_then(|p| work.look_at_branch(p, &at));
             let mut program = None;
+            let mut question = None;
             {
                 let live = &mut locked(&work.live).projects;
                 if let Some(mut tree) = now {
@@ -1022,10 +1070,10 @@ impl super::Work {
                     Ok(Done::Nothing) => {}
                     Ok(Done::Say(text)) => work.tell(text, false),
                     Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
+                    Ok(Done::Ask(leaving)) => question = Some(leaving),
+                    Ok(Done::Sent(remarks)) => failed(live, Problem::Sent { remarks }),
                     Ok(Done::Program(opened)) => {
-                        let remarks = opened.remarks().iter();
-                        let remarks = remarks.map(|r| model::plain(&model::sentence(r)));
-                        live.remarks.insert(at.clone(), remarks.collect());
+                        live.remarks.insert(at.clone(), spoken(opened.remarks()));
                         program = Some(opened);
                     }
                     Err(_) if stop.load(Ordering::Relaxed) => {}
@@ -1034,6 +1082,10 @@ impl super::Work {
                         failed(live, problem);
                     }
                 }
+            }
+            // Not before the answer can begin something with the branch.
+            if let Some(question) = question {
+                work.ask_about(question);
             }
             work.wake(Wake::Show);
             work.look_again();
@@ -1162,9 +1214,21 @@ fn problem(doing: &Work, e: &Error, now: Option<&Tree>) -> Problem {
             Some(Decision::OpenAnyway(_)) => "No release fits this branch yet",
             _ => doing.failed(),
         },
-        text: project::explain(&words(e), decision.as_ref()),
+        text: project::explain(
+            &model::sentence(&project::without_kept(&words(e))),
+            decision.as_ref(),
+        ),
         decision,
     }
+}
+
+/// Core's remarks as sentences.
+fn spoken(remarks: &[String]) -> Vec<String> {
+    let remarks = remarks.iter().map(|remark| project::without_kept(remark));
+    let remarks = remarks.filter(|remark| !remark.is_empty());
+    remarks
+        .map(|remark| model::plain(&model::sentence(&remark)))
+        .collect()
 }
 
 /// What core refuses to send unless somebody says so. It looks at that before anything else that
