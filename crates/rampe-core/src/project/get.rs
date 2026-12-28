@@ -106,7 +106,7 @@ impl Tree<'_> {
             self.go(moving(tip.clone()), patience)?;
             return Ok(Got::Moved);
         }
-        if self.is_rewritten(&tip, patience)? {
+        if self.is_rewritten(&tip, &head, patience)? {
             return Ok(Got::Rewritten { own });
         }
         let call = self.call(patience);

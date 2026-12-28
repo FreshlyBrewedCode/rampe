@@ -624,8 +624,8 @@ fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
         ),
         Got::Rewritten { own } => (
             format!(
-                "nothing was changed: `{branch}` was rewritten, and there are {} on what it was before. `rampe project again {project} {branch}` starts where the branch is now\n",
-                counted(*own, "commit of yours")
+                "nothing was changed: `{branch}` was rewritten, and there are {} of yours on what it was before. `rampe project again {project} {branch}` starts where the branch is now\n",
+                counted(*own, "commit")
             ),
             exit_code(Kind::Busy),
         ),

@@ -712,6 +712,14 @@ fn a_branch_can_be_rewritten() {
         (&"started".into(), &0.into())
     );
     assert_eq!(scene.read(&format!("{tree}/look.txt")), "colder\n");
+    // Whoever goes back to the side branch from before doesn't get the old commits merged in.
+    scene.git(&tree, &["switch", "--quiet", "rampe/look/1"]);
+    let got = scene.json(8, &["get", "game", "look"]);
+    assert_eq!(
+        (&got["done"], &got["own"]),
+        (&"rewritten".into(), &1.into())
+    );
+    scene.git(&tree, &["switch", "--quiet", "rampe/look/2"]);
     // An old name of the branch is not the person's work, also when nobody else has it any more.
     rewrite("coldest\n");
     let closed = scene.json(0, &["close", "game", "look"]);

@@ -737,8 +737,15 @@ impl<'a> Tree<'a> {
         is_ancestor(&self.repository_call(patience), one, of)
     }
 
-    pub fn is_rewritten(&self, tip: &str, patience: Patience<'_>) -> Result<bool> {
-        is_rewritten(&self.repository_call(patience), &self.record, Some(tip))
+    /// Whether the branch has left out what this commit goes on from. Somebody can have gone back
+    /// to an older side branch, so it isn't always what the worktree got last.
+    pub fn is_rewritten(&self, tip: &str, head: &str, patience: Patience<'_>) -> Result<bool> {
+        for base in self.record.bases.iter().rev() {
+            if self.is_ancestor(base, head, patience)? {
+                return Ok(!self.is_ancestor(base, tip, patience)?);
+            }
+        }
+        Ok(false)
     }
 
     // Making and removing
