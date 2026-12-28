@@ -11,7 +11,7 @@ use rampe_core::login::{self, SearchPath};
 use rampe_core::model::Id;
 use rampe_core::project::{
     Address, Agreed, Branch, Closed, Got, Offered, OnlyHere, Opening, Patience, Project, Projects,
-    Sending, Worktree, described as sizes, kept_text,
+    Sending, Worktree, described as sizes, going_text, kept_text,
 };
 use rampe_core::run::Outcome;
 use rampe_core::store::Store;
@@ -261,7 +261,7 @@ fn execute(
         }
         Command::Get { name, branch } => {
             let got = projects.get_new(&name, &branch, patience)?;
-            let tree = projects.status(&name, &branch, patience)?;
+            let tree = after(projects, &name, &branch)?;
             let (said, code) = got_text(&got, &tree);
             let mut output = with_tree(&tree, &said);
             if let serde_json::Value::Object(fields) = json!(got) {
@@ -276,7 +276,7 @@ fn execute(
         }
         Command::Again { name, branch } => {
             let again = projects.again(&name, &branch, patience)?;
-            let tree = projects.status(&name, &branch, patience)?;
+            let tree = after(projects, &name, &branch)?;
             let (done, said) = match again.new {
                 true => (
                     "started",
@@ -350,10 +350,7 @@ fn agree(
     if all.is_empty() {
         return Ok(all);
     }
-    let what = format!(
-        "this was never sent, because git ignores it or it is a repository of its own: {}",
-        sizes(&all)
-    );
+    let what = going_text(&all);
     if json || !std::io::stdin().is_terminal() {
         return Err(Error::busy(format!(
             "{what}. Nothing was removed. With --yes it goes too"
@@ -598,6 +595,13 @@ fn tree_text(tree: &Worktree) -> String {
     text
 }
 
+/// How a worktree is once something was done with it. Ctrl-C can have come too late to stop that,
+/// and then whoever pressed it hears what was done.
+fn after(projects: &Projects, name: &Id, branch: &str) -> Result<Worktree> {
+    let still = AtomicBool::new(false);
+    projects.status(name, branch, Patience::of_a_person(&still))
+}
+
 fn with_tree(tree: &Worktree, said: &str) -> Output {
     Output::new(json!(tree), format!("{said}{}", tree_text(tree)))
 }
@@ -702,9 +706,7 @@ fn open(
         // Whoever pressed Ctrl-C wants the status too.
         _ => ("the program goes on without Rampe\n".to_owned(), 0),
     };
-    let still = AtomicBool::new(false);
-    let patience = Patience::of_a_person(&still);
-    let tree = projects.status(name, branch, patience);
+    let tree = after(projects, name, branch);
     let tree = tree.map_err(|e| Error::new(e.kind, format!("{}{e}", said.replace('\n', ". "))))?;
     let output = with_tree(&tree, &said)
         .and("outcome", &outcome)

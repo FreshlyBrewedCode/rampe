@@ -24,10 +24,13 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::error::{Error, Kind, Result};
+use crate::files as disk;
 use crate::git::OF_ANOTHER_REPOSITORY;
 use crate::login::SearchPath;
+use crate::model::{Id, arguments};
 
 use super::address::{PROTOCOLS, masked};
+use super::{Projects, Settings};
 
 /// The first one that can merge without a worktree.
 const OLDEST: (u32, u32) = (2, 38);
@@ -98,6 +101,8 @@ pub(super) struct Answer {
     words: String,
     /// What a person can do about it.
     advice: Option<String>,
+    /// The clone is broken.
+    is_damaged: bool,
 }
 
 impl Answer {
@@ -124,6 +129,8 @@ impl Answer {
         };
         let advice = self.advice.as_ref().map(|advice| format!("{advice}\n"));
         let advice = advice.unwrap_or_default();
+        // Nobody has to wait for the network then.
+        let kind = if self.is_damaged { Kind::Io } else { kind };
         Error::new(kind, format!("{advice}git could not {what}: {words}"))
     }
 }
@@ -309,6 +316,8 @@ impl<'a> Call<'a> {
             // Slower than this for a minute is not coming.
             .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"])
             .env("PATH", self.git.path.dirs())
+            // What it says is looked at here, and is in the language of whoever uses it otherwise.
+            .env("LANGUAGE", "en")
             .env("GIT_ALLOW_PROTOCOL", PROTOCOLS)
             // Reading must not be in the way of an editor that uses git at the same time.
             .env("GIT_OPTIONAL_LOCKS", if self.refreshes { "1" } else { "0" })
@@ -451,12 +460,77 @@ impl<'a> Call<'a> {
         }
         let out = out.map(Heard::all).unwrap_or_default();
         let words = readable(&words.map(Heard::all).unwrap_or_default());
+        let is_damaged =
+            !status.success() && is_damage(&words) && self.is_about_the_clone(&words, limit);
+        let damage = is_damaged.then(|| self.about_damage()).flatten();
         Ok(Answer {
             status,
             out,
-            advice: about_lock(&words),
+            advice: damage.or_else(|| about_lock(&words)),
+            is_damaged,
             words,
         })
+    }
+
+    /// The clone that this is about. None for a repository that isn't Rampe's.
+    fn repository(&self) -> Option<PathBuf> {
+        let admin = match self.place {
+            Place::Nowhere => return None,
+            Place::Repository(dir) => return Some(dir.to_owned()),
+            Place::Apart(apart) => apart.admin.to_owned(),
+            // `gitdir: <clone>/worktrees/<name>`
+            Place::Tree(dir) => {
+                let said = std::fs::read_to_string(dir.join(".git")).ok()?;
+                PathBuf::from(said.strip_prefix("gitdir: ")?.trim_end())
+            }
+        };
+        admin.ancestors().nth(2).map(Path::to_owned)
+    }
+
+    /// Whether git speaks of something here. If it has asked the remote, that can be what is
+    /// broken.
+    fn is_about_the_clone(&self, words: &str, limit: Limit) -> bool {
+        let (Limit::Silence(_), Some(clone)) = (limit, self.repository()) else {
+            return true;
+        };
+        let real = std::fs::canonicalize(&clone).unwrap_or_else(|_| clone.clone());
+        let is_named = |dir: &Path| words.contains(&*dir.to_string_lossy());
+        let call = self.git.nowhere(self.patience);
+        is_named(&clone)
+            || is_named(&real)
+            || call
+                .in_repository(&clone)
+                .run(["rev-list", "--quiet", "--objects", "--all"])
+                .is_ok_and(|answer| is_damage(&answer.words))
+    }
+
+    /// What a person does when git can't read any more what it has written down.
+    pub fn about_damage(&self) -> Option<String> {
+        let clone = self.repository()?;
+        let home = clone.parent()?;
+        let name: Id = home.file_name()?.to_str()?.parse().ok()?;
+        let settings = std::fs::read_to_string(home.join("project.toml")).ok()?;
+        let Settings { url, dir, .. } = toml::from_str(&settings).ok()?;
+        let mut add = ["rampe", "project", "add", url.as_str()]
+            .map(str::to_owned)
+            .to_vec();
+        if !url.name().is_ok_and(|usual| usual == name) {
+            add.extend(["--name".to_owned(), name.to_string()]);
+        }
+        if !Projects::usual_dir(&name).is_ok_and(|usual| usual == dir) {
+            add.extend(["--dir".to_owned(), dir.display().to_string()]);
+        }
+        let mut names = disk::names(&dir).unwrap_or_default().into_iter();
+        let half = match names.any(|name| name.starts_with('.') && name.ends_with(".rampe")) {
+            true => " Rampe was at work there, so some can be in one that ends with `.rampe`.",
+            false => "",
+        };
+        Some(format!(
+            "git can't read any more what it has written down about `{name}`, as it happens when a computer goes off in the middle of something. Your files are all there, in the folders in {}.{half} To go on, give {} another name and run\n  {}\nThen open your branch again. That makes a new folder next to the old one. Copy into it what you have changed.",
+            dir.display(),
+            home.display(),
+            arguments(&add)
+        ))
     }
 
     /// Why it is time to end it.
@@ -561,6 +635,30 @@ pub(super) fn in_the_way(lock: &str) -> String {
     format!(
         "{lock} is in the way. A git that is at work there has made it, or one that was ended before it was done. If no git is at work there and this doesn't go away, delete that file and try again."
     )
+}
+
+/// Whether git says that something isn't as it has written it down.
+fn is_damage(words: &str) -> bool {
+    let has = |line: &str, parts: &[&str]| parts.iter().all(|part| line.contains(part));
+    // The remote says so about itself.
+    let mut lines = words.lines().filter(|line| !line.starts_with("remote: "));
+    lines.any(|line| {
+        has(line, &["object file ", " is empty"])
+            || has(line, &["object ", " is corrupt"])
+            || [
+                "bad object ",
+                "bad tree object ",
+                "missing object ",
+                "unable to read tree",
+                "reference broken",
+                "could not parse HEAD",
+                "not a git repository",
+                "index file smaller than expected",
+                "index file corrupt",
+            ]
+            .iter()
+            .any(|part| line.contains(part))
+    })
 }
 
 /// Git can only use a login that it has already.
@@ -792,5 +890,24 @@ mod tests {
         let login = about_login("fatal: could not read Username for 'x'", url).unwrap();
         assert!(login.contains("git ls-remote https://") && !login.contains("hunter2"));
         assert_eq!(about_login("fatal: couldn't find remote ref x", url), None);
+        for damage in [
+            "error: object file /x/objects/14/5a is empty",
+            "fatal: loose object 145a (stored in /x/objects/14/5a) is corrupt",
+            "fatal: bad object HEAD",
+            "fatal: missing object 145a for refs/heads/x",
+            "fatal: cannot lock ref 'HEAD': unable to resolve reference 'x': reference broken",
+            "fatal: /x/index: index file smaller than expected",
+            "fatal: not a git repository: (null)",
+        ] {
+            assert!(is_damage(damage), "{damage}");
+        }
+        for other in [
+            "remote: fatal: bad object HEAD",
+            "fatal: '/x' does not appear to be a git repository",
+            "error: pathspec 'object' did not match",
+            "error: failed to push some refs to 'https://example.com/x'",
+        ] {
+            assert!(!is_damage(other), "{other}");
+        }
     }
 }

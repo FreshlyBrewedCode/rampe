@@ -309,7 +309,7 @@ impl TreeMemory {
         patience: Patience<'_>,
         quiet: Duration,
     ) {
-        match projects.send_as(&project.name, branch, Sending::default(), false, patience) {
+        match projects.send(&project.name, branch, Sending::default(), patience) {
             Ok(_) => self.sending = Turn::default(),
             Err(e) if e.message == super::busy().message => {}
             Err(e) => self

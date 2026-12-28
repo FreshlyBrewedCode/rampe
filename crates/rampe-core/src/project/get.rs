@@ -148,8 +148,9 @@ impl Tree<'_> {
             &message,
             &made,
         ];
-        let commit = call.run(args)?.or(Kind::Io, "commit the merge")?;
-        self.go(moving(text(&commit)), patience)?;
+        let commit = text(&call.run(args)?.or(Kind::Io, "commit the merge")?);
+        self.record.merges.push(commit.clone());
+        self.go(moving(commit), patience)?;
         Ok(Got::Merged)
     }
 

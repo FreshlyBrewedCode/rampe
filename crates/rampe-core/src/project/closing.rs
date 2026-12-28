@@ -41,14 +41,16 @@ pub struct Closed {
     pub kept: Vec<PathBuf>,
 }
 
-/// Something in a worktree that isn't sent and goes when it is closed: git ignores it, or it is a
-/// repository of its own whose commits are all at its own remote.
+/// Something in a worktree that isn't sent and goes when it is closed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct OnlyHere {
     pub branch: String,
     /// A directory with nothing else in it is one name.
     pub path: String,
     pub size: u64,
+    /// It is a repository of its own, whose commits are all at its own remote. Otherwise it is
+    /// something that git ignores.
+    pub repository: bool,
 }
 
 /// What a person has said may go.
@@ -76,10 +78,11 @@ impl Agreed<'_> {
         if new.is_empty() {
             return Ok(());
         }
+        let named = |some: &[&OnlyHere]| tree.named(some.iter().map(|one| &one.path));
         Err(Error::busy(format!(
-            "`{}` was not closed, because this would go with it and is nowhere else: {}. Git ignores it, so it was never sent",
+            "`{}` was not closed, because something would go with it that nobody has agreed to: {}",
             tree.record.branch,
-            tree.named(new.iter().map(|one| &one.path))
+            by_kind(&new, named)
         )))
     }
 }
@@ -88,6 +91,38 @@ impl Agreed<'_> {
 pub fn described(all: &[OnlyHere]) -> String {
     let one = |one: &OnlyHere| format!("{} ({})", one.path, size_text(one.size));
     all.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// What goes with a worktree and why it wasn't sent, for a question. With names and sizes.
+pub fn going_text(all: &[OnlyHere]) -> String {
+    let sizes = |some: &[&OnlyHere]| {
+        let some: Vec<_> = some.iter().map(|one| (*one).clone()).collect();
+        described(&some)
+    };
+    by_kind(&all.iter().collect::<Vec<_>>(), sizes)
+}
+
+fn by_kind(all: &[&OnlyHere], named: impl Fn(&[&OnlyHere]) -> String) -> String {
+    let (repositories, ignored): (Vec<_>, Vec<_>) = all.iter().partition(|one| one.repository);
+    let mut texts = Vec::new();
+    if !ignored.is_empty() {
+        let names = named(&ignored);
+        texts.push(format!(
+            "git ignores this, so it was never sent and is only here: {names}"
+        ));
+    }
+    if !repositories.is_empty() {
+        let names = named(&repositories);
+        texts.push(match repositories.len() {
+            1 => format!(
+                "this is a repository of its own, whose commits are all at its own remote: {names}"
+            ),
+            _ => format!(
+                "these are repositories of their own, whose commits are all at their own remotes: {names}"
+            ),
+        });
+    }
+    texts.join(". And ")
 }
 
 impl Projects {
@@ -250,8 +285,8 @@ impl Tree<'_> {
             let refs = self.projects.refs(&self.project.name, patience)?;
             let name = Side::new(&branch, self.record.number).name();
             let commit = refs.local.get(&name).cloned();
-            let own = |commit: String| self.own(&commit, &refs, patience);
-            let (_, unsent) = commit.map_or(Ok((0, 0)), own)?;
+            let unsent = |commit: String| self.unsent_work(&commit, &refs, patience);
+            let unsent = commit.map_or(Ok(0), unsent)?;
             return match unsent {
                 0 => Ok(Vec::new()),
                 n => refuse(format!(
@@ -268,7 +303,7 @@ impl Tree<'_> {
             return refuse(format!("it has changes that were not sent: {what}"));
         }
         let head = state.commit.unwrap_or_default();
-        match self.own(&head, &refs, patience)?.1 {
+        match self.unsent_work(&head, &refs, patience)? {
             0 => {}
             1 => return refuse("a commit in it was never sent".to_owned()),
             n => return refuse(format!("{n} commits in it were never sent")),
@@ -286,6 +321,7 @@ impl Tree<'_> {
                 branch: branch.clone(),
                 path: dir.to_string_lossy().into_owned(),
                 size: disk::size(&self.dir().join(dir)),
+                repository: true,
             })
             .collect();
         all.extend(more);
@@ -388,7 +424,7 @@ impl Tree<'_> {
         for (name, commit) in &refs.local {
             if let Some(side) = Side::parse(name, &self.record.branch)
                 && refs.sent.get(name) != Some(commit)
-                && self.is_all_sent(commit, &refs, patience)?
+                && self.unsent_work(commit, &refs, patience)? == 0
             {
                 self.note_sent(&side, commit, patience)?;
             }
@@ -399,7 +435,7 @@ impl Tree<'_> {
         // Somebody can have saved something since all of it was looked at.
         let (before, _) = self.check(patience)?;
         let head = before.commit.as_deref().unwrap_or_default();
-        if before.all().next().is_some() || !self.is_all_sent(head, &refs, patience)? {
+        if before.all().next().is_some() || self.unsent_work(head, &refs, patience)? > 0 {
             return Err(self.just_changed(&before));
         }
         let closing = self.closing();
@@ -535,6 +571,7 @@ fn ignored(call: &Call<'_>, dir: &Path, record: &Record) -> Result<Vec<OnlyHere>
                 branch: record.branch.clone(),
                 path: name.to_string_lossy().into_owned(),
                 size,
+                repository: false,
             });
         }
     }

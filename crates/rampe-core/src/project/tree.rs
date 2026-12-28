@@ -17,7 +17,7 @@ use crate::files as disk;
 use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
 use super::moving::kept_files;
-use super::names::{Side, directory};
+use super::names::{Side, directory, is_side};
 use super::{Held, Project, Projects, Refs, gone};
 
 const RECORD: &str = "tree.json";
@@ -27,9 +27,6 @@ const MOST_NAMED: usize = 10;
 
 /// All of them, if there are more.
 const NAMED: &str = "files.txt";
-
-/// How many of the last changes from one commit to another are remembered.
-const MOST_CHANGES: usize = 20;
 
 /// `tree.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,16 +51,10 @@ pub(super) struct Record {
     /// Changes of the files that somebody has used git in the middle of.
     #[serde(default)]
     pub half: Vec<Moving>,
-    /// The last commits that it went from and to. A program can still have the files of the former.
+    /// The commits in which [`get`](Projects::get_new) has put those of the branch and those of
+    /// the person together. Nothing in them is anybody's work.
     #[serde(default)]
-    pub changes: Vec<(String, String)>,
-    /// Files that somebody has sent although they have nothing of the last changes, and was told.
-    /// With what git calls the version that the branch had then.
-    #[serde(default)]
-    pub noticed: BTreeMap<String, String>,
-    /// Remarks about something that was sent, for as long as nobody has heard them.
-    #[serde(default)]
-    pub unsaid: Vec<String>,
+    pub merges: Vec<String>,
     /// What came from a release, by where it is in the worktree.
     #[serde(default)]
     pub placed: BTreeMap<String, Placed>,
@@ -110,12 +101,6 @@ impl Record {
             gone(fs::remove_file(&path), &path)?;
         }
         Ok(())
-    }
-
-    pub fn note_change(&mut self, from: String, to: String) {
-        self.changes.push((from, to));
-        let more = self.changes.len().saturating_sub(MOST_CHANGES);
-        self.changes.drain(..more);
     }
 
     /// The commits that are not the person's.
@@ -265,6 +250,18 @@ pub(super) fn state(call: &Call<'_>) -> Result<State> {
     // person has changed only in that. This way it takes it for a new one.
     let args = ["-c", "core.ignoreCase=false"].into_iter().chain(args);
     let mut state = parse_status(&call.run(args)?.or(Kind::Io, "look for changes")?)?;
+    // Git takes a side branch that it can't read for one without a commit, and all files for new.
+    // There is always one, unless somebody makes a new branch without any.
+    let is_ours = |head: &String| head == "(unknown)" || is_side(head);
+    if state.commit.is_none()
+        && state.head.as_ref().is_some_and(is_ours)
+        && let Some(advice) = call.about_damage()
+    {
+        return Err(Error::new(
+            Kind::Io,
+            format!("{advice}\ngit could not find the commit that these files are from"),
+        ));
+    }
     sort_out_renamed(call, &mut state)?;
     Ok(state)
 }
@@ -729,8 +726,23 @@ impl<'a> Tree<'a> {
         Ok((own, count(&call, from, &known)?))
     }
 
-    pub fn is_all_sent(&self, commit: &str, refs: &Refs, patience: Patience<'_>) -> Result<bool> {
-        Ok(self.own(commit, refs, patience)?.1 == 0)
+    /// How many commits in `from` have work of the person's that was never sent. Unlike in
+    /// [`own`](Tree::own), one that only puts together what is at the remote doesn't count.
+    pub fn unsent_work(&self, from: &str, refs: &Refs, patience: Patience<'_>) -> Result<usize> {
+        let call = self.repository_call(patience);
+        let mut args = vec!["rev-list", "--ignore-missing", from, "--not"];
+        args.extend(self.record.given());
+        args.extend(refs.remote.get(&self.record.branch).map(String::as_str));
+        args.extend(refs.sent_of(&self.record.branch));
+        let out = call.run(args)?.or(Kind::Io, "compare commits")?;
+        let out = text(&out);
+        Ok(out.lines().filter(|commit| !self.made(commit)).count())
+    }
+
+    /// Whether [`get`](Projects::get_new) has made this commit. Its name is that of everything in
+    /// it, so nobody has changed anything about it since.
+    pub fn made(&self, commit: &str) -> bool {
+        self.record.merges.iter().any(|merge| merge == commit)
     }
 
     pub fn is_ancestor(&self, one: &str, of: &str, patience: Patience<'_>) -> Result<bool> {
@@ -794,9 +806,7 @@ impl<'a> Tree<'a> {
             closing: false,
             closed: false,
             half: Vec::new(),
-            changes: Vec::new(),
-            noticed: BTreeMap::new(),
-            unsaid: Vec::new(),
+            merges: Vec::new(),
             placed: BTreeMap::new(),
             placing: None,
         };

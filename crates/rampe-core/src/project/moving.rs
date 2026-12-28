@@ -364,9 +364,6 @@ impl Tree<'_> {
         })?;
         if let Some(moving) = self.record.moving.take() {
             self.record.number = moving.number;
-            if let Some(from) = moving.from {
-                self.record.note_change(from, moving.to);
-            }
             self.got(moving.base);
         }
         self.save()?;
@@ -433,10 +430,6 @@ impl Tree<'_> {
         }
         if has_begun {
             self.record.half.push(moving.clone());
-            // A program can have the old files open here too.
-            if let Some(from) = &moving.from {
-                self.record.note_change(from.clone(), moving.to.clone());
-            }
         }
         self.drop_note(&moving, state.commit.as_ref(), patience)
     }
@@ -506,7 +499,34 @@ impl Tree<'_> {
         ] {
             call.run(args)?.or(Kind::Io, "write the new files")?;
         }
+        // Otherwise a computer that crashes soon after this has empty files with these names, and
+        // those would be sent as the person's changes.
+        disk::sync_many(&stage, &disk::tree(&stage)?)?;
+        if moving.from.is_none() {
+            // What git has just made for a new worktree.
+            disk::sync_many(admin, &disk::tree(admin)?)?;
+            disk::sync_many(self.dir(), &[self.dir().join(".git")])?;
+        }
         Ok(())
+    }
+
+    /// Makes the names of the files survive a crash too, before Rampe forgets that they changed.
+    fn sync_names(&self, plan: &Plan) -> Result<()> {
+        let mut dirs = BTreeSet::from([self.stage(), self.stage().join("old")]);
+        for step in &plan.steps {
+            let above = step.name.path().ancestors().skip(1);
+            dirs.extend(above.map(|above| self.dir().join(above)));
+        }
+        for kept in &self.kept {
+            let above = kept.ancestors();
+            dirs.extend(
+                above
+                    .take_while(|a| Some(*a) != self.dir().parent())
+                    .map(Path::to_owned),
+            );
+        }
+        let top = self.dir().parent().unwrap_or(self.dir());
+        disk::sync_many(top, &dirs.into_iter().collect::<Vec<_>>())
     }
 
     /// The commit before, or an empty tree for a new worktree.
@@ -702,6 +722,7 @@ impl Tree<'_> {
                 }
             }
             self.make_modules(moving, patience)?;
+            self.sync_names(plan)?;
             plan.is_done = true;
             self.write_plan(plan)?;
         }
@@ -733,7 +754,7 @@ impl Tree<'_> {
         for (at, step) in plan.steps.iter().enumerate() {
             self.look_after(at, step, moving, &mut taken, patience)?;
         }
-        Ok(())
+        self.sync_names(plan)
     }
 
     /// Whether a file is as it was before.

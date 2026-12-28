@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{Error, Kind, Result};
+use crate::files as disk;
 use crate::model::{Id, check_text, printable, size_text};
 
 use super::git::{Call, Patience, text};
@@ -64,34 +65,17 @@ impl Projects {
         sending: Sending<'_>,
         patience: Patience<'_>,
     ) -> Result<Sent> {
-        self.send_as(name, branch, sending, true, patience)
-    }
-
-    /// Without `is_asked` nobody hears of a remark, so what needs one isn't sent.
-    pub(super) fn send_as(
-        &self,
-        name: &Id,
-        branch: &str,
-        sending: Sending<'_>,
-        is_asked: bool,
-        patience: Patience<'_>,
-    ) -> Result<Sent> {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
         let done = tree
             .settle(patience)
-            .and_then(|_| tree.send(sending, is_asked, patience));
+            .and_then(|_| tree.send(sending, patience));
         tree.telling(done)
     }
 }
 
 impl Tree<'_> {
-    fn send(
-        &mut self,
-        sending: Sending<'_>,
-        is_asked: bool,
-        patience: Patience<'_>,
-    ) -> Result<Sent> {
+    fn send(&mut self, sending: Sending<'_>, patience: Patience<'_>) -> Result<Sent> {
         let (state, side) = self.check(patience)?;
         self.refuse_modules(&state)?;
         let mut head = state.commit.clone().ok_or_else(super::busy)?;
@@ -99,33 +83,12 @@ impl Tree<'_> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         self.refuse_half(&head, "sent", patience)?;
         self.refuse_inner(&head, patience)?;
-        let old = self.old_again(&state, &refs, patience)?;
-        let mut remarks = self.record.unsaid.clone();
+        let mut remarks = Vec::new();
         if let Some(count) = self.arrived.filter(|count| *count > 0) {
             remarks.push(format!(
                 "getting the new commits of `{}` was interrupted before, and its {count} files are here now",
                 self.record.branch
             ));
-        }
-        if !old.is_empty() {
-            let words = format!(
-                "nothing is left of what the branch has changed last in {}. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again",
-                self.named(old.keys())
-            );
-            if !is_asked {
-                return Err(Error::busy(format!(
-                    "this isn't sent by itself, because {words}. If it is meant so, send it"
-                )));
-            }
-            let noticed = old
-                .iter()
-                .map(|(path, object)| (shown(path), object.clone()));
-            self.record.noticed.extend(noticed);
-            remarks.push(words);
-        }
-        if remarks != self.record.unsaid {
-            self.record.unsaid.clone_from(&remarks);
-            self.save()?;
         }
         let words = sending.message.map(str::trim).filter(|m| !m.is_empty());
         if !state.changed.is_empty() || !state.nested.is_empty() {
@@ -166,6 +129,8 @@ impl Tree<'_> {
                     .into_iter()
                     .chain(["--cleanup=whitespace", "-m", message]);
                 call.run(args)?.or(Kind::Io, "commit the changes")?;
+                // Not every disk of a Linux does what git counts on when it does this itself.
+                disk::sync_many(&self.repository, &[])?;
                 files = state.changed.len();
                 let now = call.run(["rev-parse", "--verify", "HEAD"])?;
                 head = text(&now.or(Kind::Io, "read the new commit")?);
@@ -187,9 +152,6 @@ impl Tree<'_> {
             }
         };
         self.record.half.clear();
-        if is_asked {
-            self.record.unsaid.clear();
-        }
         self.save()?;
         Ok(Sent {
             project: self.project.name.clone(),

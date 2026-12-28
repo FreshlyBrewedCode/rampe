@@ -48,7 +48,7 @@ use crate::model::Id;
 use crate::store::{ReleaseRef, Store};
 
 pub use address::Address;
-pub use closing::{Agreed, Closed, OnlyHere, described};
+pub use closing::{Agreed, Closed, OnlyHere, described, going_text};
 pub use files::{Fit, Placed};
 pub use get::{Again, Got};
 pub use git::Patience;
@@ -69,9 +69,14 @@ const SENT: &str = "refs/rampe/sent/";
 
 /// How the clone is set up besides where it comes from. Git would tidy up in the background, while
 /// somebody works in the same clone, and version 2.54.0 loses commits that way.
-const SETTINGS: [(&str, &str); 3] = [
+const SETTINGS: [(&str, &str); 5] = [
     ("maintenance.auto", "false"),
     ("gc.auto", "0"),
+    // By itself git doesn't wait until a new commit is on the disk, and after a crash there are
+    // empty files where it was.
+    ("core.fsync", "all"),
+    // All of a commit at once. One file after the other can take half a minute for a thousand.
+    ("core.fsyncMethod", "batch"),
     // A large file in a small fetch is written as it comes, and git says how far it is.
     ("fetch.unpackLimit", "1"),
 ];
@@ -351,6 +356,7 @@ impl Projects {
         }
         fetch(&call)?;
         Self::write_settings(&project, &new.join("project.toml"))?;
+        disk::sync_many(&new, &disk::tree(&new)?)?;
         let _lock = self.store.lock()?;
         is_free()?;
         fs::create_dir_all(self.home()).at(&self.home())?;
@@ -391,11 +397,10 @@ impl Projects {
     /// What a clone lacks that an earlier Rampe has made.
     fn missing_settings(&self, name: &Id) -> impl Iterator<Item = (&'static str, &'static str)> {
         let config = fs::read_to_string(self.repository(name).join("config")).unwrap_or_default();
-        let config: String = config.split_whitespace().collect();
-        SETTINGS.into_iter().filter(move |(setting, value)| {
-            let (section, key) = setting.split_once('.').unwrap_or_default();
-            !config.contains(&format!("[{section}]{key}={value}"))
-        })
+        let known = settings_in(&config);
+        SETTINGS
+            .into_iter()
+            .filter(move |(setting, value)| known.get(*setting).is_none_or(|known| known != value))
     }
 
     /// Asks the remote for its branches. Changes no worktree. Returns the names that this disk
@@ -659,12 +664,13 @@ impl Projects {
         let args = ["for-each-ref", "--format=%(refname)", HEADS, "refs/stash"];
         let found = call.run(args)?.or(Kind::Io, "list what is in the clone")?;
         for reference in text(&found).lines() {
-            let mut args = vec!["rev-list", "--count", "--ignore-missing", reference];
+            let mut args = vec!["rev-list", "--ignore-missing", reference];
             args.extend(["--not", "--remotes=origin", "--glob=refs/rampe/sent/*"]);
             args.extend(trees.iter().flat_map(|tree| tree.given()));
-            let count = call.run(args)?.or(Kind::Io, "compare commits")?;
+            let commits = text(&call.run(args)?.or(Kind::Io, "compare commits")?);
+            let is_work = |commit| !trees.iter().any(|tree| tree.made(commit));
             // What is stashed is never anywhere else.
-            if text(&count) != "0" {
+            if commits.lines().any(is_work) {
                 return refuse(format!(
                     "`{}` in {} has commits that were never sent",
                     reference.strip_prefix(HEADS).unwrap_or("git stash"),
@@ -710,6 +716,21 @@ fn refs(call: &Call<'_>) -> Result<Refs> {
         }
     }
     Ok(refs)
+}
+
+/// `section.key` and the last value of each, from a configuration as git writes it.
+fn settings_in(config: &str) -> BTreeMap<String, String> {
+    let mut section = "";
+    let mut settings = BTreeMap::new();
+    for line in config.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+        } else if let Some((key, value)) = line.split_once('=') {
+            let setting = format!("{section}.{}", key.trim_end());
+            settings.insert(setting, value.trim_start().to_owned());
+        }
+    }
+    settings
 }
 
 /// The branches that a fetch has heard of, from what it writes down: `<commit>`, whether they are
@@ -784,6 +805,20 @@ mod tests {
         let expected = [("main", "aa"), ("Look", "bb")];
         let expected = expected.map(|(name, commit)| (name.to_owned(), commit.to_owned()));
         assert_eq!(said_branches(said), expected);
+    }
+
+    #[test]
+    fn settings_are_read_by_their_section() {
+        let config = "[core]\n\tbare = true\n\tfsync = none\n\tfsync = all\n[gc]\n\tauto = 0\n\
+                      [remote \"origin\"]\n\turl = x=y\n";
+        let expected = [
+            ("core.bare", "true"),
+            ("core.fsync", "all"),
+            ("gc.auto", "0"),
+            ("remote \"origin\".url", "x=y"),
+        ];
+        let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(settings_in(config), expected.into());
     }
 
     #[test]

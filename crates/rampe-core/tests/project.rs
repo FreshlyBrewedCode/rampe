@@ -431,7 +431,7 @@ fn a_look_leaves_out_what_cant_be_read() {
 }
 
 #[test]
-fn an_old_version_doesnt_go_by_itself() {
+fn a_file_without_the_last_changes_goes_by_itself_too() {
     let scene = Scene::new();
     let dir = scene.make();
     fs::write(scene.path("agent/a.txt"), "theirs\n").unwrap();
@@ -443,25 +443,12 @@ fn an_old_version_doesnt_go_by_itself() {
         quiet: Duration::ZERO,
         ..pace(None)
     });
-    // An editor that still had the file of before.
+    // Only the person knows whether that is meant so.
     fs::write(dir.join("a.txt"), "a\nmine\n").unwrap();
-    let seen = scene.look(&mut watcher);
-    let why = seen.worktrees[0].not_sent.clone().unwrap();
-    assert!(
-        why.contains("a.txt") && why.contains("If it is meant so"),
-        "{why}"
-    );
-    assert_eq!(scene.sides(), 0);
-    // Whoever says so sends it, and it isn't said again.
-    let sent = scene
-        .projects
-        .send(&id(), "main", Sending::default(), patience())
-        .unwrap();
-    assert_eq!((sent.pushed, sent.remarks.len()), (true, 1));
-    fs::write(dir.join("a.txt"), "a\nmine\nmore\n").unwrap();
     let seen = scene.look(&mut watcher);
     assert_eq!(seen.worktrees[0].not_sent, None);
     assert_eq!(seen.worktrees[0].worktree.unsent, 0);
+    assert_eq!(scene.sides(), 1);
 }
 
 #[test]
