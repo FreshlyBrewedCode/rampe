@@ -4,8 +4,7 @@ use gpui_kit::{
     AnyElement, Context, Div, SharedString, TestSupportExt,
     assets::IconName as Lucide,
     component::{
-        ActiveTheme, Icon, IconName, button::Button, clipboard::Clipboard, h_flex,
-        scroll::ScrollableElement, v_flex,
+        ActiveTheme, Icon, IconName, button::Button, h_flex, scroll::ScrollableElement, v_flex,
     },
     div,
     prelude::*,
@@ -221,54 +220,10 @@ impl Launcher {
     }
 
     pub(super) fn log(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let log = match &self.data.log {
-            Some((id, log)) if *id == run.id => log.clone(),
-            _ => return muted("Reading…", cx).into_any_element(),
-        };
-        if log.is_empty() {
-            return muted("It printed nothing.", cx).into_any_element();
+        match &self.data.log {
+            Some((id, log)) if *id == run.id => parts::log(log.clone(), &self.log_scroll, cx),
+            _ => muted("Reading…", cx).into_any_element(),
         }
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .rounded(theme.radius)
-                    .bg(theme.muted)
-                    .child(
-                        div()
-                            .id("log")
-                            .role(gpui_kit::Role::Label)
-                            .aria_label(log.clone())
-                            .test_support()
-                            .w_full()
-                            .max_h(px(280.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.log_scroll)
-                            .p_3()
-                            .child(
-                                parts::mono(log.clone(), cx)
-                                    .text_size(px(12.))
-                                    .line_height(px(18.)),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.log_scroll),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .child(muted("The end of its output", cx))
-                    .child(
-                        Clipboard::new("copy-log")
-                            .tooltip("Copy the log")
-                            .value(log),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn files(&self, run: &Run, cx: &mut Context<Self>) -> Div {

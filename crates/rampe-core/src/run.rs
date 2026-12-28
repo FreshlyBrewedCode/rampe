@@ -1074,20 +1074,7 @@ impl Store {
 
     /// The last lines of what a run printed, also while it runs.
     pub fn log_end(&self, run: &Id, lines: usize) -> Result<String> {
-        /// As much as anybody reads in a window or a terminal.
-        const BYTES: u64 = 64 * 1024;
-        let path = self.run_dir(run).join("output.log");
-        let mut file = match File::open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
-            other => other.at(&path)?,
-        };
-        let start = file.metadata().at(&path)?.len().saturating_sub(BYTES);
-        file.seek(SeekFrom::Start(start)).at(&path)?;
-        let mut bytes = Vec::new();
-        file.take(BYTES).read_to_end(&mut bytes).at(&path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let all: Vec<&str> = text.lines().collect();
-        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+        end_of_log(&self.run_dir(run).join("output.log"), lines)
     }
 
     pub(crate) fn read_run(&self, id: &Id) -> Result<RunRecord> {
@@ -1210,6 +1197,23 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The last lines of a log. Nothing if there is none.
+pub fn end_of_log(path: &Path, lines: usize) -> Result<String> {
+    /// As much as anybody reads in a window or a terminal.
+    const BYTES: u64 = 64 * 1024;
+    let mut file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        other => other.at(path)?,
+    };
+    let start = file.metadata().at(path)?.len().saturating_sub(BYTES);
+    file.seek(SeekFrom::Start(start)).at(path)?;
+    let mut bytes = Vec::new();
+    file.take(BYTES).read_to_end(&mut bytes).at(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
 #[cfg(test)]

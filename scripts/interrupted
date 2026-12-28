@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Lists the tests that interrupt Rampe, from the output of `cargo test`. Fails if one of them didn't
+# run and pass: a release build leaves all of them out, and that is easy to overlook.
+set -euo pipefail
+output=$(realpath "$1"); cd "$(dirname "$0")/.."
+names=$(awk '/it interrupts Rampe/ { next_one = 1 }
+  next_one && /^fn / { sub(/^fn /, ""); sub(/\(.*/, ""); print; next_one = 0 }' crates/*/tests/*.rs)
+[ -n "$names" ] || { echo "there are none" >&2; exit 1; }
+left_out=0
+for name in $names; do
+  grep -E "^test $name \.\.\. ok$" "$output" || { echo "test $name didn't run or failed"; left_out=1; }
+done
+exit $left_out

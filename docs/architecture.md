@@ -303,7 +303,7 @@ It refuses to listen on anything but loopback. `tailscale serve` in front of it 
 
 *Built.* [ui.md](ui.md) says how it is made, tested and packaged.
 
-One window with Releases, Runs, Storage and Settings, on GPUI. It is a layer over `rampe-core`: an engine without GPUI reads the store, the build servers and the repositories on its own threads and hands the view plain data, and the view hands back what a person asked for. Another process that changes the store is noticed in about a second. One window per store. A second start gives its link to the first and ends.
+One window with Releases, Projects, Runs, Storage and Settings, on GPUI. It is a layer over `rampe-core`: an engine without GPUI reads the store, the build servers and the repositories on its own threads and hands the view plain data, and the view hands back what a person asked for. Another process that changes the store is noticed in about a second. One window per store. A second start gives its link to the first and ends.
 
 The window ends its apps when it closes, after asking. Runs that were started elsewhere are shown and can't be stopped from it.
 
@@ -400,7 +400,7 @@ As after a download, nothing starts when a build ends in the window. *Play* neve
 
 ## Projects
 
-*Built*: `rampe project` and what the window needs for its page. The page is *planned*. Why it is like this: [ADR 0003](adr/0003-projects-are-git-checkouts.md).
+*Built*: `rampe project` and [the page in the window](ui.md#projects). Why it is like this: [ADR 0003](adr/0003-projects-are-git-checkouts.md).
 
 A project is a git repository that a person added. Rampe clones it, opens each branch in a folder of its own and sends what the person changed back to a side branch. Releases know nothing about projects, and what is said here changes nothing about their signatures. **A branch is not signed.** Whoever can push to the repository can run programs on this computer once somebody opens it. `project add` says that and asks. Nothing but a person's press adds a project or starts a program from one.
 
@@ -433,7 +433,7 @@ made_from = ["engine/native", "models"]   # it fits where these are the same
 | --- | --- |
 | `projects/<name>/project.toml` in the store | The address, where the worktrees go, and whether changes are sent by themselves |
 | `projects/<name>/repository` | The clone, without files. All worktrees share it |
-| `projects/<name>/trees/<hash of the branch>/` | What Rampe knows about one worktree, its locks and the log of its program |
+| `projects/<name>/trees/<hash of the branch>/` | What Rampe knows about one worktree, its locks, the log of its program, and in `draft.txt` what was typed in the window and not sent |
 | `~/Rampe/<name>/<branch>` | The worktree. `--dir` puts it somewhere else |
 | `~/Rampe/<name>/.<branch>.rampe` | The files of a change [while it is made](#how-files-change). It is on the same disk, so that a file can take the place of another in one step |
 | `~/Rampe/<name>/<branch> (kept)` | Files of the person's that could not stay in the worktree. Rampe never removes them |
@@ -515,6 +515,8 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 ### For the window
 
 `Watcher::look` in `rampe-core` is for a timer. It says how all worktrees are, and does at most one thing over the network: it asks one remote for news, each once a minute, or sends one worktree where `project auto` is on and no file has changed for 15 seconds. It waits for no lock. A remote that is silent costs a minute, and what gets on may take longer, so it needs a thread of its own. If many files have a new time without new content, git would read all of them at every look, so a slow look lets git write the times down, at most every five minutes. A project whose `project.toml` can't be read stops no other: `Projects::unreadable` names it. After a failure it waits longer each time, up to a quarter of an hour. While something is in the way, such as a large file, it says so and sends nothing. **Without a window nothing is sent by itself.**
+
+`Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` says what `get` would bring. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
 
 ## Runs and reports
 

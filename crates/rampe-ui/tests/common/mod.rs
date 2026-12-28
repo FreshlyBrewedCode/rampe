@@ -30,6 +30,7 @@ use rampe_core::store::{ReleaseRef, Store};
 use rampe_server::{Access, Config, Server};
 use rampe_ui::engine::{Engine, Event, Pace};
 use rampe_ui::model::{Intent, Notice, Snapshot, State};
+use rampe_ui::project::Leaving;
 use serde_json::{Value, json};
 
 pub fn id(text: &str) -> Id {
@@ -333,6 +334,8 @@ pub struct Desk {
     pub engine: Engine,
     pub events: Receiver<Event>,
     pub told: Vec<Notice>,
+    /// What it wants a decision about.
+    pub leaving: Vec<Leaving>,
     _shell: Option<tempfile::TempDir>,
 }
 
@@ -358,6 +361,7 @@ impl Desk {
             engine,
             events,
             told: Vec::new(),
+            leaving: Vec::new(),
             _shell: None,
         }
     }
@@ -372,6 +376,7 @@ impl Desk {
                 Ok(Event::Changed(data)) if fits(&data) => return *data,
                 Ok(Event::Changed(data)) => last = Some(data),
                 Ok(Event::Notice(notice)) => self.told.push(notice),
+                Ok(Event::Leaving(leaving)) => self.leaving.push(leaving),
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -387,11 +392,17 @@ impl Desk {
                 "never: {text}\n{:?}",
                 self.told
             );
-            match self.events.try_recv() {
-                Ok(Event::Notice(notice)) => self.told.push(notice),
-                Ok(Event::Changed(_)) => {}
-                Err(_) => std::thread::sleep(Duration::from_millis(10)),
-            }
+            self.listen();
+        }
+    }
+
+    /// Takes one thing that the engine says, or waits a moment.
+    pub fn listen(&mut self) {
+        match self.events.try_recv() {
+            Ok(Event::Notice(notice)) => self.told.push(notice),
+            Ok(Event::Leaving(leaving)) => self.leaving.push(leaving),
+            Ok(Event::Changed(_)) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
 

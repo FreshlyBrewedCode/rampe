@@ -1,6 +1,7 @@
 //! Opening a branch: its worktree, the files that git doesn't have, and the program that the
 //! manifest names.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
@@ -18,10 +19,10 @@ use crate::manifest::Manifest;
 use crate::model::{Id, Launch, Target, arguments};
 use crate::run::Outcome;
 
-use super::git::Patience;
+use super::git::{Patience, text};
 use super::names::{Side, is_side};
-use super::tree::{Record, Tree};
-use super::{Projects, Refs, gone, not_a_branch};
+use super::tree::{Record, Tree, Worktree};
+use super::{Projects, Refs, gone, is_commit, not_a_branch};
 
 /// Held by the program for as long as it exists, as its standard input.
 pub(super) const RUNNING: &str = "running";
@@ -32,6 +33,13 @@ pub(super) const LOG_BEFORE: &str = "open.log.before";
 
 /// The one manifest that counts for a worktree.
 const MANIFEST: &str = "rampe.toml";
+
+/// Bytes of a manifest that is read only for its label.
+const LONGEST_MANIFEST: u64 = 1024 * 1024;
+
+/// The app's own words for opening a branch, or why it can't be opened here: what is wrong with
+/// its `rampe.toml`, for a sentence that begins with the branch.
+pub type HowToOpen = std::result::Result<String, String>;
 
 /// What somebody who opens a branch hears meanwhile.
 pub struct Offered<'a> {
@@ -123,6 +131,97 @@ impl Projects {
     }
 }
 
+impl Projects {
+    /// How these commits say that they are opened, for whoever shows branches that have no
+    /// worktree yet. [`open`](Projects::open) goes by the files of the worktree. Nothing about a
+    /// commit that isn't here.
+    pub fn how_to_open(
+        &self,
+        name: &Id,
+        commits: &[&str],
+        patience: Patience<'_>,
+    ) -> Result<BTreeMap<String, HowToOpen>> {
+        let repository = self.repository(name);
+        let call = self.git.nowhere(patience).in_repository(&repository);
+        let commits: Vec<_> = commits.iter().copied().filter(|c| is_commit(c)).collect();
+        let questions = commits.iter();
+        let questions: String = questions
+            .map(|commit| format!("{commit}^{{commit}}\n{commit}:{MANIFEST}\n"))
+            .collect();
+        let args = [
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ];
+        let out = call.ask(args, questions.into_bytes())?;
+        let out = text(&out.or(Kind::Io, "look for the manifests")?);
+        let lines: Vec<&str> = out.lines().collect();
+        let object = |line: &str, wanted: &str| {
+            let mut parts = line.split(' ');
+            let (id, kind) = (parts.next()?, parts.next()?);
+            let size: u64 = parts.next()?.parse().ok()?;
+            (kind == wanted && is_commit(id)).then(|| (id.to_owned(), size))
+        };
+        // Most branches have the same one.
+        let mut manifests: BTreeMap<String, HowToOpen> = BTreeMap::new();
+        let mut found = BTreeMap::new();
+        for (commit, answers) in commits.iter().zip(lines.chunks(2)) {
+            let [is_here, manifest] = answers else {
+                continue;
+            };
+            if object(is_here, "commit").is_none() {
+                continue;
+            }
+            let how = match object(manifest, "blob") {
+                None => says(None),
+                Some((_, size)) if size > LONGEST_MANIFEST => {
+                    Err(format!("has a {MANIFEST} that is far too long"))
+                }
+                Some((id, _)) => match manifests.get(&id) {
+                    Some(how) => how.clone(),
+                    None => {
+                        let read = call.run(["cat-file", "blob", &id])?;
+                        let read = read.or(Kind::Io, "read a manifest")?;
+                        let how = says(Some(&String::from_utf8_lossy(&read)));
+                        manifests.insert(id, how.clone());
+                        how
+                    }
+                },
+            };
+            found.insert((*commit).to_owned(), how);
+        }
+        Ok(found)
+    }
+
+    /// The same about a worktree, by its files as they are now.
+    pub fn how_to_open_tree(&self, tree: &Worktree) -> HowToOpen {
+        let path = tree.dir.join(MANIFEST);
+        match disk::read_small(&path, LONGEST_MANIFEST) {
+            Ok(bytes) => says(Some(&String::from_utf8_lossy(&bytes))),
+            Err(_) if !path.exists() => says(None),
+            Err(e) => Err(format!("has a {MANIFEST} that can't be read: {e}")),
+        }
+    }
+}
+
+/// What a manifest says about opening its branch here.
+fn says(manifest: Option<&str>) -> HowToOpen {
+    let manifest = manifest
+        .ok_or_else(|| format!("has no {MANIFEST} at its top, which says how to open it"))?;
+    let manifest = Manifest::parse(manifest)
+        .map_err(|e| format!("has a {MANIFEST} that can't be read: {e}"))?;
+    launch(&manifest).map_err(|what| format!("has a {MANIFEST} that {what}"))?;
+    Ok(manifest.checkout.map(|c| c.label).unwrap_or_default())
+}
+
+/// What to start on this computer, or what the manifest lacks for that.
+fn launch(manifest: &Manifest) -> std::result::Result<Launch, String> {
+    let target = Target::current();
+    let checkout = manifest.checkout.as_ref();
+    let checkout = checkout.ok_or("has no [checkout], which says how to open it")?;
+    let launch = checkout.open.get(&target).cloned();
+    launch.ok_or_else(|| format!("has no [checkout.open.{target}], so it can't be opened here"))
+}
+
 impl Tree<'_> {
     /// Everything that has to be there before the program starts.
     fn make_ready(
@@ -199,20 +298,10 @@ impl Tree<'_> {
             )),
             _ => e,
         })?;
-        let target = Target::current();
-        let unavailable = |what: &str| {
+        let launch = launch(&manifest).map_err(|what| {
             Error::unavailable(format!(
                 "the {MANIFEST} of this branch {what}. Its files are in {}",
                 self.dir().display()
-            ))
-        };
-        let checkout = manifest.checkout.as_ref();
-        let checkout =
-            checkout.ok_or_else(|| unavailable("has no [checkout], which says how to open it"))?;
-        let launch = checkout.open.get(&target).cloned();
-        let launch = launch.ok_or_else(|| {
-            unavailable(&format!(
-                "has no [checkout.open.{target}], so it can't be opened here"
             ))
         })?;
         Ok((manifest, launch))

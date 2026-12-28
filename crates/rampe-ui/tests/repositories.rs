@@ -328,6 +328,7 @@ fn a_token_is_nowhere_but_in_its_file() {
         for _ in 0..3000 {
             match desk.events.try_recv() {
                 Ok(Event::Notice(notice)) => said.push(format!("{notice:?}")),
+                Ok(Event::Leaving(leaving)) => said.push(format!("{leaving:?}")),
                 Ok(Event::Changed(data)) => {
                     said.push(format!("{data:?}"));
                     let words = data.repositories.iter();

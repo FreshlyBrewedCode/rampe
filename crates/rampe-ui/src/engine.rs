@@ -1,6 +1,10 @@
 //! Does what the window asks for, on threads of its own, and tells it what the store, the build
 //! servers and the repositories on GitHub look like now. The window never waits for any of it.
 
+mod projects;
+
+pub use projects::Pace as ProjectsPace;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -33,6 +37,7 @@ use crate::model::{
     self, Activity, Intent, Library, Notice, Place, Problem, Sending, Server, Snapshot, State,
     Step, Where,
 };
+use crate::project::{At, Do, Leaving};
 use crate::repository::{self, Standing};
 use crate::settings::{PolicyChange, Saving};
 
@@ -80,6 +85,7 @@ pub struct Pace {
     pub care: Care,
     /// How often a repository is asked. A build server says by itself when something is new.
     pub github: github::Pace,
+    pub projects: projects::Pace,
 }
 
 impl Default for Pace {
@@ -91,6 +97,7 @@ impl Default for Pace {
             look: Duration::from_secs(5),
             care: Care::default(),
             github: github::Pace::default(),
+            projects: projects::Pace::default(),
         }
     }
 }
@@ -98,6 +105,8 @@ impl Default for Pace {
 pub enum Event {
     Changed(Box<Snapshot>),
     Notice(Notice),
+    /// Somebody wants to remove this, and can decide about it now.
+    Leaving(Leaving),
 }
 
 /// What the window holds. Watching and following end with the last one.
@@ -124,6 +133,7 @@ pub struct Work {
     pace: Pace,
     /// Whom to ask for the `PATH` of this person before something is built or started from that.
     shell: PathBuf,
+    projects: projects::Threads,
 }
 
 type Flag = Arc<AtomicBool>;
@@ -155,6 +165,7 @@ struct Live {
     log: Option<Id>,
     ahead: Ahead,
     cleanup: ByItself,
+    projects: projects::Live,
 }
 
 /// Something that somebody asked for and that has no run yet.
@@ -458,6 +469,7 @@ impl Engine {
     pub fn start_with(root: PathBuf, pace: Pace, shell: PathBuf) -> (Self, Receiver<Event>) {
         let (events, incoming) = async_channel::unbounded();
         let (wake, woken) = mpsc::channel();
+        let (projects, nudged) = projects::Threads::new();
         let work = Work {
             root,
             live: Arc::default(),
@@ -465,14 +477,17 @@ impl Engine {
             events,
             pace,
             shell,
+            projects,
         };
         let alive = Arc::new(());
+        work.follow_projects(nudged, &Arc::downgrade(&alive));
         let watch = Watch {
             work: work.clone(),
             alive: Arc::downgrade(&alive),
             store: None,
             seen: Changes::default(),
             shown: Snapshot::default(),
+            program_log: None,
         };
         thread::spawn(move || watch.run(&woken));
         let engine = Engine {
@@ -552,6 +567,7 @@ impl Work {
             Intent::Build { release, again } => self.build(release, again),
             Intent::ChangePolicy(at, change) => self.change_policy(at, change),
             Intent::LookNow(name) => self.look_now(&name),
+            Intent::Project(what) => self.project(what),
             Intent::AddServer(_)
             | Intent::ForgetServer(_)
             | Intent::RenameServer(..)
@@ -745,6 +761,7 @@ impl Work {
                 let linked = store.source(&name)?;
                 self.save_policy(Some(&linked), change)?;
             }
+            Intent::Project(Do::KeepWords(at, words)) => self.keep_words(at, words),
             // `send` has done these.
             Intent::Play { .. }
             | Intent::Download(_)
@@ -754,6 +771,7 @@ impl Work {
             | Intent::Stop(_)
             | Intent::Measure
             | Intent::LookNow(_)
+            | Intent::Project(_)
             | Intent::ShowLog(_) => {}
         }
         Ok(None)
@@ -1032,6 +1050,7 @@ impl Work {
         for download in locked(&self.live).downloads.values() {
             download.stop.store(true, Ordering::Relaxed);
         }
+        self.stop_projects();
         loop {
             {
                 let live = locked(&self.live);
@@ -1589,6 +1608,7 @@ impl Work {
         !live.outboxes.is_empty()
             || live.changes.is_some()
             || live.policies.values().any(|changing| changing.busy)
+            || live.projects.is_changing()
     }
 
     /// Before the window closes, after [`stop_all`](Work::stop_all): gives the last reports and
@@ -1608,6 +1628,8 @@ struct Watch {
     seen: Changes,
     /// As read from the store, without what `Live` adds.
     shown: Snapshot,
+    /// What the program of a branch has printed, if somebody is looking at that.
+    program_log: Option<(At, String)>,
 }
 
 impl Watch {
@@ -1645,6 +1667,9 @@ impl Watch {
     }
 
     fn look(&mut self, read: bool) {
+        if self.program_log != self.work.program_log() {
+            self.show();
+        }
         let root = &self.work.root;
         if !Store::exists(root) {
             self.store = None;
@@ -1927,6 +1952,7 @@ impl Watch {
 
     fn show(&mut self) {
         self.shown.log = self.log();
+        self.program_log = self.work.program_log();
         let live = locked(&self.work.live);
         for shown in &mut self.shown.repositories {
             let followed = live.repositories.get(&shown.name);
@@ -1935,6 +1961,8 @@ impl Watch {
         }
         let mut snapshot = self.shown.clone();
         add_live(&mut snapshot, &live);
+        snapshot.projects = live.projects.shown();
+        snapshot.projects.log = self.program_log.clone();
         drop(live);
         let event = Event::Changed(Box::new(snapshot));
         let _ = self.work.events.try_send(event);

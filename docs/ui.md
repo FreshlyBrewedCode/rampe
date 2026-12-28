@@ -17,14 +17,15 @@ nix develop -c scripts/demo-store /tmp/x target/debug/rampe          # fills an 
 | `model.rs` | What there is to show, as plain data and words (`Snapshot`), and what a person can ask for (`Intent`). Knows neither GPUI nor files |
 | `settings.rs` | The same for the Settings page: its words, and which numbers and names it accepts |
 | `repository.rs` | The same for a repository on GitHub: how it stands, in words, and what is said about its token |
+| `project.rs` | The same for projects and their branches |
 | `load.rs` | Makes the model from a store |
-| `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers and repositories, and sends a new `Snapshot` when something changed. Knows no GPUI either |
+| `engine.rs` | Does what was asked for on its own threads, watches the store, follows the build servers and repositories, and sends a new `Snapshot` when something changed. Knows no GPUI either. `engine/projects.rs` does it for projects |
 | `view/` | Draws a `Snapshot` and sends `Intent`s. Holds only what belongs to looking: selection, search, typed notes and when to save them |
 | `app.rs` | One instance, menus, links, appearance, closing |
 
 The window never waits for the engine. A release becomes something to start only through core's chain from `TrustedSource` to `Running`, and only the engine does that.
 
-**Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away. A thread per repository asks GitHub [as often as it should be asked](architecture.md#github-releases), every five minutes, and not at all once the window is closed.
+**Changes** are noticed by comparing cheap marks of the store once a second. A thread per build server waits for news there and goes slower while the server is away. A thread per repository asks GitHub [as often as it should be asked](architecture.md#github-releases), every five minutes, and not at all once the window is closed. Projects have [two threads of their own](#projects).
 
 **State of the window** (lock, socket, `ui.log`) is in `~/.local/state/rampe`, on a Mac in `~/Library/Application Support/dev.rampe.Rampe`, never in the store. `ui.log` says which version started and which links arrived.
 
@@ -47,9 +48,41 @@ The window never waits for the engine. A release becomes something to start only
 - **Which version runs** is the last line under the list of releases, and in `rampe --version`. The revision comes from `RAMPE_REVISION` at build time. A build without it says "unknown revision".
 - **Removing and cleaning up** say what goes and what stays before they do it.
 
+## Projects
+
+Cmd-2. For a person who opens [branches of an app](architecture.md#projects) in its editor, changes something now and then, and wants whoever works on the branch to get that. In their steps:
+
+1. With no project the page is one field for an address. *Add…* checks it and shows core's question about what adding means, word for word. Enter only closes that. While it is cloned, the page says so and has *Stop*.
+2. The list has the branches, those with a folder here first and then the newest. Quiet marks say which are open now, have changes that weren't sent, or have new commits.
+3. A branch has one main button, with the app's own words from its `rampe.toml`. The page has them before the first opening, because core reads them from the commit. The first time it makes the folder, says each step and can be stopped.
+4. What is saved in the editor shows up below as a list of files. When the editor ends, the branch comes to the front with the cursor in *What is this about?*. *Send* or Cmd-Enter sends.
+5. Then the page has the name of the side branch with a button to copy it. That is what whoever works on the branch needs.
+6. New commits are listed with their subjects, and *Get new commits* brings them in.
+
+What was decided:
+
+- **Few words of git.** The page says *commit* and *branch*, because the agents do. It doesn't say push, pull, merge, worktree or conflict.
+- **A branch counts as current** for two weeks after its last commit. At least 5 and at most 20 of those without a folder here are listed. The others wait behind a line "23 older branches". A search goes through all, by name and by the subject of the last commit.
+- **A changed file is "changed"**, and nothing says by whom. Some editors rewrite much of a file when somebody only saves it.
+- **Get waits until the editor is closed.** The editor still has the older files in memory and would write them back over the new ones. The page lists the new commits all the same, and says to close it first. It once allowed this and named the files to reload, but that is something nobody should have to remember. The button is there as soon as the editor has ended.
+- **Get waits for Send.** With changes that weren't sent, the button is off and says why.
+- **When the new commits don't fit**, or the branch was rewritten, the page says that nothing was touched, on which side branch the changes are, and what to do: have somebody take them over, or *Start again*. That is no error and is said without colour.
+- **Typed words are kept as a draft** one second after the last key and when the window closes, beside what Rampe knows of that folder. They are there again on every way back to the branch, and go when they are in a commit or the folder is removed. Words that were typed while others were on their way stay. With *Send by itself* the field isn't there, and nothing that nobody sees goes along.
+- **When no release has the compiled file**, that is no error of whoever wants to open the branch, so it looks like the page of new commits that don't fit. It says which file the branch needs and whom to ask for a release, small below what the file is made from, and has *Open anyway* with the release that it would come from. Files over the limit are named with their sizes, and *Send it too* sends them.
+- **Nothing is sent, fetched into a folder or removed without a press**, except with *Send by itself*. That is a switch on the project's page, behind the button beside its name. With it there is no field for words, the page says when something went last, and a closed editor brings nothing to the front. What stands in the way of sending is on the branch's page.
+- **Removing a folder or a project looks first.** Files that git ignores were never sent, and can be somebody's all the same. So the press asks core what would go and is nowhere else, and only then comes the question, with each file or directory and its size, the largest first. A repository inside whose commits are all at its own remote is listed apart, because that one is somewhere else too. What is agreed to is exactly that list: if there is more by then, nothing goes, and the page names it. Enter only closes the question, because it opens a moment after the press. Whoever has gone to another page by then isn't asked.
+- **Files that Rampe has put beside a folder**, because the branch and the person changed the same, are named on the branch's page as long as they are there. What a removal has left behind is a message that stays until somebody closes it.
+- ***Start again…*, *Remove folder…*** and the log are in the menu, with *Show in Finder*. The first two ask, and are off with the reason beside them while something wasn't sent or the editor is open.
+- **An editor that closes** follows the rules of [a run that ends](#behaviour-worth-knowing). If somebody is busy in the window, the bar at the top says "look changed, not sent", and a click there leads to it.
+- **Closing the window leaves the editor open** and asks nothing. It isn't a run: its log doesn't end with the window and nothing is lost, because the next window finds the changes. Changes made meanwhile don't go by themselves. Cloning and opening are broken off, and what is just being sent is waited for, as with a report. Words that were typed stay for the next window.
+- **Files are looked at every second and a half** by one thread, which never uses the network. A second one asks the repositories and sends what goes by itself. So a repository that doesn't answer hides nothing that happens here. Each press has a thread of its own, and several branches can be busy at once.
+- **How far a clone or a send is** stands beside it, in git's percent and size. What goes by itself doesn't show that.
+- **When git's words include a command to run**, for example for a login, the page gives core's advice first, then the command with a button to copy it, and git's own line in small below.
+- **A project whose settings can't be read** hides no other. The page says which one it is and why.
+
 ## Settings
 
-Cmd-4 or Cmd-comma, on Linux Ctrl. Each group says in a sentence what a setting does and what Off means.
+Cmd-5 or Cmd-comma, on Linux Ctrl. Each group says in a sentence what a setting does and what Off means.
 
 - **Build servers.** Name, address, fingerprint of the key, and whether it answers. A link from `rampe server invite` can be pasted here. That asks the same question as a link from outside. *Rename* changes only what this computer calls it. *Remove…* says what goes and what stays, and wants pinned releases to be unpinned first. A switch says whether reports and notes go there, and another one whether its releases [may be built here](architecture.md#local-builds). Switching that on asks first, switching it off doesn't.
 - **Other sources** are repositories on GitHub and what was published on this computer. For the latter, building is all that can be decided.
@@ -67,8 +100,8 @@ On a computer without a store the page is there too. It is the way to the first 
 
 All of them are in `scripts/check` and need no display.
 
-- `src/model.rs` tests words and decisions.
-- `tests/engine.rs` and `tests/building.rs` run the engine on temporary stores and against a real build server on loopback. `tests/repositories.rs` does it with the GitHub on loopback that core's tests have, which writes down every question: the token may only be in those to its API.
+- `src/model.rs` and `src/project.rs` test words and decisions.
+- `tests/engine.rs` and `tests/building.rs` run the engine on temporary stores and against a real build server on loopback. `tests/repositories.rs` does it with the GitHub on loopback that core's tests have, which writes down every question: the token may only be in those to its API. `tests/projects.rs` does it with git repositories in a temporary directory, an agent who pushes, and a script in place of the editor.
 - `tests/window.rs` clicks and types in the real window on GPUI's test platform. Elements are found by the ids they are drawn with (`.test_support()`).
 
 ## Pictures
@@ -78,11 +111,11 @@ nix develop -c scripts/shot dist/shots             # every state, light and dark
 nix develop -c scripts/shot --window dist/shots    # the real program in a virtual X server
 ```
 
-`scripts/demo-store` fills two stores with the real command, one of them is served on loopback, and `examples/shot.rs` draws the window. A new state gets a scene there. Look at both modes before a visual change goes into a PR.
+`scripts/demo-store` fills two stores with the real command, one of them is served on loopback, and `examples/shot.rs` draws the window. The scenes of the Projects page are in `examples/scenes/projects.rs`, with data made up for them. `SHOT_ONLY=branch,project` draws only the scenes with one of these words in their name. A new state gets a scene there. Look at both modes before a visual change goes into a PR.
 
 ## Mac app
 
-`scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). It runs by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures. What failed is listed once more at the end of the report.
+`scripts/bundle-macos` builds `dist/Rampe.app` and `dist/Rampe-macos-arm64.tar.gz` on a Mac with Apple Silicon. Without a Mac, the workflow *macos* does it, builds and tests the workspace there, and uses the app like a person would (`scripts/prove-macos`, only for throwaway machines). That includes a project with a repository on that machine, because its git, its `sh` and a disk that ignores case are different there. The machine has Homebrew's git first in its `PATH`, and most people have only Apple's, so this part puts Apple's first, also for the window. The tests of projects run with both, and with Apple's in a debug build: only that has the points at which a test interrupts Rampe. The log lists those tests once more. The workflow takes long, so it runs only by hand from the Actions page, or for a push whose last commit message contains `[macos]`. Its artifacts are the archive, a report and pictures. What failed is listed once more at the end of the report.
 
 The script clicks at places in the window. A new setting moves those below it, so whoever adds one looks at the Settings part of the script too.
 

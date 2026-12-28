@@ -3,8 +3,12 @@
 #[path = "window/building.rs"]
 mod building;
 mod common;
+#[path = "window/projects.rs"]
+mod projects;
 #[path = "window/repositories.rs"]
 mod repositories;
+#[path = "common/projects.rs"]
+mod scene;
 #[path = "window/settings.rs"]
 mod settings;
 

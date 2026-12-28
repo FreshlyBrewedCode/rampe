@@ -1,7 +1,8 @@
 //! Pieces that several pages use.
 
 use gpui_kit::{
-    AnyElement, App, Div, FontWeight, Hsla, Pixels, Role, SharedString, TestSupportExt, Window,
+    AnyElement, App, Div, FontWeight, Hsla, Pixels, Role, ScrollHandle, SharedString,
+    TestSupportExt, Window,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Icon, IconName, Sizable, StyledExt, button::ButtonVariant, h_flex,
@@ -229,6 +230,30 @@ pub fn busy(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Something in the bar that somebody can turn to later. `what` is for whoever has it read aloud.
+pub fn chip(
+    id: &'static str,
+    mark: Lucide,
+    label: String,
+    what: &str,
+    cx: &App,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants};
+    let quiet = cx.theme().muted_foreground;
+    Button::new(id)
+        .ghost()
+        .small()
+        .accessibility_label(format!("{label}, {what}"))
+        .child(
+            h_flex()
+                .gap_2()
+                .max_w(px(340.))
+                .text_color(quiet)
+                .child(icon(mark, quiet))
+                .child(div().truncate().child(label)),
+        )
+}
+
 /// Asks before something that can't be undone. `done` runs only after a press on `button`.
 pub fn confirm(
     heading: String,
@@ -357,13 +382,40 @@ pub fn confirm_source(
     });
 }
 
-/// Asks whether releases of a source may be built here, `whose` follows “releases”. As in
-/// [`confirm_source`], the Enter key only closes it, and the button that stands out changes
-/// nothing.
+/// Asks whether releases of a source may be built here, `whose` follows “releases”.
 pub fn confirm_building(
     whose: String,
     question: BuildingQuestion,
     done: impl Fn(BuildingQuestion) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let paragraphs = model::paragraphs(&question).into_iter();
+    let ask = Question {
+        heading: format!("Allow building releases {whose}?"),
+        paragraphs: paragraphs.map(|text| (text, false)).collect(),
+        lists: Vec::new(),
+        button: ("allow", "Allow building"),
+    };
+    confirm_question(ask, move |_, _| done(question.clone()), window, cx);
+}
+
+/// Something that takes several paragraphs to say.
+pub struct Question {
+    pub heading: String,
+    /// Each with whether it is something to compare letter by letter, such as an address.
+    pub paragraphs: Vec<(String, bool)>,
+    /// Below that: some words each, and files with their sizes.
+    pub lists: Vec<(String, Vec<(String, u64)>)>,
+    /// The id and the text of the button that agrees.
+    pub button: (&'static str, &'static str),
+}
+
+/// Asks for a decision that needs some reading. As in [`confirm_source`], the Enter key only closes
+/// it, and the button that stands out changes nothing.
+pub fn confirm_question(
+    question: Question,
+    done: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -375,14 +427,50 @@ pub fn confirm_building(
     };
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, window, cx| {
-        let text = model::paragraphs(&question);
-        let whole = text.join("\n");
-        let paragraphs = text.into_iter().map(|text| div().w_full().child(text));
-        let (done, agreed) = (done.clone(), question.clone());
+        let paragraphs = question.paragraphs.iter();
+        let size = |size: u64| match size {
+            0 => "empty".to_owned(),
+            size => model::bytes(size),
+        };
+        let whole = paragraphs.clone().map(|(text, _)| text.clone());
+        let listed = question.lists.iter().flat_map(|(text, files)| {
+            let files = files.iter();
+            let files = files.map(|(path, bytes)| format!("{path}, {}", size(*bytes)));
+            std::iter::once(text.clone()).chain(files)
+        });
+        let whole: Vec<_> = whole.chain(listed).collect();
+        let whole = whole.join("\n");
+        let paragraphs = paragraphs.map(|(text, exact)| match exact {
+            true => mono(text.clone(), cx)
+                .w_full()
+                .text_color(cx.theme().foreground),
+            false => div().w_full().child(text.clone()),
+        });
+        let paragraphs: Vec<_> = paragraphs.collect();
+        let lists = question.lists.iter().map(|(text, files)| {
+            let files = files.iter().map(|(path, bytes)| {
+                let path = mono(path.clone(), cx).text_color(cx.theme().foreground);
+                let size = div().flex_none().text_size(px(13.)).child(size(*bytes));
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_start()
+                    .child(path.flex_1().min_w_0())
+                    .child(size)
+            });
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(text.clone())
+                .child(v_flex().w_full().gap_1p5().children(files))
+        });
+        let lists: Vec<_> = lists.collect();
+        let done = done.clone();
         let highest = (window.viewport_size().height - px(220.)).max(px(120.));
+        let (id, label) = question.button;
         dialog
             .width(px(540.))
-            .title(format!("Allow building releases {whose}?"))
+            .title(question.heading.clone())
             .child(
                 div()
                     .id("question-page")
@@ -398,7 +486,8 @@ pub fn confirm_building(
                             .w_full()
                             .gap_3()
                             .text_color(cx.theme().muted_foreground)
-                            .children(paragraphs),
+                            .children(paragraphs)
+                            .children(lists),
                     ),
             )
             .footer(
@@ -410,17 +499,63 @@ pub fn confirm_building(
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        Button::new("allow")
-                            .outline()
-                            .label("Allow building")
-                            .on_click(move |_, window, cx| {
-                                done(agreed.clone());
-                                window.close_dialog(cx);
-                            }),
-                    ),
+                    .child(Button::new(id).outline().label(label).on_click(
+                        move |_, window, cx| {
+                            done(window, cx);
+                            window.close_dialog(cx);
+                        },
+                    )),
             )
     });
+}
+
+/// The end of what a program has printed.
+pub fn log(text: String, scroll: &ScrollHandle, cx: &App) -> AnyElement {
+    use gpui_kit::component::{clipboard::Clipboard, scroll::ScrollableElement};
+    if text.is_empty() {
+        return muted("It printed nothing.", cx).into_any_element();
+    }
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .child(
+                    div()
+                        .id("log")
+                        .role(Role::Label)
+                        .aria_label(text.clone())
+                        .test_support()
+                        .w_full()
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .p_3()
+                        .child(
+                            mono(text.clone(), cx)
+                                .text_size(px(12.))
+                                .line_height(px(18.)),
+                        ),
+                )
+                .vertical_scrollbar(scroll),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .text_size(px(13.))
+                .child(muted("The end of its output", cx))
+                .child(
+                    Clipboard::new("copy-log")
+                        .tooltip("Copy the log")
+                        .value(text),
+                ),
+        )
+        .into_any_element()
 }
 
 /// The width of text that is comfortable to read.

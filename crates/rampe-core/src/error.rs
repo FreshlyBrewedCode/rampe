@@ -3,6 +3,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
+use crate::store::ReleaseRef;
 use crate::token::Mark;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -75,6 +76,31 @@ pub struct Error {
     /// GitHub doesn't let this token in, or it can't be sent at all.
     pub(crate) login: Option<Login>,
     pub(crate) token_trouble: Option<TokenTrouble>,
+    pub(crate) misfit: Option<Box<Misfit>>,
+}
+
+/// Why a branch could not be opened with the files of any release, for whoever asks whether to do
+/// it anyway. The message names the option for a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Misfit {
+    pub file: String,
+    pub why: NoFit,
+    /// What git calls the files that it is made from.
+    pub made_from: Vec<String>,
+    /// The one that it is taken from then. Without one it is opened without the file.
+    pub nearest: Option<ReleaseRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoFit {
+    /// This computer knows no release with a build for it.
+    Unknown,
+    /// There were some, and cleanup has removed their files.
+    Expired,
+    /// What the file is made from has changes here that nobody has committed.
+    Changed,
+    /// Each release was made from something else than what the branch has.
+    Other,
 }
 
 /// What a person could change about the token of a repository after an error.
@@ -107,6 +133,7 @@ impl Error {
             rests_until: None,
             login: None,
             token_trouble: None,
+            misfit: None,
         }
     }
 
@@ -120,6 +147,10 @@ impl Error {
     /// is also said of a repository without one.
     pub fn token_trouble(&self) -> Option<TokenTrouble> {
         self.token_trouble
+    }
+
+    pub fn misfit(&self) -> Option<&Misfit> {
+        self.misfit.as_deref()
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

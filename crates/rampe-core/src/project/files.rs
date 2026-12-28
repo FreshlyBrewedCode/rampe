@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{At, Error, Kind, Result};
+use crate::error::{At, Error, Kind, Misfit, NoFit, Result};
 use crate::files as disk;
 use crate::manifest::{CheckoutFile, Manifest};
 use crate::model::{PlainPath, Target, size_text};
@@ -73,6 +73,14 @@ struct Candidate {
     commit: String,
     dirty: bool,
     ready: bool,
+}
+
+/// That no release has a file that fits.
+struct Nothing {
+    why: NoFit,
+    /// The same in words, for a terminal.
+    words: String,
+    nearest: Option<Candidate>,
 }
 
 /// What `made_from` names, as git calls it in some commit.
@@ -146,27 +154,38 @@ impl Tree<'_> {
             let found = self.choose(manifest, file, content.as_ref(), listing, patience)?;
             let (candidate, fit) = match found {
                 Ok(found) => found,
-                Err((why, nearest)) if anyway => {
+                Err(Nothing { words, nearest, .. }) if anyway => {
                     let Some(nearest) = nearest else {
-                        remarks.push(format!("{to} is missing or old: {why}"));
+                        remarks.push(format!("{to} is missing or old: {words}"));
                         continue;
                     };
                     let name = ReleaseRef::from(&nearest.release);
                     remarks.push(format!(
-                        "{to} is from {name}, which was made from something else: {why}"
+                        "{to} is from {name}, which was made from something else: {words}"
                     ));
                     (nearest, Fit::Other)
                 }
-                Err((why, nearest)) => {
-                    let nearest = nearest.map_or_else(String::new, |nearest| {
-                        format!(
-                            " with the nearest one, {}",
-                            ReleaseRef::from(&nearest.release)
-                        )
+                Err(Nothing {
+                    why,
+                    words,
+                    nearest,
+                }) => {
+                    let nearest = nearest.map(|nearest| ReleaseRef::from(&nearest.release));
+                    let with = nearest.as_ref().map_or_else(String::new, |nearest| {
+                        format!(" with the nearest one, {nearest}")
                     });
-                    return Err(Error::unavailable(format!(
-                        "{to} isn't in git, and no release has one that fits: {why}. `rampe sync` asks for new releases, and --anyway opens it{nearest}"
-                    )));
+                    let error = Error::unavailable(format!(
+                        "{to} isn't in git, and no release has one that fits: {words}. `rampe sync` asks for new releases, and --anyway opens it{with}"
+                    ));
+                    let made_from = plain(file)?.iter().map(ToString::to_string).collect();
+                    let file = to.to_string();
+                    let misfit = Some(Box::new(Misfit {
+                        file,
+                        why,
+                        made_from,
+                        nearest,
+                    }));
+                    return Err(Error { misfit, ..error });
                 }
             };
             let name = ReleaseRef::from(&candidate.release);
@@ -290,7 +309,6 @@ impl Tree<'_> {
     }
 
     /// The release to take a file from, or why there is none and which is the nearest.
-    #[expect(clippy::type_complexity, reason = "it is asked once")]
     fn choose(
         &self,
         manifest: &Manifest,
@@ -298,7 +316,7 @@ impl Tree<'_> {
         content: Option<&Content>,
         listing: &Listing,
         patience: Patience<'_>,
-    ) -> Result<std::result::Result<(Candidate, Fit), (String, Option<Candidate>)>> {
+    ) -> Result<std::result::Result<(Candidate, Fit), Nothing>> {
         let app = &manifest.app.id;
         let store = &self.projects.store;
         let mut expired = 0;
@@ -329,14 +347,24 @@ impl Tree<'_> {
             }
         }
         if candidates.is_empty() {
-            let why = match expired {
-                0 => format!(
-                    "this computer knows no release of `{app}` with a build for {}",
-                    file.target
+            let (why, words) = match expired {
+                0 => (
+                    NoFit::Unknown,
+                    format!(
+                        "this computer knows no release of `{app}` with a build for {}",
+                        file.target
+                    ),
                 ),
-                n => format!("the files of all {n} releases of `{app}` have expired"),
+                n => (
+                    NoFit::Expired,
+                    format!("the files of all {n} releases of `{app}` have expired"),
+                ),
             };
-            return Ok(Err((why, None)));
+            return Ok(Err(Nothing {
+                why,
+                words,
+                nearest: None,
+            }));
         }
         let paths = plain(file)?;
         let commits: Vec<&str> = candidates.iter().map(|c| c.commit.as_str()).collect();
@@ -374,12 +402,21 @@ impl Tree<'_> {
             };
             return Ok(Ok((found, fit)));
         }
-        let why = match content {
-            None => format!(
-                "there are changes in what it is made from ({})",
-                names(&paths)
+        let (why, words) = match content {
+            None => (
+                NoFit::Changed,
+                format!(
+                    "there are changes in what it is made from ({})",
+                    names(&paths)
+                ),
             ),
-            Some(_) => format!("none was made from the same {}", names(&paths)),
+            Some(_) => (
+                NoFit::Other,
+                format!(
+                    "none was made from what this branch has in {}",
+                    names(&paths)
+                ),
+            ),
         };
         // The newest that the worktree goes on from, or the newest of all.
         let mut nearest = 0;
@@ -391,7 +428,11 @@ impl Tree<'_> {
                 break;
             }
         }
-        Ok(Err((why, Some(candidates.swap_remove(nearest)))))
+        Ok(Err(Nothing {
+            why,
+            words,
+            nearest: Some(candidates.swap_remove(nearest)),
+        }))
     }
 
     /// Takes a file out of a build, which is the end of the chain that checks a release.
