@@ -1765,9 +1765,11 @@ fn a_server_that_only_fails_to_hold_a_question_is_left_alone() {
             std::thread::sleep(Duration::from_secs(1));
             machine.publish("demo", "Second", b"more");
         });
-        follow.next(&launcher.store).unwrap().new.len()
+        // The files of a release are there a moment before it is, and that is an answer too.
+        let mut answers = (0..3).map(|_| follow.next(&launcher.store).unwrap().new.len());
+        answers.find(|new| *new > 0)
     });
-    assert_eq!(new, 1);
+    assert_eq!(new, Some(1));
     // All is well again, so the next rest is a short one.
     works.store(false, Ordering::SeqCst);
     assert!(follow.next(&launcher.store).is_err());

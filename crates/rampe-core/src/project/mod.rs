@@ -798,7 +798,6 @@ fn there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// For removing something that may not be there.
 /// Whether a place, which needn't exist, is in a directory that does. However it is written: a link
 /// can lead there, and some disks take another case for the same name.
 fn is_inside(place: &Path, dir: &Path) -> Result<bool> {
@@ -811,6 +810,7 @@ fn is_inside(place: &Path, dir: &Path) -> Result<bool> {
     Ok(metas.any(|meta| same(meta) == dir))
 }
 
+/// For removing something that may not be there.
 fn gone(done: io::Result<()>, path: &Path) -> Result<()> {
     match done {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
