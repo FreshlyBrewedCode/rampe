@@ -658,6 +658,7 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
 
     // What else is in it still counts: something that isn't committed,
     merge("four");
+    assert_eq!(scene.status("look")["unsent"], 1);
     scene.write(&format!("{tree}/more.txt"), "more\n");
     scene.fails(8, &close, "more.txt");
     fs::remove_file(scene.path(&format!("{tree}/more.txt"))).unwrap();
@@ -688,6 +689,37 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
     scene.git(&tree, &own);
     scene.fails(8, &close, "a commit in it was never sent");
     scene.git(&tree, &["reset", "--quiet", "--hard", &made]);
+    scene.json(0, &["remove", "game"]);
+}
+
+/// Nobody may take it for sent as long as the folder is there.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn a_merge_is_still_to_be_sent_after_an_interrupted_close() {
+    let scene = Scene::new();
+    scene.open("look", "echo mine > mine.txt");
+    let send = ["send", "game", "look"];
+    scene.json(0, &send);
+    scene.write("agent/theirs.txt", "theirs\n");
+    scene.push("Theirs");
+    assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
+    let close = ["close", "game", "look"];
+    for point in ["closing", "away"] {
+        scene.kill_when(point, "", &close);
+        assert_eq!(scene.json(0, &["get", "game", "look"])["unsent"], 1);
+    }
+    let sent = scene.json(0, &send);
+    assert_eq!(sent["done"], "sent");
+    let side = scene.git("game.git", &["rev-parse", "rampe/look/1"]);
+    assert_eq!(sent["commit"], side);
+    // Once nothing but the end of it is missing, that comes by itself.
+    scene.write("agent/theirs.txt", "more\n");
+    scene.push("Theirs");
+    assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
+    scene.kill_when("closed", "", &close);
     scene.json(0, &["remove", "game"]);
 }
 
@@ -1340,6 +1372,10 @@ fn a_remote_that_is_away_stops_only_what_needs_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn sending_that_is_killed_loses_nothing() {
     killed("send", &["send", "game", "look"], |scene| {
         assert_eq!(scene.status("look")["unsent"], 0);
@@ -1352,6 +1388,10 @@ fn sending_that_is_killed_loses_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn getting_that_is_killed_loses_nothing() {
     killed("moved", &["get", "game", "look"], |scene| {
         let here = scene.git(&scene.tree("look"), &["rev-parse", "HEAD"]);
@@ -1360,6 +1400,10 @@ fn getting_that_is_killed_loses_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn a_merge_that_is_killed_loses_nothing() {
     killed("merged", &["get", "game", "look"], |scene| {
         let mine = format!("{}/mine.txt", scene.tree("look"));
@@ -1368,6 +1412,10 @@ fn a_merge_that_is_killed_loses_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn starting_again_that_is_killed_loses_nothing() {
     killed("again", &["again", "game", "look"], |scene| {
         let mine = format!("{}/mine.txt", scene.tree("look"));
@@ -1381,6 +1429,10 @@ fn starting_again_that_is_killed_loses_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn opening_that_is_killed_loses_nothing() {
     killed("new", &["open", "game", "main"], |_| {});
 }
@@ -1451,6 +1503,10 @@ fn killed(what: &str, args: &[&str], is_done: fn(&Scene)) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn what_a_person_does_after_an_interruption_is_theirs() {
     let scene = Scene::new();
     let tree = scene.tree("look");
@@ -1613,6 +1669,10 @@ impl Scene {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn closing_that_was_interrupted_goes_on() {
     let close = ["close", "game", "look"];
     for point in ["closing", "away"] {
@@ -1657,6 +1717,10 @@ fn closing_that_was_interrupted_goes_on() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn what_is_saved_while_a_worktree_goes_stays() {
     let close = ["close", "game", "look", "--yes"];
     // Until Rampe has looked a second time it all comes back.
@@ -1681,7 +1745,7 @@ fn what_is_saved_while_a_worktree_goes_stays() {
             "x\n"
         );
     }
-    // Between the first look and the note that everything was sent.
+    // Right after the first look, whose last question to git is what it ignores.
     for change in [
         "echo mine >> look.txt",
         "echo mine > a; \"$REAL\" add a; \"$REAL\" commit -qm Mine",
@@ -1692,8 +1756,11 @@ fn what_is_saved_while_a_worktree_goes_stays() {
         scene.push("Theirs");
         scene.json(0, &["get", "game", "look"]);
         let tree = scene.path(&scene.tree("look"));
-        let script = format!("(cd '{}'; {change}); exec \"$REAL\" \"$@\"", tree.display());
-        let refused = scene.with_git("update-ref", &script, &close);
+        let script = format!(
+            "\"$REAL\" \"$@\"; case \"$*\" in *--ignored*) cd '{}'; {change};; esac; exit",
+            tree.display()
+        );
+        let refused = scene.with_git("ls-files", &script, &close);
         let words = String::from_utf8_lossy(&refused.stderr).into_owned();
         assert_eq!(refused.status.code(), Some(8), "{words}");
         assert!(words.contains("has just changed something"), "{words}");
@@ -1782,6 +1849,10 @@ impl Scene {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn what_is_new_after_an_interrupted_close_stays() {
     let scene = Scene::new();
     let tree = scene.tree("look");
@@ -1804,6 +1875,10 @@ fn what_is_new_after_an_interrupted_close_stays() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn a_commit_after_an_interrupted_get_stays() {
     for switches in [false, true] {
         let scene = Scene::new();
@@ -1838,6 +1913,10 @@ fn a_commit_after_an_interrupted_get_stays() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn git_that_is_used_while_files_are_missing_is_not_guessed_about() {
     let scene = Scene::new();
     let tree = scene.tree("look");
@@ -1869,6 +1948,10 @@ fn git_that_is_used_while_files_are_missing_is_not_guessed_about() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn an_edit_during_an_interruption_undoes_nothing() {
     // At whatever point Rampe is killed, somebody then edits a file that the branch has changed.
     for kind in ["before", "after"] {
@@ -1911,6 +1994,10 @@ fn an_edit_during_an_interruption_undoes_nothing() {
 
 /// An editor can save at any moment, also while a file is being replaced.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn what_is_saved_while_files_change_is_merged_or_kept() {
     let new = "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n";
     let old = new.to_lowercase();
@@ -2011,6 +2098,10 @@ fn what_is_saved_while_files_change_is_merged_or_kept() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn work_after_an_interruption_is_merged_and_what_came_is_named() {
     let new = "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n";
     for command in ["get", "send", "open"] {
@@ -2040,6 +2131,10 @@ fn work_after_an_interruption_is_merged_and_what_came_is_named() {
 
 /// Somebody uses git while the files are half way. What they commit then would undo the other half.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn a_commit_that_undoes_something_is_not_sent() {
     let new = "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n";
     let commit = |scene: &Scene, tree: &str| {
@@ -2154,6 +2249,10 @@ fn a_commit_that_undoes_something_is_not_sent() {
 
 /// All new files are there, and then somebody goes to another branch with git and comes back.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn going_back_to_the_old_files_undoes_nothing() {
     for point in ["changed", "after"] {
         let scene = Scene::new();
@@ -2493,6 +2592,10 @@ fn folds(scene: &Scene) -> bool {
 /// Shows something only on a disk of that kind. Linux has them too: a tmpfs with `casefold`, and
 /// `TMPDIR` in a directory with `chattr +F`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn a_name_in_another_case_is_the_same_file_on_some_disks() {
     let scene = Scene::new();
     if !folds(&scene) {
@@ -2623,6 +2726,10 @@ fn a_repository_that_somebody_has_committed_is_not_sent() {
 
 /// Ctrl-C comes too late once the files have begun to change.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn whoever_stops_too_late_hears_what_was_done() {
     let scene = Scene::new();
     scene.open("look", "true");
@@ -3143,6 +3250,10 @@ impl Chance<'_> {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
 fn work_survives_whatever_happens() {
     let run = |seed: u64| {
         let scene = Scene::new();

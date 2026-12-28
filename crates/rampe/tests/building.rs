@@ -564,8 +564,9 @@ fn nothing_starts_after_a_stop() {
     let polite = format!(
         "{MAKE}; trap 'exit 0' TERM; echo > '{mark}'; n=0; while test $n -lt 600; do n=$((n + 1)); sleep 0.05; done"
     );
-    // Asks its Rampe to stop, as somebody does in the moment in which it ends.
-    let last = format!("{MAKE}; kill -INT $PPID; echo > '{mark}'");
+    // Asks its Rampe to stop, as somebody does in the moment in which it ends. It must end by itself
+    // also if Rampe is faster than its last line.
+    let last = format!("{MAKE}; trap '' TERM; kill -INT $PPID; echo > '{mark}'");
     for (script, asks_itself) in [(polite, false), (last, true)] {
         let id = pair.publish(&script);
         for args in [

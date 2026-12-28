@@ -203,7 +203,7 @@ impl Projects {
         }
         let mut tree = self.take_tree(project, branch, patience)?;
         match tree.record.closed {
-            true => tree.remove(Vec::new()).map(Some),
+            true => tree.remove(Vec::new(), patience).map(Some),
             false => Ok(None),
         }
     }
@@ -419,18 +419,9 @@ impl Tree<'_> {
 
     /// Removes it. Whoever calls this has asked [`check_closable`](Tree::check_closable).
     pub fn close(&mut self, agreed: Agreed<'_>, patience: Patience<'_>) -> Result<Closed> {
-        // All of it is there, or came from there. Nobody can tell once the record is gone.
         let refs = self.projects.refs(&self.project.name, patience)?;
-        for (name, commit) in &refs.local {
-            if let Some(side) = Side::parse(name, &self.record.branch)
-                && refs.sent.get(name) != Some(commit)
-                && self.unsent_work(commit, &refs, patience)? == 0
-            {
-                self.note_sent(&side, commit, patience)?;
-            }
-        }
         let Some(admin) = admin_of(self.dir(), &self.repository) else {
-            return self.remove(Vec::new());
+            return self.remove(Vec::new(), patience);
         };
         // Somebody can have saved something since all of it was looked at.
         let (before, _) = self.check(patience)?;
@@ -461,7 +452,7 @@ impl Tree<'_> {
         self.record.closed = true;
         self.save()?;
         swap::at("closed", self.dir());
-        self.remove(ignored)
+        self.remove(ignored, patience)
     }
 
     /// Where the worktree is while it is being closed.
@@ -520,7 +511,18 @@ impl Tree<'_> {
     }
 
     /// Removes what Rampe has looked at, and forgets it.
-    fn remove(&mut self, ignored: Vec<OnlyHere>) -> Result<Closed> {
+    fn remove(&mut self, ignored: Vec<OnlyHere>, patience: Patience<'_>) -> Result<Closed> {
+        // All of it is there, came from there or is a merge of that. Nobody can tell once the
+        // record is gone. Not any sooner: `send` would take the merge for sent.
+        let refs = self.projects.refs(&self.project.name, patience)?;
+        for (name, commit) in &refs.local {
+            if let Some(side) = Side::parse(name, &self.record.branch)
+                && refs.sent.get(name) != Some(commit)
+                && self.unsent_work(commit, &refs, patience)? == 0
+            {
+                self.note_sent(&side, commit, patience)?;
+            }
+        }
         let was_there = self.record.closed;
         let stage = stage_of(self.dir());
         gone(disk::remove_tree(&stage), &stage)?;
