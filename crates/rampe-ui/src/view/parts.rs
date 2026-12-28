@@ -394,7 +394,7 @@ pub fn confirm_building(
     let ask = Question {
         heading: format!("Allow building releases {whose}?"),
         paragraphs: paragraphs.map(|text| (text, false)).collect(),
-        files: Vec::new(),
+        lists: Vec::new(),
         button: ("allow", "Allow building"),
     };
     confirm_question(ask, move |_, _| done(question.clone()), window, cx);
@@ -405,8 +405,8 @@ pub struct Question {
     pub heading: String,
     /// Each with whether it is something to compare letter by letter, such as an address.
     pub paragraphs: Vec<(String, bool)>,
-    /// What it is about, each with its size, below that.
-    pub files: Vec<(String, u64)>,
+    /// Below that: some words each, and files with their sizes.
+    pub lists: Vec<(String, Vec<(String, u64)>)>,
     /// The id and the text of the button that agrees.
     pub button: (&'static str, &'static str),
 }
@@ -428,16 +428,17 @@ pub fn confirm_question(
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, window, cx| {
         let paragraphs = question.paragraphs.iter();
-        let files = question.files.iter();
         let size = |size: u64| match size {
             0 => "empty".to_owned(),
             size => model::bytes(size),
         };
-        let files = files.map(|(path, bytes)| (path.clone(), size(*bytes)));
-        let files: Vec<_> = files.collect();
         let whole = paragraphs.clone().map(|(text, _)| text.clone());
-        let named = files.iter().map(|(path, size)| format!("{path}, {size}"));
-        let whole: Vec<_> = whole.chain(named).collect();
+        let listed = question.lists.iter().flat_map(|(text, files)| {
+            let files = files.iter();
+            let files = files.map(|(path, bytes)| format!("{path}, {}", size(*bytes)));
+            std::iter::once(text.clone()).chain(files)
+        });
+        let whole: Vec<_> = whole.chain(listed).collect();
         let whole = whole.join("\n");
         let paragraphs = paragraphs.map(|(text, exact)| match exact {
             true => mono(text.clone(), cx)
@@ -446,16 +447,24 @@ pub fn confirm_question(
             false => div().w_full().child(text.clone()),
         });
         let paragraphs: Vec<_> = paragraphs.collect();
-        let files = files.into_iter().map(|(path, size)| {
-            let path = mono(path, cx).text_color(cx.theme().foreground);
-            h_flex()
+        let lists = question.lists.iter().map(|(text, files)| {
+            let files = files.iter().map(|(path, bytes)| {
+                let path = mono(path.clone(), cx).text_color(cx.theme().foreground);
+                let size = div().flex_none().text_size(px(13.)).child(size(*bytes));
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_start()
+                    .child(path.flex_1().min_w_0())
+                    .child(size)
+            });
+            v_flex()
                 .w_full()
-                .gap_4()
-                .items_start()
-                .child(path.flex_1().min_w_0())
-                .child(div().flex_none().text_size(px(13.)).child(size))
+                .gap_3()
+                .child(text.clone())
+                .child(v_flex().w_full().gap_1p5().children(files))
         });
-        let files: Vec<_> = files.collect();
+        let lists: Vec<_> = lists.collect();
         let done = done.clone();
         let highest = (window.viewport_size().height - px(220.)).max(px(120.));
         let (id, label) = question.button;
@@ -478,9 +487,7 @@ pub fn confirm_question(
                             .gap_3()
                             .text_color(cx.theme().muted_foreground)
                             .children(paragraphs)
-                            .when(!files.is_empty(), |this| {
-                                this.child(v_flex().w_full().gap_1p5().children(files))
-                            }),
+                            .children(lists),
                     ),
             )
             .footer(

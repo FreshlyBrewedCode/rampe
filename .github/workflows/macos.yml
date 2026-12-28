@@ -13,8 +13,8 @@ jobs:
   app:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
     runs-on: macos-26
-    # The tests are slow there.
-    timeout-minutes: 60
+    # The tests are slow there, above all those that interrupt Rampe.
+    timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       CARGO_INCREMENTAL: "0"
@@ -46,13 +46,17 @@ jobs:
       - name: tests
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time cargo test --release --workspace --locked --no-fail-fast
-      # Homebrew's git comes first on this machine. A person's Mac has Apple's.
+      # Homebrew's git comes first on this machine. A person's Mac has Apple's. Only a debug build
+      # has the points at which a test interrupts Rampe. The step above leaves those tests out.
       - name: tests of projects with Apple's git
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: |
           export PATH="/usr/bin:$PATH"
           git --version
-          time cargo test --release --workspace --locked --no-fail-fast --test project
+          time cargo test --locked --no-fail-fast -p rampe-core -p rampe --test project 2>&1 | tee projects.log
+          echo "Tests that interrupted Rampe:"
+          scripts/interrupted projects.log
+        shell: bash
       - name: pictures on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time SHOT_PROFILE=release scripts/shot proof/pictures

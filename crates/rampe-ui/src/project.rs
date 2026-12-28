@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    Address, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Worktree, kept_text,
+    Address, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Sent, Worktree, kept_text,
 };
 use rampe_core::{Misfit, NoFit};
 
@@ -184,8 +184,6 @@ pub enum Problem {
     },
     /// The same places were changed on both sides. Nothing was touched.
     Conflict { files: Vec<String> },
-    /// The changes went out, and there is something to know about them.
-    Sent { remarks: Vec<String> },
     /// The program that it was opened with ended with an error.
     Ended { heading: String },
 }
@@ -461,7 +459,7 @@ pub enum Removable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaving {
     pub target: Removable,
-    /// What goes with it and is nowhere else.
+    /// What goes with it and wasn't sent.
     pub files: Vec<OnlyHere>,
 }
 
@@ -469,9 +467,9 @@ pub struct Leaving {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Removal {
     pub heading: String,
-    pub paragraphs: Vec<String>,
-    /// What goes with it and is nowhere else, the largest first.
-    pub files: Vec<(String, u64)>,
+    pub text: String,
+    /// What goes with it and wasn't sent, the largest first, below why that is.
+    pub lists: Vec<(String, Vec<(String, u64)>)>,
     pub button: &'static str,
 }
 
@@ -500,22 +498,43 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
         Removable::Folder(_) => file.path.clone(),
         Removable::Project(_) => format!("{}: {}", file.branch, file.path),
     };
-    let files = leaving.files.iter().map(|file| (name(file), file.size));
-    let mut files: Vec<_> = files.collect();
-    files.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    let mut paragraphs = vec![text];
-    let size: u64 = files.iter().map(|(_, size)| size).sum();
-    paragraphs.extend(match files.len() {
-        0 => None,
-        1 => Some("This was never sent, because the repository leaves it out, and it goes too. Is there something in it that you still need?".to_owned()),
-        _ => Some(format!("These were never sent, because the repository leaves them out, and they go too, {} in all. Is there something in them that you still need?", model::bytes(size))),
-    });
+    let list = |repository: bool| {
+        let files = leaving.files.iter();
+        let files = files.filter(|file| file.repository == repository);
+        let mut files: Vec<_> = files.map(|file| (name(file), file.size)).collect();
+        files.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        let size = model::bytes(files.iter().map(|(_, size)| size).sum());
+        let why = match (files.len(), repository) {
+            (0, _) => return None,
+            (1, false) => "This was never sent, because the repository leaves it out, and it goes too. Is there something in it that you still need?".to_owned(),
+            (_, false) => format!("These were never sent, because the repository leaves them out, and they go too, {size} in all. Is there something in them that you still need?"),
+            (1, true) => "This is a repository of its own. All its commits are where it came from, and the copy here goes too.".to_owned(),
+            (_, true) => format!("These are repositories of their own. All their commits are where they came from, and the copies here go too, {size} in all."),
+        };
+        Some((why, files))
+    };
     Removal {
         heading,
-        paragraphs,
-        files,
+        text,
+        lists: [list(false), list(true)].into_iter().flatten().collect(),
         button,
     }
+}
+
+/// What to say about something that was sent, if the page doesn't show it.
+pub fn sent_text(sent: &Sent) -> Option<String> {
+    let text = match (sent.pushed, sent.message_unused) {
+        (true, false) if sent.remarks.is_empty() => return None,
+        (true, false) => "It is sent.",
+        (true, true) => {
+            "It is sent. What you wrote didn't go with it, because everything had its words already."
+        }
+        (false, _) => "There was nothing new to send.",
+    };
+    let remarks = sent.remarks.iter();
+    let remarks = remarks.map(|remark| model::plain(&sentence(remark)));
+    let all: Vec<_> = std::iter::once(text.to_owned()).chain(remarks).collect();
+    Some(all.join(" "))
 }
 
 /// What is still there after a folder was removed. Nobody else says it once the folder is gone.
@@ -736,6 +755,7 @@ mod tests {
             branch: "look".into(),
             path: path.into(),
             size,
+            repository: false,
         };
         let ask = |target: &Removable, files: &[OnlyHere]| {
             let (target, files) = (target.clone(), files.to_vec());
@@ -743,16 +763,60 @@ mod tests {
         };
         let folder = Removable::Folder(At::new(&name, "look"));
         let found = ask(&folder, &[]);
-        assert_eq!((found.paragraphs.len(), found.files.len()), (1, 0));
+        assert_eq!(found.lists, []);
         let files = [one("a.txt", 0), one("out/", 1_500_000_000)];
         let found = ask(&folder, &files);
         let wanted = [("out/".to_owned(), 1_500_000_000), ("a.txt".into(), 0)];
-        assert_eq!(found.files, wanted);
-        assert!(found.paragraphs[1].contains("1.5 GB in all"));
+        assert_eq!(found.lists.len(), 1);
+        assert_eq!(found.lists[0].1, wanted);
+        assert!(found.lists[0].0.contains("1.5 GB in all"));
+        // Nobody may think that one of these is left out by the repository.
+        let addon = OnlyHere {
+            repository: true,
+            ..one("addon/", 7)
+        };
+        let found = ask(&folder, &[addon, files[0].clone()]);
+        let names: Vec<_> = found.lists.iter().map(|(_, files)| &*files[0].0).collect();
+        assert_eq!(names, ["a.txt", "addon/"]);
+        assert!(found.lists[0].0.starts_with("This was never sent"));
+        assert!(
+            found.lists[1]
+                .0
+                .starts_with("This is a repository of its own")
+        );
         let project = Removable::Project(name);
         let found = ask(&project, &files);
-        assert!(found.paragraphs[0].contains("the folders of its 2 branches"));
-        assert_eq!(found.files[1].0, "look: a.txt");
+        assert!(found.text.contains("the folders of its 2 branches"));
+        assert_eq!(found.lists[0].1[1].0, "look: a.txt");
+    }
+
+    #[test]
+    fn something_is_said_about_what_was_sent_only_if_there_is_more_to_know() {
+        let sent = |pushed, message_unused, remarks: &[&str]| {
+            sent_text(&Sent {
+                project: "game".parse().unwrap(),
+                branch: "look".into(),
+                side: "rampe/look/1".into(),
+                commit: "0".repeat(40),
+                files: 1,
+                pushed,
+                message_unused,
+                remarks: remarks.iter().map(|r| (*r).to_owned()).collect(),
+                kept: Vec::new(),
+            })
+        };
+        assert_eq!(sent(true, false, &[]), None);
+        assert_eq!(
+            sent(true, false, &["2 files have come"]).unwrap(),
+            "It is sent. 2 files have come."
+        );
+        assert_eq!(
+            sent(false, true, &[]).unwrap(),
+            "There was nothing new to send."
+        );
+        let both = sent(true, true, &["one came"]).unwrap();
+        assert!(both.contains("What you wrote didn't go"), "{both}");
+        assert!(both.ends_with(" One came."), "{both}");
     }
 
     #[test]

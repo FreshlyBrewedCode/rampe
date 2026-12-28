@@ -301,13 +301,6 @@ impl Launcher {
                 let shown = self.explained(heading, text, cx);
                 shown.children(decision.as_ref().map(|d| self.decision(&at, d, cx)))
             }
-            Problem::Sent { remarks } => calm(
-                "Look at what you have sent",
-                "sent-remarks",
-                remarks.join("\n"),
-                None,
-                cx,
-            ),
             Problem::Conflict { files } => {
                 let named = named(files.iter().map(String::as_str), files.len());
                 let side = side_of(branch);

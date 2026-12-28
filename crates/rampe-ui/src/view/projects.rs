@@ -563,7 +563,7 @@ impl Launcher {
         let question = Question {
             heading: format!("Add the project “{name}”?"),
             paragraphs: project::question(&url),
-            files: Vec::new(),
+            lists: Vec::new(),
             button: ("add", "Trust and add"),
         };
         let send = self.send.clone();
@@ -630,12 +630,8 @@ impl Launcher {
         };
         let question = Question {
             heading: question.heading,
-            paragraphs: question
-                .paragraphs
-                .into_iter()
-                .map(|p| (p, false))
-                .collect(),
-            files: question.files,
+            paragraphs: vec![(question.text, false)],
+            lists: question.lists,
             button: ("remove", question.button),
         };
         parts::confirm_question(question, done, window, cx);

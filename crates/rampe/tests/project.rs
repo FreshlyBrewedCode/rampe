@@ -2803,7 +2803,9 @@ fn a_clone_that_git_cant_read_has_a_way_out() {
 
         // What it says works.
         let home = scene.path("store/projects/game");
-        assert!(said.contains(&format!("give {} another name", home.display())));
+        // The temporary directory of a Mac is behind a link, and Rampe says where that leads.
+        let real = fs::canonicalize(&home).unwrap();
+        assert!(said.contains(&format!("give {} another name", real.display())));
         fs::rename(&home, scene.path("store/projects/game-before")).unwrap();
         let add = said
             .lines()
@@ -2812,7 +2814,8 @@ fn a_clone_that_git_cant_read_has_a_way_out() {
         scene.json(0, &add);
         let opened = scene.open("look", "true");
         let new = scene.tree("look-2");
-        assert_eq!(opened["dir"], scene.path(&new).to_str().unwrap());
+        let real = fs::canonicalize(scene.path(&new)).unwrap();
+        assert_eq!(opened["dir"], real.to_str().unwrap());
         let mine = scene.read(&format!("{tree}/look.txt"));
         scene.write(&format!("{new}/look.txt"), &mine);
         let sent = scene.json(0, &["send", "game", "look"]);

@@ -325,6 +325,7 @@ fn what_was_never_sent_goes_only_if_it_was_shown() {
         branch: "look".into(),
         path: path.into(),
         size,
+        repository: false,
     };
     fs::create_dir(scene.path("work/look/out")).unwrap();
     scene.write("work/look/out/cache.txt", "12345");
@@ -339,12 +340,12 @@ fn what_was_never_sent_goes_only_if_it_was_shown() {
     desk.project(Do::Close(at("look"), shown.clone()));
     let data = desk.until("it is refused", |d| failure(d, "look").is_some());
     let (text, _) = failure(&data, "look").unwrap();
-    assert!(text.contains("nowhere else: bin"), "{text}");
+    assert!(text.contains("only here: bin"), "{text}");
     assert!(!text.contains("out"), "{text}");
     // The same for the whole project.
     let game = common::id("game");
     desk.project(Do::Remove(game.clone(), shown));
-    desk.until_told("nowhere else: bin");
+    desk.until_told("only here: bin");
     assert_eq!(scene.read("work/look/bin/mine.txt"), "mine\n");
     assert_eq!(scene.read("work/look/out/cache.txt"), "12345");
 
@@ -354,47 +355,6 @@ fn what_was_never_sent_goes_only_if_it_was_shown() {
     desk.project(Do::Remove(game, shown));
     desk.until("it is gone", |d| d.projects.all.is_empty());
     assert!(!scene.path("work/look").exists());
-}
-
-/// A program that had an old version open can have saved it over the new one.
-#[test]
-fn an_old_version_goes_only_with_a_press_and_a_word_about_it() {
-    let scene = Scene::added();
-    let mut desk = scene.desk();
-    desk.until("the project is read", |d| branch(d, "look").is_some());
-    desk.opened("look");
-    scene.close_editor(0);
-    desk.until("it has ended", |d| branch(d, "look").unwrap().ended == 1);
-    let old = scene.read("work/look/look.txt");
-    scene.write("agent/look.txt", "from the agent\n");
-    scene.push("look", "Other words");
-    desk.project(Do::Get(at("look")));
-    desk.until_told("The new commits are here.");
-    desk.project(Do::SetAuto(common::id("game"), true));
-    scene.write("work/look/look.txt", &old);
-    let data = desk.until("it says why", |d| {
-        here(d, "look").is_some_and(|h| h.not_sent.is_some())
-    });
-    let (why, _) = here(&data, "look").unwrap().not_sent.clone().unwrap();
-    assert!(why.contains("look.txt"), "{why}");
-    assert_eq!(scene.sides(), Vec::<String>::new());
-    desk.send_words("look", "");
-    let data = desk.until("it is sent", |d| problem(d, "look").is_some());
-    let Some(Problem::Sent { remarks }) = problem(&data, "look") else {
-        panic!("{data:#?}");
-    };
-    assert_eq!(remarks.len(), 1);
-    assert!(remarks[0].starts_with("Nothing is left of what the branch has changed last"));
-    assert_eq!(scene.sides(), ["rampe/look/1"]);
-    // The next one has nothing to say, and then the page doesn't either.
-    desk.project(Do::SetAuto(common::id("game"), false));
-    desk.until("it is off", |d| !d.projects.all[0].auto);
-    scene.write("work/look/look.txt", "warmer\n");
-    desk.until("it has changed", |d| branch(d, "look").unwrap().is_unsent());
-    desk.send_words("look", "");
-    desk.until("it is sent", |d| {
-        !branch(d, "look").unwrap().is_unsent() && problem(d, "look").is_none()
-    });
 }
 
 #[test]

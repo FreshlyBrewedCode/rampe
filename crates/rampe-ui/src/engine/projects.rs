@@ -160,8 +160,6 @@ enum Done {
     Nothing,
     Say(String),
     Conflict(Vec<String>),
-    /// It is sent, with something to know about that.
-    Sent(Vec<String>),
     /// Somebody can decide about this now.
     Ask(Leaving),
     Program(Opened),
@@ -296,8 +294,6 @@ impl Live {
             let tree = self.tree(at).map(|tree| &tree.here.tree);
             match (&failed.problem, &failed.work) {
                 (Problem::Conflict { .. }, _) => self.between(at) == failed.between,
-                // Until somebody does something else.
-                (Problem::Sent { .. }, _) => tree.is_some(),
                 (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
                 (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
                 (_, Some(_)) => tree.is_some(),
@@ -769,21 +765,8 @@ impl super::Work {
                     if is_said {
                         work.forget_words(projects, at, &words);
                     }
-                    let sent = sent?;
-                    let text = match (sent.pushed, sent.message_unused) {
-                        (true, false) => None,
-                        (true, true) => Some(
-                            "It is sent. What you wrote didn't go with it, because everything had its words already.",
-                        ),
-                        (false, _) => Some("There was nothing new to send."),
-                    };
-                    if sent.remarks.is_empty() {
-                        return Ok(text.map_or(Done::Nothing, |text| Done::Say(text.into())));
-                    }
-                    if let Some(text) = text {
-                        work.tell(text.into(), false);
-                    }
-                    Ok(Done::Sent(spoken(&sent.remarks)))
+                    let text = project::sent_text(&sent?);
+                    Ok(text.map_or(Done::Nothing, Done::Say))
                 })
             }
             Do::Get(at) => self.with_branch(at, Work::Getting, |_, projects, at, patience| {
@@ -1071,7 +1054,6 @@ impl super::Work {
                     Ok(Done::Say(text)) => work.tell(text, false),
                     Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
                     Ok(Done::Ask(leaving)) => question = Some(leaving),
-                    Ok(Done::Sent(remarks)) => failed(live, Problem::Sent { remarks }),
                     Ok(Done::Program(opened)) => {
                         live.remarks.insert(at.clone(), spoken(opened.remarks()));
                         program = Some(opened);

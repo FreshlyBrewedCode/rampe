@@ -548,6 +548,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         branch: branch.into(),
         path: path.into(),
         size,
+        repository: false,
     };
     let removing = |name, target: Removable, files: Vec<OnlyHere>| {
         let pick = match &target {
@@ -569,12 +570,16 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         only_here("lantern-light", "notes/lantern colours.txt", 2_300),
         only_here("lantern-light", "captures/evening.mov", 184_000_000),
     ];
+    let addon = OnlyHere {
+        repository: true,
+        ..only_here("lantern-light", "addons/dialogue/", 3_100_000)
+    };
     let folder_of_first = || Removable::Folder(first.clone());
     scenes.push(removing("115-branch-remove", folder_of_first(), Vec::new()));
     scenes.push(removing(
         "137-branch-remove-files",
         folder_of_first(),
-        caches.clone(),
+        [caches.clone(), vec![addon]].concat(),
     ));
     let mut all = caches;
     all.push(only_here("pond", ".godot/", 960_000_000));
@@ -596,36 +601,12 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         still,
     ));
     scenes.push(page(
-        "140-branch-sent-remarks",
-        &|b| {
-            sent(b);
-            let remark = "Nothing is left of what the branch has changed last in scenes/garden/lantern.tscn. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again.";
-            b.problem = Some(Problem::Sent {
-                remarks: vec![remark.into()],
-            });
-        },
-        still,
-    ));
-    scenes.push(page(
-        "141-branch-new-changed-open",
+        "140-branch-new-changed-open",
         &|b| {
             new(b);
             changed(b);
             tree(b).tree.running = true;
         },
-        still,
-    ));
-    let mut old = garden(|b| {
-        changed(b);
-        tree(b).sent = Some(ago(6));
-        let why = "This isn't sent by itself, because nothing is left of what the branch has changed last in scenes/garden/lantern.tscn. If a program still had an old version open and has saved that, close the file there, take back what is missing and send again. If it is meant so, send it.";
-        tree(b).not_sent = Some((why.into(), None));
-    });
-    old.auto = true;
-    scenes.push(scene(
-        "142-branch-old-version",
-        of(old),
-        Some(Pick::Branch(first.clone())),
         still,
     ));
     // An editor ends while somebody searches among the releases.
