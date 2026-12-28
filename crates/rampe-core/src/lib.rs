@@ -82,6 +82,7 @@ pub mod login;
 pub mod made;
 pub mod manifest;
 pub mod model;
+pub mod project;
 pub mod publish;
 pub mod release;
 pub mod report;

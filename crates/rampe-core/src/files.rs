@@ -71,6 +71,55 @@ pub fn sync_dir(path: &Path) -> Result<()> {
     File::open(path).and_then(|dir| dir.sync_all()).at(path)
 }
 
+/// Makes many files and directories survive a power cut in about the time that one takes. They are
+/// on the same disk as the directory `top`. One that isn't there any more is left out.
+pub fn sync_many(top: &Path, paths: &[PathBuf]) -> Result<()> {
+    // One after the other takes half a minute for a thousand files on some disks. This writes
+    // everything that was changed on this one.
+    #[cfg(target_os = "linux")]
+    let done = {
+        let _ = paths;
+        let at_top = File::open(top).at(top)?;
+        rustix::fs::syncfs(at_top).map_err(io::Error::from).at(top)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let done = sync_each(top, paths);
+    done
+}
+
+/// On a Mac, `fsync` only gives a file to the disk, which can still have it in its own memory. That
+/// costs little. What comes last lets the disk write down all that it was given.
+#[cfg(any(test, not(target_os = "linux")))]
+fn sync_each(top: &Path, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other.at(path)?,
+        };
+        // A link is in its directory.
+        if meta.is_file() || meta.is_dir() {
+            let file = File::open(path).at(path)?;
+            rustix::fs::fsync(file).map_err(io::Error::from).at(path)?;
+        }
+    }
+    sync_dir(top)
+}
+
+/// A directory and everything below it. No link is followed.
+pub fn tree(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![dir.to_owned()];
+    let mut at = 0;
+    while let Some(path) = found.get(at).cloned() {
+        if fs::symlink_metadata(&path).at(&path)?.is_dir() {
+            for entry in fs::read_dir(&path).at(&path)? {
+                found.push(entry.at(&path)?.path());
+            }
+        }
+        at += 1;
+    }
+    Ok(found)
+}
+
 pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = File::create(path).at(path)?;
     file.write_all(bytes).at(path)?;
@@ -218,5 +267,30 @@ pub fn size(path: &Path) -> u64 {
             .unwrap_or(0),
         Ok(meta) if meta.is_file() => meta.len(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_is_written_down_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        fs::create_dir_all(top.join("a/b")).unwrap();
+        fs::write(top.join("a/file"), "x").unwrap();
+        // Neither what is behind a link nor whether there is anything matters.
+        std::os::unix::fs::symlink("/", top.join("root")).unwrap();
+        std::os::unix::fs::symlink("nowhere", top.join("a/link")).unwrap();
+        let mut found = tree(&top).unwrap();
+        found.sort();
+        let expected = ["", "a", "a/b", "a/file", "a/link", "root"].map(|name| top.join(name));
+        assert_eq!(found, expected);
+        found.push(top.join("gone"));
+        sync_each(&top, &found).unwrap();
+        sync_many(&top, &found).unwrap();
+        assert!(tree(&top.join("gone")).is_err());
+        assert!(sync_many(&top.join("gone"), &[]).is_err());
     }
 }

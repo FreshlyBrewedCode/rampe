@@ -18,7 +18,7 @@ use crate::model::Commit;
 /// publishes. With `GIT_CONFIG`, `git config` reads that file and `git status` doesn't, so the
 /// filters of the repository would not be found. What says how git looks for the repository, or
 /// adds to the person's own configuration, stays.
-const OF_ANOTHER_REPOSITORY: [&str; 15] = [
+pub(crate) const OF_ANOTHER_REPOSITORY: [&str; 15] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
