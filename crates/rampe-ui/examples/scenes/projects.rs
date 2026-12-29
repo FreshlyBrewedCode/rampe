@@ -80,6 +80,7 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
             new: 0,
             rewritten: false,
             gone: false,
+            release: None,
             files: Default::default(),
             log: Some("/home/demo/open.log".into()),
             trouble: None,

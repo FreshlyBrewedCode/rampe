@@ -11,10 +11,11 @@ use rampe_core::login::{self, SearchPath};
 use rampe_core::model::Id;
 use rampe_core::project::{
     Address, Agreed, Branch, Closed, Got, Offered, OnlyHere, Opening, Patience, Project, Projects,
-    Sending, Worktree, described as sizes, going_text, kept_text,
+    Sending, Whereabouts, Worktree, described as sizes, going_text, kept_text,
 };
+use rampe_core::release::Release;
 use rampe_core::run::Outcome;
-use rampe_core::store::Store;
+use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::{Error, Kind, Result};
 use serde_json::json;
 
@@ -61,13 +62,22 @@ pub enum Command {
         /// Don't ask the repository, and show what is known.
         #[arg(long)]
         offline: bool,
+        /// Say how a release stands to the projects here, and what opening it would do. Asks no
+        /// repository. RELEASE is an id or the start of one.
+        #[arg(long, value_name = "RELEASE", conflicts_with_all = ["name", "branch", "offline"])]
+        release: Option<String>,
     },
     /// Open a branch in its worktree with the program that its `rampe.toml` names, and wait until
     /// that ends. Ctrl-C ends the waiting and not the program.
     Open {
-        name: Id,
-        #[arg(allow_hyphen_values = true)]
-        branch: String,
+        #[arg(required_unless_present = "release")]
+        name: Option<Id>,
+        #[arg(allow_hyphen_values = true, required_unless_present = "release")]
+        branch: Option<String>,
+        /// Open the branch that a release names, with everything up to the commit of the release.
+        /// Finds the project by itself. RELEASE is an id or the start of one.
+        #[arg(long, value_name = "RELEASE", conflicts_with_all = ["name", "branch"])]
+        release: Option<String>,
         /// Also if no release has the compiled files that fit to it.
         #[arg(long)]
         anyway: bool,
@@ -222,12 +232,24 @@ fn execute(
             name,
             branch,
             offline,
-        } => status(projects, name, branch, offline, patience)?,
+            release,
+        } => match release {
+            Some(release) => standing(projects, &release, patience)?,
+            None => status(projects, name, branch, offline, patience)?,
+        },
         Command::Open {
             name,
             branch,
+            release,
             anyway,
-        } => return open(projects, &name, &branch, anyway, &signals.stop, patience),
+        } => {
+            let what = match (name, branch, release) {
+                (_, _, Some(release)) => What::Release(find(projects.store(), &release)?),
+                (Some(name), Some(branch), None) => What::Branch(name, branch),
+                _ => return Err(Error::invalid("say which branch or which release to open")),
+            };
+            return open(projects, what, anyway, &signals.stop, patience);
+        }
         Command::Send {
             name,
             branch,
@@ -263,16 +285,7 @@ fn execute(
             let got = projects.get_new(&name, &branch, patience)?;
             let tree = after(projects, &name, &branch)?;
             let (said, code) = got_text(&got, &tree);
-            let mut output = with_tree(&tree, &said);
-            if let serde_json::Value::Object(fields) = json!(got) {
-                for (field, value) in fields {
-                    // How many commits is in the document of the worktree already.
-                    if field != "own" {
-                        output = output.and(&field, &value);
-                    }
-                }
-            }
-            return Ok((output, code));
+            return Ok((with_got(with_tree(&tree, &said), &got), code));
         }
         Command::Again { name, branch } => {
             let again = projects.again(&name, &branch, patience)?;
@@ -541,6 +554,12 @@ fn tree_text(tree: &Worktree) -> String {
     let running = if tree.running { ", open now" } else { "" };
     let mut text = format!("{project} {branch}{running}\n  {}\n", tree.dir.display());
     let mut line = |line: &str| text += &format!("  {}\n", output::continued(line));
+    if let Some(release) = &tree.release {
+        line(&format!(
+            "at the release {}: {}",
+            release.name, release.title
+        ));
+    }
     if let Some(trouble) = &tree.trouble {
         line(trouble);
     }
@@ -606,6 +625,18 @@ fn with_tree(tree: &Worktree, said: &str) -> Output {
     Output::new(json!(tree), format!("{said}{}", tree_text(tree)))
 }
 
+fn with_got(mut output: Output, got: &Got) -> Output {
+    if let serde_json::Value::Object(fields) = json!(got) {
+        for (field, value) in fields {
+            // How many commits is in the document of the worktree already.
+            if field != "own" {
+                output = output.and(&field, &value);
+            }
+        }
+    }
+    output
+}
+
 fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
     let (project, branch) = (&tree.project, &tree.branch);
     match got {
@@ -665,10 +696,71 @@ fn closed_text(closed: &Closed) -> String {
     text + &kept(&closed.kept)
 }
 
+/// What to open.
+enum What {
+    Branch(Id, String),
+    Release(Box<Release>),
+}
+
+fn find(store: &Store, release: &str) -> Result<Box<Release>> {
+    let found = store.find(release)?;
+    let source = store.trusted(&found.source)?;
+    source.release(&found.app, &found.release).map(Box::new)
+}
+
+/// How a release stands to the projects here.
+fn standing(projects: &Projects, release: &str, patience: Patience<'_>) -> Result<Output> {
+    let release = find(projects.store(), release)?;
+    let trees = projects.all_worktrees(patience)?;
+    let standing = projects.standings(&[&release], &trees, patience)?;
+    let name = ReleaseRef::from(&*release);
+    let Some(standing) = standing.into_iter().next() else {
+        return Err(Error::unavailable(format!(
+            "{name} doesn't say which branch it was made from, so it can't be opened as one"
+        )));
+    };
+    let branch = &standing.branch;
+    let project = standing.project.as_ref().map_or("", Id::as_str);
+    let mut text = format!("{name} is the branch `{branch}`: ");
+    text += &match standing.commit {
+        Whereabouts::NoProject => {
+            "no project here is about this app, `rampe project add URL` adds one".to_owned()
+        }
+        Whereabouts::NotHere => format!(
+            "`{project}` doesn't know its commit yet, and opening the release asks the repository"
+        ),
+        Whereabouts::NotOnBranch => format!(
+            "the branch in `{project}` doesn't have its commit, most often because it was rewritten"
+        ),
+        Whereabouts::OnNoBranch => {
+            format!("its commit is on no branch of `{project}` that people work on")
+        }
+        Whereabouts::OnBranch => match (&standing.how, standing.brings) {
+            (Some(Err(what)), _) => format!("it can't be opened here, because it {what}"),
+            (_, None) => format!("opening it makes a folder in `{project}`"),
+            (_, Some(0)) => "its folder has everything of it".to_owned(),
+            (_, Some(n)) => format!("opening it brings {} in", counted(n, "commit")),
+        },
+    };
+    text += "\n";
+    text += &standing
+        .worktree
+        .as_ref()
+        .map(tree_text)
+        .unwrap_or_default();
+    let (label, why_not) = match &standing.how {
+        Some(Ok(label)) => (Some(label), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    Ok(Output::new(json!(standing), text)
+        .and("label", &label)
+        .and("why_not", &why_not))
+}
+
 fn open(
     projects: &Projects,
-    name: &Id,
-    branch: &str,
+    what: What,
     anyway: bool,
     stop: &AtomicBool,
     patience: Patience<'_>,
@@ -682,10 +774,34 @@ fn open(
         tell: &tell,
         go_on: &go_on,
     };
-    let opened = projects.open(name, branch, Opening { anyway }, &offered, patience)?;
+    let opening = Opening { anyway };
+    let is_release = matches!(what, What::Release(_));
+    let (name, branch, got, opened) = match what {
+        What::Branch(name, branch) => {
+            let opened = projects.open(&name, &branch, opening, &offered, patience)?;
+            (name, branch, None, Some(opened))
+        }
+        What::Release(release) => {
+            let done = projects.open_release(&release, opening, &offered, patience)?;
+            (done.project, done.branch, done.got, done.opened)
+        }
+    };
+    let (name, branch) = (&name, branch.as_str());
+    let Some(opened) = opened else {
+        let tree = after(projects, name, branch)?;
+        let got = got.unwrap_or(Got::Unchanged);
+        let (said, code) = got_text(&got, &tree);
+        return Ok((with_got(with_tree(&tree, &said), &got), code));
+    };
     let remarks = opened.remarks().to_vec();
     for remark in &remarks {
         eprintln!("{}", output::printable(&output::continued(remark)));
+    }
+    if let Some(got @ (Got::Moved | Got::Merged)) = &got {
+        tell(match got {
+            Got::Moved => "the folder is at the commit of the release now",
+            _ => "merged the commits of the release with yours",
+        });
     }
     tell(&format!(
         "opened {}, what it prints goes to {}",
@@ -711,5 +827,10 @@ fn open(
     let output = with_tree(&tree, &said)
         .and("outcome", &outcome)
         .and("remarks", &remarks);
+    let output = match (&got, is_release) {
+        (Some(got), _) => with_got(output, got),
+        (None, true) => output.and("done", &"made"),
+        (None, false) => output,
+    };
     Ok((output, code))
 }

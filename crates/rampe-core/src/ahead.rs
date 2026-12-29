@@ -224,12 +224,13 @@ impl Store {
         }
     }
 
-    /// Counts like cleanup does, so the releases that are refused too.
+    /// Counts like cleanup does: the releases that are refused too, and not those without a build.
     fn places(&self, source: &Id) -> Result<BTreeMap<ReleaseRef, Place>> {
         let mut found = Vec::new();
         for release in self.release_refs()? {
             if release.source == *source
                 && let Ok(record) = self.unchecked_record(&release)
+                && !record.is_only_branch()
             {
                 found.push((record.created, release));
             }

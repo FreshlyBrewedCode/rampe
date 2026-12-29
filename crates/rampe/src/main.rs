@@ -152,6 +152,14 @@ struct Publish {
     /// Leave the source out of this release, although the manifest has [source].
     #[arg(long)]
     no_source: bool,
+    /// Publish only the build and not the branch, although the manifest has [checkout]. Then
+    /// nobody can open the release as a branch.
+    #[arg(long)]
+    no_branch: bool,
+    /// Build, also if an earlier release has every compiled file that somebody needs who opens the
+    /// branch.
+    #[arg(long)]
+    build: bool,
     /// Check the manifest and show what would be built, without building.
     #[arg(long)]
     dry_run: bool,
@@ -522,7 +530,8 @@ fn readable_runs(store: &Store) -> Result<RunListing> {
 }
 
 fn publish(store: &Store, args: Publish) -> Result<Output> {
-    let plan = publish::plan(publish::Request {
+    let build = args.build || !args.target.is_empty();
+    let mut plan = publish::plan(publish::Request {
         manifest: args.manifest,
         title: args.title,
         notes: args.notes,
@@ -530,7 +539,9 @@ fn publish(store: &Store, args: Publish) -> Result<Output> {
         revision: args.revision,
         targets: args.target,
         no_source: args.no_source,
+        no_branch: args.no_branch,
     })?;
+    plan.use_earlier(store, build)?;
     if plan.commit.as_ref().is_some_and(|c| c.dirty) {
         eprintln!(
             "warning: the working tree has changes that are not in the commit. The release says so, but nobody can look them up"
@@ -543,7 +554,7 @@ fn publish(store: &Store, args: Publish) -> Result<Output> {
         return Ok(output::plan(&plan));
     }
     let release = publish::publish(store, &plan, &mut |step| eprintln!("{step}"))?;
-    Ok(output::published(store, &release))
+    Ok(output::published(store, &plan, &release))
 }
 
 fn releases(store: &Store, command: Releases) -> Result<(Output, u8)> {
@@ -843,6 +854,11 @@ fn newest(
             Some(older) => format!("The newest that has one is {}", older.release),
             None => "No other release has one either".to_owned(),
         };
+        if newest.record().is_only_branch() {
+            return Err(Error::unavailable(format!(
+                "the newest release {app}/{id} has no build, it is a branch. `rampe project open --release {app}/{id}` opens it. {hint}"
+            )));
+        }
         let source = store.about_source(newest, target);
         let source = source.map_or_else(String::new, |line| format!(". {line}"));
         let needs = store.about_needs(newest, target);

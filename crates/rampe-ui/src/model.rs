@@ -1001,6 +1001,7 @@ pub fn why(decision: &Decision, policy: &Policy) -> String {
         Some(Detail::UsedLately) => return "Stays, downloaded or run in the last 24 hours".into(),
         Some(Detail::Shared) => return "Stays, its files belong to one that stays".into(),
         Some(Detail::Blocked) => return "Stays while another record can't be read".into(),
+        Some(Detail::Needed) => return "Stays, one that stays takes files from it".into(),
         Some(Detail::Other) => return "Stays".into(),
         None => {}
     }

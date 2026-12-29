@@ -23,7 +23,8 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::github::Repository;
 use crate::keys::{PublicKey, SecretKey};
-use crate::model::{BlobId, Id, Payload, ReleaseRecord, Target, size_text};
+use crate::model::{BlobId, Id, Payload, PlainPath, ReleaseRecord, Target, size_text};
+use crate::publish::Note;
 use crate::release::{Release, Unverified};
 use crate::repositories::{origin_of, write_origin};
 use crate::source::{TrustedSource, read_signed};
@@ -32,6 +33,9 @@ use crate::source::{TrustedSource, read_signed};
 const FORMAT: &str = "1\n";
 
 const REMOVED: &str = ".removed";
+
+/// Beside the record of a release that was published here and names a branch.
+const NOTE: &str = "checkout.json";
 
 #[derive(Clone)]
 pub struct Store {
@@ -76,6 +80,9 @@ pub enum State {
     /// There is no build for it. The release may carry its source, but doesn't say how to build it
     /// here.
     NotForThisPlatform,
+    /// It has no build at all and is opened as the branch that it names, see
+    /// [`Projects::open_release`](crate::project::Projects::open_release).
+    OnlyBranch,
 }
 
 /// The state of one payload file in this store.
@@ -437,7 +444,8 @@ impl Store {
         ReleaseRecord::parse(&read_signed(&self.release_dir(release))?.record)
     }
 
-    /// Adds a published release: first its files, then the record that makes it visible.
+    /// Adds a published release: first its files, then the record that makes it visible, together
+    /// with a `note` about the files of its branch.
     pub(crate) fn add_release(
         &self,
         lock: &StoreLock,
@@ -445,11 +453,20 @@ impl Store {
         release: &ReleaseRef,
         signed: &Unverified,
         blobs: &[(BlobId, PathBuf)],
+        note: Option<&Note>,
     ) -> Result<()> {
         for (blob, file) in blobs {
             self.add_blob(lock, blob, file)?;
         }
-        self.add_record(lock, workspace, release, signed, None)
+        self.add_record(lock, workspace, release, signed, None, note)
+    }
+
+    /// What was noted when it was published here. Nothing for a release that names no branch, or
+    /// if it can't be read.
+    pub(crate) fn note_of(&self, release: &ReleaseRef) -> Option<Note> {
+        let path = self.release_dir(release).join(NOTE);
+        let bytes = files::read_small(&path, 4 * 1024 * 1024).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn add_blob(&self, _lock: &StoreLock, blob: &BlobId, file: &Path) -> Result<()> {
@@ -463,7 +480,14 @@ impl Store {
     pub(crate) fn keep_record(&self, lock: &StoreLock, release: &Release) -> Result<()> {
         let workspace = self.workspace(lock)?;
         let origin = release.repository();
-        self.add_record(lock, &workspace, &release.into(), release.signed(), origin)
+        self.add_record(
+            lock,
+            &workspace,
+            &release.into(),
+            release.signed(),
+            origin,
+            None,
+        )
     }
 
     fn add_record(
@@ -473,6 +497,7 @@ impl Store {
         release: &ReleaseRef,
         signed: &Unverified,
         origin: Option<&Repository>,
+        note: Option<&Note>,
     ) -> Result<()> {
         let dir = self.release_dir(release);
         if dir.exists() {
@@ -492,6 +517,11 @@ impl Store {
         files::write_synced(&new.join("release.json"), &signed.record)?;
         files::write_synced(&new.join("release.sig"), &signed.signature)?;
         write_origin(&new, origin)?;
+        if let Some(note) = note {
+            let bytes = serde_json::to_vec(note)
+                .map_err(|e| Error::invalid(format!("can't write {NOTE}: {e}")))?;
+            files::write_synced(&new.join(NOTE), &bytes)?;
+        }
         files::sync_dir(&new)?;
         let parent = dir.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).at(parent)?;
@@ -703,6 +733,7 @@ impl Store {
     pub fn state(&self, release: &Release, target: &Target) -> State {
         let record = release.record();
         match record.build(target) {
+            None if record.is_only_branch() => State::OnlyBranch,
             None => match record.source() {
                 Some(_) if record.buildable(target).is_some() => {
                     let allowed = self.allows_building(release.source());
@@ -758,6 +789,14 @@ impl Store {
     pub(crate) fn no_build(&self, release: &Release, target: &Target) -> Error {
         let record = release.record();
         let name = ReleaseRef::from(release);
+        if let Some(checkout) = record.checkout.as_ref().filter(|_| record.is_only_branch()) {
+            let of = checkout.repository.as_ref();
+            let of = of.map_or_else(String::new, |url| format!(" of {url}"));
+            return Error::unavailable(format!(
+                "{name} has no build, because it is the branch `{}`{of}. `rampe project open --release {name}` opens it",
+                checkout.branch
+            ));
+        }
         let targets: Vec<_> = record.targets().map(Target::as_str).collect();
         let only = match targets.is_empty() {
             true => String::new(),
@@ -852,6 +891,20 @@ impl Store {
             Ok(()) => Ok(FileState::Ok),
             Err(e) if e.kind == Kind::Refused => Ok(FileState::Damaged { reason: e.message }),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a build whose payload file is here is as it was signed and has this file in it.
+    pub(crate) fn build_has(&self, payload: &Payload, path: &PlainPath) -> Result<bool> {
+        let blob = self.blob_path(&payload.sha256);
+        let mut file = File::open(&blob).at(&blob)?;
+        let checked = archive::check_blob(&mut file, &payload.sha256, payload.size);
+        let found =
+            checked.and_then(|()| archive::has_file(file, payload.unpacked_size, path.as_path()));
+        match found {
+            // Nobody could unpack it either.
+            Err(e) if e.kind == Kind::Refused => Ok(false),
+            other => other,
         }
     }
 
@@ -1026,7 +1079,7 @@ impl Store {
         self.check_trusted(source)?;
         let workspace = self.workspace(lock)?;
         let origin = release.repository();
-        self.add_record(lock, &workspace, &name, release.signed(), origin)?;
+        self.add_record(lock, &workspace, &name, release.signed(), origin, None)?;
         let path = self.release_dir(&name).join("lease");
         let prepared = self.release_dir(&name).join("prepared");
         if wanted {

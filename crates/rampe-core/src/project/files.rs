@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{At, Error, Kind, Misfit, NoFit, Result};
 use crate::files as disk;
+use crate::git::{self, Content};
 use crate::manifest::{CheckoutFile, Manifest};
 use crate::model::{PlainPath, Target, size_text};
 use crate::release::Release;
@@ -82,9 +83,6 @@ struct Nothing {
     words: String,
     nearest: Option<Candidate>,
 }
-
-/// What `made_from` names, as git calls it in some commit.
-type Content = Vec<Option<String>>;
 
 pub(super) fn hash_of(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
@@ -283,29 +281,11 @@ impl Tree<'_> {
         paths: &[PlainPath],
         patience: Patience<'_>,
     ) -> Result<BTreeMap<String, Content>> {
-        let mut questions = String::new();
-        for commit in commits {
-            questions += &format!("{commit}^{{commit}}\n");
-            for path in paths {
-                questions += &format!("{commit}:{path}\n");
-            }
-        }
-        let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
-        let out = self.call(patience).ask(args, questions.into_bytes())?;
+        let questions = git::ask_contents(commits, paths);
+        let call = self.call(patience);
+        let out = call.ask(git::CONTENTS, questions.into_bytes())?;
         let out = text(&out.or(Kind::Io, "compare files with those of releases")?);
-        let answers: Vec<Option<String>> = out
-            .lines()
-            .map(|line| {
-                let (object, kind) = line.split_once(' ')?;
-                let is_known = is_commit(object) && matches!(kind, "blob" | "tree" | "commit");
-                is_known.then(|| object.to_owned())
-            })
-            .collect();
-        let each = answers.chunks(paths.len() + 1).zip(commits);
-        let known = each.filter(|(answers, _)| answers[0].is_some());
-        Ok(known
-            .map(|(answers, commit)| ((*commit).to_owned(), answers[1..].to_vec()))
-            .collect())
+        Ok(git::read_contents(&out, commits, paths))
     }
 
     /// The release to take a file from, or why there is none and which is the nearest.

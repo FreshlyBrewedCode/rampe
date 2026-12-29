@@ -352,7 +352,7 @@ mod tests {
             ("/revision", json!("a\u{e0041}b"), "can't be seen"),
             ("/surprise", json!(1), "unknown field"),
             ("/format", json!(1), "came with format 2"),
-            ("/format", json!(4), "update Rampe"),
+            ("/format", json!(5), "update Rampe"),
         ] {
             let mut bad = good.clone();
             let (parent, name) = pointer.rsplit_once('/').unwrap();
@@ -692,6 +692,145 @@ mod tests {
         refused(check(&old), "as it needs only 1");
     }
 
+    /// The same for format 4: a release that is a branch and nothing else.
+    const FORMAT_4: &str = r#"{
+        "format": 4, "app": {"id": "demo", "name": "Demo"},
+        "release": "r1", "version": "1", "title": "First", "notes": "Look at the light",
+        "created": "2026-12-29T04:05:06.12Z",
+        "commit": {"id": "3e4942a63e4942a63e4942a63e4942a63e4942a6", "dirty": false},
+        "actions": [], "variants": [], "payloads": [],
+        "checkout": {"branch": "look/dusk", "repository": "git@example.com:someone/demo.git"}
+    }"#;
+
+    #[test]
+    fn format_4_is_read_and_checked() {
+        let key = SecretKey::generate().unwrap();
+        let check = |record: &Value| verify(sign_anything(&key, record), &[key.public()]);
+        let release = verify(sign_text(&key, FORMAT_4), &[key.public()]).unwrap();
+        assert!(release.record().is_only_branch());
+        assert_eq!(release.record().lowest_format(), 4);
+        let good: Value = serde_json::from_str(FORMAT_4).unwrap();
+        let again = sign(release.record(), &key).unwrap();
+        let written: Value = serde_json::from_slice(&again.record).unwrap();
+        assert_eq!(written, good);
+        // Without an address, which can have had a login in it.
+        let mut unnamed = good.clone();
+        unnamed["checkout"] = json!({"branch": "main"});
+        check(&unnamed).unwrap();
+        // With a build, and with everything of the older formats.
+        let mut built: Value = serde_json::from_str(FORMAT_3).unwrap();
+        built["format"] = json!(4);
+        refused(check(&built), "as it needs only 3");
+        built["commit"] = good["commit"].clone();
+        built["checkout"] = good["checkout"].clone();
+        let release = check(&built).unwrap();
+        assert!(!release.record().is_only_branch());
+        assert_eq!(release.record().source_build.iter().count(), 1);
+
+        let id = |id: &str| json!({"id": id, "dirty": false});
+        let whole = "3e4942a63e4942a63e4942a63e4942a63e4942a6";
+        let action = json!([{"id": "play", "label": "Play",
+            "run": {"linux-x86_64": {"command": ["run.sh"]}}}]);
+        let variant = json!([{"id": "a", "label": "A", "args": [], "env": {}}]);
+        let source =
+            json!([{"kind": "source", "size": 1, "unpacked_size": 1, "sha256": "1".repeat(64)}]);
+        let whole_id = "whole id of a commit";
+        for (pointer, value, reason) in [
+            ("/checkout/branch", json!("a..b"), "none that git takes"),
+            ("/checkout/branch", json!("-x"), "none that git takes"),
+            ("/checkout/branch", json!("a b"), "none that git takes"),
+            ("/checkout/branch", json!("HEAD"), "none that git takes"),
+            ("/checkout/branch", json!(""), "none that git takes"),
+            ("/checkout/branch", json!("rampe/look/1"), "side branch"),
+            ("/checkout/branch", json!("rampe"), "side branch"),
+            ("/checkout/branch", json!("a\u{202e}b"), "how text is shown"),
+            (
+                "/checkout/branch",
+                json!("a".repeat(245)),
+                "longer than 244",
+            ),
+            ("/checkout/branch", json!(null), "can't be read"),
+            ("/checkout/branch", json!(["main"]), "can't be read"),
+            ("/checkout/repository", json!(null), "in another way"),
+            ("/checkout/repository", json!(""), "no address"),
+            (
+                "/checkout/repository",
+                json!("https://me:pw@example.com/x"),
+                "a password",
+            ),
+            (
+                "/checkout/repository",
+                json!("https://token@example.com/x"),
+                "a login",
+            ),
+            (
+                "/checkout/repository",
+                json!("ssh://me:pw@example.com/x"),
+                "a password",
+            ),
+            ("/checkout/repository", json!("ext::sh -c x"), "a space"),
+            ("/checkout/repository", json!("ext::sh"), "start a program"),
+            (
+                "/checkout/repository",
+                json!("--upload-pack=x"),
+                "start with `-`",
+            ),
+            (
+                "/checkout/repository",
+                json!("http://example.com/x"),
+                "on the way",
+            ),
+            (
+                "/checkout/repository",
+                json!("/home/me/demo"),
+                "a directory on the computer",
+            ),
+            ("/checkout/surprise", json!(1), "unknown field"),
+            ("/checkout", json!(null), "at least one action"),
+            ("/checkout", json!({}), "missing field `branch`"),
+            (
+                "/checkout",
+                json!(["main", "example.com:x"]),
+                "has a list where",
+            ),
+            ("/checkout", json!("main"), "can't be read"),
+            ("/commit", json!(null), whole_id),
+            ("/commit", id("3e4942a6"), whole_id),
+            ("/commit", id(&whole.to_uppercase()), whole_id),
+            ("/commit", json!({"id": whole, "dirty": true}), whole_id),
+            ("/actions", action, "it has actions"),
+            ("/variants", variant, "it has variants"),
+            ("/source", json!({"needs": "a"}), "it has `source`"),
+            ("/payloads", source, "at least one action"),
+            ("/title", json!(""), "is empty"),
+            ("/format", json!(3), "`checkout`, which came with format 4"),
+            ("/format", json!(2), "`checkout`, which came with format 4"),
+            ("/format", json!(1), "`checkout`, which came with format 4"),
+        ] {
+            let mut bad = good.clone();
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            bad.pointer_mut(parent).unwrap()[name] = value;
+            println!("{pointer} {}", bad.pointer(pointer).unwrap());
+            refused(check(&bad), reason);
+        }
+        // Without a build and without a branch there is nothing in it, in any format.
+        for format in [1, 4] {
+            let mut empty = good.clone();
+            empty.as_object_mut().unwrap().remove("checkout");
+            empty["format"] = json!(format);
+            assert!(check(&empty).is_err());
+        }
+        let twice = FORMAT_4.replacen("\"branch\"", "\"branch\": \"main\", \"branch\"", 1);
+        refused(
+            verify(sign_text(&key, &twice), &[key.public()]),
+            "there twice",
+        );
+        // The publisher hears the same before it signs.
+        let mut record = ReleaseRecord::parse(FORMAT_4.as_bytes()).unwrap();
+        record.commit = None;
+        assert_eq!(sign(&record, &key).unwrap_err().kind, Kind::Invalid);
+    }
+
     /// Of two values with one name, one reader takes the last and another one the first. So the same
     /// signed bytes would start two different programs.
     #[test]
@@ -936,7 +1075,7 @@ mod tests {
         let mut empty = good.clone();
         empty.payloads.clear();
         let mut newer = good;
-        newer.format = 4;
+        newer.format = 5;
         for (bad, reason) in [
             (titled, "control characters"),
             (empty, "no payload"),

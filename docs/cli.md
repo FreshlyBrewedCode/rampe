@@ -51,6 +51,7 @@ rampe runs show 20261222-1015                              # the start of an id 
 - If the manifest is in another repository than the app, say what the app was: `--revision "$(git -C ../game describe --always)"`.
 - To let other computers see how it was made, add an empty `[source]` to the manifest. Then each release carries the [files that git tracks](architecture.md#source-payloads), as they are now. A file that is neither tracked nor ignored stops publishing, so `git add` it or ignore it in `.gitignore`: a rule in your own git settings hides it from everybody without a word. `--no-source` publishes without.
 - `exclude = ["art/raw"]` in `[source]` keeps files or directories out of it, and `build`, `needs` and `[source.run]` [say how to build it](architecture.md#source-payloads). A program in the project has a `/` in its name, or is started through another one, such as `["sh", "build.sh"]`. The release then has record format 3, also if the manifest is below the top of its repository. **Update Rampe everywhere before the first such release, the build server first.** A launcher from before format 3 says that Rampe has to be updated, and gets the release with the first sync after that. On the build machine, an older Rampe shows it as refused, and while its record is there, cleanup removes nothing in the whole store.
+- If the manifest has a [`[checkout]`](architecture.md#checkout), the release is also a branch that people can open. Commit and push first. [More below](#for-agents-show-somebody-a-branch).
 - To try something once, pass arguments instead of publishing again: `rampe run clock -- --seed=7`. They are in the run and in its report.
 
 ## Use another machine's releases
@@ -158,9 +159,11 @@ rampe project branches game                                # the newest first
 rampe project open game look/warm                          # makes a folder, opens the editor, waits
 rampe project send game look/warm -m "Warmer, and a lamp"  # to the side branch rampe/look/warm/1
 rampe project get game look/warm                           # the agent's new commits
+rampe project open --release 20261229                      # a release that names a branch: finds the project by itself
 ```
 
 - **Agents: adding a project is the person's decision.** Whoever can push to that repository can then run programs on this computer. Don't answer the question with `--yes` unless they said so.
+- `--release` opens the branch with everything [up to the commit of the release](architecture.md#opening-a-release), and not what was pushed after that. A folder that is behind is brought there first, by the rules of `get`.
 - Rampe uses the git of this computer with the person's own login, and never asks for a password. If `git clone` works there without a question, so does this.
 - Files that git ignores aren't sent, so they are only on this computer. `project close` lists them and asks. **Agents: that yes is the person's too.**
 
@@ -172,7 +175,33 @@ git log -p origin/look/warm..origin/rampe/look/warm/1                           
 git switch look/warm && git merge origin/rampe/look/warm/1 && git push               # take it over
 ```
 
-Then `get` brings the person what the agent did after that. Keep their commits as they are. If they are squashed or rebased, git sees the same change twice, `get` can conflict, and the person has to start again with `again`. Don't push to `rampe/…`. The side branch can be deleted once it is merged.
+Then `get`, or the next release, brings the person what the agent did after that. Keep their commits as they are. If they are squashed or rebased, git sees the same change twice, `get` can conflict, and the person has to start again with `again`. Don't push to `rampe/…`. The side branch can be deleted once it is merged.
+
+### For agents: show somebody a branch
+
+For an app whose `rampe.toml` has a `[checkout]`. You work in your own clone on the branch `look/warm`, and somebody should open it, try it and change it.
+
+```sh
+git add -A && git commit -m "Warmer light"
+git push origin look/warm                                  # first: a release is refused without it
+rampe publish --title "Warmer light" --notes "Is the lamp too bright? Move it if you like."
+```
+
+The title and the notes are what the person sees, so say there what to look at. `publish` refuses what nobody could open and names the command that fixes it. It builds only if something that has to be compiled has changed, so most rounds take seconds. It prints how the person opens the release. Tell them that something is there. They need the project once: `rampe project add URL`, and that is their decision.
+
+What they change comes back on `rampe/look/warm/<n>`, at any time:
+
+```sh
+git fetch && git branch -r --list 'origin/rampe/look/warm/*' --sort=-committerdate   # is there anything new?
+git log -p origin/look/warm..origin/rampe/look/warm/1                                # read it
+git merge origin/rampe/look/warm/1                                                   # take it over as it is
+```
+
+- **Go on in the same branch**, also while they try it. Commit, push and publish the next round there. They get it into the same folder with one press. A new branch for each round costs them a new folder, a first opening of the editor and what git ignores in the old one.
+- Look for their changes before each round, and merge them before you go on. Don't squash or rebase them, and don't rewrite the branch: then they have to start again.
+- What you push after the release doesn't reach them with it. They get the state that you published.
+- Don't push to `rampe/…`, and don't answer a question of `rampe project` for them.
+- `--build` makes builds as well, for somebody who should run it without having the project. `--no-branch` publishes only builds, for the rare case that the branch can't be pushed.
 
 ## Commands
 
@@ -180,7 +209,7 @@ Then `get` brings the person what the agent did after that. Keep their commits a
 | --- | --- |
 | `key create`, `key show` | The key that signs releases on this machine |
 | `key invite --repository OWNER/REPO [--name NAME]` | Prints the link that adds what this machine signed in a GitHub repository. Asks nobody whether that exists |
-| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--no-source] [--dry-run]` | Builds and adds a release, with its source if the manifest has `[source]`. `REV` is the [app's own revision](architecture.md#manifest), one line |
+| `publish [--manifest PATH] [--title T] [--notes N] [--version V] [--revision REV] [--target T]… [--no-source] [--no-branch] [--build] [--dry-run]` | Builds and adds a release, with its source if the manifest has `[source]`. `REV` is the [app's own revision](architecture.md#manifest), one line. With a `[checkout]` in the manifest the release [names its branch](architecture.md#a-release-that-is-a-branch), so everything has to be committed and pushed, and nothing is built if an earlier release has every compiled file. `--build` builds all the same, `--target` too. `--no-branch` leaves the branch out |
 | `server invite [--url URL] [--name NAME]` | Prints the link that adds this machine as a source. The address is `public_url` in `server.toml`, or `--url` if there is none |
 | `server offer FILE [--name NAME]` | Hands out a [file besides the releases](server.md#hand-out-the-launcher), unsigned. Replaces one of the same name |
 | `server offers`, `server withdraw NAME` | What is handed out, and ending that |
@@ -213,7 +242,9 @@ Then `get` brings the person what the agent did after that. Keep their commits a
 | `project add URL [--name NAME] [--dir DIR] [--yes]` | Clones a git repository, to open its [branches](architecture.md#projects) here. Says what that means and asks unless `--yes` is given. The folders go to `DIR`, or to `~/Rampe/NAME` |
 | `project list` | The projects and what is open of them. One whose file can't be read is named on standard error and stops no other |
 | `project branches NAME [--offline]` | The branches, the newest first, without side branches. `--offline` asks nobody and shows what is known |
+| `project status --release RELEASE` | How a release that names a branch stands to the projects here, and what opening it would do. Asks nobody |
 | `project status [NAME [BRANCH]] [--offline]` | What was changed and not sent, what is new on the branch, and what git ignores in the folder, which is only on this computer |
+| `project open --release RELEASE [--anyway]` | Opens the branch that a release names, [up to its commit](architecture.md#opening-a-release). Finds the project by itself, and never adds one. Brings a folder that is behind to that commit, by the rules of `project get` |
 | `project open NAME BRANCH [--anyway]` | Makes the folder if there is none, with the compiled files of a release that fits, starts the program of `[checkout]` and waits for its end. A folder that is there is opened as it is, without new commits. `--anyway` also opens it if no release fits. Ctrl-C ends the waiting and not the program |
 | `project send NAME BRANCH [-m TEXT] [--large]` | Commits everything that was changed and pushes it to the side branch. `TEXT` says what it is about, otherwise it names the files. If there is nothing new to commit, it says that `TEXT` was not used. `--large` also sends files over 50 MB. Refused for changes in submodules, and if a commit by hand would undo what is new on the branch or has a repository in it |
 | `project get NAME BRANCH` | Brings in new commits of the branch. Changes have to be sent first, and the program has to be closed. What somebody saves meanwhile is merged, or goes to `<folder> (kept)` and is named. If both sides changed the same, it names the files, changes nothing and ends with 8 |
@@ -254,7 +285,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | Command | Document |
 | --- | --- |
 | `key create`, `key show` | `{key, id}`. `id` is the fingerprint |
-| `publish`, `releases show`, `fetch` | A *release* |
+| `publish`, `releases show`, `fetch` | A *release*. For `publish`, if it names a branch, also `checkout_files` as below |
 | `build` | A *release* and `done`, which is `built`, or `unchanged` if it was built before, and `run`: the id of the run with the log, or `null` if nothing had to run |
 | `server invite`, `key invite` | `{link, key, id}` |
 | `server offer` | A *download*: `{name, path, size, offered, sha256}`. `path` comes after the address of the server |
@@ -267,7 +298,7 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `source add\|remove\|rename\|set` | `{source: source, done}`, for `rename` with the old name as `before` |
 | `sync` | `{sources: [{source, new: [release], refused: [{source, app, release, reason}], error: {kind, message} or null, unfinished}]}`. The exit code is that of the first error. `unfinished` is `null`, or if something is left for a later sync `{why, message}`, with `why` one of `asked-too-often` (also `until`), `too-many`, `out-of-time`, `unsteady` and `missing` (GitHub lists a release and doesn't find its files). That is no error. With `--prepare` also `prepared: [release]` and `not_prepared: [{source, app, release, error: {kind, message}}]`. A release that the size limit or the disk leaves no room for is among the latter and is no error for the exit code. So is one that wasn't tried after another failed: its message starts with `not tried after that:` |
 | `watch` | A *release* per line, or `{refused: {source, app, release, reason}}`. Connection trouble goes to standard error |
-| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}], source_payload, source_build}`. `source_payload` is `null` or `{files, bytes, unpublished}`. `unpublished` has the fields of `[source]` that the release won't have, because none of its actions can be built. `source_build` is that of a release |
+| `publish --dry-run` | `{dry_run, app, version, title, notes, commit, revision, builds: [{target, command, output}], source_payload, source_build, checkout, checkout_files}`. `builds` is empty if nothing has to be built. `checkout` is that of a release, or `null`. `checkout_files` are the compiled files that somebody needs who opens the branch: `[{target, file, release, changed, why}]`. `release` is the earlier one that has it, or `null`. Then `why` says why there is none, and `changed` has the `made_from` paths that differ from the newest release, if that is the reason. What says nothing is missing: `why` if there is a release, `changed` if it is empty, and `repository` in `checkout` if the publisher's git has no address that means something to others. `source_payload` is `null` or `{files, bytes, unpublished}`. `unpublished` has the fields of `[source]` that the release won't have, because none of its actions can be built. `source_build` is that of a release |
 | `releases list` | `{releases: [release], refused: [{source, app, release, reason}]}` |
 | `releases verify` | `{releases: [{source, app, release, ok, reason, files: [{kind, target, sha256, state}]}]}`. `kind` is `build` or `source`, which has no `target`. `state` is `ok`, `expired` or `damaged` |
 | `releases unpack` | `{source, app, release, done, dir}` |
@@ -278,9 +309,10 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `runs send` | `{runs: [run]}`, those that it tried |
 | `project add` | A *project*, and `done`: `added` |
 | `project list` | `{projects: [project]}`, a *project* is `{name, url, dir, auto}`. Here also `open`, the names of the branches. And `unreadable: [{project, reason}]`, the ones that are left out |
-| `project branches` | `{project, branches: [{branch, commit, subject, author, committed, open, release}], error}`. `release` is `null` or `{source, app, release, title}`, one that was made from this commit. `error` says why the remote could not be asked, and then the rest is what was known |
+| `project branches` | `{project, branches: [{branch, commit, subject, author, committed, open, release}], error}`. `release` is `null` or `{source, app, release, title}`, the newest that names this branch and is on it, or that was made from this commit. `error` says why the remote could not be asked, and then the rest is what was known |
 | `project status` | `{projects: [project]}`, each with `worktrees: [worktree]` and `error`. A worktree also has `ignored: [{branch, path, size, repository}]` here, what git ignores in it. `repository` is always `false` in this list. Without `NAME` also `unreadable`, as above |
-| `project open` | A *worktree*, `outcome` like that of a run, and `remarks`: what a person should know about the files from releases |
+| `project status --release` | `{release: {source, app, release}, branch, commit, project, worktree, brings, label, why_not}`. `commit` says where the commit of the release is: `on-branch`, `not-on-branch` (the branch is there without it), `on-no-branch` (only on side branches), `not-here` (opening asks the remote) or `no-project`. `worktree` is `null` without a folder. `brings` is how many commits opening would bring into it. `label` is what the app calls opening, `why_not` why it can't be opened on this computer |
+| `project open` | A *worktree*, `outcome` like that of a run, and `remarks`: what a person should know about the files from releases. With `--release` also `done`: `made` for a new folder, otherwise as for `project get`. If that is `conflict` or `rewritten`, nothing was started, there is no `outcome`, and the exit code is 8 |
 | `project send` | `{project, branch, side, commit, files, pushed, done}`. `files` is how many this put into a commit, `done` is `sent` or `unchanged`. `message_unused` is true if there was nothing to commit with `TEXT`. `remarks` are for the person: new files of the branch have come, because getting them was interrupted before. `kept` as for a worktree |
 | `project get` | A *worktree* and `done`: `unchanged`, `moved`, `merged`, `conflict` with `files`, or `rewritten` |
 | `project again` | A *worktree*, `done`, which is `started` or `unchanged`, and the side branch `before` |
@@ -288,15 +320,15 @@ With `--json`, standard output is one JSON document (only `watch` prints one per
 | `project close` | `{project, branch, dir, ignored, saved_since, kept, was_there, done}`. `ignored` is what went with it that git ignores. `saved_since` is what somebody has saved in the same place meanwhile and is still there. `kept` as for a worktree. `was_there` is false if the folder was gone already |
 | `project remove` | `{project, done, closed: [{branch, dir, ignored, saved_since, kept, was_there}]}` |
 | `quit` | `{closed: true}` |
-| `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, made_here, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes}]}`. `made_here` is what was built there from source. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
+| `storage show` | `{store, policy, automatic, last_cleanup, blocked_by, over, total, payloads, builds, made_here, runs, reports, temporary, downloads, releases: [{source, app, release, pinned, in_use, bytes, only_branch}]}`. `made_here` is what was built there from source. `reports` are those from other computers, and are part of `runs`. `downloads` are what `server offer` put there. `last_cleanup` is `{at, automatic, expired, freed}` or `null`, `expired` is a number of releases. `blocked_by` is that of `storage clean`. `over` is `null`, or if there is more than `max_total_mb` allows `{limit, by, goes, pinned, in_use, newest, used_lately, blocked, other}`, all in bytes: how much more, what a cleanup now would free, and what keeps the rest |
 | `storage show --source` | The same with `source` instead of `store`, and `remote_policy`: whether the server lets launchers change its policy. Missing if it is too old for that |
 | `storage policy` | `{store, policy, automatic, last_cleanup}`. After a change also `changed`, which is `false` if it was like that already, and `planned`, a document like that of `storage clean --dry-run` |
 | `storage policy --source` | The same with `source` instead of `store`, and `remote_policy`, which is `null` if the server is too old |
-| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared` or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
+| `storage clean` | `{dry_run, policy, releases: [{source, app, release, keep, reason, detail, explanation, frees}], blocked_by, unreferenced, total_before, total_after, over_limit, over}`, and `source` if given. The totals are without work in progress. `detail` is only there for a release that stays although its age, number or size say otherwise: `used-lately`, `shared`, `needed` (another one that stays takes compiled files from it) or `blocked`, with the `reason` `in-use`. `blocked_by` are the releases whose record can't be read, `[{source, app, release}]`. While there is one, nothing goes. `over` is that of `storage show`, for the time after the cleanup |
 
-A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, and nobody has allowed that), `needs-building` (the same, and allowed), `built-here` (that was done, `run` starts it) or `not-for-this-platform`, also if the release has source. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
+A **release** is the [signed record](architecture.md#release-and-signature) and `source`, `repository` (on GitHub, or `null`), `key`, `pinned`, `source_payload` and `state`. `state` says what this computer can do with it: `ready`, `available` (on its build server, not here yet), `expired`, `building-not-allowed` (no build for this computer, but source that can be built on it, and nobody has allowed that), `needs-building` (the same, and allowed), `built-here` (that was done, `run` starts it) `not-for-this-platform`, also if the release has source, or `only-branch`: it has no build at all, and `project open --release` opens it. `checkout` is there only if the release [names a branch](architecture.md#a-release-that-is-a-branch): `{branch, repository}`. `source_payload` is `null`, or `{size, unpacked_size, here}` if the release carries source, and `here` says whether that is on this computer. `source_build` is `null`, or [what the record says about it](architecture.md#source-payloads) if it has format 3: `{dir, left_out, targets, needs, build, run}`, each only if it is said. In the record itself this is called `source`. Here `source` is where the release is from, as everywhere. What came with format 2 (`revision`, `default_variant`, `requires_variant`, `hidden`, and `actions` of a variant) is there only if the release uses it.
 
-A **worktree** is `{project, branch, dir, side, commit, changed: [{path, kind}], own, unsent, new, rewritten, gone, running, trouble, files, log, kept}`. `kind` is `added`, `changed` or `removed`. `own` is the number of commits that the branch doesn't have, `unsent` how many of those `send` would send, `new` how many the branch has and the worktree doesn't. `rewritten` and `gone` are about the branch at the remote. `trouble` is `null`, or why Rampe can't work with the folder. `kept` are files of the person's that Rampe has put next to the folder, because the branch has changed the same. `files` are those from releases by their path: `{release: {source, app, release}, from, fit, sha256, made_from}`, with `from`, the file in the build, and `fit`, one of `same`, `uncommitted` and `other`.
+A **worktree** is `{project, branch, dir, side, commit, changed: [{path, kind}], own, unsent, new, rewritten, gone, release, running, trouble, files, log, kept}`. `release` is the newest release of the branch that is in it, as for `project branches`. `kind` is `added`, `changed` or `removed`. `own` is the number of commits that the branch doesn't have, `unsent` how many of those `send` would send, `new` how many the branch has and the worktree doesn't. `rewritten` and `gone` are about the branch at the remote. `trouble` is `null`, or why Rampe can't work with the folder. `kept` are files of the person's that Rampe has put next to the folder, because the branch has changed the same. `files` are those from releases by their path: `{release: {source, app, release}, from, fit, sha256, made_from}`, with `from`, the file in the build, and `fit`, one of `same`, `uncommitted` and `other`.
 
 A **run**:
 

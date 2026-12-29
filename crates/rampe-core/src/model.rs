@@ -14,11 +14,12 @@ use serde_json::Value;
 
 use crate::archive;
 use crate::error::{Error, Result};
+use crate::project::{Address, is_side};
 use crate::worktree::LeftOut;
 
 /// The record formats this version reads. Any change to the shape of a record adds one. A record is
 /// written in the [lowest that can express it](ReleaseRecord::lowest_format).
-pub const FORMATS: RangeInclusive<u32> = 1..=3;
+pub const FORMATS: RangeInclusive<u32> = 1..=4;
 
 /// A checked string: `FromStr` holds the rule, serde and `Display` follow from it.
 macro_rules! checked_string {
@@ -198,6 +199,58 @@ impl TryFrom<&RelativePath> for PlainPath {
         let parts: Vec<_> = parts.map(|c| c.as_os_str().to_string_lossy()).collect();
         parts.join("/").parse()
     }
+}
+
+/// Most bytes of the name of a branch. Together with `refs/heads/` that is what a file system takes
+/// for one name, and what the large hosts take.
+const LONGEST_BRANCH: usize = 244;
+
+/// The name of a branch that people work on. Git would take it, all of it can be seen, and it is
+/// none of the side branches that Rampe makes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BranchName(String);
+checked_string!(BranchName);
+
+impl FromStr for BranchName {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let bad = |what: &str| {
+            let shown = shortened(text, 60).escape_debug().to_string();
+            Err(Error::invalid(format!("the branch name `{shown}` {what}")))
+        };
+        if text.len() > LONGEST_BRANCH {
+            return bad(&format!("is longer than {LONGEST_BRANCH} bytes"));
+        }
+        // What `git check-ref-format --branch` refuses.
+        let is_part =
+            |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+        let forbidden = |c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c);
+        if !text.split('/').all(is_part)
+            || text.contains(forbidden)
+            || text.contains("..")
+            || text.contains("@{")
+            || text.starts_with('-')
+            || text.ends_with('.')
+            || matches!(text, "@" | "HEAD")
+        {
+            return bad("is none that git takes");
+        }
+        if text.contains(|c: char| is_deceptive(c) || is_unseen(c) || c.is_whitespace()) {
+            return bad("has characters that can't be seen or that change how text is shown");
+        }
+        if is_side(text) {
+            return bad(
+                "is that of a side branch. Those that start with `rampe/` are for what people send back",
+            );
+        }
+        Ok(BranchName(text.to_owned()))
+    }
+}
+
+/// Whether this is the full name of a commit, as git writes it.
+pub(crate) fn is_commit(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A program and its arguments. Never a shell string.
@@ -528,6 +581,41 @@ fn check_left_out(paths: &[PlainPath]) -> Result<()> {
     Ok(())
 }
 
+/// The branch that a release was made from, and that can be opened as a worktree. Format 4.
+///
+/// Whoever reads it trusts nothing for that: a project that a person has added has to have the
+/// commit on this branch, see [`Projects::open_release`](crate::project::Projects::open_release).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseCheckout {
+    pub branch: BranchName,
+    /// Where the publisher's git has the repository from. Text for a person who wants to add it as
+    /// a project. Nothing clones or asks it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Address>,
+}
+
+impl ReleaseCheckout {
+    /// An address without a login in it, that means the same on another computer.
+    pub(crate) fn can_say(repository: &Address) -> bool {
+        !repository.as_str().starts_with('/')
+    }
+
+    fn check(&self, commit: Option<&Commit>) -> Result<()> {
+        if !commit.is_some_and(|c| !c.dirty && is_commit(&c.id)) {
+            return Err(Error::invalid(
+                "the release names a branch, and not the whole id of a commit without other changes",
+            ));
+        }
+        if !self.repository.iter().all(Self::can_say) {
+            return Err(Error::invalid(
+                "the repository of the release is a directory on the computer that published it",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Everything a release says about itself. This is plain data that anybody can write. Only a
 /// [`Release`](crate::release::Release) has been checked against a trusted key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +639,9 @@ pub struct ReleaseRecord {
     /// More about the source that is among the payloads. Format 3.
     #[serde(default, rename = "source", skip_serializing_if = "Option::is_none")]
     pub source_build: Option<SourceBuild>,
+    /// The branch that it can be opened as. Then it needs no payload. Format 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<ReleaseCheckout>,
 }
 
 impl ReleaseRecord {
@@ -616,6 +707,9 @@ impl ReleaseRecord {
     /// The oldest format that has everything this record says. Launchers that don't know a newer
     /// one can still read what doesn't need it.
     pub fn lowest_format(&self) -> u32 {
+        if self.checkout.is_some() {
+            return 4;
+        }
         if self.source_build.is_some() {
             return 3;
         }
@@ -649,6 +743,12 @@ impl ReleaseRecord {
         }
         if let Some(revision) = &self.revision {
             check_revision(revision)?;
+        }
+        if let Some(checkout) = &self.checkout {
+            checkout.check(self.commit.as_ref())?;
+            if self.payloads.is_empty() {
+                return self.check_only_branch();
+            }
         }
         check_actions(&self.actions)?;
         check_variants(&self.variants)?;
@@ -701,6 +801,26 @@ impl ReleaseRecord {
             }
         }
         Ok(())
+    }
+
+    /// The rules for a release that is a branch and nothing else.
+    fn check_only_branch(&self) -> Result<()> {
+        let useless = [
+            (self.actions.is_empty(), "actions"),
+            (self.variants.is_empty(), "variants"),
+            (self.source_build.is_none(), "`source`"),
+        ];
+        match useless.iter().find(|(is_missing, _)| !is_missing) {
+            None => Ok(()),
+            Some((_, what)) => Err(Error::invalid(format!(
+                "the release has no build and no source, and it has {what}"
+            ))),
+        }
+    }
+
+    /// Whether it can only be opened as a branch, because it has no build at all.
+    pub fn is_only_branch(&self) -> bool {
+        self.checkout.is_some() && self.payloads.is_empty()
     }
 
     /// The builds, one for each platform that it has any for.
@@ -830,7 +950,8 @@ fn refuse_newer_fields(format: u32, record: &Value) -> Result<()> {
     let of_variant = list("variants").find_map(|v| v.get("actions").map(|_| "actions"));
     let second = revision.or(of_action).or(of_variant);
     let third = record.get("source").map(|_| "source");
-    let fields = [(second, 2), (third, 3)].into_iter();
+    let fourth = record.get("checkout").map(|_| "checkout");
+    let fields = [(second, 2), (third, 3), (fourth, 4)].into_iter();
     let mut newer = fields.filter_map(|(field, since)| Some((field?, since)));
     match newer.find(|(_, since)| format < *since) {
         None => Ok(()),
@@ -1019,6 +1140,16 @@ pub fn arguments(args: &[String]) -> String {
     shown.collect::<Vec<_>>().join(" ")
 }
 
+/// One word of a command that somebody copies into a shell. Names of branches can have quotes and
+/// `$(…)` in them.
+pub fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=+:,./@%".contains(c);
+    match !word.is_empty() && word.chars().all(plain) {
+        true => word.to_owned(),
+        false => format!("'{}'", word.replace('\'', "'\\''")),
+    }
+}
+
 /// At most `limit` characters of a text, in a form that `check_text` accepts.
 pub(crate) fn shortened(text: &str, limit: usize) -> String {
     let mut chars = text.chars().map(harmless);
@@ -1099,6 +1230,29 @@ mod tests {
     }
 
     #[test]
+    fn a_word_stays_one_in_a_shell() {
+        for word in [
+            "main",
+            "a b",
+            "",
+            "it's",
+            "$(touch x)",
+            "`x`",
+            "a;b",
+            "é",
+            "\"",
+            "\\",
+        ] {
+            let command = format!("printf %s {}", shell_word(word));
+            let shell = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .output();
+            assert_eq!(String::from_utf8(shell.unwrap().stdout).unwrap(), word);
+        }
+        assert_eq!(shell_word("feature/caves-2"), "feature/caves-2");
+    }
+
+    #[test]
     fn ids_are_safe_file_names() {
         for good in ["a", "sunward", "20261222-101500-a1b2c3"] {
             good.parse::<Id>().unwrap();
@@ -1175,13 +1329,87 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_name_is_one_that_git_takes() {
+        let long = "a".repeat(LONGEST_BRANCH);
+        for good in [
+            "main",
+            "feature/caves",
+            "a.b/c-d_e",
+            "x@y",
+            "@x",
+            "ramp",
+            "rampes/1",
+            "caf\u{e9}/\u{5cf6}",
+            "it's;$(x)",
+            &long,
+        ] {
+            assert_eq!(good.parse::<BranchName>().unwrap().as_str(), good);
+        }
+        let longer = format!("{long}a");
+        for bad in [
+            "",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            "-a",
+            "--upload-pack=x",
+            ".a",
+            "a/.b",
+            "a.",
+            "a..b",
+            "a/../b",
+            "a.lock",
+            "a.lock/b",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a@{1}",
+            "@",
+            "HEAD",
+            "a\nb",
+            "a\0b",
+            "a\u{7f}",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{200d}b",
+            "a\u{a0}b",
+            "rampe",
+            "rampe/look/1",
+            &longer,
+        ] {
+            assert!(bad.parse::<BranchName>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_is_a_whole_hash() {
+        assert!(is_commit(&"0a".repeat(20)));
+        for bad in [
+            "",
+            "HEAD",
+            "--all",
+            "0a0a",
+            &"0A".repeat(20),
+            &"0g".repeat(20),
+        ] {
+            assert!(!is_commit(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_current_platform_is_known() {
         Target::current().as_str().parse::<Target>().unwrap();
     }
 
     #[test]
     fn a_newer_record_asks_for_an_update() {
-        for format in [0, 4] {
+        for format in [0, 5] {
             let record = format!(r#"{{"format":{format},"surprise":true}}"#);
             let error = ReleaseRecord::parse(record.as_bytes()).unwrap_err();
             assert!(error.message.contains("update Rampe"), "{error}");

@@ -66,13 +66,15 @@ record, signature = small("release.json", 4_000_000), small("release.sig", 4_000
 try:
     if not signature["key"] or not signature["signature"]: fail("it isn't signed")
     app, release, title, notes = record["app"]["id"], record["release"], record["title"], record["notes"]
-    if record["format"] not in (1, 2): fail(f"its record has the format {record['format']}, which this script doesn't know")
+    if record["format"] not in (1, 2, 3, 4): fail(f"its record has the format {record['format']}, which this script doesn't know")
     for id in (app, release):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", id): fail(f"{id!r} is no id")
     files = {}
     for payload in record["payloads"]:
         if not re.fullmatch(r"[0-9a-f]{64}", payload["sha256"]): fail(f"{payload['sha256']!r} is no SHA-256")
         files[payload["sha256"]] = payload["size"]
+    checkout = record.get("checkout")
+    if checkout is not None: branch, repository = checkout["branch"], checkout.get("repository")
     has_source = any(payload["kind"] == "source" for payload in record["payloads"])
     for text in (title, notes): text.encode()
 except (KeyError, TypeError, AttributeError) as error:
@@ -81,7 +83,9 @@ except UnicodeError as error:
     fail(f"its title or notes are no text: {error}")
 if has_source:
     print("warning: the source of the app is among the files, and everybody who can read the repository can read it", file=sys.stderr)
-if not files: fail("it has no files")
+if checkout is not None:
+    print(f"warning: the release says that it is the branch {branch!r}" + (f" of {repository!r}" if repository else "") + ", and everybody who can read the repository can read that", file=sys.stderr)
+if not files and checkout is None: fail("it has no files")
 for name in sorted(os.listdir(dir)):
     if name not in files and name not in ("release.json", "release.sig"): fail(f"{name!r} doesn't belong to it")
 for name, size in files.items():

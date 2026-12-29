@@ -834,7 +834,7 @@ fn what_does_not_fit_is_neither_published_nor_run() {
             "longer than 100",
         ),
         (|r| r["format"] = json!(1), "came with format 2"),
-        (|r| r["format"] = json!(4), "update Rampe"),
+        (|r| r["format"] = json!(5), "update Rampe"),
     ];
     for (change, reason) in cases {
         refused(&machine, &id, change, reason);

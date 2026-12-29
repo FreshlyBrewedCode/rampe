@@ -24,7 +24,7 @@ pub struct Manifest {
     #[serde(default, rename = "variant")]
     pub variants: Vec<Variant>,
     pub source: Option<Source>,
-    /// For people who open a branch of the repository. No release says anything about it.
+    /// For people who open a branch of the repository. A release says only which branch it is.
     pub checkout: Option<Checkout>,
 }
 

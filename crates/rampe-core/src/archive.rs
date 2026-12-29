@@ -267,6 +267,56 @@ impl<R: Read> Read for Bounded<R> {
     }
 }
 
+/// Whether an archive has a file at this path, also behind links in it. Unpacks nothing.
+pub(crate) fn has_file(archive: impl Read, unpacked_size: u64, path: &Path) -> Result<bool> {
+    let bad = |e: io::Error| Error::refused(format!("the archive is not usable: {e}"));
+    let mut tar = Archive::new(Bounded {
+        inner: zstd::Decoder::new(archive).map_err(bad)?,
+        left: unpacked_size,
+    });
+    let mut files = BTreeSet::new();
+    let mut links = BTreeMap::new();
+    for entry in tar.entries().map_err(bad)? {
+        let entry = entry.map_err(bad)?;
+        let name = inside(&entry.path().map_err(bad)?)?;
+        match entry.header().entry_type() {
+            EntryType::Regular => {
+                files.insert(name);
+            }
+            EntryType::Symlink => {
+                let target = entry.link_name().map_err(bad)?.unwrap_or_default();
+                links.insert(name, target.into_owned());
+            }
+            _ => {}
+        }
+    }
+    let mut path = path.to_owned();
+    // More than any system follows.
+    for _ in 0..40 {
+        let above = path.ancestors().find(|part| links.contains_key(*part));
+        let Some(link) = above.map(Path::to_owned) else {
+            return Ok(files.contains(&path));
+        };
+        let rest = path.strip_prefix(&link).unwrap_or(&path);
+        let from = link.parent().unwrap_or(Path::new(""));
+        let mut to = PathBuf::new();
+        for part in from.join(&links[&link]).join(rest).components() {
+            match part {
+                Component::Normal(name) => to.push(name),
+                Component::ParentDir => {
+                    if !to.pop() {
+                        return Ok(false);
+                    }
+                }
+                Component::CurDir => {}
+                _ => return Ok(false),
+            }
+        }
+        path = to;
+    }
+    Ok(false)
+}
+
 /// Unpacks into the new directory `into`. On an error the directory is left half full, so unpack
 /// to a temporary place and rename.
 pub fn unpack(archive: impl Read, unpacked_size: u64, into: &Path) -> Result<()> {

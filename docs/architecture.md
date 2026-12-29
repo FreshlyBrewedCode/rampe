@@ -73,7 +73,7 @@ play = ["tools/islands", "solo"]
 - These must fit together: a default that exists and is for its action, variants for actions that exist, at least one variant where one is required. Publishing for only some of the targets leaves out the actions that don't run there, and what is only for them.
 - Every action target needs a `[build.<target>]` and every build needs an action.
 - **Several apps in a repository** are several manifests with any file name, chosen with `--manifest`. Keep them where their paths can start, usually the repository root.
-- **`[checkout]`** is for people who open a branch of the repository in an editor. It is part of no release and [described with projects](#checkout).
+- **`[checkout]`** is for people who open a branch of the repository in an editor. It is [described with projects](#checkout), and a release says [which branch it is](#a-release-that-is-a-branch) because of it.
 - Unknown keys are errors.
 
 With `[source]`, a release carries its [source](#source-payloads) and says how to build it. `rampe build` and *Build* in the window do that on a computer where a person [allowed it](#local-builds).
@@ -104,7 +104,8 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 - `format` rises with every change of shape, and a reader refuses unknown fields. An older launcher then says "update Rampe" instead of ignoring something it should have honoured. It keeps nothing of such a release, so after an update the next sync brings it.
 - **Format 2** added `revision`, `default_variant`, `requires_variant` and `hidden` of an action, and `actions` of a variant. They are left out where they aren't used. A release that uses none of them is written as format 1, byte for byte as before, so launchers that weren't updated go on reading it. Readers accept every format, and refuse a record that has a field from a later one, whatever its value.
 - **Format 3** added [`source`](#source-payloads): where the source belongs in its repository, what was left out of it, and how to build it. It is written only if the release says one of these. Every other release stays format 1 or 2, byte for byte. A record in format 3 is accepted only if it is exactly what Rampe would write from what it read, apart from space and the order of names. So nothing in it is `null`, empty or `false` where Rampe leaves the field out, nothing is missing that Rampe writes, and it needs format 3. And no object may have a name twice, at any depth: of two commands with one name, one reader would start the last and another one the first, from the same signed bytes. Formats 1 and 2 ask for none of this and go on accepting what they did, because such releases may exist.
-- **The reader checks what the publisher checks.** The signature says who made a record, not that it makes sense, and another program may have made it. A record whose parts don't fit together, by the rules of the [manifest](#manifest), is refused like one with a bad signature. In every format each build has an action and each action a build for all its platforms. A list of values where an object with named fields belongs is refused too.
+- **Format 4** added `checkout`: the [branch that the release was made from](#a-release-that-is-a-branch), and where its repository is. Such a release may have no build, and then it has no other payload, action or variant either. It is written only if the release names a branch. Every other release stays format 1, 2 or 3, byte for byte. The strict spelling of format 3 holds for it too. An older Rampe says "update Rampe" about such a release and goes on with all others. **On the build server and wherever releases are published, update first**: while an older one has such a record in its store, its cleanup removes nothing.
+- **The reader checks what the publisher checks.** The signature says who made a record, not that it makes sense, and another program may have made it. A record whose parts don't fit together, by the rules of the [manifest](#manifest), is refused like one with a bad signature. In every format each build has an action and each action a build for all its platforms, and only a release that names a branch may have none of both. A list of values where an object with named fields belongs is refused too.
 - The signature file is `{"key": "<fingerprint>", "signature": "<hex>"}`. The signed bytes are `rampe release v1`, a zero byte and the record. This prefix stays the same for every `format`: it only keeps signatures for releases apart from signatures for anything else, and the format is in the signed bytes already, so nobody can pass one off as another. With a new prefix, older launchers would say that the record was changed after signing instead of asking for an update. The fingerprint is the first 16 bytes of the public key's SHA-256. It only helps to find the key among the trusted ones.
 - The **publisher** signs, in the CLI. The server never reads the private key and only stores and serves.
 - A launcher **verifies** the signature against the keys pinned for that source, then that the record is for the app and release id it asked for, then each file's size and hash. Failure means the release is listed as refused with a reason, never as playable.
@@ -115,6 +116,33 @@ A release is a JSON document plus a detached Ed25519 signature over its exact by
 What this does not cover: whoever controls the build machine's account can publish. A server that withholds or replays old releases is visible only through dates. **An app runs as the user, without a sandbox.** It can change whatever the user can: its own unpacked files, those of other releases and sources, the pinned keys in `sources/`, and on a build machine the publishing key. So the signature says who made what is started, not that it is harmless. Trust a source only as far as you would run its programs by hand.
 
 **Keys.** One publishing key per machine, in the store under `keys/` (directory 0700, `publish.key` 0600). Rampe refuses a key file that other users can read, and never replaces a key. Rotation is not solved yet.
+
+### A release that is a branch
+
+*Built, without the window.* Why it is like this: [ADR 0004](adr/0004-a-release-can-be-a-branch.md).
+
+```json
+"checkout": { "branch": "look/warm", "repository": "https://github.com/someone/game" }
+```
+
+- **`branch` is the branch of the commit in the record**, and that commit is clean. The name is one that git takes, at most 244 bytes, without characters that can't be seen, and never one under `rampe/`: those are for what people send back.
+- **`repository` is only text for a person.** Nothing is ever cloned or fetched from it, and nobody is asked there. It is the address that the publisher's git has. One with a login in it and a directory on the publisher's computer are left out, and refused by a reader. The user name of ssh, such as `git@`, is no login. Everybody who can read the release can read it.
+- **The record has it if the manifest has `[checkout]`.** That counts only in the `rampe.toml` at the top of the repository, as it does for [opening](#checkout). `--no-branch` publishes as before, byte for byte.
+
+**Publishing makes sure that everybody can get the commit.** It asks the remote for the branch, and refuses
+
+- a commit that isn't on its branch there, and names the `git push` that is missing,
+- changes that aren't committed, also files that git doesn't know, and names them,
+- a working tree on no branch or on a side branch,
+- a remote that can't be asked, and says that this is the reason.
+
+Whoever publishes learns the rule from these messages, so each has the command that fixes it. The remote is that of the branch in git's settings, otherwise `origin`, otherwise the only one. If it has commits that aren't here, nobody can say whether this one is among them, and the message is to `git fetch`.
+
+**The remote is asked with the person's own git settings and not with those of the repository**, because [a repository runs nothing while it is published](#source-payloads), also with `--dry-run`. So an ssh key or a credential helper that is set up only in `.git/config` doesn't count here. `git push` works with it and publishing says that the remote can't be asked.
+
+**Nothing is built if nobody needs it.** For each `[[checkout.file]]` of every platform, Rampe looks for the newest release in this store that was made from the same at its `made_from` paths, whose build is still here and has the file. The commit of that release has to be in this one or on a branch at the remote, because whoever opens the branch compares the two. If all have one, the release has no payload. It says which release that is. Otherwise it builds as always and says why: what has changed since the newest release, that its files have expired, or that its commit was never pushed. A build that doesn't leave such a file is refused, because nobody could open the branch with it. `--build` builds anyway, and so does `--target`.
+
+A release without a build is answered everywhere with what it is: its state is `only-branch`, `run`, `fetch` and `build` name `rampe project open --release`, and the server's page says which branch it is. `export` writes the record and its signature, and [GitHub](#github-releases) takes that. It never expires. How it is opened is [with the projects](#opening-a-release).
 
 ### Payload archives
 
@@ -402,7 +430,7 @@ As after a download, nothing starts when a build ends in the window. *Play* neve
 
 *Built*: `rampe project` and [the page in the window](ui.md#projects). Why it is like this: [ADR 0003](adr/0003-projects-are-git-checkouts.md).
 
-A project is a git repository that a person added. Rampe clones it, opens each branch in a folder of its own and sends what the person changed back to a side branch. Releases know nothing about projects, and what is said here changes nothing about their signatures. **A branch is not signed.** Whoever can push to the repository can run programs on this computer once somebody opens it. `project add` says that and asks. Nothing but a person's press adds a project or starts a program from one.
+A project is a git repository that a person added. Rampe clones it, opens each branch in a folder of its own and sends what the person changed back to a side branch. A release can [name a branch](#a-release-that-is-a-branch) and be opened as one. That changes nothing about signatures or about trust in a project. **A branch is not signed.** Whoever can push to the repository can run programs on this computer once somebody opens it. `project add` says that and asks. Nothing but a person's press adds a project or starts a program from one.
 
 ### `[checkout]`
 
@@ -422,7 +450,7 @@ made_from = ["engine/native", "models"]   # it fits where these are the same
 ```
 
 - **The program is always a file in the worktree**, also as a bare name, and no link out of it. It starts with the `PATH` of the login shell, as a [local build](#local-builds) does.
-- **No release says anything about it.** The record is byte for byte what it would be without. `rampe publish` checks the section and does nothing else with it. A Rampe from before it refuses the whole manifest, so update the publishing machine first.
+- **A release only says which branch it is.** Nothing of the section itself is in the record. `rampe publish` checks it, and [builds nothing](#a-release-that-is-a-branch) if every file is in an earlier release. A Rampe from before it refuses the whole manifest, so update the publishing machine first.
 - **A file from a release** comes only out of a build that was [verified and unpacked](#payload-archives) like any other. `to` stays in the worktree, no link is on the way to it, and git has to ignore it and not track it. Otherwise it would come back as a change of the person's. What is there already and isn't from Rampe stays.
 - **A release fits** if git has the same at all `made_from` paths in its commit and in the worktree's, and the person has changed nothing there. Whatever else differs doesn't matter. A release that was published with uncommitted changes counts only if no other fits, and the output says so, because its commit doesn't say what it was made from. If the commit of one of the newest five isn't here, Rampe asks the remote for it.
 - **If none fits**, `open` refuses and names the nearest one. `--anyway` takes that, or goes without a file.
@@ -456,6 +484,28 @@ A worktree is on `rampe/<branch>/<n>`, a branch of its own. `send` commits every
 - **A branch that was rewritten** is no problem without own commits. With some, `get` says so and offers `again`, which starts from where the branch is now on the next side branch. The one before stays at the remote.
 - **A branch that is gone** after its merge breaks nothing. The worktree stays, opens and sends.
 - **What was sent stays sent**, also when somebody has taken over the side branch and removed it.
+
+### Opening a release
+
+`rampe project open --release RELEASE` opens a release as the branch that it names, with everything **up to the commit of the release and not to the tip**. What somebody pushed after it can be half done.
+
+**A release adds no trust and no project.** It is only opened from a project that a person added, if all of this is so:
+
+- The clone has the commit, from the project's own remote.
+- The commit is on that branch there. If the branch is gone, as many are after their merge, it is on some other one. A side branch, a tag or a commit without a branch doesn't count.
+- The `rampe.toml` at that commit is about the same app.
+
+So a signature alone opens nothing. If several projects have it, the one with the branch open counts, then the one with the address in the release. If none has it, Rampe asks the remotes of those that are for the app. The address in the release is only shown, with the `project add` that a person could decide for.
+
+What happens to the folder:
+
+- **There is none**: it is made at the commit of the release.
+- **It has the commit**: it is opened as it is, with what the person has changed and whatever is new on the branch.
+- **It is behind**: it is brought to the commit by the rules of `get`, which is the same code. Changes have to be sent first, and the program has to be closed. Without own commits the folder is then exactly at that commit, otherwise both are merged. A conflict changes nothing, names the files and offers `again`.
+- **The branch was rewritten**: if it doesn't have the commit any more, that is refused, with the way to open the branch as it is now. If the folder has own commits on what the branch was before, nothing changes and `again` is offered.
+- A release from a part of the branch that was merged into it, next to what is here, takes nothing away from the folder. Both are merged.
+
+`project status` says which release a worktree is at: the newest of the branch whose commit is in it. `project branches` names the newest release that is on a branch, also if the branch has gone on since. `project status --release` tells how a release stands to the projects here, and asks no remote.
 
 ### Nothing that wasn't sent is lost
 
@@ -515,6 +565,8 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 ### For the window
 
 `Watcher::look` in `rampe-core` is for a timer. It says how all worktrees are, and does at most one thing over the network: it asks one remote for news, each once a minute, or sends one worktree where `project auto` is on and no file has changed for 15 seconds. It waits for no lock. A remote that is silent costs a minute, and what gets on may take longer, so it needs a thread of its own. If many files have a new time without new content, git would read all of them at every look, so a slow look lets git write the times down, at most every five minutes. A project whose `project.toml` can't be read stops no other: `Projects::unreadable` names it. After a failure it waits longer each time, up to a quarter of an hour. While something is in the way, such as a large file, it says so and sends nothing. **Without a window nothing is sent by itself.**
+
+**For a release that names a branch**: `Projects::standings` says for many releases at once whether a project has the commit, the label of its button, the folder with everything that isn't sent, and how many commits opening would bring in. It asks no remote, and takes the worktrees that the `Watcher` has just seen. `Projects::open_release` opens one. Its result has no program if there is a conflict or the branch was rewritten. `Worktree::release` is the release that a folder is at. The `Watcher` reads the records again only if a release came or went.
 
 `Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` says what `get` would bring. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
 
@@ -591,7 +643,9 @@ releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `
                                     `lease` (its time says when somebody last fetched or ran it),
                                     `expired` (the server lost the files) and `prepared`
                                     (got unasked, and not fetched or run since). Also
-                                    `repository`, if it came from one on GitHub: which one
+                                    `repository`, if it came from one on GitHub: which one. And
+                                    `checkout.json`, if it was published here and names a branch:
+                                    which release has each of its compiled files
 releases/<source>/<app>/<release>.removed
                                     somebody removed it here, so it isn't downloaded unasked
 blobs/<sha256>                      payloads as published or downloaded
@@ -621,6 +675,8 @@ Releases are kept per source, because a key is trusted per source. Payloads are 
 - **Being over the limit is never silent.** `storage show`, `/v1/storage` and every cleanup say by how much and what keeps it there, and the server prints it once when an automatic cleanup ends that way.
 - **Work in progress doesn't count towards the size**: what is in `tmp`, such as a report on its way or a build being packed, and unfinished downloads. It comes and goes, and must not make releases go.
 - **The policy that counts is the one at the moment in which a cleanup decides**, not the one when somebody asked for it. That can be a while before, if another cleanup is under way.
+- **A build stays as long as a release that stays needs it.** One that [names a branch](#a-release-that-is-a-branch) and was published here can have its compiled files in the build of an earlier release. `checkout.json` beside its record says in which. If several have the same file, the pinned one or the newest stays for it. If that note is gone, all builds of the app stay with the release. The one that is needed says `needed`. On a launcher there is no note, because it can download the build again. Whoever removes a release by hand removes its build, whoever needs it.
+- **A release without a build pushes none out.** `keep_newest` counts the releases with a build among themselves. One without is kept, and keeps what it needs, if it is among the newest of all or young enough.
 - **An old release whose files all belong to one that stays** stays with it and isn't counted as expired. If only its source does, its builds go and it has expired. The source can still be unpacked as long as the other one keeps it.
 
 **Automatic cleanup.** With `automatic = true` in `policy.toml` nobody has to ask. It is off by default, so nothing changes for a store that never asked for it. Agents publish many releases a day, and a build machine shouldn't fill up because nobody thought of it.

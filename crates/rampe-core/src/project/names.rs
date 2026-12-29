@@ -84,7 +84,7 @@ impl Side {
 }
 
 /// Whether this is the name of a side branch, or of one that would be in their way.
-pub(super) fn is_side(name: &str) -> bool {
+pub(crate) fn is_side(name: &str) -> bool {
     name.starts_with(SIDE) || Some(name) == SIDE.strip_suffix('/')
 }
 

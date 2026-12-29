@@ -116,7 +116,7 @@ impl Scene {
         self.git("agent", &["push", "--quiet", "--force", "origin", branch]);
     }
 
-    /// Publishes what the agent has, into the store of the person.
+    /// Publishes a build of what the agent has, into the store of the person.
     pub fn publish(&self, title: &str) {
         fs::create_dir_all(self.path("agent/out")).unwrap();
         write_program(&self.path("agent/out/app"), "true");
@@ -125,6 +125,7 @@ impl Scene {
         let plan = publish::plan(publish::Request {
             manifest: self.path("agent/rampe.toml"),
             title: Some(title.to_owned()),
+            no_branch: true,
             ..publish::Request::default()
         });
         publish::publish(&self.machine.store, &plan.unwrap(), &mut |_| {}).unwrap();

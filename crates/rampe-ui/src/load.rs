@@ -184,7 +184,8 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::BuildingNotAllowed => State::BuildingNotAllowed,
             store::State::NeedsBuilding => State::NeedsBuilding,
             store::State::BuiltHere => State::BuiltHere,
-            store::State::NotForThisPlatform => State::OtherPlatform,
+            // Until its page can open it.
+            store::State::NotForThisPlatform | store::State::OnlyBranch => State::OtherPlatform,
         },
         pinned: store.is_pinned(&id),
         details: Some(Details {

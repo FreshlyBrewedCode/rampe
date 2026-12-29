@@ -18,7 +18,8 @@ use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
 use super::moving::kept_files;
 use super::names::{Side, directory, is_side};
-use super::{Held, Project, Projects, Refs, gone};
+use super::release::Known;
+use super::{BranchRelease, Held, Project, Projects, Refs, gone};
 
 const RECORD: &str = "tree.json";
 
@@ -149,6 +150,8 @@ pub struct Worktree {
     pub rewritten: bool,
     /// The remote doesn't have the branch any more.
     pub gone: bool,
+    /// The newest release of the branch that is in it. There can be more in it.
+    pub release: Option<BranchRelease>,
     /// What came from releases.
     pub files: BTreeMap<String, Placed>,
     /// What the program printed that it was opened with last.
@@ -332,7 +335,7 @@ pub(super) fn shown(path: &Path) -> String {
 }
 
 /// The first few, where nobody needs all of them.
-pub(super) fn some_of(names: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn some_of(names: impl IntoIterator<Item = String>) -> String {
     let names: Vec<_> = names.into_iter().collect();
     let more = match names.len().saturating_sub(5) {
         0 => String::new(),
@@ -431,9 +434,10 @@ pub(super) struct Counted {
     unsent: usize,
     new: usize,
     rewritten: bool,
+    release: Option<BranchRelease>,
 }
 
-fn count(call: &Call<'_>, from: &str, without: &[&str]) -> Result<usize> {
+pub(super) fn count(call: &Call<'_>, from: &str, without: &[&str]) -> Result<usize> {
     let mut args = vec!["rev-list", "--count", "--ignore-missing", from, "--not"];
     args.extend(without);
     let out = call.run(args)?.or(Kind::Io, "compare commits")?;
@@ -441,7 +445,7 @@ fn count(call: &Call<'_>, from: &str, without: &[&str]) -> Result<usize> {
     count.map_err(|_| Error::new(Kind::Io, "git counts in a way that this Rampe doesn't know"))
 }
 
-fn is_ancestor(call: &Call<'_>, one: &str, of: &str) -> Result<bool> {
+pub(super) fn is_ancestor(call: &Call<'_>, one: &str, of: &str) -> Result<bool> {
     // Something else than 1 means that one of them isn't here.
     Ok(call.run(["merge-base", "--is-ancestor", one, of])?.code() == Some(0))
 }
@@ -452,6 +456,7 @@ pub(super) fn look(
     project: &Project,
     record: &Record,
     refs: &Refs,
+    releases: &Known,
     counted: &mut Option<Counted>,
     patience: Patience<'_>,
 ) -> Result<Worktree> {
@@ -472,6 +477,7 @@ pub(super) fn look(
         new: 0,
         rewritten: false,
         gone: tip.is_none(),
+        release: None,
         files: record.placed.clone(),
         log: log.exists().then_some(log),
         trouble: None,
@@ -512,6 +518,7 @@ pub(super) fn look(
             sent.chain(record.given())
                 .map(|commit| Some(commit.to_owned())),
         );
+        about.extend(releases.of(&record.branch).map(Some));
         let now = match counted.take().filter(|counted| counted.about == about) {
             Some(counted) => counted,
             None => {
@@ -528,12 +535,14 @@ pub(super) fn look(
                     },
                     new: tip.map_or(Ok(0), |tip| count(&call, tip, &[head]))?,
                     rewritten: is_rewritten(&call, record, tip.map(String::as_str))?,
+                    release: releases.newest(&call, &record.branch, head)?,
                     about,
                 }
             }
         };
         (tree.own, tree.unsent) = (now.own, now.unsent);
         (tree.new, tree.rewritten) = (now.new, now.rewritten);
+        tree.release = now.release.clone();
         *counted = Some(now);
     }
     Ok(tree)

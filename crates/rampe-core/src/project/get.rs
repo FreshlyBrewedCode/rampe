@@ -28,6 +28,13 @@ pub enum Got {
     Rewritten { own: usize },
 }
 
+/// What a worktree is brought to, and where its branch is at the remote. For new commits of the
+/// branch that is the same, and a release can be behind it.
+pub(super) struct Goal {
+    pub to: String,
+    pub tip: String,
+}
+
 /// What came of starting again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Again {
@@ -52,7 +59,14 @@ impl Projects {
         }
         let done = tree.settle(patience).and_then(|_| {
             self.fetch_for(name, branch, None, patience)?;
-            tree.get(patience)
+            let refs = self.refs(name, patience)?;
+            let Some(tip) = refs.remote.get(branch).cloned() else {
+                return Err(Error::not_found(format!(
+                    "the remote has no branch `{branch}` any more, so there is nothing to get. What is here stays and can be sent"
+                )));
+            };
+            let to = tip.clone();
+            tree.get(&Goal { to, tip }, patience)
         });
         tree.telling(done)
     }
@@ -72,17 +86,15 @@ impl Projects {
 }
 
 impl Tree<'_> {
-    fn get(&mut self, patience: Patience<'_>) -> Result<Got> {
+    /// Brings the worktree to a commit, or that commit into it if the person has some of their
+    /// own.
+    pub(super) fn get(&mut self, goal: &Goal, patience: Patience<'_>) -> Result<Got> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         let branch = self.record.branch.clone();
-        let Some(tip) = refs.remote.get(&branch).cloned() else {
-            return Err(Error::not_found(format!(
-                "the remote has no branch `{branch}` any more, so there is nothing to get. What is here stays and can be sent"
-            )));
-        };
+        let Goal { to: wanted, tip } = goal;
         let (state, side) = self.check(patience)?;
         let there = state.commit.clone().unwrap_or_default();
-        if self.is_ancestor(&tip, &there, patience)? {
+        if self.is_ancestor(wanted, &there, patience)? {
             // What somebody else has begun to get is there only now.
             return Ok(match self.arrived {
                 None => Got::Unchanged,
@@ -98,15 +110,19 @@ impl Tree<'_> {
             from: Some(head.clone()),
             to,
             number: side.number(),
-            base: tip.clone(),
+            base: wanted.clone(),
             again: false,
         };
         let (own, _) = self.own(&head, &refs, patience)?;
-        if own == 0 {
-            self.go(moving(tip.clone()), patience)?;
+        let is_rewritten = self.is_rewritten(tip, &head, patience)?;
+        // A release can be of a part of the branch that was merged into it, next to what is here.
+        // Nothing of the branch goes away because somebody opens that.
+        let has_all = wanted == tip || is_rewritten || self.is_ancestor(&head, wanted, patience)?;
+        if own == 0 && has_all {
+            self.go(moving(wanted.clone()), patience)?;
             return Ok(Got::Moved);
         }
-        if self.is_rewritten(&tip, &head, patience)? {
+        if own > 0 && is_rewritten {
             return Ok(Got::Rewritten { own });
         }
         let call = self.call(patience);
@@ -119,7 +135,7 @@ impl Tree<'_> {
             "--no-messages",
             "-z",
         ];
-        let merged = call.run(args.into_iter().chain([head.as_str(), tip.as_str()]))?;
+        let merged = call.run(args.into_iter().chain([head.as_str(), wanted.as_str()]))?;
         let mut parts = merged
             .out
             .split(|b| *b == 0)
@@ -143,7 +159,7 @@ impl Tree<'_> {
             "-p",
             &head,
             "-p",
-            &tip,
+            wanted,
             "-m",
             &message,
             &made,

@@ -1,5 +1,7 @@
 //! From a manifest to a signed release in the store.
 
+mod branch;
+
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
@@ -13,13 +15,16 @@ use crate::files;
 use crate::git;
 use crate::manifest::{Build, Manifest};
 use crate::model::{
-    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseRecord, SourceBuild, Target,
-    Variant, size_text,
+    Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseCheckout, ReleaseRecord,
+    SourceBuild, Target, Variant, size_text,
 };
 use crate::release::{self, Release};
 use crate::source::TrustedSource;
 use crate::store::{ReleaseRef, Store};
 use crate::worktree::SourceTree;
+
+pub use branch::Compiled;
+pub(crate) use branch::Note;
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
@@ -35,6 +40,8 @@ pub struct Request {
     pub targets: Vec<Target>,
     /// Leaves the source out of this release, whatever the manifest says.
     pub no_source: bool,
+    /// Leaves the branch out, whatever the manifest says about opening it.
+    pub no_branch: bool,
 }
 
 /// A checked request: what would be built and what the release would say.
@@ -43,6 +50,7 @@ pub struct Plan {
     pub manifest: Manifest,
     /// Where the manifest is. Its paths start here, and build commands run here.
     pub dir: PathBuf,
+    /// What is built. Nothing if that is empty, which only a release with a branch can be.
     pub targets: Vec<Target>,
     pub title: String,
     pub notes: String,
@@ -55,6 +63,10 @@ pub struct Plan {
     pub source_build: Option<SourceBuild>,
     /// Fields of `[source]` that it leaves out, because no action that they are for is in it.
     pub unpublished: Vec<&'static str>,
+    /// The branch that people can open it as.
+    pub checkout: Option<ReleaseCheckout>,
+    /// The compiled files that they need for that, if there is a branch.
+    pub compiled: Vec<Compiled>,
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
@@ -95,6 +107,16 @@ pub fn plan(request: Request) -> Result<Plan> {
             "somebody committed or switched branches while the source was listed, so it may not be that of the commit. Publish again",
         ));
     }
+    let checkout = match &manifest.checkout {
+        Some(_) if !request.no_branch => {
+            Some(branch::checkout(&dir, &request.manifest, commit.as_ref())?)
+        }
+        _ => None,
+    };
+    let compiled = match (&checkout, &commit) {
+        (Some(_), Some(commit)) => branch::compiled(&dir, &manifest, &commit.id)?,
+        _ => Vec::new(),
+    };
     let version = request.version.unwrap_or_else(|| match &commit {
         Some(Commit { id, dirty }) => {
             format!("{}{}", &id[..10], if *dirty { "+changes" } else { "" })
@@ -126,6 +148,8 @@ pub fn plan(request: Request) -> Result<Plan> {
         source,
         source_build: None,
         unpublished: Vec::new(),
+        checkout,
+        compiled,
     };
     plan.describe_source()?;
     // Finds a bad title now and not after a long build.
@@ -134,6 +158,29 @@ pub fn plan(request: Request) -> Result<Plan> {
 }
 
 impl Plan {
+    /// Looks in the store for earlier releases that have what somebody needs who opens the branch.
+    /// If all of it is there, and `build` doesn't say otherwise, this one is only the branch, and
+    /// nothing is built.
+    pub fn use_earlier(&mut self, store: &Store, build: bool) -> Result<()> {
+        let (Some(_), Some(commit)) = (&self.checkout, &self.commit) else {
+            return Ok(());
+        };
+        let (dir, manifest) = (&self.dir, &self.manifest);
+        branch::find_earlier(store, dir, manifest, &commit.id, &mut self.compiled)?;
+        if !build && self.compiled.iter().all(|file| file.release.is_some()) {
+            self.targets.clear();
+            self.source = None;
+            self.source_build = None;
+            self.unpublished.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether the release is only a branch.
+    pub fn builds_nothing(&self) -> bool {
+        self.targets.is_empty()
+    }
+
     fn check_texts(&self) -> Result<()> {
         crate::model::check_line("the version", &self.version, 100)?;
         crate::model::check_line("the title", &self.title, 200)?;
@@ -157,6 +204,41 @@ impl Plan {
         Ok(())
     }
 
+    /// Finds a file that people need for the branch and that the build doesn't leave.
+    fn check_compiled(&self, output: &Path, target: &Target) -> Result<()> {
+        let missing = self
+            .compiled
+            .iter()
+            .find(|file| file.target == *target && !output.join(file.from.as_path()).is_file());
+        match missing {
+            None => Ok(()),
+            Some(file) => Err(Error::invalid(format!(
+                "the [[checkout.file]] `{}` for {target} comes from `{}`, and that is not a file in {}",
+                file.file,
+                file.from,
+                output.display()
+            ))),
+        }
+    }
+
+    /// A cleanup can have come between.
+    fn check_earlier(&self, store: &Store) -> Result<()> {
+        if !self.builds_nothing() {
+            return Ok(());
+        }
+        for file in &self.compiled {
+            let Some(name) = &file.release else { continue };
+            let record = store.unchecked_record(name);
+            let build = record.map(|r| r.build(&file.target).cloned()).ok();
+            if !build.flatten().is_some_and(|p| store.has_file(&p.sha256)) {
+                return Err(Error::busy(format!(
+                    "the files of {name} were removed meanwhile, and the release needs them. Publish again"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(&self, target: &Target) -> &Build {
         &self.manifest.build[target]
     }
@@ -173,6 +255,9 @@ impl Plan {
 
     /// The variants that are for one of these actions, without a word about the others.
     fn variants(&self, actions: &[Action]) -> Vec<Variant> {
+        if actions.is_empty() {
+            return Vec::new();
+        }
         let mut variants = self.manifest.variants.clone();
         variants.retain_mut(|variant| match &mut variant.actions {
             None => true,
@@ -212,6 +297,7 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         }
         let output = plan.dir.join(build.output.as_str());
         check_output(&output, target, &actions)?;
+        plan.check_compiled(&output, target)?;
         progress(&format!("packing {target}: {}", build.output));
         let file = workspace.path(target.as_str());
         let packed = archive::pack(&output, &file)?;
@@ -234,6 +320,7 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         actions,
         payloads,
         source_build: plan.source_build.clone(),
+        checkout: plan.checkout.clone(),
     };
     record.format = record.lowest_format();
     let signed = release::sign(&record, &key)?;
@@ -242,7 +329,12 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         app: record.app.id.clone(),
         release: record.release.clone(),
     };
-    store.add_release(&store.lock()?, &workspace, &name, &signed, &blobs)?;
+    let note = plan.checkout.as_ref();
+    let note = note.map(|_| Note::of(&plan.compiled, &plan.targets));
+    let lock = store.lock()?;
+    plan.check_earlier(store)?;
+    store.add_release(&lock, &workspace, &name, &signed, &blobs, note.as_ref())?;
+    drop(lock);
     // Read back the way everybody else will.
     TrustedSource::local(store)?.release(&name.app, &name.release)
 }
