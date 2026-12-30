@@ -3624,6 +3624,51 @@ fn what_an_earlier_release_has_is_not_built_again() {
     assert_eq!(plan["builds"].as_array().unwrap().len(), 2);
 }
 
+/// It would be in the build, and the release would say that it is that of the commit. Every later
+/// one would take the compiled file from it.
+#[test]
+fn what_somebody_changes_during_the_build_is_said() {
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    let build = scene.read("agent/build.sh");
+    let during = scene.path("during");
+    let script = format!("{build}. '{}'\n", during.display());
+    scene.write("agent/build.sh", &script);
+    scene.push("The library");
+    for (what, words) in [
+        ("echo edited > native/lib.txt", "native/lib.txt"),
+        ("echo new > native/new.txt", "native/new.txt"),
+        (
+            "git -c user.name=A -c user.email=a@example.com commit -q --allow-empty -m More",
+            "committed or switched",
+        ),
+    ] {
+        scene.write("during", what);
+        let refused = scene.publish_with(2, &[]);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(words), "{message}");
+        assert!(message.contains("nothing was published"), "{message}");
+        assert_eq!(releases(&scene), 0);
+        scene.git("agent", &["reset", "--quiet", "--hard", "origin/look"]);
+        scene.git("agent", &["clean", "--quiet", "-fd"]);
+    }
+    // Without the branch it is published and says so, and nobody takes the file from it.
+    scene.write("during", "echo edited > native/lib.txt");
+    let dirty = scene.publish_with(0, &["--no-branch"]);
+    assert_eq!(dirty["commit"]["dirty"], true);
+    let version = dirty["version"].as_str().unwrap();
+    assert!(version.ends_with("+changes"), "{version}");
+    scene.git("agent", &["checkout", "--quiet", "native"]);
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["checkout_files"][0]["release"], Value::Null);
+    // What the build leaves is no change, also if git doesn't ignore it.
+    scene.write("during", "true");
+    scene.write("agent/.gitignore", "bin/\n*.cache\n");
+    fs::remove_dir_all(scene.path("agent/out")).unwrap();
+    scene.push("Nothing is ignored");
+    scene.release();
+}
+
 /// Whoever opens the branch compares the commits, and can't with one that they can't get.
 #[test]
 fn a_build_whose_commit_was_never_pushed_is_no_use_to_others() {

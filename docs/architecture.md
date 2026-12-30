@@ -134,7 +134,8 @@ What this does not cover: whoever controls the build machine's account can publi
 - a commit that isn't on its branch there, and names the `git push` that is missing,
 - changes that aren't committed, also files that git doesn't know, and names them,
 - a working tree on no branch or on a side branch,
-- a remote that can't be asked, and says that this is the reason.
+- a remote that can't be asked, and says that this is the reason,
+- a build during which somebody has changed something. Git is asked once more after it, because the change can be in the build, and every later release would take the compiled file from there. What the build leaves in its `output` doesn't count. A release without a branch is published then, and says that it has changes.
 
 Whoever publishes learns the rule from these messages, so each has the command that fixes it. The remote is that of the branch in git's settings, otherwise `origin`, otherwise the only one. If it has commits that aren't here, nobody can say whether this one is among them, and the message is to `git fetch`.
 

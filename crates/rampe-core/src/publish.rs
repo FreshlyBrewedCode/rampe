@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::archive::{self, Packed};
@@ -18,6 +18,7 @@ use crate::model::{
     Action, BuildCommand, Commit, Payload, PayloadKind, ReleaseCheckout, ReleaseRecord,
     SourceBuild, Target, Variant, size_text,
 };
+use crate::project;
 use crate::release::{self, Release};
 use crate::source::TrustedSource;
 use crate::store::{ReleaseRef, Store};
@@ -221,6 +222,37 @@ impl Plan {
         }
     }
 
+    /// What is not as the commit has it any more, because somebody went on there during the
+    /// build. It can be in the build then, and nobody could tell later. What a build leaves where
+    /// the manifest says is no change, also if git doesn't ignore it.
+    fn changed_meanwhile(&self) -> Option<String> {
+        let commit = self.commit.as_ref().filter(|commit| !commit.dirty)?;
+        if self.builds_nothing() {
+            return None;
+        }
+        if git::head(&self.dir).as_ref() != Some(&commit.id) {
+            return Some("somebody committed or switched branches".to_owned());
+        }
+        let status = git::status(&self.dir).zip(git::prefix(&self.dir));
+        let Some(((mut changed, unknown), prefix)) = status else {
+            return Some("git doesn't say any more what has changed".to_owned());
+        };
+        let place = |target| {
+            let path = prefix.join(self.build(target).output.as_str());
+            let parts = path.components();
+            let parts = parts.filter(|part| matches!(part, Component::Normal(_)));
+            parts.collect::<PathBuf>()
+        };
+        let outputs: Vec<PathBuf> = self.targets.iter().map(place).collect();
+        let is_output = |path: &Path| {
+            let mut outputs = outputs.iter();
+            outputs.any(|output| path.starts_with(output) || output.starts_with(path))
+        };
+        changed.extend(unknown.into_iter().filter(|path| !is_output(path)));
+        let names = changed.iter().map(|path| archive::shown(path));
+        (!changed.is_empty()).then(|| format!("there are changes in {}", project::some_of(names)))
+    }
+
     /// A cleanup can have come between.
     fn check_earlier(&self, store: &Store) -> Result<()> {
         if !self.builds_nothing() {
@@ -305,16 +337,32 @@ pub fn publish(store: &Store, plan: &Plan, progress: &mut dyn FnMut(&str)) -> Re
         payloads.push(payload(PayloadKind::Build, Some(target.clone()), packed));
     }
     payloads.extend(source);
+    let (mut commit, mut version) = (plan.commit.clone(), plan.version.clone());
+    if let (Some(what), Some(commit)) = (plan.changed_meanwhile(), &mut commit) {
+        let short = &commit.id[..10];
+        if plan.checkout.is_some() {
+            return Err(Error::invalid(format!(
+                "{what} since the build began, so it may not be the build of {short}, and nothing was published. Publish again once everything is committed and pushed"
+            )));
+        }
+        progress(&format!(
+            "{what} since the build began, so the release says that it isn't only {short}"
+        ));
+        if version == short {
+            version += "+changes";
+        }
+        commit.dirty = true;
+    }
     let created = files::now();
     let mut record = ReleaseRecord {
         format: 0,
         app: plan.manifest.app.clone(),
         release: files::timed_id(created)?,
-        version: plan.version.clone(),
+        version,
         title: plan.title.clone(),
         notes: plan.notes.clone(),
         created,
-        commit: plan.commit.clone(),
+        commit,
         revision: plan.revision.clone(),
         variants: plan.variants(&actions),
         actions,

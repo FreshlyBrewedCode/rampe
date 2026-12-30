@@ -98,24 +98,38 @@ pub(crate) fn commit(dir: &Path) -> Option<Commit> {
 
 /// The files that are not as the commit has them, and those that git doesn't know.
 pub(crate) fn changes(dir: &Path) -> Option<Vec<PathBuf>> {
+    let (changed, unknown) = status(dir)?;
+    Some([changed, unknown].concat())
+}
+
+/// The same, those that git doesn't know apart. The paths start at the top of the repository, and
+/// a directory without any file that git knows is one of them.
+pub(crate) fn status(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut status = command(dir);
     status.args(without_filters(dir)?);
     let args = ["status", "--porcelain", "-z", "--no-renames"];
     let changes = succeeded(status.args(args).arg("--untracked-files=normal"))?;
+    let (mut changed, mut unknown) = (Vec::new(), Vec::new());
     // `XY name`
-    let names = changes
-        .split(|b| *b == 0)
-        .filter_map(|entry| entry.get(3..));
-    Some(
-        names
-            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
-            .collect(),
-    )
+    for entry in changes.split(|b| *b == 0) {
+        let Some(name) = entry.get(3..) else { continue };
+        let kind = match entry.starts_with(b"??") {
+            true => &mut unknown,
+            false => &mut changed,
+        };
+        kind.push(PathBuf::from(OsStr::from_bytes(name)));
+    }
+    Some((changed, unknown))
+}
+
+/// Where the directory is in its repository.
+pub(crate) fn prefix(dir: &Path) -> Option<PathBuf> {
+    text(dir, &["rev-parse", "--show-prefix"]).map(PathBuf::from)
 }
 
 /// Whether the directory is the top of its working tree.
 pub(crate) fn is_top(dir: &Path) -> bool {
-    text(dir, &["rev-parse", "--show-prefix"]).is_some_and(|prefix| prefix.is_empty())
+    prefix(dir).is_some_and(|prefix| prefix.as_os_str().is_empty())
 }
 
 /// The branch that the working tree is on. `None` if it is on none.
