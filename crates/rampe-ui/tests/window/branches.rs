@@ -84,7 +84,11 @@ fn a_round_needs_only_the_releases(cx: &mut TestAppContext) {
     assert_eq!(yard.screen.label("branch-of-release"), "look");
     assert_eq!(yard.line("Warmer light"), "Warmer light, not opened yet");
     assert_eq!(yard.screen.label("open-release"), "Open in Godot");
-    assert!(yard.state().contains("makes a folder"), "{}", yard.state());
+    assert!(
+        yard.state().contains("a folder of its own"),
+        "{}",
+        yard.state()
+    );
     // Nothing of a build that there isn't, and nothing that one could do in the folder.
     assert!(!yard.screen.has("primary") && !yard.screen.has(("origin", 0usize)));
     assert!(!yard.screen.has("send-changes") && !yard.screen.has("copy-folder-text"));
@@ -192,7 +196,7 @@ fn change_file(data: &mut Snapshot) {
 #[gpui_kit::test]
 fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
     let (mut yard, one, two) = between(cx, Scene::added());
-    assert_eq!(yard.state(), "A press brings in 1 new commit and opens it.");
+    assert_eq!(yard.state(), "Brings in 1 new commit first.");
     assert!(!yard.screen.disabled("open-release"));
 
     // What goes on belongs to the one that is being opened, not to the one in the folder.
@@ -211,11 +215,17 @@ fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
     // Changes that aren't sent. They are here too, because the folder is the same.
     yard.change(change_file);
     assert!(yard.screen.disabled("open-release"));
-    assert!(yard.state().starts_with("Send what you changed first."));
+    assert!(yard.state().starts_with("Send your changes first"));
     assert!(yard.screen.has("send-changes") && yard.screen.has("words-area"));
     // In the list they are at the one that they were made in.
     assert_eq!(yard.line("One"), "One, changes not sent");
     assert_eq!(yard.line("Two"), "Two, not opened yet");
+    // And that one opens all the same.
+    assert_eq!(yard.screen.label("older-release"), "“One”");
+    yard.screen.click("older-release");
+    assert_eq!(yard.screen.label("title"), "One");
+    assert!(!yard.screen.disabled("open-release") && !yard.screen.has("older-release"));
+    yard.screen.click("newer-release");
     yard.screen.click("open-release");
     assert_eq!(yard.asked(), []);
 
@@ -278,7 +288,7 @@ fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
         look(d).opened = Some(two.clone());
     });
     assert!(yard.screen.has("misfit"));
-    assert!(yard.state().ends_with("A press looks again."));
+    assert!(yard.state().ends_with("Opening it again looks for one."));
     yard.screen.click("open-anyway");
     assert_eq!(yard.asked(), [open(&two, true)]);
 
@@ -343,7 +353,7 @@ fn a_release_in_its_folder_opens_also_if_its_branch_has_left_it_behind(cx: &mut 
     yard.screen.click(("release", 2usize));
     assert_eq!(yard.screen.label("title"), "One");
     assert!(!yard.screen.has("not-as-branch"));
-    assert!(yard.state().starts_with("It is in its folder already."));
+    assert!(yard.state().starts_with("Already in its folder."));
     assert!(yard.screen.label("gone").contains("What is here stays"));
     assert_eq!(yard.line("One"), "One, in its folder");
     yard.screen.click("open-release");
@@ -607,7 +617,7 @@ fn a_release_can_be_opened_before_anybody_has_heard_of_its_branch(cx: &mut TestA
     assert!(yard.data.projects.branch(&at("moss")).is_none());
     // The words of the app are known from the other branches.
     assert_eq!(yard.screen.label("open-release"), "Open in Godot");
-    assert!(yard.state().contains("gets it from the repository"));
+    assert!(yard.state().contains("from the repository"));
     yard.screen.click("open-release");
     let asked = yard.pass_on();
     let moss: At = at("moss");

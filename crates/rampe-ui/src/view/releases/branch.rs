@@ -39,11 +39,16 @@ impl Launcher {
         let branch = self.data.branch_of(release);
         let at = stand.and_then(|stand| stand.at.clone());
         let label = stand.map_or_else(|| "Open".to_owned(), |stand| projects.label(stand));
-        let Press { text, ready } = match stand {
+        let Press {
+            text,
+            ready,
+            older_opens,
+        } = match stand {
             Some(stand) => press(stand, branch),
             None => Press {
                 text: "Looking at the projects on this computer.".into(),
                 ready: false,
+                older_opens: false,
             },
         };
         let work = branch.and_then(|branch| branch.work.as_ref());
@@ -80,7 +85,7 @@ impl Launcher {
             Some(Work::Sending | Work::Getting) => String::new(),
             Some(_) => branch.and_then(Branch::doing).unwrap_or_default(),
             None if needs_a_file && ready => {
-                "It needs a file that no release has yet. A press looks again.".into()
+                "It needs a file that no release has yet. Opening it again looks for one.".into()
             }
             None => text,
         };
@@ -110,6 +115,11 @@ impl Launcher {
                         .child(status("branch-state", text, cx).flex_1().min_w_0()),
                 )
             })
+            .children(
+                older_opens
+                    .then(|| self.older_release(release, cx))
+                    .flatten(),
+            )
             .children(remarks)
             .children(below)
     }
@@ -186,7 +196,7 @@ impl Launcher {
         let mut instead = self.instead(release, checkout, stand, alone, cx);
         if adding.is_some() {
             instead.text = format!(
-                "This is the branch “{}” of the repository that Rampe gets now. After that, this release opens with one press.",
+                "This is the branch “{}” of the repository that Rampe gets now. After that, you can open this release.",
                 checkout.branch
             );
         }
@@ -236,10 +246,10 @@ impl Launcher {
                 let url = checkout.repository.clone();
                 let text = match &url {
                     Some(_) => format!(
-                        "This is the branch “{name}” of a repository that isn't added here. Add it, and this release opens with one press, and what you change can go back."
+                        "This is the branch “{name}” of a repository that isn't added here. Add it to open this release and to send back what you change."
                     ),
                     None => format!(
-                        "This is the branch “{name}” of a repository that isn't added here. Ask whoever published it for the address. With that, this release opens with one press, and what you change can go back."
+                        "This is the branch “{name}” of a repository that isn't added here. Ask whoever published it for the address. With that, you can open this release and send back what you change."
                     ),
                 };
                 let button = Button::new("add-its-project")
@@ -348,29 +358,17 @@ impl Launcher {
     /// The way to the newest release of its branch.
     pub(super) fn newer_release(&self, release: &Release, cx: &mut Context<Self>) -> Option<Div> {
         let newer = self.data.newer(release)?;
-        let id = newer.id.clone();
-        let theme = cx.theme();
-        let label = SharedString::from(format!("“{}”", newer.title));
-        Some(
-            h_flex()
-                .flex_wrap()
-                .gap_x_1()
-                .child(muted("There is a newer release of this branch:", cx))
-                .child(
-                    div()
-                        .id("newer-release")
-                        .role(Role::Link)
-                        .aria_label(label.clone())
-                        .test_support()
-                        .cursor_pointer()
-                        .text_color(theme.link)
-                        .hover(|s| s.underline())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.show_release(id.clone(), window, cx);
-                        }))
-                        .child(label),
-                ),
-        )
+        let text = "There is a newer release of this branch:";
+        Some(way_to("newer-release", text, newer, cx))
+    }
+
+    /// The way to the release that the folder is at, while this one has to wait.
+    fn older_release(&self, release: &Release, cx: &mut Context<Self>) -> Option<Div> {
+        let here = self.data.branch_of(release)?.here.as_ref()?;
+        let older = self.data.release(&here.tree.release.as_ref()?.name)?;
+        let opens = self.data.stand(&older.id).is_some_and(|s| s.is_in_folder());
+        let text = "The one in the folder still opens as it is:";
+        (opens && older.id != release.id).then(|| way_to("older-release", text, older, cx))
     }
 
     /// Whether the page is the one of a release from this address that has no project yet.
@@ -380,4 +378,30 @@ impl Launcher {
         let repository = checkout.and_then(|c| c.repository.as_ref());
         self.section == Section::Releases && repository.is_some_and(|r| r.as_str() == url)
     }
+}
+
+/// A line that leads to another release.
+fn way_to(
+    name: &'static str,
+    text: &'static str,
+    other: &Release,
+    cx: &mut Context<Launcher>,
+) -> Div {
+    let id = other.id.clone();
+    let theme = cx.theme();
+    let label = SharedString::from(format!("“{}”", other.title));
+    h_flex().flex_wrap().gap_x_1().child(muted(text, cx)).child(
+        div()
+            .id(name)
+            .role(Role::Link)
+            .aria_label(label.clone())
+            .test_support()
+            .cursor_pointer()
+            .text_color(theme.link)
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_release(id.clone(), window, cx);
+            }))
+            .child(label),
+    )
 }

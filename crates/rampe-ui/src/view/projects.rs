@@ -1188,7 +1188,7 @@ impl Launcher {
     }
 }
 
-const ABOUT_ADDING: &str = "Give the address of an app's git repository. Then what somebody puts under Releases from there opens in its editor with one press, and what you change can go back the same way.";
+const ABOUT_ADDING: &str = "Give the address of an app's git repository. Then what somebody puts under Releases from there opens in its editor with one click, and what you change can go back the same way.";
 
 /// Whether its page has a field for words, unless they go by themselves. Also while they are on
 /// their way: if that fails, they are still there.

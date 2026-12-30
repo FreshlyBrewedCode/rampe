@@ -107,23 +107,27 @@ impl Stand {
 pub struct Press {
     pub text: String,
     pub ready: bool,
+    /// Only what wasn't sent is in the way. An older release that the folder has still opens.
+    pub older_opens: bool,
 }
 
 /// What a press opens and brings along, before somebody presses. `branch` is the one of the
 /// release, as far as anything is known of it.
 pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
-    let ready = |text: String| Press { text, ready: true };
-    let not = |text: &str| Press {
+    let say = |text: &str, ready| Press {
         text: text.to_owned(),
-        ready: false,
+        ready,
+        older_opens: false,
     };
+    let ready = |text: &str| say(text, true);
+    let not = |text: &str| say(text, false);
     let here = branch.and_then(|branch| branch.here.as_ref());
     let (Some(branch), Some(here)) = (branch, here) else {
         return ready(match stand.commit {
             Whereabouts::NotHere => {
-                "A press gets it from the repository, makes a folder for it and opens it. That takes longer than the next times.".into()
+                "Comes from the repository into a folder of its own. The first time takes longer."
             }
-            _ => "A press makes a folder for it and opens it. The first time takes longer than the next ones.".into(),
+            _ => "Gets a folder of its own. The first time takes longer.",
         });
     };
     let new = match stand.brings {
@@ -136,11 +140,11 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
     match (branch.is_running(), stand.is_in_folder()) {
         (true, true) => return not("It is open. What you save there shows up here."),
         (true, false) => {
-            return not(
-                "An earlier state of it is open. Close the editor first, then this one can come in.",
-            );
+            return not(&format!(
+                "An earlier state of it is open. Close the editor first, then this brings in {new}."
+            ));
         }
-        (false, true) => return ready("It is in its folder already. A press opens it.".into()),
+        (false, true) => return ready("Already in its folder."),
         (false, false) => {}
     }
     let is_apart = matches!(
@@ -151,16 +155,17 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
         return not("It can't come in like this. What you can do about it is below.");
     }
     if !here.tree.changed.is_empty() {
-        return not(&format!(
-            "Send what you changed first. Then a press brings in {new}."
-        ));
+        return Press {
+            older_opens: true,
+            ..not(&format!(
+                "Send your changes first, then this brings in {new}."
+            ))
+        };
     }
-    ready(match stand.commit {
-        Whereabouts::NotHere => {
-            "A press gets it from the repository, brings it into its folder and opens it.".into()
-        }
-        _ => format!("A press brings in {new} and opens it."),
-    })
+    match stand.commit {
+        Whereabouts::NotHere => ready("Brings in the new commits from the repository first."),
+        _ => ready(&format!("Brings in {new} first.")),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -982,16 +987,11 @@ mod tests {
             assert!(press.text.contains(words), "{press:?}");
         };
         let first = stand(Whereabouts::OnBranch, None);
-        says(&first, None, true, "makes a folder");
-        says(&unknown, None, true, "gets it from the repository, makes");
-        says(&has, Some(&branch), true, "in its folder already");
-        says(&new, Some(&branch), true, "brings in 3 new commits");
-        says(
-            &unknown,
-            Some(&branch),
-            true,
-            "gets it from the repository, brings",
-        );
+        says(&first, None, true, "Gets a folder of its own");
+        says(&unknown, None, true, "Comes from the repository into");
+        says(&has, Some(&branch), true, "Already in its folder");
+        says(&new, Some(&branch), true, "Brings in 3 new commits first");
+        says(&unknown, Some(&branch), true, "from the repository first");
 
         // What isn't sent is only in the way of something new.
         let change = |branch: &mut Branch, what: &dyn Fn(&mut Worktree)| {
@@ -1003,29 +1003,26 @@ mod tests {
                 kind: ChangeKind::Changed,
             }];
         });
-        says(&has, Some(&branch), true, "in its folder already");
+        says(&has, Some(&branch), true, "Already in its folder");
         says(
             &new,
             Some(&branch),
             false,
-            "Send what you changed first. Then a press brings in 3",
+            "Send your changes first, then this brings in 3 new",
         );
-        says(
-            &unknown,
-            Some(&branch),
-            false,
-            "Send what you changed first",
-        );
+        says(&unknown, Some(&branch), false, "Send your changes first");
+        assert!(press(&new, Some(&branch)).older_opens);
         change(&mut branch, &|tree| tree.running = true);
         says(&has, Some(&branch), false, "It is open.");
         says(&new, Some(&branch), false, "Close the editor first");
+        assert!(!press(&new, Some(&branch)).older_opens);
 
         change(&mut branch, &|tree| {
             (tree.running, tree.rewritten, tree.own) = (false, true, 1);
             tree.changed.clear();
         });
         says(&new, Some(&branch), false, "below");
-        says(&has, Some(&branch), true, "in its folder already");
+        says(&has, Some(&branch), true, "Already in its folder");
         change(&mut branch, &|tree| tree.rewritten = false);
         for problem in [Problem::Conflict { files: Vec::new() }, Problem::Rewritten] {
             branch.problem = Some(problem);
