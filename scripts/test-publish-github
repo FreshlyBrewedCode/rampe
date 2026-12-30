@@ -152,6 +152,27 @@ diff -r "$good" "$GH/files" || wrong "other files"
 [ "$(cut -d'"' -f4 "$GH/log" | tr '\n' ' ')" = "view create view edit " ] || wrong "$(cat "$GH/log")"
 echo "ok $what"
 
+what="takes a release that is only a branch"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init -q --bare "$top/remote"
+git init -q -b look/warm "$top/branch"
+{
+  cat "$top/project/rampe.toml"
+  printf '[checkout]\nlabel = "Open"\nopen.linux-x86_64.command = ["true"]\nopen.macos-arm64.command = ["true"]\n'
+} >"$top/branch/rampe.toml"
+in_branch() { git -C "$top/branch" -c user.name=Test -c user.email=test@example.com "$@"; }
+in_branch add rampe.toml; in_branch commit -qm one
+in_branch remote add origin "$top/remote"; in_branch push -q origin look/warm
+store publish --manifest "$top/branch/rampe.toml" --title Warmer >"$top/output" 2>&1 || wrong "wasn't published"
+only=$(store --json releases list | python3 -c 'import json, sys; print(next(r["release"] for r in json.load(sys.stdin)["releases"] if r["title"] == "Warmer"))')
+store releases export "$only" "$top/only" >/dev/null
+fresh
+publish "$top/only" --repo owner/apps || wrong "failed"
+grep -qF "it is the branch 'look/warm'" "$top/output" || wrong "doesn't say what everybody can read"
+[ "$(ls "$GH/files" | tr '\n' ' ')" = "release.json release.sig " ] || wrong "$(ls "$GH/files")"
+echo "ok $what"
+fresh; publish "$good" --repo owner/apps || wrong "failed"
+
 what="publishes nothing twice"
 cp "$GH/release.json" "$top/before"
 ! publish "$good" --repo owner/apps || wrong "wasn't refused"

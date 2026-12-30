@@ -52,6 +52,9 @@ const DRAIN_TIME: Duration = Duration::from_secs(1);
 /// Characters of what git says that go into an error.
 const LONGEST_WORDS: usize = 4000;
 
+/// What a repository is called that git knows only for one command.
+pub(super) const REMOTE_BY_NAME: &str = "rampe-asks-here";
+
 /// How long somebody waits, and what makes them stop.
 #[derive(Clone, Copy)]
 pub struct Patience<'a> {
@@ -159,6 +162,8 @@ pub(super) struct Call<'a> {
     at_most: Option<Duration>,
     /// Whether it may write down what it has found out about the files.
     refreshes: bool,
+    /// The address of [`REMOTE_BY_NAME`].
+    remote: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +234,7 @@ impl Git {
             place: Place::Nowhere,
             at_most: None,
             refreshes: false,
+            remote: None,
         }
     }
 }
@@ -269,6 +275,13 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Knows a repository by [`REMOTE_BY_NAME`]. Its address can have a login in it, so it goes
+    /// where no other user of the computer sees it.
+    pub fn with_remote(self, url: &'a str) -> Self {
+        let remote = Some(url);
+        Call { remote, ..self }
+    }
+
     /// Where the files are.
     pub fn dir(&self) -> Option<&'a Path> {
         match self.place {
@@ -287,6 +300,17 @@ impl<'a> Call<'a> {
             if name.to_string_lossy().starts_with("RAMPE_") {
                 git.env_remove(name);
             }
+        }
+        if let Some(url) = self.remote {
+            // After those that the person has set in the same way.
+            let count = std::env::var("GIT_CONFIG_COUNT").ok();
+            let count: usize = count.and_then(|count| count.parse().ok()).unwrap_or(0);
+            git.env("GIT_CONFIG_COUNT", (count + 1).to_string())
+                .env(
+                    format!("GIT_CONFIG_KEY_{count}"),
+                    format!("remote.{REMOTE_BY_NAME}.url"),
+                )
+                .env(format!("GIT_CONFIG_VALUE_{count}"), url);
         }
         match self.place {
             Place::Nowhere => git.current_dir("/"),

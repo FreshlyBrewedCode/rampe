@@ -7,12 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use crate::error::{Error, Result};
-use crate::model::Commit;
+use crate::model::{Commit, PlainPath, is_commit};
 
 /// They say which repository is meant or what is in it, and are set where a hook of another one
 /// publishes. With `GIT_CONFIG`, `git config` reads that file and `git status` doesn't, so the
@@ -89,14 +90,151 @@ pub(crate) fn head(dir: &Path) -> Option<String> {
 /// Where the repository is. `None` if there is none, or no commit in it yet.
 pub(crate) fn commit(dir: &Path) -> Option<Commit> {
     let id = head(dir)?;
+    Some(Commit {
+        id,
+        dirty: !changes(dir)?.is_empty(),
+    })
+}
+
+/// The files that are not as the commit has them, and those that git doesn't know.
+pub(crate) fn changes(dir: &Path) -> Option<Vec<PathBuf>> {
+    let (changed, unknown) = status(dir)?;
+    Some([changed, unknown].concat())
+}
+
+/// The same, those that git doesn't know apart. The paths start at the top of the repository, and
+/// a directory without any file that git knows is one of them.
+pub(crate) fn status(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut status = command(dir);
     status.args(without_filters(dir)?);
     let args = ["status", "--porcelain", "-z", "--no-renames"];
     let changes = succeeded(status.args(args).arg("--untracked-files=normal"))?;
-    Some(Commit {
-        id,
-        dirty: !changes.is_empty(),
-    })
+    let (mut changed, mut unknown) = (Vec::new(), Vec::new());
+    // `XY name`
+    for entry in changes.split(|b| *b == 0) {
+        let Some(name) = entry.get(3..) else { continue };
+        let kind = match entry.starts_with(b"??") {
+            true => &mut unknown,
+            false => &mut changed,
+        };
+        kind.push(PathBuf::from(OsStr::from_bytes(name)));
+    }
+    Some((changed, unknown))
+}
+
+/// Where the directory is in its repository.
+pub(crate) fn prefix(dir: &Path) -> Option<PathBuf> {
+    text(dir, &["rev-parse", "--show-prefix"]).map(PathBuf::from)
+}
+
+/// Whether the directory is the top of its working tree.
+pub(crate) fn is_top(dir: &Path) -> bool {
+    prefix(dir).is_some_and(|prefix| prefix.as_os_str().is_empty())
+}
+
+/// The branch that the working tree is on. `None` if it is on none.
+pub(crate) fn branch(dir: &Path) -> Option<String> {
+    let head = text(dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    Some(head.strip_prefix("refs/heads/")?.to_owned())
+}
+
+/// The commit of a branch here.
+pub(crate) fn tip(dir: &Path, branch: &str) -> Option<String> {
+    let name = format!("refs/heads/{branch}");
+    text(dir, &["rev-parse", "--verify", "--quiet", &name])
+}
+
+pub(crate) fn remotes(dir: &Path) -> Vec<String> {
+    let remotes = text(dir, &["remote"]).unwrap_or_default();
+    remotes.lines().map(str::to_owned).collect()
+}
+
+/// As it is written down there, and not as other settings change it.
+pub(crate) fn setting(dir: &Path, name: &str) -> Option<String> {
+    text(dir, &["config", "--get", name])
+}
+
+/// Whether `of` goes on from `commit`. `None` if it isn't here.
+pub(crate) fn is_ancestor(dir: &Path, commit: &str, of: &str) -> Option<bool> {
+    let mut git = command(dir);
+    git.args(["merge-base", "--is-ancestor", commit, of]);
+    match git.output().ok()?.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a commit is on a branch of a remote, by what the last push or fetch has left here.
+pub(crate) fn is_at_remote(dir: &Path, remote: &str, commit: &str) -> bool {
+    let place = format!("refs/remotes/{remote}/");
+    let args = ["for-each-ref", "--count=1", "--contains", commit, &place];
+    text(dir, &args).is_some_and(|found| !found.is_empty())
+}
+
+/// What commits have at some paths, as git calls it.
+pub(crate) type Content = Vec<Option<String>>;
+
+/// For `git cat-file --batch-check` with [`CONTENTS`], from the top of the repository.
+pub(crate) fn ask_contents(commits: &[&str], paths: &[PlainPath]) -> String {
+    let mut questions = String::new();
+    for commit in commits {
+        questions += &format!("{commit}^{{commit}}\n");
+        for path in paths {
+            questions += &format!("{commit}:{path}\n");
+        }
+    }
+    questions
+}
+
+pub(crate) const CONTENTS: [&str; 2] = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+
+/// Reads the answer. It has nothing for a commit that isn't here.
+pub(crate) fn read_contents(
+    answer: &str,
+    commits: &[&str],
+    paths: &[PlainPath],
+) -> BTreeMap<String, Content> {
+    let answers: Content = answer
+        .lines()
+        .map(|line| {
+            let (object, kind) = line.split_once(' ')?;
+            let is_known = is_commit(object) && matches!(kind, "blob" | "tree" | "commit");
+            is_known.then(|| object.to_owned())
+        })
+        .collect();
+    let each = answers.chunks(paths.len() + 1).zip(commits);
+    let known = each.filter(|(answers, _)| answers[0].is_some());
+    known
+        .map(|(answers, commit)| ((*commit).to_owned(), answers[1..].to_vec()))
+        .collect()
+}
+
+/// What each of these commits has at some paths. They have to be whole ids.
+pub(crate) fn contents(
+    dir: &Path,
+    commits: &[&str],
+    paths: &[PlainPath],
+) -> Option<BTreeMap<String, Content>> {
+    let mut git = command(dir);
+    git.args(CONTENTS).stdin(Stdio::piped());
+    git.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = git.spawn().ok()?;
+    let mut input = child.stdin.take()?;
+    let questions = ask_contents(commits, paths);
+    // On its own, because git answers while it still reads.
+    let writing = std::thread::spawn(move || input.write_all(questions.as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    writing.join().ok()?.ok()?;
+    let answer = String::from_utf8_lossy(&output.stdout);
+    let is_whole = output.status.success();
+    is_whole.then(|| read_contents(&answer, commits, paths))
+}
+
+/// A file of a commit, if that is here and has it.
+pub(crate) fn file_at(dir: &Path, commit: &str, name: &str) -> Option<String> {
+    let file = succeeded(command(dir).args(["cat-file", "blob", &format!("{commit}:{name}")]))?;
+    String::from_utf8(file).ok()
 }
 
 /// The first line of a commit's message.

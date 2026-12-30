@@ -14,8 +14,8 @@ use rampe_core::keys::PublicKey;
 use rampe_core::link::Link;
 use rampe_core::linked::Preparation;
 use rampe_core::model::{
-    Action, Id, Payload, PlainPath, ReleaseRecord, SourceBuild, Target, Variant, arguments,
-    is_deceptive, size_text as size,
+    Action, Id, Payload, PlainPath, ReleaseCheckout, ReleaseRecord, SourceBuild, Target, Variant,
+    arguments, is_deceptive, size_text as size,
 };
 use rampe_core::publish::Plan;
 use rampe_core::release::Release;
@@ -192,6 +192,10 @@ pub fn plan(plan: &Plan) -> Output {
     if let Some(revision) = &plan.revision {
         text.push_str(&format!("  revision  {revision}\n"));
     }
+    if let Some(checkout) = &plan.checkout {
+        text.push_str(&format!("  branch  {}\n", branch_place(checkout)));
+        text.push_str(&compiled(plan));
+    }
     for target in &plan.targets {
         let build = plan.build(target);
         let command = build.command.as_ref().map(|c| c.words().join(" "));
@@ -215,8 +219,33 @@ pub fn plan(plan: &Plan) -> Output {
         "source_payload": source, "source_build": plan.source_build,
         "dry_run": true, "app": app, "version": plan.version, "title": plan.title,
         "notes": plan.notes, "commit": plan.commit, "revision": plan.revision, "builds": builds,
+        "checkout": plan.checkout, "checkout_files": plan.compiled,
     });
     Output::new(json, text)
+}
+
+fn branch_place(checkout: &ReleaseCheckout) -> String {
+    match &checkout.repository {
+        Some(repository) => format!("{} of {repository}", checkout.branch),
+        None => checkout.branch.to_string(),
+    }
+}
+
+/// Where the files come from that somebody needs who opens the branch, and why something is built.
+fn compiled(plan: &Plan) -> String {
+    let mut text = String::new();
+    for file in &plan.compiled {
+        let place = match (&file.release, &file.why) {
+            (Some(release), _) => format!("is in {release}"),
+            (None, Some(why)) => why.clone(),
+            (None, None) => continue,
+        };
+        text.push_str(&format!("  {} for {}: {place}\n", file.file, file.target));
+    }
+    if plan.builds_nothing() {
+        text.push_str("  nothing has to be built\n");
+    }
+    text
 }
 
 /// For somebody who may think that the release says it.
@@ -301,28 +330,48 @@ fn state(store: &Store, release: &Release) -> String {
         State::NeedsBuilding => "needs building",
         State::BuiltHere => "built here",
         State::NotForThisPlatform => "other platform",
+        State::OnlyBranch => "opens as a branch",
     };
     let pinned = store.is_pinned(&release.into());
     format!("{state}{}", if pinned { ", pinned" } else { "" })
 }
 
-pub fn published(store: &Store, release: &Release) -> Output {
+pub fn published(store: &Store, plan: &Plan, release: &Release) -> Output {
     let record = release.record();
+    let name = ReleaseRef::from(release);
+    let short = format!("{}/{}", name.app, name.release);
     let bytes = record.payloads.iter().map(|p| p.size).sum();
     let source = match record.source() {
         Some(source) => format!(", {} of it source", size(source.size)),
         None => String::new(),
     };
-    let text = format!(
-        "published {}/{} \"{}\", {}{source}\nrun it with: rampe run {} {}\n",
-        record.app.id,
-        record.release,
-        record.title,
-        size(bytes),
-        record.app.id,
-        record.release
-    );
-    Output::new(release_json(store, release), text)
+    let what = match record.is_only_branch() {
+        true => "nothing was built".to_owned(),
+        false => format!("{}{source}", size(bytes)),
+    };
+    let mut text = format!("published {short} \"{}\", {what}\n", record.title);
+    text.push_str(&compiled(plan));
+    if !record.is_only_branch() {
+        let (app, id) = (&name.app, &name.release);
+        text.push_str(&format!("run it with: rampe run {app} {id}\n"));
+    }
+    if let Some(checkout) = &record.checkout {
+        text.push_str(&opening(&short, checkout));
+    }
+    let output = Output::new(release_json(store, release), text);
+    match record.checkout {
+        Some(_) => output.and("checkout_files", &plan.compiled),
+        None => output,
+    }
+}
+
+/// What somebody does with a release that names a branch, and what the one who published it does
+/// meanwhile.
+fn opening(release: &str, checkout: &ReleaseCheckout) -> String {
+    let branch = &checkout.branch;
+    format!(
+        "open it with: rampe project open --release {release}\nchanges come back on `rampe/{branch}/…`, `git fetch` gets them. Go on in `{branch}` meanwhile: another branch is another folder for them\n"
+    )
 }
 
 pub fn releases(store: &Store, listing: &Listing) -> Output {
@@ -776,6 +825,8 @@ pub fn release(store: &Store, release: &Release) -> Output {
         row(["state", &state(store, release)]),
         row(["created", &time(record.created)]),
     ];
+    let checkout = record.checkout.as_ref();
+    rows.extend(checkout.map(|c| row(["branch", &branch_place(c)])));
     rows.extend(record.revision.as_ref().map(|r| row(["revision", r])));
     let repository = release.repository().map(Repository::as_str);
     rows.extend(repository.map(|r| row(["on GitHub", r])));
@@ -1220,7 +1271,11 @@ pub fn usage(place: &str, more: Value, usage: &Usage) -> Output {
             let mut marks = Vec::new();
             marks.extend(r.pinned.then_some("pinned"));
             marks.extend(r.in_use.then_some("in use"));
-            marks.extend((r.bytes == 0).then_some("expired"));
+            marks.extend(match (r.only_branch, r.bytes) {
+                (true, _) => Some("only a branch"),
+                (false, 0) => Some("expired"),
+                _ => None,
+            });
             row([&r.release.to_string(), &size(r.bytes), &marks.join(", ")])
         })
         .collect();

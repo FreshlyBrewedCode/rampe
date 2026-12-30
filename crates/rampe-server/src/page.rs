@@ -141,6 +141,12 @@ pub fn release(store: &Store, release: &Release) -> String {
             Escaped(link)
         ),
     });
+    if let Some(checkout) = record.checkout.as_ref().filter(|_| record.is_only_branch()) {
+        body.push_str(&format!(
+            "<p class=\"soft\">It has no build. Rampe opens it as the branch {}, on a computer that has its project.</p>\n",
+            Escaped(&checkout.branch)
+        ));
+    }
     if !record.notes.trim().is_empty() {
         let notes = Escaped(record.notes.trim_end());
         body.push_str(&format!("<div class=\"notes\">{notes}</div>\n"));
@@ -170,6 +176,12 @@ pub fn release(store: &Store, release: &Release) -> String {
     }
     let revision = record.revision.as_ref();
     let revision = revision.map(|r| format!("<br>revision {}", Escaped(r)));
+    let branch = record.checkout.as_ref().map(|checkout| {
+        let of = checkout.repository.as_ref();
+        let of = of.map(|url| format!(" of {}", Escaped(url)));
+        let of = of.unwrap_or_default();
+        format!("<br>branch {}{of}", Escaped(&checkout.branch))
+    });
     let commit = record.commit.as_ref().map(|c| {
         let changes = if c.dirty {
             ", with uncommitted changes"
@@ -179,8 +191,9 @@ pub fn release(store: &Store, release: &Release) -> String {
         format!("<br>commit {}{changes}", Escaped(&c.id))
     });
     body.push_str(&format!(
-        "<h2>Origin</h2>\n<div class=\"soft\">release {}{}{}<br>signed by {}</div>",
+        "<h2>Origin</h2>\n<div class=\"soft\">release {}{}{}{}<br>signed by {}</div>",
         record.release,
+        branch.unwrap_or_default(),
         revision.unwrap_or_default(),
         commit.unwrap_or_default(),
         release.key().id()

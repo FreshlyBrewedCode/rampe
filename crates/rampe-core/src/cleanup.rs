@@ -2,6 +2,9 @@
 //!
 //! Expiring a release removes its payload files. Its record and the reports of its runs stay.
 //! A file goes only when no kept release refers to it.
+//!
+//! A release that names a branch can need a compiled file from the build of an earlier one, see
+//! [`Note`]. As long as such a release is kept, so is that build.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
@@ -18,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{At, Error, Kind, Result};
 use crate::files;
 use crate::made::MADE_HERE;
-use crate::model::{BlobId, Target, size_text};
+use crate::model::{BlobId, ReleaseRecord, Target, size_text};
+use crate::publish::Note;
 use crate::store::{ReleaseRef, Store, StoreLock};
 
 /// A release stays if it is among the newest or young enough. If the store is still too large
@@ -216,6 +220,8 @@ pub enum Detail {
     Shared,
     /// The record of another release can't be read, see [`Cleaned::blocked_by`].
     Blocked,
+    /// A release that stays is opened as a branch, and takes compiled files from its build.
+    Needed,
     /// Something that only a newer Rampe knows.
     #[serde(other)]
     Other,
@@ -227,6 +233,7 @@ impl Detail {
             Detail::UsedLately => "fetched or run in the last 24 hours",
             Detail::Shared => "all its files belong to a release that stays",
             Detail::Blocked => "nothing goes while another record can't be read",
+            Detail::Needed => "a release that stays takes compiled files from it",
             Detail::Other => "kept for a reason that only a newer Rampe knows",
         }
     }
@@ -267,23 +274,33 @@ pub fn explain_blocked(by: &[ReleaseRef]) -> Option<String> {
     ))
 }
 
-/// One release that still has files in the store.
+/// One release that has files in the store, or needs those of another one.
 #[derive(Clone, Debug)]
 struct Item {
     release: ReleaseRef,
     created: Timestamp,
-    /// Its place among all releases of its app, 0 is the newest.
+    /// Its place among the releases of its app, 0 is the newest. One that has builds is counted
+    /// only among those that have some, so that a branch that is published often pushes none out.
     rank: usize,
     pinned: bool,
     in_use: bool,
     used_lately: bool,
     /// Those that are here.
     blobs: BTreeSet<BlobId>,
+    /// The builds of other releases that are here and have compiled files for its branch.
+    borrowed: BTreeSet<BlobId>,
+    /// It never had any files.
+    only_branch: bool,
     /// None of its builds are, and nothing that was built here. What is left of it is its source.
     builds_gone: bool,
 }
 
 impl Item {
+    /// All that has to be here as long as it stays.
+    fn needs(&self) -> impl Iterator<Item = &BlobId> {
+        self.blobs.iter().chain(&self.borrowed)
+    }
+
     /// Whether something else than the policy keeps it. Those are no reason for another one to go,
     /// or running an old release would remove newer ones that nobody has tried yet.
     ///
@@ -332,11 +349,11 @@ fn plan(
         .iter()
         .zip(&held)
         .filter(|(_, held)| **held)
-        .flat_map(|(item, _)| &item.blobs)
+        .flat_map(|(item, _)| item.needs())
         .collect();
     let kept_blobs = |verdicts: &[(Reason, Option<Detail>)]| -> BTreeSet<&BlobId> {
         let kept = items.iter().zip(verdicts).filter(|(_, v)| v.0.keeps());
-        kept.flat_map(|(item, _)| &item.blobs).collect()
+        kept.flat_map(|(item, _)| item.needs()).collect()
     };
     let bytes = |blobs: &BTreeSet<&BlobId>| -> u64 { blobs.iter().map(|b| sizes[*b]).sum() };
     // Oldest first. The newest of each app stays whatever its size, or publishing something
@@ -365,6 +382,8 @@ fn plan(
             }
         }
     }
+    let stay = items.iter().zip(&verdicts).filter(|(_, v)| v.0.keeps());
+    let owned: BTreeSet<&BlobId> = stay.flat_map(|(item, _)| &item.blobs).collect();
     // A file shared by several expired releases is counted once, for the first of them.
     let mut gone = kept.clone();
     let mut decisions = Vec::new();
@@ -375,7 +394,13 @@ fn plan(
             } else if item.blobs.iter().all(|blob| kept.contains(blob)) {
                 // It can still be run. Saying that it expires, again at every cleanup, would be
                 // wrong.
-                (reason, detail) = (Reason::InUse, Some(Detail::Shared));
+                let is_shared = item.blobs.iter().all(|blob| owned.contains(blob));
+                let why = if is_shared {
+                    Detail::Shared
+                } else {
+                    Detail::Needed
+                };
+                (reason, detail) = (Reason::InUse, Some(why));
             }
         }
         let frees = match reason.keeps() {
@@ -410,7 +435,7 @@ pub struct OverLimit {
     pub goes: u64,
     pub pinned: u64,
     pub in_use: u64,
-    /// The newest release of each app.
+    /// The newest release of each app, and the builds that newer releases without one need.
     pub newest: u64,
     /// Fetched or run in the last 24 hours.
     pub used_lately: u64,
@@ -436,6 +461,7 @@ impl OverLimit {
             _ if item.in_use => 1,
             Some(Detail::UsedLately) => 3,
             Some(Detail::Blocked) => 4,
+            Some(Detail::Needed) => 2,
             _ if item.rank == 0 => 2,
             _ => 5,
         };
@@ -540,7 +566,9 @@ struct Planned {
 
 impl Survey {
     fn plan(&self, policy: &Policy, now: Timestamp) -> Planned {
-        let with_files = self.releases.iter().filter(|item| !item.blobs.is_empty());
+        // Also those that only need files of others. They keep them, and nothing is said of them.
+        let with_files = self.releases.iter();
+        let with_files = with_files.filter(|item| item.needs().next().is_some());
         let mut items: Vec<Item> = with_files.cloned().collect();
         let blocked = !self.unreadable.is_empty();
         let decisions = plan(policy, now, &mut items, &self.sizes, self.other, blocked);
@@ -554,13 +582,17 @@ impl Survey {
         let mut gone = BTreeSet::new();
         let mut kept = BTreeSet::new();
         for (item, decision) in items.iter().zip(&decisions) {
-            let blobs = item.blobs.iter().cloned();
             match decision.keep {
-                true => kept.extend(blobs),
-                false => gone.extend(blobs),
+                true => kept.extend(item.needs().cloned()),
+                false => gone.extend(item.blobs.iter().cloned()),
             }
         }
         gone.retain(|blob| !kept.contains(blob));
+        let (items, decisions) = items
+            .into_iter()
+            .zip(decisions)
+            .filter(|(item, _)| !item.blobs.is_empty())
+            .unzip();
         Planned {
             items,
             decisions,
@@ -728,6 +760,9 @@ pub struct ReleaseUsage {
     pub in_use: bool,
     /// Packed and unpacked. Files shared with another release count for both.
     pub bytes: u64,
+    /// It never had files, because it is opened as a branch. Older servers know no such release.
+    #[serde(default)]
+    pub only_branch: bool,
 }
 
 impl Usage {
@@ -784,6 +819,7 @@ impl Store {
                 pinned: item.pinned,
                 in_use: item.in_use,
                 bytes: item.blobs.iter().map(|blob| survey.sizes[blob]).sum(),
+                only_branch: item.only_branch,
             });
         }
         // They count as nothing, because nobody knows what they need.
@@ -792,6 +828,7 @@ impl Store {
                 pinned: self.is_pinned(release),
                 in_use: self.is_leased(&lock, release)?,
                 bytes: 0,
+                only_branch: false,
                 release: release.clone(),
             });
         }
@@ -859,34 +896,43 @@ impl Store {
         }
         readable.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
         let live = self.live_releases()?;
-        let mut ranks: BTreeMap<_, usize> = BTreeMap::new();
+        let mut ranks: BTreeMap<_, (usize, usize)> = BTreeMap::new();
         let mut releases = Vec::new();
         let mut referenced = BTreeSet::new();
-        for (release, record) in readable {
-            let next = ranks
+        for (release, record) in &readable {
+            let (all, built) = ranks
                 .entry((release.source.clone(), release.app.clone()))
                 .or_default();
-            let rank = *next;
-            *next += 1;
-            let made = self.made_id(&release.source, &record, &Target::current());
+            let rank = if record.is_only_branch() {
+                *all
+            } else {
+                *built
+            };
+            *all += 1;
+            *built += usize::from(!record.is_only_branch());
+            let made = self.made_id(&release.source, record, &Target::current());
             let builds_gone = !record.builds().any(|p| self.has_payload(&p.sha256))
                 && !made.is_some_and(|id| self.made_path(&id).exists());
-            let mut blobs = self.files_of(&release, &record);
+            let mut blobs = self.files_of(release, record);
             referenced.extend(blobs.iter().cloned());
             blobs.retain(|blob| self.has_any(blob));
             releases.push(Item {
                 created: record.created,
                 rank,
-                pinned: self.is_pinned(&release),
-                in_use: live.contains(&release),
+                pinned: self.is_pinned(release),
+                in_use: live.contains(release),
                 used_lately: self
-                    .last_used(&release)
+                    .last_used(release)
                     .is_some_and(|at| apart(now, at) < DAY),
-                release,
+                release: release.clone(),
                 blobs,
+                borrowed: BTreeSet::new(),
+                only_branch: record.is_only_branch(),
                 builds_gone,
             });
         }
+
+        self.borrow(&readable, &mut releases);
 
         let sizes: BTreeMap<BlobId, u64> = referenced
             .iter()
@@ -909,6 +955,67 @@ impl Store {
         let known: u64 = survey.sizes.values().sum();
         survey.other = counted(&survey.parts).saturating_sub(known + orphaned);
         Ok(survey)
+    }
+
+    /// Finds the builds that releases published here need for their branches. A release that came
+    /// from somewhere else can get such a build from there again.
+    fn borrow(&self, readable: &[(ReleaseRef, ReleaseRecord)], items: &mut [Item]) {
+        let is_local = |release: &ReleaseRef| release.source.as_str() == Self::LOCAL;
+        let local = readable.iter().enumerate();
+        let local: Vec<_> = local
+            .filter(|(_, (release, _))| is_local(release))
+            .map(|(index, (release, record))| {
+                let note = record.checkout.is_some().then(|| self.note_of(release));
+                (index, release, record, note)
+            })
+            .collect();
+        // The build of a release for a platform, if it can still be downloaded.
+        let build = |record: &ReleaseRecord, target: &Target| {
+            let build = record.build(target).map(|p| p.sha256.clone());
+            build.filter(|blob| self.has_file(blob))
+        };
+        let mut all = Vec::new();
+        for (index, release, record, note) in &local {
+            let of_app = || {
+                local
+                    .iter()
+                    .filter(|(_, other, ..)| other.app == release.app)
+            };
+            let files = match note {
+                None => continue,
+                Some(Some(Note { files })) => files,
+                // Nobody can say any more what it needs, so all of them stay with it.
+                Some(None) if record.is_only_branch() => {
+                    let builds = of_app().flat_map(|(_, _, other, _)| other.builds());
+                    let builds = builds.map(|p| p.sha256.clone());
+                    all.push((*index, builds.filter(|b| self.has_file(b)).collect()));
+                    continue;
+                }
+                Some(None) => continue,
+            };
+            let mut borrowed = BTreeSet::new();
+            for file in files {
+                let Some(named) = &file.release else { continue };
+                let has_it = |other: &ReleaseRef, note: &Option<Option<Note>>| {
+                    let own = note.iter().flatten().flat_map(|note| &note.files);
+                    let mut own = own.filter(|f| f.release.is_none());
+                    other.release == *named
+                        || own.any(|f| f.target == file.target && f.key == file.key)
+                };
+                let found = of_app().filter(|(_, other, _, note)| has_it(other, note));
+                let found = found.filter_map(|(index, _, other, _)| {
+                    let item = &items[*index];
+                    let goes_later = item.pinned || item.in_use;
+                    Some(((!goes_later, *index), build(other, &file.target)?))
+                });
+                // They are in order, the newest first.
+                borrowed.extend(found.min_by_key(|(order, _)| *order).map(|(_, blob)| blob));
+            }
+            all.push((*index, borrowed));
+        }
+        for (index, borrowed) in all {
+            items[index].borrowed = borrowed;
+        }
     }
 
     fn add_leases(&self, lock: &StoreLock, survey: &mut Survey) -> Result<()> {
@@ -1376,6 +1483,8 @@ mod tests {
             in_use: false,
             used_lately: false,
             blobs: BTreeSet::from([blob(n)]),
+            borrowed: BTreeSet::new(),
+            only_branch: false,
             builds_gone: false,
         };
         (0..count).map(item).collect()
@@ -1479,6 +1588,50 @@ mod tests {
     }
 
     #[test]
+    fn a_build_stays_as_long_as_a_branch_needs_it() {
+        let branch = |items: &mut [Item], at: usize, needs: u8| {
+            items[at].blobs.clear();
+            items[at].borrowed = BTreeSet::from([blob(needs)]);
+        };
+        let mut items = items(6);
+        branch(&mut items, 1, 5);
+        let needed = (InUse, Some(Detail::Needed));
+        let gone = (Old, None);
+        let is = |policy, items: &[Item]| -> Vec<_> {
+            let decided = plan_for(policy, items.to_vec(), false);
+            decided.iter().map(|d| (d.reason, d.detail)).collect()
+        };
+        assert_eq!(
+            is(policy(2, 0, 1000), &items)[2..],
+            [gone, gone, gone, needed]
+        );
+        // Not any longer than that.
+        assert_eq!(is(policy(1, 0, 1000), &items)[5], gone);
+        items[1].pinned = true;
+        assert_eq!(is(policy(1, 0, 1000), &items)[5], needed);
+        // And what somebody holds that way makes nothing newer go.
+        let decided = is(policy(5, 0, 10), &items);
+        assert_eq!(
+            (decided[0].0, decided[2].0, decided[5]),
+            (Newest, OverSize, needed)
+        );
+        items[1].pinned = false;
+        let decided = is(policy(5, 0, 10), &items);
+        assert_eq!((decided[2].0, decided[5]), (OverSize, gone));
+
+        // One of two builds goes, and what it frees is only that.
+        items[1].pinned = true;
+        items[5].blobs.insert(blob(9));
+        let decided = plan_for(policy(1, 0, 1000), items.clone(), false);
+        assert_eq!((decided[5].keep, decided[5].frees), (false, 10 * MB));
+        // What it shares with one that stays is that, and not needed.
+        items[5].blobs = BTreeSet::from([blob(0)]);
+        items[1].borrowed = BTreeSet::from([blob(0)]);
+        let decided = is(policy(1, 0, 1000), &items);
+        assert_eq!(decided[5], (InUse, Some(Detail::Shared)));
+    }
+
+    #[test]
     fn older_and_newer_rampes_understand_a_decision() {
         let mut items = items(2);
         items[1].used_lately = true;
@@ -1541,6 +1694,10 @@ mod tests {
                 item.used_lately = pick(4) == 0;
                 // Some share a file.
                 item.blobs = (0..=pick(2)).map(|_| blob(pick(10) as u8)).collect();
+                // Some are a branch that takes files from another one.
+                if pick(4) == 0 {
+                    item.borrowed = std::mem::take(&mut item.blobs);
+                }
             }
             let policy = policy(pick(6) as usize, pick(60), u64::from(pick(9)) * 10);
             let before = plan_for(policy, items.clone(), false);

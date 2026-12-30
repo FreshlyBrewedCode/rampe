@@ -11,7 +11,10 @@ use serde::Serialize;
 use crate::error::{Kind, Result};
 use crate::model::Id;
 
+use crate::store::ReleaseRef;
+
 use super::git::Patience;
+use super::release::Known;
 use super::send::Sending;
 use super::tree::{ChangeKind, Counted, Record, Worktree, look, trace};
 use super::{Project, Projects, Refs};
@@ -113,6 +116,8 @@ pub struct Watcher {
     pace: Pace,
     trees: BTreeMap<(Id, String), TreeMemory>,
     remotes: BTreeMap<Id, Turn>,
+    /// With the names of all that there were. Their signatures are checked again if those change.
+    releases: Option<(Vec<ReleaseRef>, Known)>,
 }
 
 impl Default for Watcher {
@@ -127,6 +132,7 @@ impl Watcher {
             pace,
             trees: BTreeMap::new(),
             remotes: BTreeMap::new(),
+            releases: None,
         }
     }
 
@@ -194,22 +200,38 @@ impl Watcher {
             *name != project.name || records.iter().any(|record| record.branch == *branch)
         });
         let mut refs = projects.refs(&project.name, patience)?;
+        let releases = match records.is_empty() {
+            true => Known::default(),
+            false => self.releases(projects)?,
+        };
         for record in records {
             let key = (project.name.clone(), record.branch.clone());
             let memory = self.trees.entry(key).or_default();
-            let seen = memory.look(projects, project, &record, &refs, patience)?;
+            let seen = memory.look(projects, project, &record, &refs, &releases, patience)?;
             let Some(mut seen) = seen else { continue };
             if project.auto && !*used_network && memory.is_quiet(&seen, self.pace.quiet) {
                 *used_network = true;
                 let quiet = self.pace.quiet;
                 memory.send(projects, project, &record.branch, patience, quiet);
                 refs = projects.refs(&project.name, patience)?;
-                let after = memory.look(projects, project, &record, &refs, patience)?;
+                let after = memory.look(projects, project, &record, &refs, &releases, patience)?;
                 seen = after.unwrap_or(seen);
             }
             worktrees.push(seen);
         }
         Ok(())
+    }
+
+    fn releases(&mut self, projects: &Projects) -> Result<Known> {
+        let names = projects.store().release_refs()?;
+        if let Some((before, known)) = &self.releases
+            && *before == names
+        {
+            return Ok(known.clone());
+        }
+        let known = Known::read(projects)?;
+        self.releases = Some((names, known.clone()));
+        Ok(known)
     }
 
     /// Whether it was time to ask.
@@ -239,6 +261,7 @@ impl TreeMemory {
         project: &Project,
         record: &Record,
         refs: &Refs,
+        releases: &Known,
         patience: Patience<'_>,
     ) -> Result<Option<Seen>> {
         let not_sent = self.sending.error.clone().filter(|_| project.auto);
@@ -263,6 +286,7 @@ impl TreeMemory {
             project,
             &tree.record,
             refs,
+            releases,
             &mut self.counted,
             patience,
         )?;

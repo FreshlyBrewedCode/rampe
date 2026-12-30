@@ -17,9 +17,10 @@ use crate::files as disk;
 use crate::git::OF_ANOTHER_REPOSITORY;
 use crate::manifest::Manifest;
 use crate::model::{Id, Launch, Target, arguments};
+use crate::release::Release;
 use crate::run::Outcome;
 
-use super::git::{Patience, text};
+use super::git::{Call, Patience, text};
 use super::names::{Side, is_side};
 use super::tree::{Record, Tree, Worktree};
 use super::{Projects, Refs, gone, is_commit, not_a_branch};
@@ -117,17 +118,7 @@ impl Projects {
         if is_new || !tree.dir().is_dir() {
             (offered.tell)(&format!("making {}", tree.dir().display()));
         }
-        let done = tree.make_ready(opening, offered, patience);
-        let (launch, more) = tree.telling(done)?;
-        remarks.extend(more);
-        if patience.has_stopped() {
-            return Err(Error::unreachable(
-                "it was stopped before the program started",
-            ));
-        }
-        let mut opened = tree.start(&launch, running)?;
-        opened.remarks = remarks;
-        Ok(opened)
+        tree.open(running, opening, None, offered, remarks, patience)
     }
 }
 
@@ -141,76 +132,91 @@ impl Projects {
         commits: &[&str],
         patience: Patience<'_>,
     ) -> Result<BTreeMap<String, HowToOpen>> {
-        let repository = self.repository(name);
-        let call = self.git.nowhere(patience).in_repository(&repository);
-        let commits: Vec<_> = commits.iter().copied().filter(|c| is_commit(c)).collect();
-        let questions = commits.iter();
-        let questions: String = questions
-            .map(|commit| format!("{commit}^{{commit}}\n{commit}:{MANIFEST}\n"))
-            .collect();
-        let args = [
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-        ];
-        let out = call.ask(args, questions.into_bytes())?;
-        let out = text(&out.or(Kind::Io, "look for the manifests")?);
-        let lines: Vec<&str> = out.lines().collect();
-        let object = |line: &str, wanted: &str| {
-            let mut parts = line.split(' ');
-            let (id, kind) = (parts.next()?, parts.next()?);
-            let size: u64 = parts.next()?.parse().ok()?;
-            (kind == wanted && is_commit(id)).then(|| (id.to_owned(), size))
-        };
-        // Most branches have the same one.
-        let mut manifests: BTreeMap<String, HowToOpen> = BTreeMap::new();
-        let mut found = BTreeMap::new();
-        for (commit, answers) in commits.iter().zip(lines.chunks(2)) {
-            let [is_here, manifest] = answers else {
-                continue;
-            };
-            if object(is_here, "commit").is_none() {
-                continue;
-            }
-            let how = match object(manifest, "blob") {
-                None => says(None),
-                Some((_, size)) if size > LONGEST_MANIFEST => {
-                    Err(format!("has a {MANIFEST} that is far too long"))
-                }
-                Some((id, _)) => match manifests.get(&id) {
-                    Some(how) => how.clone(),
-                    None => {
-                        let read = call.run(["cat-file", "blob", &id])?;
-                        let read = read.or(Kind::Io, "read a manifest")?;
-                        let how = says(Some(&String::from_utf8_lossy(&read)));
-                        manifests.insert(id, how.clone());
-                        how
-                    }
-                },
-            };
-            found.insert((*commit).to_owned(), how);
-        }
-        Ok(found)
+        let manifests = self.manifests(name, commits, patience)?.into_iter();
+        let how = |manifest: std::result::Result<Manifest, String>| how(&manifest?);
+        let all = manifests.map(|(commit, manifest)| (commit, how(manifest)));
+        Ok(all.collect())
     }
 
     /// The same about a worktree, by its files as they are now.
     pub fn how_to_open_tree(&self, tree: &Worktree) -> HowToOpen {
         let path = tree.dir.join(MANIFEST);
         match disk::read_small(&path, LONGEST_MANIFEST) {
-            Ok(bytes) => says(Some(&String::from_utf8_lossy(&bytes))),
-            Err(_) if !path.exists() => says(None),
+            Ok(bytes) => how(&parse(Some(&String::from_utf8_lossy(&bytes)))?),
+            Err(_) if !path.exists() => how(&parse(None)?),
             Err(e) => Err(format!("has a {MANIFEST} that can't be read: {e}")),
         }
     }
 }
 
-/// What a manifest says about opening its branch here.
-fn says(manifest: Option<&str>) -> HowToOpen {
+/// What a commit has as its manifest, or what is wrong with that.
+type Found = std::result::Result<Manifest, String>;
+
+/// The manifests of these commits. Nothing about one that isn't here.
+pub(super) fn manifests(call: &Call<'_>, commits: &[&str]) -> Result<BTreeMap<String, Found>> {
+    let commits: Vec<_> = commits.iter().copied().filter(|c| is_commit(c)).collect();
+    if commits.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let questions = commits.iter();
+    let questions: String = questions
+        .map(|commit| format!("{commit}^{{commit}}\n{commit}:{MANIFEST}\n"))
+        .collect();
+    let args = [
+        "cat-file",
+        "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+    ];
+    let out = call.ask(args, questions.into_bytes())?;
+    let out = text(&out.or(Kind::Io, "look for the manifests")?);
+    let lines: Vec<&str> = out.lines().collect();
+    let object = |line: &str, wanted: &str| {
+        let mut parts = line.split(' ');
+        let (id, kind) = (parts.next()?, parts.next()?);
+        let size: u64 = parts.next()?.parse().ok()?;
+        (kind == wanted && is_commit(id)).then(|| (id.to_owned(), size))
+    };
+    // Most branches have the same one.
+    let mut manifests: BTreeMap<String, Found> = BTreeMap::new();
+    let mut found = BTreeMap::new();
+    for (commit, answers) in commits.iter().zip(lines.chunks(2)) {
+        let [is_here, manifest] = answers else {
+            continue;
+        };
+        if object(is_here, "commit").is_none() {
+            continue;
+        }
+        let manifest = match object(manifest, "blob") {
+            None => parse(None),
+            Some((_, size)) if size > LONGEST_MANIFEST => {
+                Err(format!("has a {MANIFEST} that is far too long"))
+            }
+            Some((id, _)) => match manifests.get(&id) {
+                Some(manifest) => manifest.clone(),
+                None => {
+                    let read = call.run(["cat-file", "blob", &id])?;
+                    let read = read.or(Kind::Io, "read a manifest")?;
+                    let manifest = parse(Some(&String::from_utf8_lossy(&read)));
+                    manifests.insert(id, manifest.clone());
+                    manifest
+                }
+            },
+        };
+        found.insert((*commit).to_owned(), manifest);
+    }
+    Ok(found)
+}
+
+fn parse(manifest: Option<&str>) -> Found {
     let manifest = manifest
         .ok_or_else(|| format!("has no {MANIFEST} at its top, which says how to open it"))?;
-    let manifest = Manifest::parse(manifest)
-        .map_err(|e| format!("has a {MANIFEST} that can't be read: {e}"))?;
-    launch(&manifest).map_err(|what| format!("has a {MANIFEST} that {what}"))?;
-    Ok(manifest.checkout.map(|c| c.label).unwrap_or_default())
+    Manifest::parse(manifest).map_err(|e| format!("has a {MANIFEST} that can't be read: {e}"))
+}
+
+/// What a manifest says about opening its branch here.
+pub(super) fn how(manifest: &Manifest) -> HowToOpen {
+    launch(manifest).map_err(|what| format!("has a {MANIFEST} that {what}"))?;
+    let label = manifest.checkout.as_ref().map(|c| c.label.clone());
+    Ok(label.unwrap_or_default())
 }
 
 /// What to start on this computer, or what the manifest lacks for that.
@@ -223,10 +229,35 @@ fn launch(manifest: &Manifest) -> std::result::Result<Launch, String> {
 }
 
 impl Tree<'_> {
+    /// Starts the program, once everything is there that it needs. `running` is the proof that
+    /// nobody else has. `release` is the one that is opened, if it is one.
+    pub(super) fn open(
+        &mut self,
+        running: File,
+        opening: Opening,
+        release: Option<&Release>,
+        offered: &Offered<'_>,
+        mut remarks: Vec<String>,
+        patience: Patience<'_>,
+    ) -> Result<Opened> {
+        let done = self.make_ready(opening, release, offered, patience);
+        let (launch, more) = self.telling(done)?;
+        remarks.extend(more);
+        if patience.has_stopped() {
+            return Err(Error::unreachable(
+                "it was stopped before the program started",
+            ));
+        }
+        let mut opened = self.start(&launch, running)?;
+        opened.remarks = remarks;
+        Ok(opened)
+    }
+
     /// Everything that has to be there before the program starts.
     fn make_ready(
         &mut self,
         opening: Opening,
+        release: Option<&Release>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<(Launch, Vec<String>)> {
@@ -241,7 +272,9 @@ impl Tree<'_> {
         }
         let state = self.state_to_open(patience)?;
         let (manifest, launch) = self.manifest()?;
-        remarks.extend(self.place_files(&manifest, &state, opening.anyway, offered, patience)?);
+        let anyway = opening.anyway;
+        let files = self.place_files(&manifest, &state, anyway, release, offered, patience);
+        remarks.extend(files?);
         if !self.kept.is_empty() {
             remarks.push(super::tree::kept_text(&self.kept));
         }
@@ -250,7 +283,11 @@ impl Tree<'_> {
 
     /// What was sent for this branch from here or by others and isn't in it, for somebody who gets
     /// a new worktree and misses their changes.
-    fn sent_elsewhere(&self, refs: &Refs, patience: Patience<'_>) -> Result<Option<String>> {
+    pub(super) fn sent_elsewhere(
+        &self,
+        refs: &Refs,
+        patience: Patience<'_>,
+    ) -> Result<Option<String>> {
         let mut found = Vec::new();
         for (name, commit) in &refs.remote {
             let is_ours = Side::parse(name, &self.record.branch).is_some();
@@ -267,7 +304,7 @@ impl Tree<'_> {
         }))
     }
 
-    fn start_running(&self) -> Result<File> {
+    pub(super) fn start_running(&self) -> Result<File> {
         let path = self.home.join(RUNNING);
         let file = disk::lock_file(&path)?;
         // Whoever only asks whether it runs holds the lock for a moment.
@@ -286,7 +323,7 @@ impl Tree<'_> {
     }
 
     /// Also one that somebody is changing with git. An editor can help with that.
-    fn state_to_open(&self, patience: Patience<'_>) -> Result<super::tree::State> {
+    pub(super) fn state_to_open(&self, patience: Patience<'_>) -> Result<super::tree::State> {
         super::tree::state(&self.call(patience))
     }
 

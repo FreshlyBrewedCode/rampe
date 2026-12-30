@@ -11,7 +11,7 @@ The first user is a Godot game explored by agents on a Linux VM and played on a 
 - **App** · anything that can be launched. A small manifest in the app's repository, `rampe.toml`, describes it. One repository may hold several apps.
 - **Source** · where an app's releases come from, as registered in a launcher. A *build server*, *GitHub releases* or a *git branch*.
 - **Release** · one immutable version. Notes, a source commit, variants and what it offers per platform.
-- **Payload** · what a release offers. A *build* is ready to run on one platform. *Source* can be built by whoever is allowed to.
+- **Payload** · what a release offers. A *build* is ready to run on one platform. *Source* can be built by whoever is allowed to. A release that names a branch may have none: it is opened as a *project* ([ADR 0004](adr/0004-a-release-can-be-a-branch.md)).
 - **Action** · something you can do with a release, such as Play or Open in Godot.
 - **Variant** · a named set of arguments or environment for an action. Three looks of one scene are one release with three variants.
 - **Project** · a git repository that a person added, to open its branches in an editor and send changes back. It stands next to releases ([ADR 0003](adr/0003-projects-are-git-checkouts.md)).

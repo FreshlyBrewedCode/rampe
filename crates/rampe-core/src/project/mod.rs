@@ -26,6 +26,7 @@ mod moving;
 mod names;
 mod news;
 mod open;
+mod release;
 mod send;
 mod swap;
 mod tree;
@@ -46,7 +47,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
 use crate::login::SearchPath;
-use crate::model::Id;
+use crate::model::{Id, is_commit};
 use crate::store::{ReleaseRef, Store};
 
 pub use address::Address;
@@ -56,12 +57,16 @@ pub use get::{Again, Got};
 pub use git::Patience;
 pub use news::NewCommit;
 pub use open::{HowToOpen, Offered, Opened, Opening};
+pub use release::{OpenedRelease, Standing, Whereabouts};
 pub use send::{LARGE, Sending, Sent};
 pub use tree::{Change, ChangeKind, Worktree, kept_text};
 pub use watch::{Pace, Seen, Watched, Watcher};
 
 use git::{Call, Git, text};
-use names::{Side, is_side};
+use names::Side;
+pub(crate) use names::is_side;
+use release::Known;
+pub(crate) use tree::some_of;
 use tree::{Record, Tree};
 
 const REMOTE: &str = "refs/remotes/origin/";
@@ -118,7 +123,8 @@ pub struct Branch {
     pub committed: Timestamp,
     /// Whether it has a worktree here.
     pub open: bool,
-    /// The newest verified release that was made from this commit.
+    /// The newest verified release that names this branch and is on it, or that was made from this
+    /// commit.
     pub release: Option<BranchRelease>,
 }
 
@@ -480,20 +486,7 @@ impl Projects {
         let format = "--format=%(refname)%00%(symref)%00%(objectname)%00%(committerdate:unix)%00%(authorname)%00%(subject)";
         let args = ["for-each-ref", "--sort=-committerdate", format, REMOTE];
         let out = call.run(args)?.or(Kind::Io, "list the branches")?;
-        let mut releases: BTreeMap<String, BranchRelease> = BTreeMap::new();
-        for source in self.store.all_trusted()? {
-            // The newest first. Of one that can't be read, there is just no title.
-            for release in source.releases().unwrap_or_default().releases {
-                let record = release.record();
-                if let Some(commit) = record.commit.as_ref().filter(|c| !c.dirty) {
-                    let made = BranchRelease {
-                        name: ReleaseRef::from(&release),
-                        title: record.title.clone(),
-                    };
-                    releases.entry(commit.id.clone()).or_insert(made);
-                }
-            }
-        }
+        let releases = Known::read(self)?;
         let open = self.open_branches(name)?;
         let mut branches = Vec::new();
         for line in out.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
@@ -522,7 +515,7 @@ impl Projects {
                 author: author.to_owned(),
                 committed: time.unwrap_or(Timestamp::UNIX_EPOCH),
                 open: open.iter().any(|open| open == branch),
-                release: releases.get(commit).cloned(),
+                release: releases.newest(&call, branch, commit)?,
             });
         }
         Ok(branches)
@@ -587,7 +580,10 @@ impl Projects {
         let record = Record::read(&self.tree_home(name, branch))?
             .ok_or_else(|| Error::not_found(format!("`{branch}` of `{name}` is not open here")))?;
         let refs = self.refs(name, patience)?;
-        tree::look(self, &project, &record, &refs, &mut None, patience)
+        let releases = Known::read(self)?;
+        tree::look(
+            self, &project, &record, &refs, &releases, &mut None, patience,
+        )
     }
 
     /// How all worktrees of a project are.
@@ -595,8 +591,23 @@ impl Projects {
         let project = self.get(name)?;
         let refs = self.refs(name, patience)?;
         let records = self.records(name)?;
-        let look = |record| tree::look(self, &project, record, &refs, &mut None, patience);
+        let releases = match records.is_empty() {
+            true => Known::default(),
+            false => Known::read(self)?,
+        };
+        let look = |record| {
+            tree::look(
+                self, &project, record, &refs, &releases, &mut None, patience,
+            )
+        };
         records.iter().map(look).collect()
+    }
+
+    /// The same for all projects.
+    pub fn all_worktrees(&self, patience: Patience<'_>) -> Result<Vec<Worktree>> {
+        let projects = self.list()?.into_iter();
+        let trees = projects.map(|project| self.worktrees(&project.name, patience));
+        Ok(trees.collect::<Result<Vec<_>>>()?.concat())
     }
 
     /// Removes a project with its clone and all worktrees, if all that was made in them was sent
@@ -696,6 +707,32 @@ impl Projects {
     }
 }
 
+/// What a branch is at in a repository that is no project, by the person's own settings for git
+/// alone. Nothing if it has no such branch.
+pub(crate) fn tip_at(
+    path: &SearchPath,
+    url: &str,
+    branch: &str,
+    patience: Patience<'_>,
+) -> Result<Option<String>> {
+    let git = Git::new(path.clone());
+    let call = git.nowhere(patience).with_remote(url);
+    let reference = format!("{HEADS}{branch}");
+    let args = [
+        "ls-remote",
+        "--quiet",
+        "--",
+        git::REMOTE_BY_NAME,
+        &reference,
+    ];
+    let out = call.over_network(args)?;
+    let out = text(&out.or(Kind::Unreachable, "ask the repository for the branch")?);
+    // It also names `x/refs/heads/main` if somebody asks for `refs/heads/main`.
+    let mut lines = out.lines().filter_map(|line| line.split_once('\t'));
+    let found = lines.find(|(commit, name)| *name == reference && is_commit(commit));
+    Ok(found.map(|(commit, _)| commit.to_owned()))
+}
+
 fn fetch(call: &Call<'_>) -> Result<()> {
     let args = [
         "fetch",
@@ -760,11 +797,6 @@ fn said_branches(said: &str) -> Vec<(String, String)> {
         Some((name.to_owned(), commit.to_owned()))
     };
     said.lines().filter_map(line).collect()
-}
-
-/// Whether this is the full name of a commit. What a release says there is only text.
-fn is_commit(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn not_open(project: &Project, branch: &str) -> Error {
@@ -867,20 +899,5 @@ mod tests {
         ];
         let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
         assert_eq!(settings_in(config), expected.into());
-    }
-
-    #[test]
-    fn a_commit_is_a_whole_hash() {
-        assert!(is_commit(&"0a".repeat(20)));
-        for bad in [
-            "",
-            "HEAD",
-            "--all",
-            "0a0a",
-            &"0A".repeat(20),
-            &"0g".repeat(20),
-        ] {
-            assert!(!is_commit(bad), "{bad}");
-        }
     }
 }

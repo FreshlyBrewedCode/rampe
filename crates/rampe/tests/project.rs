@@ -204,13 +204,20 @@ impl Scene {
         files
     }
 
-    /// Publishes what the agent has, into the store of the person.
+    /// Publishes a build of what the agent has, into the store of the person.
     fn publish(&self) -> String {
+        let release = self.publish_with(0, &["--no-branch"]);
+        assert!(release["checkout"].is_null(), "{release:#}");
+        release["release"].as_str().unwrap().to_owned()
+    }
+
+    #[track_caller]
+    fn publish_with(&self, code: i32, args: &[&str]) -> Value {
         if !self.path("store/keys").exists() {
             answer(0, &["key"], &mut self.rampe(&["key", "create"]));
         }
-        let release = answer(0, &["publish"], &mut self.rampe(&["publish"]));
-        release["release"].as_str().unwrap().to_owned()
+        let args = [&["publish"], args].concat();
+        answer(code, &args, &mut self.rampe(&args))
     }
 }
 
@@ -1083,6 +1090,18 @@ fn compiled_files_come_from_a_release_that_fits() {
             .contains("something else")
     );
 
+    // The nearest is one that the branch goes on from, and not the newest of all.
+    scene.git("agent", &["switch", "--quiet", "--detach", "main"]);
+    scene.write("agent/native/lib.txt", "engine elsewhere\n");
+    scene.commit("Elsewhere");
+    let elsewhere = scene.publish();
+    scene.git("agent", &["switch", "--quiet", "look"]);
+    let error = scene.fails(5, &args, "made from what this branch has in native");
+    assert!(
+        error.contains(&first) && !error.contains(&elsewhere),
+        "{error}"
+    );
+
     // One with changes that nobody has committed counts only while there is no other.
     scene.write("agent/world.txt", "not committed\n");
     let dirty = scene.publish();
@@ -1803,7 +1822,7 @@ fn what_is_saved_while_a_worktree_goes_stays() {
 }
 
 #[test]
-fn a_release_says_nothing_about_opening_a_branch() {
+fn a_release_without_its_branch_says_nothing_about_opening_one() {
     let scene = Scene::new();
     answer(0, &["key"], &mut scene.rampe(&["key", "create"]));
     let with = manifest(&library("bin/lib"));
@@ -1815,7 +1834,7 @@ fn a_release_says_nothing_about_opening_a_branch() {
         let release = answer(
             0,
             &["publish"],
-            &mut scene.rampe(&["publish", "--manifest", file]),
+            &mut scene.rampe(&["publish", "--no-branch", "--manifest", file]),
         );
         let id = release["release"].as_str().unwrap();
         let record = scene.read(&format!("store/releases/local/game/{id}/release.json"));
@@ -3288,4 +3307,1363 @@ fn work_survives_whatever_happens() {
     });
     // Or this shows less than it says.
     assert!(kills >= 5, "{kills}");
+}
+
+// Releases that are a branch
+
+/// What publishing with a branch says when it refuses, and nothing was published.
+#[track_caller]
+fn refuses(scene: &Scene, code: i32, words: &[&str]) {
+    let answer = scene.publish_with(code, &["--build"]);
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    for words in words {
+        assert!(message.contains(words), "{words}: {message}");
+    }
+    assert!(message.contains("--no-branch"), "{message}");
+    assert_eq!(releases(scene), 0);
+}
+
+fn releases(scene: &Scene) -> usize {
+    let list = answer(0, &["releases"], &mut scene.rampe(&["releases", "list"]));
+    list["releases"].as_array().unwrap().len()
+}
+
+impl Scene {
+    /// One that a person with the project can open as a branch, by its id.
+    #[track_caller]
+    fn release(&self) -> String {
+        let release = self.publish_with(0, &[]);
+        assert_eq!(release["format"], 4, "{release:#}");
+        release["release"].as_str().unwrap().to_owned()
+    }
+
+    #[track_caller]
+    fn open_release(&self, release: &str, script: &str) -> Value {
+        let args = ["open", "--release", release];
+        answer(0, &args, self.project(&args).env("DO", script))
+    }
+
+    fn standing(&self, release: &str) -> Value {
+        self.json(0, &["status", "--release", release])
+    }
+
+    fn head(&self, dir: &str) -> String {
+        self.git(dir, &["rev-parse", "HEAD"])
+    }
+}
+
+#[test]
+fn a_release_is_published_only_if_everybody_can_get_its_branch() {
+    let scene = Scene::new();
+    // Not pushed yet.
+    scene.write("agent/look.txt", "warmer\n");
+    scene.commit("Warmer");
+    refuses(
+        &scene,
+        2,
+        &["isn't on `look` at `origin`", "`git push origin look`"],
+    );
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+
+    // Something that isn't committed, also if git doesn't know it.
+    scene.write("agent/new.txt", "new\n");
+    let push = "`git push origin look`";
+    refuses(&scene, 2, &["not in the commit", "new.txt", push]);
+    fs::remove_file(scene.path("agent/new.txt")).unwrap();
+    scene.write("agent/world.txt", "other\n");
+    refuses(&scene, 2, &["not in the commit", "world.txt", push]);
+    scene.git("agent", &["checkout", "--quiet", "world.txt"]);
+
+    // On no branch.
+    scene.git("agent", &["checkout", "--quiet", "--detach"]);
+    refuses(
+        &scene,
+        2,
+        &[
+            "on no branch",
+            "git switch -c NAME",
+            "git push -u origin NAME",
+        ],
+    );
+
+    // One that is only here, and one with a name for the shell.
+    scene.git("agent", &["switch", "--quiet", "-c", "it's;new"]);
+    refuses(&scene, 2, &["`git push origin 'it'\\''s;new'`"]);
+    // On another branch at the remote is not on this one.
+    scene.git("agent", &["switch", "--quiet", "-c", "rampe/look/1"]);
+    refuses(&scene, 2, &["rampe/look/1", "git switch -c NAME"]);
+
+    // Somebody else has gone on, and nothing here says whether from this commit.
+    scene.git("agent", &["switch", "--quiet", "look"]);
+    let url = scene.path("game.git");
+    scene.git(
+        ".",
+        &[
+            "clone",
+            "--quiet",
+            "-b",
+            "look",
+            url.to_str().unwrap(),
+            "other",
+        ],
+    );
+    scene.git(
+        "other",
+        &["commit", "--quiet", "--allow-empty", "-m", "More"],
+    );
+    scene.git("other", &["push", "--quiet", "origin", "look"]);
+    refuses(&scene, 2, &["not here", "`git fetch origin look`"]);
+    scene.git("agent", &["fetch", "--quiet", "origin", "look"]);
+    scene.release();
+    // Rewritten, so that it isn't there any more.
+    scene.git(
+        "other",
+        &[
+            "commit",
+            "--quiet",
+            "--amend",
+            "--allow-empty",
+            "-m",
+            "Else",
+        ],
+    );
+    scene.git("other", &["reset", "--quiet", "--hard", "HEAD~2"]);
+    scene.git("other", &["push", "--quiet", "--force", "origin", "look"]);
+    let refused = scene.publish_with(2, &[]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("isn't on `look`"), "{message}");
+
+    // Away, and none at all.
+    scene.git("agent", &["push", "--quiet", "--force", "origin", "look"]);
+    fs::rename(&url, scene.path("away.git")).unwrap();
+    let refused = scene.publish_with(9, &[]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("can't be asked"), "{message}");
+    assert!(message.contains("--no-branch"), "{message}");
+    scene.git("agent", &["remote", "remove", "origin"]);
+    let refused = scene.publish_with(2, &[]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("has no remote"), "{message}");
+    assert_eq!(releases(&scene), 1);
+    // As before, for the rare case.
+    scene.write("agent/new.txt", "new\n");
+    let release = scene.publish_with(0, &["--no-branch"]);
+    assert_eq!(
+        (&release["format"], &release["checkout"]),
+        (&1.into(), &Value::Null)
+    );
+}
+
+#[test]
+fn an_address_that_can_have_a_login_in_it_is_left_out() {
+    let scene = Scene::new();
+    let real = scene.path("game.git");
+    let mut release = String::new();
+    for (url, says) in [
+        ("https://me:hunter2@example.invalid/game", None),
+        ("https://example.invalid/game?token=hunter2", None),
+        ("https://example.invalid/game#hunter2", None),
+        (
+            "https://example.invalid/game",
+            Some("https://example.invalid/game"),
+        ),
+    ] {
+        // The person's own settings lead to the repository.
+        scene.know(Some(&format!(
+            "[url \"{}\"]\ninsteadOf = \"{url}\"\n",
+            real.display()
+        )));
+        scene.git("agent", &["config", "remote.origin.url", url]);
+        let done = scene.publish_with(0, &[]);
+        assert_eq!(done["checkout"]["branch"], "look");
+        assert_eq!(done["checkout"]["repository"].as_str(), says, "{url}");
+        assert!(!done.to_string().contains("hunter2"), "{done:#}");
+        release = done["release"].as_str().unwrap().to_owned();
+    }
+    // Whoever has no project for it hears where it is from.
+    scene.json(0, &["remove", "game"]);
+    let standing = scene.standing(&release);
+    assert_eq!(standing["repository"], "https://example.invalid/game");
+    let text = scene.project(&["status", "--release", &release]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    let add = "`rampe project add https://example.invalid/game`";
+    assert!(text.contains(add), "{text}");
+}
+
+#[test]
+fn nothing_that_the_repository_names_is_started_for_publishing() {
+    let scene = Scene::new();
+    let ran = scene.path("ran");
+    let run = scene.path("run");
+    scene.write(
+        "run",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display()),
+    );
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = run.to_str().unwrap();
+    for (name, value) in [
+        ("core.sshCommand", run),
+        ("core.fsmonitor", run),
+        ("credential.helper", run),
+        ("remote.origin.uploadpack", run),
+    ] {
+        scene.git("agent", &["config", name, value]);
+    }
+    let release = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(release["checkout"]["branch"], "look");
+    assert!(!ran.exists());
+    // One that is a program is no address.
+    scene.git(
+        "agent",
+        &["config", "remote.origin.url", &format!("ext::{run}")],
+    );
+    let refused = scene.publish_with(9, &["--dry-run"]);
+    assert!(refused["error"]["message"].is_string(), "{refused:#}");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn what_an_earlier_release_has_is_not_built_again() {
+    let scene = Scene::new();
+    let target = target();
+    let other = if target == "linux-x86_64" {
+        "macos-arm64"
+    } else {
+        "linux-x86_64"
+    };
+    let more = format!(
+        "[[checkout.file]]\ntarget = \"{other}\"\nfrom = \"bin/lib\"\nto = \"bin/lib\"\nmade_from = [\"native\"]\n\
+         [build.{other}]\ncommand = [\"sh\", \"build.sh\"]\noutput = \"out\"\n"
+    );
+    let both = manifest(&(library("bin/lib") + &more));
+    let runs = format!(
+        "run.{other}.command = [\"app\"]\n[checkout]\nopen.{other}.command = [\"tools/edit\"]\n"
+    );
+    scene.write("agent/rampe.toml", &both.replace("[checkout]\n", &runs));
+    scene.push("The library");
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["builds"].as_array().unwrap().len(), 2);
+    let why = plan["checkout_files"][0]["why"].as_str().unwrap();
+    assert!(why.contains("no release has a build for"), "{why}");
+    let first = scene.publish_with(0, &[]);
+    let first_id = first["release"].as_str().unwrap();
+    assert_eq!(first["payloads"].as_array().unwrap().len(), 2);
+    assert_eq!(first["checkout"]["branch"], "look");
+    // A directory on this computer says nothing to anybody else.
+    assert_eq!(first["checkout"]["repository"], Value::Null);
+
+    // Something else changes.
+    scene.write("agent/world.txt", "other\n");
+    scene.push("The world");
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["builds"], serde_json::json!([]));
+    fs::remove_file(scene.path("agent/build.sh")).unwrap();
+    scene.push("Nobody can build it");
+    let mut text = scene.rampe(&["publish", "--title", "Try the world"]);
+    let text = text.output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    for words in [
+        "nothing was built",
+        &format!("is in game/{first_id}"),
+        "rampe project open --release game/",
+        "`rampe/look/…`",
+        "`git fetch`",
+        "Go on in `look`",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    let second = scene.release();
+    let shown = answer(
+        0,
+        &["show"],
+        &mut scene.rampe(&["releases", "show", &second]),
+    );
+    assert_eq!(shown["payloads"], serde_json::json!([]));
+    assert_eq!(shown["actions"], serde_json::json!([]));
+    assert_eq!(shown["state"], "only-branch");
+    // It has what the first one has, also through the second.
+    let opened = scene.open_release(&second, "cat bin/lib");
+    assert_eq!(opened["files"]["bin/lib"]["release"]["release"], first_id);
+    assert_eq!(opened["files"]["bin/lib"]["fit"], "same");
+
+    // What it is made from has changed, and there is no way to build it.
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.push("Native");
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(
+        plan["checkout_files"][0]["changed"],
+        serde_json::json!(["native"])
+    );
+    let why = plan["checkout_files"][0]["why"].as_str().unwrap();
+    assert_eq!(why, format!("`native` has changed since game/{first_id}"));
+    scene.publish_with(6, &[]);
+    scene.git(
+        "agent",
+        &["checkout", "--quiet", "HEAD~2", "--", "build.sh"],
+    );
+    scene.push("Build it again");
+    let third = scene.publish_with(0, &[]);
+    assert_eq!(third["payloads"].as_array().unwrap().len(), 2);
+
+    // Somebody wants builds, and one of a platform.
+    assert_eq!(
+        scene.publish_with(0, &["--dry-run"])["builds"],
+        serde_json::json!([])
+    );
+    let plan = scene.publish_with(0, &["--dry-run", "--build"]);
+    assert_eq!(plan["builds"].as_array().unwrap().len(), 2);
+    let plan = scene.publish_with(0, &["--dry-run", "--target", &target]);
+    assert_eq!(plan["builds"].as_array().unwrap().len(), 1);
+
+    // A build that doesn't leave the file is no use to whoever opens the branch.
+    scene.write(
+        "agent/build.sh",
+        "rm -rf out; mkdir out; echo app > out/app; chmod +x out/app\n",
+    );
+    scene.push("No library");
+    let refused = scene.publish_with(2, &["--build"]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("[[checkout.file]]"), "{message}");
+
+    // The files of the third are gone.
+    let id = third["release"].as_str().unwrap();
+    answer(
+        0,
+        &["remove"],
+        &mut scene.rampe(&["releases", "remove", id]),
+    );
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["builds"].as_array().unwrap().len(), 2);
+}
+
+/// The command and what the manifest says about the file count like the files that it is made from.
+#[test]
+fn a_changed_build_is_noticed_and_reaches_the_folder() {
+    let scene = Scene::new();
+    let lib = format!("{}/bin/lib", scene.tree("look"));
+    let script = "mkdir -p out/bin; echo \"$(cat native/lib.txt) $1\" > out/bin/lib; cp build.sh out/app; chmod +x out/app\n";
+    scene.write("agent/build.sh", script);
+    let with = |command: &str, files: &str| {
+        let manifest = manifest(files);
+        let build = format!("command = [\"sh\", \"build.sh\", \"{command}\"]");
+        manifest.replace("command = [\"sh\", \"build.sh\"]", &build)
+    };
+    let files = library("bin/lib");
+    scene.write("agent/rampe.toml", &with("debug", &files));
+    scene.push("The library");
+    let first = scene.release();
+    scene.open_release(&first, "true");
+    assert_eq!(scene.read(&lib), "engine one debug\n");
+    let why = |words: &str| {
+        let plan = scene.publish_with(0, &["--dry-run"]);
+        let why = plan["checkout_files"][0]["why"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(why.contains(words), "{words}: {plan:#}");
+        assert_eq!(plan["builds"].as_array().unwrap().len(), 1);
+    };
+
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("Build it as a release");
+    why(&format!(
+        "`[build.{}]` has changed since game/{first}",
+        target()
+    ));
+    let second = scene.release();
+    let opened = scene.open_release(&second, "true");
+    assert_eq!(
+        opened["files"]["bin/lib"]["release"]["release"],
+        second.as_str()
+    );
+    assert_eq!(scene.read(&lib), "engine one release\n");
+
+    // Something else in the manifest makes no other file.
+    let text = with("release", &files).replace("name = \"Game\"", "name = \"Another name\"");
+    scene.write("agent/rampe.toml", &text);
+    scene.push("Another name");
+    let third = scene.publish_with(0, &[]);
+    assert_eq!(third["payloads"], serde_json::json!([]));
+    let third = third["release"].as_str().unwrap();
+
+    // One who never opened the second one gets its file with the third.
+    scene.json(0, &["close", "game", "look"]);
+    scene.git("agent", &["branch", "--quiet", "before", "HEAD~2"]);
+    scene.git(
+        "agent",
+        &["push", "--quiet", "--force", "origin", "before:look"],
+    );
+    scene.open_release(&first, "true");
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+    assert_eq!(scene.read(&lib), "engine one debug\n");
+    let opened = scene.open_release(third, "true");
+    assert_eq!(
+        opened["files"]["bin/lib"]["release"]["release"],
+        second.as_str()
+    );
+    assert_eq!(scene.read(&lib), "engine one release\n");
+
+    // What the file is made from is in another place, or there is more of it.
+    let more = files.replace("[\"native\"]", "[\"native\", \"build.sh\"]");
+    scene.write("agent/rampe.toml", &with("release", &more));
+    scene.push("The script counts too");
+    why(&format!(
+        "the `[[checkout.file]]` for `bin/lib` has changed since game/{second}"
+    ));
+
+    // Nobody can say what a manifest means that can't be read.
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("As before");
+    assert_eq!(
+        scene.publish_with(0, &["--dry-run"])["builds"],
+        serde_json::json!([])
+    );
+    scene.write("agent/rampe.toml", "[app]\nsomething = \"else\"\n");
+    scene.push("For another Rampe");
+    let strange = scene.head("agent");
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("As before again");
+    for release in [&first, &second] {
+        scene.sign_changed(release, |r| r["commit"]["id"] = strange.clone().into());
+    }
+    why("nobody can read the rampe.toml of game/");
+}
+
+/// `--build` is the way out for an agent whose manifest doesn't name all that the file is made
+/// from.
+#[test]
+fn a_release_brings_the_file_of_its_own_build() {
+    let scene = Scene::new();
+    let lib = format!("{}/bin/lib", scene.tree("look"));
+    let build = scene.read("agent/build.sh");
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    scene.open_release(&first, "true");
+    assert_eq!(scene.read(&lib), "engine one\n");
+    scene.write("agent/build.sh", &(build + "echo another > out/bin/lib\n"));
+    scene.push("Another script");
+    // Nobody can see that here.
+    assert_eq!(
+        scene.publish_with(0, &["--dry-run"])["builds"],
+        serde_json::json!([])
+    );
+    let second = scene.publish_with(0, &["--build"]);
+    let second = second["release"].as_str().unwrap();
+    let from = |opened: &Value| opened["files"]["bin/lib"]["release"]["release"].clone();
+    let opened = scene.open_release(second, "true");
+    assert_eq!(
+        (&opened["done"], from(&opened)),
+        (&"moved".into(), second.into())
+    );
+    assert_eq!(scene.read(&lib), "another\n");
+    // The folder stays at the second one, so its file does too.
+    let opened = scene.open_release(&first, "true");
+    assert_eq!(
+        (&opened["done"], from(&opened)),
+        (&"unchanged".into(), second.into())
+    );
+    // As a branch it gets the newest.
+    fs::remove_file(scene.path(&lib)).unwrap();
+    assert_eq!(from(&scene.open("look", "true")), second);
+    assert_eq!(scene.read(&lib), "another\n");
+    // One that the person has put there stays.
+    scene.write(&lib, "mine\n");
+    let opened = scene.open_release(second, "true");
+    assert!(
+        opened["remarks"][0]
+            .as_str()
+            .unwrap()
+            .contains("so it stays")
+    );
+    assert_eq!(scene.read(&lib), "mine\n");
+}
+
+/// It would be in the build, and the release would say that it is that of the commit. Every later
+/// one would take the compiled file from it.
+#[test]
+fn what_somebody_changes_during_the_build_is_said() {
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    let build = scene.read("agent/build.sh");
+    let during = scene.path("during");
+    let script = format!("{build}. '{}'\n", during.display());
+    scene.write("agent/build.sh", &script);
+    scene.push("The library");
+    for (what, words) in [
+        ("echo edited > native/lib.txt", "native/lib.txt"),
+        ("echo new > native/new.txt", "native/new.txt"),
+        (
+            "git -c user.name=A -c user.email=a@example.com commit -q --allow-empty -m More",
+            "committed or switched",
+        ),
+    ] {
+        scene.write("during", what);
+        let refused = scene.publish_with(2, &[]);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(words), "{message}");
+        assert!(message.contains("nothing was published"), "{message}");
+        assert_eq!(releases(&scene), 0);
+        scene.git("agent", &["reset", "--quiet", "--hard", "origin/look"]);
+        scene.git("agent", &["clean", "--quiet", "-fd"]);
+    }
+    // Without the branch it is published and says so, and nobody takes the file from it.
+    scene.write("during", "echo edited > native/lib.txt");
+    let dirty = scene.publish_with(0, &["--no-branch"]);
+    assert_eq!(dirty["commit"]["dirty"], true);
+    let version = dirty["version"].as_str().unwrap();
+    assert!(version.ends_with("+changes"), "{version}");
+    scene.git("agent", &["checkout", "--quiet", "native"]);
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["checkout_files"][0]["release"], Value::Null);
+    // What the build leaves is no change, also if git doesn't ignore it.
+    scene.write("during", "true");
+    scene.write("agent/.gitignore", "bin/\n*.cache\n");
+    fs::remove_dir_all(scene.path("agent/out")).unwrap();
+    scene.push("Nothing is ignored");
+    scene.release();
+}
+
+/// Whoever opens the branch compares the commits, and can't with one that they can't get.
+#[test]
+fn a_build_whose_commit_was_never_pushed_is_no_use_to_others() {
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    // Something goes on beside the branch, and never leaves the agent's computer.
+    scene.git("agent", &["switch", "--quiet", "-c", "own"]);
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.git("agent", &["commit", "--quiet", "-am", "Native"]);
+    let own = scene.publish_with(0, &["--no-branch"]);
+    let own = own["release"].as_str().unwrap();
+    // The same change comes to the branch as another commit.
+    scene.git("agent", &["switch", "--quiet", "look"]);
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.write("agent/world.txt", "other\n");
+    scene.push("Native and the world");
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    let why = plan["checkout_files"][0]["why"].as_str().unwrap();
+    let words = "its commit is on no branch at the remote";
+    assert!(why.contains(words) && why.contains(own), "{why}");
+    assert_eq!(plan["builds"].as_array().unwrap().len(), 1);
+    // Once it is there, it counts, also if it is on another branch.
+    scene.git("agent", &["push", "--quiet", "origin", "own"]);
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    assert_eq!(plan["checkout_files"][0]["release"]["release"], own);
+    let release = scene.release();
+    let opened = scene.open_release(&release, "cat bin/lib");
+    assert_eq!(opened["files"]["bin/lib"]["release"]["release"], own);
+    assert_eq!(opened["files"]["bin/lib"]["fit"], "same");
+}
+
+#[test]
+fn a_release_opens_at_its_commit_and_not_at_the_tip() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.write("agent/look.txt", "one\n");
+    scene.push("One");
+    let first = scene.release();
+    let first_commit = scene.head("agent");
+    scene.write("agent/look.txt", "two\n");
+    scene.push("Two");
+    let second = scene.release();
+    let second_commit = scene.head("agent");
+    scene.write("agent/look.txt", "half done\n");
+    scene.push("Half done");
+
+    // Without a folder.
+    let standing = scene.standing(&first);
+    assert_eq!(standing["commit"], "not-here");
+    assert_eq!(standing["project"], "game");
+    let opened = scene.open_release(&first, "true");
+    assert_eq!(
+        (&opened["done"], &opened["branch"]),
+        (&"made".into(), &"look".into())
+    );
+    assert_eq!(opened["side"], "rampe/look/1");
+    assert_eq!(scene.head(&tree), first_commit);
+    assert_eq!((&opened["new"], &opened["own"]), (&2.into(), &0.into()));
+    assert_eq!(opened["release"]["release"], first.as_str());
+    let standing = scene.standing(&second);
+    assert_eq!(
+        (&standing["commit"], &standing["brings"]),
+        (&"on-branch".into(), &1.into())
+    );
+    assert_eq!(standing["label"], "Open in the editor");
+    assert_eq!(standing["worktree"]["branch"], "look");
+
+    // With one that is behind it.
+    let opened = scene.open_release(&second, "true");
+    assert_eq!(opened["done"], "moved");
+    assert_eq!(scene.head(&tree), second_commit);
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "two\n");
+    assert_eq!(opened["release"]["release"], second.as_str());
+    assert_eq!(scene.standing(&second)["brings"], 0);
+    // With one that has it already, whatever is in it and whatever is new.
+    for release in [&first, &second] {
+        let opened = scene.open_release(release, "echo mine > mine.txt");
+        assert_eq!(opened["done"], "unchanged");
+        assert_eq!(scene.head(&tree), second_commit);
+        assert_eq!(opened["changed"].as_array().unwrap().len(), 1);
+    }
+
+    // The next one has to wait for what isn't sent.
+    let third = scene.release();
+    let third_commit = scene.head("agent");
+    let open = ["open", "--release", &third];
+    scene.fails(8, &open, "mine.txt");
+    assert_eq!(scene.head(&tree), second_commit);
+    let standing = scene.standing(&third);
+    assert_eq!(standing["worktree"]["changed"][0]["path"], "mine.txt");
+    scene.json(0, &["send", "game", "look"]);
+    let opened = scene.open_release(&third, "true");
+    assert_eq!(opened["done"], "merged");
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "half done\n");
+    assert_eq!(scene.read(&format!("{tree}/mine.txt")), "mine\n");
+    scene.git(
+        &tree,
+        &["merge-base", "--is-ancestor", &third_commit, "HEAD"],
+    );
+
+    // A list of branches says what a release said about them, also behind the tip.
+    scene.write("agent/look.txt", "later\n");
+    scene.push("Bookkeeping");
+    let branches = scene.json(0, &["branches", "game"]);
+    let branches = branches["branches"].as_array().unwrap();
+    let look = branches.iter().find(|b| b["branch"] == "look").unwrap();
+    assert_eq!(look["release"]["release"], third.as_str());
+    let main = branches.iter().find(|b| b["branch"] == "main").unwrap();
+    assert_eq!(main["release"], Value::Null);
+}
+
+#[test]
+fn a_release_that_conflicts_or_was_left_behind_changes_nothing() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let release = scene.release();
+    let before = (scene.head(&tree), scene.files(&tree));
+    let open = ["open", "--release", &release];
+    let answer = scene.json(8, &open);
+    assert_eq!(answer["done"], "conflict");
+    assert_eq!(answer["files"], serde_json::json!(["look.txt"]));
+    assert_eq!((scene.head(&tree), scene.files(&tree)), before);
+    let text = scene.project(&open).output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("rampe project again game look"), "{text}");
+    scene.json(0, &["again", "game", "look"]);
+    assert_eq!(scene.open_release(&release, "true")["done"], "unchanged");
+
+    // The branch goes on without it.
+    scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    scene.write("agent/look.txt", "another\n");
+    scene.push("Another");
+    let open_now = "`rampe project again game look`";
+    let said = scene.fails(5, &open, "doesn't have the commit");
+    assert!(said.contains(open_now), "{said}");
+    assert_eq!(scene.standing(&release)["commit"], "not-on-branch");
+    // One of the new branch, with commits of the person on the old one.
+    scene.write(&format!("{tree}/mine.txt"), "mine\n");
+    scene.json(0, &["send", "game", "look"]);
+    let release = scene.release();
+    let before = (scene.head(&tree), scene.files(&tree));
+    let open = ["open", "--release", &release];
+    assert_eq!(scene.json(8, &open)["done"], "rewritten");
+    assert_eq!((scene.head(&tree), scene.files(&tree)), before);
+    scene.json(0, &["again", "game", "look"]);
+    let opened = scene.open_release(&release, "true");
+    assert_eq!(
+        (&opened["done"], &opened["side"]),
+        (&"unchanged".into(), &"rampe/look/3".into())
+    );
+}
+
+#[test]
+fn a_release_waits_for_the_program_only_if_it_brings_something() {
+    let scene = Scene::new();
+    let old = scene.release();
+    scene.open("look", "true");
+    scene.write("agent/look.txt", "new\n");
+    scene.push("New");
+    let new = scene.release();
+    let mut editor = scene.project(&["open", "game", "look"]);
+    let gate = scene.path("gate");
+    let wait = format!("while ! test -e '{}'; do sleep 0.05; done", gate.display());
+    let mut editor = editor
+        .env("DO", wait)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("it runs", || scene.status("look")["running"] == true);
+    scene.fails(8, &["open", "--release", &new], "Close it first");
+    scene.fails(8, &["open", "--release", &old], "open already");
+    fs::write(&gate, "").unwrap();
+    editor.wait().unwrap();
+    assert_eq!(scene.open_release(&new, "true")["done"], "moved");
+}
+
+#[test]
+fn a_release_adds_no_trust_and_no_project() {
+    let scene = Scene::new();
+    let url = scene.path("game.git").to_str().unwrap().to_owned();
+    // Before the person has the commit, and with the remote away.
+    scene.write("agent/look.txt", "one\n");
+    scene.push("One");
+    let release = scene.release();
+    let open = ["open", "--release", &release];
+    fs::rename(&url, scene.path("away.git")).unwrap();
+    scene.fails(9, &open, "game.git");
+    fs::rename(scene.path("away.git"), &url).unwrap();
+
+    // Without the project.
+    scene.json(0, &["remove", "game"]);
+    let said = scene.fails(3, &open, "no project on this computer");
+    assert!(said.contains("rampe project add"), "{said}");
+    assert_eq!(scene.standing(&release)["commit"], "no-project");
+    assert_eq!(scene.json(0, &["list"])["projects"], serde_json::json!([]));
+
+    // Another repository with the same app.
+    scene.git(
+        ".",
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            "--single-branch",
+            &url,
+            "fork.git",
+        ],
+    );
+    let fork = scene.path("fork.git");
+    scene.json(0, &["add", fork.to_str().unwrap(), "--yes"]);
+    scene.fails(5, &open, "has the commit");
+    assert_eq!(scene.standing(&release)["commit"], "not-here");
+    // The same with another commit on a branch with this name.
+    scene.git(
+        "agent",
+        &["push", "--quiet", fork.to_str().unwrap(), "main:look"],
+    );
+    scene.fails(5, &open, "has the commit");
+    // It has the commit, and only on a side branch, which anybody can have filled.
+    scene.git(
+        "agent",
+        &[
+            "push",
+            "--quiet",
+            fork.to_str().unwrap(),
+            "look:rampe/look/1",
+        ],
+    );
+    scene.fails(
+        5,
+        &open,
+        "`look` at the remote of `fork` doesn't have the commit",
+    );
+    scene.git("fork.git", &["branch", "-D", "look"]);
+    scene.fails(
+        5,
+        &open,
+        "on no branch at the remote of `fork` that people work on",
+    );
+    assert_eq!(scene.standing(&release)["commit"], "on-no-branch");
+    scene.git("fork.git", &["tag", "v1", "rampe/look/1"]);
+    scene.fails(5, &open, "on no branch");
+    assert!(!scene.path("home/Rampe/fork/look").exists());
+
+    // The one that it is from is found next to it.
+    scene.json(0, &["add", &url, "--yes"]);
+    let opened = scene.open_release(&release, "true");
+    assert_eq!(opened["project"], "game");
+    // The branch is removed after its merge.
+    scene.json(0, &["close", "game", "look"]);
+    scene.git("agent", &["push", "--quiet", "origin", "look:main"]);
+    scene.git("agent", &["push", "--quiet", "origin", ":look"]);
+    let opened = scene.open_release(&release, "true");
+    assert_eq!(
+        (&opened["project"], &opened["gone"]),
+        (&"game".into(), &true.into())
+    );
+    assert_eq!(opened["branch"], "look");
+}
+
+/// Many repositories merge like this. The commit is on no branch then, and the folder is still
+/// there with what the person has in it.
+#[test]
+fn a_folder_of_a_squashed_branch_is_named_and_opens() {
+    let scene = Scene::new();
+    let release = scene.release();
+    let commit = scene.head("agent");
+    scene.open_release(&release, "echo mine > mine.txt");
+    assert_eq!(scene.standing(&release)["in_folder"], true);
+    let squash = |message: &str| {
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git("agent", &["merge", "--quiet", "--squash", "look"]);
+        scene.push(message);
+        scene.git("agent", &["push", "--quiet", "origin", ":look"]);
+    };
+    squash("Warmer light, squashed");
+    let open = ["open", "--release", &release];
+    let said = scene.fails(5, &open, "on no branch at the remote of `game`");
+    assert!(said.contains("`rampe project open game look`"), "{said}");
+    let standing = scene.standing(&release);
+    assert_eq!(standing["commit"], "on-no-branch");
+    assert_eq!(standing["in_folder"], true);
+    let text = scene.project(&["status", "--release", &release]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    assert!(text.contains("`rampe project open game look`"), "{text}");
+    // And that works, with everything that wasn't sent.
+    let opened = scene.open("look", "cat mine.txt");
+    assert_eq!(opened["commit"], commit.as_str());
+    assert_eq!(opened["changed"][0]["path"], "mine.txt");
+
+    // Without the folder nobody is sent there.
+    scene.json(0, &["send", "game", "look"]);
+    scene.json(0, &["close", "game", "look"]);
+    let said = scene.fails(5, &open, "on no branch at the remote of `game`");
+    assert!(!said.contains("rampe project open"), "{said}");
+    assert_eq!(scene.standing(&release)["in_folder"], false);
+}
+
+/// `again` starts where the branch is, and there is none any more.
+#[test]
+fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
+    for is_sent in [true, false] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "echo mine > mine.txt");
+        scene.json(0, &["send", "game", "look"]);
+        if !is_sent {
+            scene.write(&format!("{tree}/more.txt"), "more\n");
+            scene.git(&tree, &["add", "more.txt"]);
+            scene.git(&tree, &["commit", "--quiet", "-m", "By hand"]);
+        }
+        scene.git("agent", &["reset", "--quiet", "--hard", "main"]);
+        scene.write("agent/look.txt", "another\n");
+        scene.push("Another");
+        let release = scene.release();
+        let commit = scene.head("agent");
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git(
+            "agent",
+            &["merge", "--quiet", "--no-ff", "-m", "Merge", "look"],
+        );
+        scene.git("agent", &["push", "--quiet", "origin", "main", ":look"]);
+
+        let open = ["open", "--release", &release];
+        let before = (scene.head(&tree), scene.files(&tree));
+        let text = scene.project(&open).output().unwrap();
+        assert_eq!(text.status.code(), Some(8));
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert_eq!((scene.head(&tree), scene.files(&tree)), before);
+        assert!(!text.contains("rampe project again"), "{text}");
+        assert_eq!(text.contains("`rampe project send game look`"), !is_sent);
+        assert!(text.contains("`rampe project close game look`"), "{text}");
+        let answer = scene.json(8, &open);
+        assert_eq!(
+            (&answer["done"], &answer["gone"]),
+            (&"rewritten".into(), &true.into())
+        );
+        // What it says works.
+        if !is_sent {
+            scene.json(0, &["send", "game", "look"]);
+        }
+        scene.json(0, &["close", "game", "look"]);
+        let opened = scene.open_release(&release, "true");
+        assert_eq!(opened["done"], "made");
+        assert_eq!(scene.head(&tree), commit);
+        let side = scene.git("game.git", &["show", "rampe/look/1:mine.txt"]);
+        assert_eq!(side, "mine");
+    }
+}
+
+impl Scene {
+    /// Changes a record and signs it again with the key that the person trusts, as a publisher
+    /// could who isn't Rampe.
+    fn sign_changed(&self, release: &str, change: impl FnOnce(&mut Value)) {
+        use ed25519_dalek::Signer;
+        let dir = self.path(&format!("store/releases/local/game/{release}"));
+        let record = fs::read(dir.join("release.json")).unwrap();
+        let mut record: Value = serde_json::from_slice(&record).unwrap();
+        change(&mut record);
+        let app = record["app"]["id"].as_str().unwrap().to_owned();
+        let record = record.to_string();
+        let key = self.read("store/keys/publish.key");
+        let (_, seed) = key.trim().rsplit_once(':').unwrap();
+        let seed: [u8; 32] = hex::decode(seed).unwrap().try_into().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let signature = key.sign(format!("rampe release v1\0{record}").as_bytes());
+        let shown = answer(0, &["key"], &mut self.rampe(&["key", "show"]));
+        let signature = serde_json::json!({
+            "key": shown["id"], "signature": hex::encode(signature.to_bytes())
+        });
+        let dir = format!("store/releases/local/{app}/{release}");
+        self.write(&format!("{dir}/release.json"), &record);
+        self.write(&format!("{dir}/release.sig"), &signature.to_string());
+    }
+}
+
+#[test]
+fn a_record_that_lies_opens_nothing() {
+    let scene = Scene::new();
+    let release = scene.release();
+    let commit = scene.head("agent");
+    let open = ["open", "--release", &release];
+    // Nobody has this commit.
+    scene.sign_changed(&release, |r| r["commit"]["id"] = "ab".repeat(20).into());
+    scene.fails(5, &open, "has the commit abababab");
+    // It is there, on another branch.
+    let other = scene.git("agent", &["rev-parse", "main"]);
+    scene.git("agent", &["switch", "--quiet", "main"]);
+    scene.write("agent/world.txt", "main\n");
+    scene.push("Only on main");
+    let on_main = scene.head("agent");
+    scene.sign_changed(&release, |r| r["commit"]["id"] = on_main.clone().into());
+    scene.fails(
+        5,
+        &open,
+        "`look` at the remote of `game` doesn't have the commit",
+    );
+    // An older one of both branches is on this one too.
+    scene.sign_changed(&release, |r| r["commit"]["id"] = other.clone().into());
+    assert_eq!(scene.standing(&release)["commit"], "on-branch");
+
+    // Names that git, a shell or a disk would take for something else.
+    for name in [
+        "",
+        "HEAD",
+        "--upload-pack=touch x",
+        "-f",
+        "look:main",
+        "../look",
+        "/look",
+        "look/",
+        "look//x",
+        "look..main",
+        "look@{1}",
+        "@",
+        "look^",
+        "look~1",
+        "look*",
+        "look x",
+        "look\n",
+        "look.lock",
+        ".look",
+        "look\\main",
+        "rampe",
+        "rampe/look/1",
+        "look\u{202e}",
+    ] {
+        scene.sign_changed(&release, |r| r["checkout"]["branch"] = name.into());
+        let answer = scene.json(4, &open);
+        assert_eq!(answer["error"]["kind"], "refused", "{name:?}: {answer:#}");
+    }
+    // Names that are only unusual are data and no more.
+    for name in [
+        "refs/heads/look",
+        "refs/remotes/origin/look",
+        "origin/look",
+        "+x",
+        "$(id)",
+    ] {
+        scene.sign_changed(&release, |r| {
+            r["checkout"]["branch"] = name.into();
+            r["commit"]["id"] = "ab".repeat(20).into();
+        });
+        let answer = scene.json(5, &open);
+        assert!(answer["error"]["message"].is_string(), "{answer:#}");
+    }
+
+    // An address in a record is text. Nobody asks it for anything.
+    for (url, code) in [
+        ("https://127.0.0.1:1/x/game", 5),
+        ("ext::sh -c id", 4),
+        ("https://token@127.0.0.1/x/game", 4),
+        ("/etc", 4),
+    ] {
+        scene.sign_changed(&release, |r| {
+            r["checkout"] = serde_json::json!({"branch": "look", "repository": url});
+            r["commit"]["id"] = "ab".repeat(20).into();
+        });
+        let answer = scene.json(code, &open);
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("127.0.0.1:1"), "{message}");
+    }
+
+    // Another app, from a repository that has both.
+    scene.sign_changed(&release, |r| {
+        r["checkout"] = serde_json::json!({"branch": "look"});
+        r["commit"]["id"] = commit.clone().into();
+        r["app"]["id"] = "other".into();
+    });
+    let open = ["open", "--release", &format!("other/{release}")];
+    scene.fails(3, &open, "no project on this computer is about this app");
+    let text = scene.read("agent/rampe.toml");
+    let text = text.replace("id = \"game\"", "id = \"other\"");
+    scene.write("agent/rampe.toml", &text);
+    scene.push("Main is another app now");
+    scene.json(0, &["branches", "game"]);
+    scene.fails(5, &open, "is about the app `game` and not `other`");
+    assert!(!scene.path("home/Rampe").exists());
+}
+
+#[test]
+fn opening_a_release_that_is_killed_before_a_step_loses_nothing() {
+    opening_a_release_is_killed("before");
+}
+
+#[test]
+fn opening_a_release_that_is_killed_after_a_step_loses_nothing() {
+    opening_a_release_is_killed("after");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn opening_a_release_that_is_killed_in_the_middle_loses_nothing() {
+    opening_a_release_is_killed("middle");
+}
+
+fn opening_a_release_is_killed(kind: &str) {
+    let mut step = 1;
+    loop {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "true");
+        scene.write(
+            "agent/world.txt",
+            "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+        );
+        scene.write("agent/deep/new.txt", "new\n");
+        fs::remove_file(scene.path("agent/old.txt")).unwrap();
+        scene.push("The release");
+        let release = scene.release();
+        let commit = scene.head("agent");
+        scene.write("agent/world.txt", "half done\n");
+        scene.push("Half done");
+        let was_killed = scene.kill_at(step, kind, &["open", "--release", &release]);
+        // Whatever it was in the middle of, the same command goes on.
+        let opened = scene.open_release(&release, "true");
+        assert_eq!(scene.head(&tree), commit, "{kind} {step}");
+        assert_eq!(opened["changed"], serde_json::json!([]), "{kind} {step}");
+        assert_eq!(opened["trouble"], Value::Null, "{kind} {step}");
+        assert_eq!((&opened["own"], &opened["new"]), (&0.into(), &1.into()));
+        assert_eq!(scene.read(&format!("{tree}/deep/new.txt")), "new\n");
+        assert!(!scene.path(&format!("{tree}/old.txt")).exists());
+        assert!(!scene.stage("look").exists(), "{kind} {step}");
+        if !was_killed {
+            assert!(step > 3, "{kind} was never killed");
+            break;
+        }
+        step += 1;
+    }
+}
+
+#[test]
+fn a_release_without_a_build_is_answered_everywhere() {
+    let scene = Scene::new();
+    let release = scene.release();
+    let name = format!("game/{release}");
+    let way = format!("rampe project open --release {name}");
+    for args in [
+        &["run", "game"][..],
+        &["run", "game", &release],
+        &["run", "game", &release, "--fetch"],
+        &["fetch", &release],
+        &["build", &release],
+    ] {
+        let answer = answer(5, args, &mut scene.rampe(args));
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("rampe project open --release"),
+            "{args:?}: {message}"
+        );
+        assert!(!message.contains("expired"), "{message}");
+    }
+    let refused = scene.rampe(&["run", "game", &release]).output().unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(&way));
+    for args in [
+        &["fetch", &release, "--source"][..],
+        &["releases", "unpack", &release, "unpacked"],
+    ] {
+        let output = scene.rampe(args).output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && !errors.contains("panicked"),
+            "{errors}"
+        );
+        assert!(!errors.contains("expired"), "{errors}");
+    }
+    for args in [
+        &["releases", "verify"][..],
+        &["releases", "pin", &release],
+        &["storage", "show"],
+        &["storage", "clean"],
+        &["releases", "list"],
+        &["releases", "show", &release],
+    ] {
+        let output = scene.rampe(args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            !text.contains("expired") && !text.contains("not here"),
+            "{args:?}: {text}"
+        );
+    }
+    let exported = scene.path("exported");
+    let export = ["releases", "export", &release, exported.to_str().unwrap()];
+    answer(0, &export, &mut scene.rampe(&export));
+    let mut files: Vec<_> = fs::read_dir(&exported)
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["release.json", "release.sig"]);
+}
+
+#[test]
+fn cleanup_keeps_the_build_that_a_branch_needs() {
+    let scene = Scene::new();
+    let blobs = || fs::read_dir(scene.path("store/blobs")).unwrap().count();
+    let clean = || {
+        let cleaned = answer(0, &["clean"], &mut scene.rampe(&["storage", "clean"]));
+        let all = cleaned["releases"].as_array().unwrap().clone();
+        move |id: &str| {
+            let one = all.iter().find(|r| r["release"] == id)?;
+            let detail = one["detail"].as_str().or(one["reason"].as_str());
+            Some((one["keep"] == true, detail.unwrap().to_owned()))
+        }
+    };
+    let policy = [
+        "storage",
+        "policy",
+        "--keep-newest",
+        "1",
+        "--keep-days",
+        "0",
+    ];
+    answer(0, &policy, &mut scene.rampe(&policy));
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    scene.git("agent", &["branch", "--quiet", "old"]);
+    let first = scene.release();
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.push("Native");
+    let second = scene.release();
+    assert_eq!(blobs(), 2);
+    scene.git("agent", &["switch", "--quiet", "old"]);
+    scene.write("agent/look.txt", "with the old engine\n");
+    scene.push("Old");
+    let old = scene.release();
+    // The newest build stays, and the one that the newest release is opened with.
+    let cleaned = clean();
+    assert_eq!(cleaned(&first), Some((true, "needed".to_owned())));
+    assert_eq!(cleaned(&second), Some((true, "newest".to_owned())));
+    assert_eq!(cleaned(&old), None);
+    assert_eq!(blobs(), 2);
+
+    // A release without a note needs all of them.
+    let note = format!("store/releases/local/game/{old}/checkout.json");
+    let text = scene.read(&note);
+    fs::remove_file(scene.path(&note)).unwrap();
+    assert_eq!(clean()(&first), Some((true, "needed".to_owned())));
+    scene.write(&note, &text);
+
+    // Many without a build push none out, and the old one is needed no longer.
+    scene.git("agent", &["switch", "--quiet", "look"]);
+    for _ in 0..3 {
+        scene.release();
+    }
+    let cleaned = clean();
+    assert_eq!(cleaned(&second), Some((true, "newest".to_owned())));
+    assert_eq!(cleaned(&first), Some((false, "old".to_owned())));
+    assert_eq!(blobs(), 1);
+    // Whoever publishes it again needs a new build.
+    scene.git("agent", &["switch", "--quiet", "old"]);
+    let plan = scene.publish_with(0, &["--dry-run"]);
+    let why = plan["checkout_files"][0]["why"].as_str().unwrap();
+    assert!(why.contains("have expired"), "{why}");
+
+    // One that was built in another way is no other place for the same file.
+    let third = scene.release();
+    let text = scene.read("agent/rampe.toml");
+    let other = "[\"sh\", \"-c\", \". ./build.sh; echo x > out/x\"]";
+    let other = text.replace("[\"sh\", \"build.sh\"]", other);
+    scene.write("agent/rampe.toml", &other);
+    scene.push("Another way");
+    let fourth = scene.release();
+    scene.write("agent/rampe.toml", &text);
+    scene.push("As before");
+    scene.release();
+    let cleaned = clean();
+    assert_eq!(cleaned(&fourth), Some((true, "newest".to_owned())));
+    assert_eq!(cleaned(&third), Some((true, "needed".to_owned())));
+}
+
+/// Ends with the test, also with a failed one.
+struct Ends(std::process::Child);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Shows the store to other computers. Returns where, and the link to trust it.
+fn serve(scene: &Scene) -> (Ends, String, String) {
+    use std::io::{BufRead, BufReader};
+    let serve = ["serve", "--listen", "127.0.0.1:0"];
+    let mut server =
+        scene.rampe(&[&serve[..], &["--unauthenticated-for-development", "--json"]].concat());
+    let mut server = Ends(server.stdout(Stdio::piped()).spawn().unwrap());
+    let mut line = String::new();
+    let mut lines = BufReader::new(server.0.stdout.take().unwrap());
+    lines.read_line(&mut line).unwrap();
+    let said: Value = serde_json::from_str(&line).unwrap();
+    let url = said["listening"].as_str().unwrap().to_owned();
+    let invite = ["server", "invite", "--url", &url, "--name", "lab"];
+    let link = answer(0, &invite, &mut scene.rampe(&invite))["link"].clone();
+    (server, url, link.as_str().unwrap().to_owned())
+}
+
+/// Two people have the same file for the same branch, whatever they had before.
+#[test]
+fn a_new_folder_gets_the_newest_file_that_fits() {
+    let scene = Scene::new();
+    let build =
+        "mkdir -p out/bin; echo first > out/bin/lib; cp build.sh out/app; chmod +x out/app\n";
+    scene.write("agent/build.sh", build);
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    scene.git("agent", &["push", "--quiet", "origin", "look:main"]);
+    let first = scene.release();
+    let (server, _, link) = serve(&scene);
+    let there = |code: i32, args: &[&str]| {
+        let mut command = scene.rampe(args);
+        answer(code, args, command.env("RAMPE_STORE", scene.path("person")))
+    };
+    let (url, dir) = (scene.path("game.git"), scene.path("trees"));
+    let (url, dir) = (url.to_str().unwrap(), dir.to_str().unwrap());
+    there(0, &["source", "add", &link, "--yes"]);
+    there(0, &["sync"]);
+    there(0, &["project", "add", url, "--dir", dir, "--yes"]);
+    there(0, &["project", "open", "--release", &first]);
+    assert_eq!(scene.read("trees/look/bin/lib"), "first\n");
+
+    // The script isn't in `made_from`, so nothing but the release says that this one is another.
+    scene.write("agent/build.sh", &build.replace("first", "second"));
+    scene.push("Another script");
+    let second = scene.publish_with(0, &["--build"]);
+    let second = second["release"].as_str().unwrap();
+    there(0, &["sync"]);
+    // While nobody can be asked, one that is here is better than none. It says so.
+    drop(server);
+    let open = ["project", "open", "game", "main"];
+    let opened = there(0, &open);
+    assert_eq!(scene.read("trees/main/bin/lib"), "first\n");
+    let remarks = opened["remarks"].to_string();
+    assert!(remarks.contains("and not from lab/game/"), "{remarks}");
+    assert!(remarks.contains(second), "{remarks}");
+    // The same for the release itself, where the older one is in place.
+    let release = ["project", "open", "--release", second];
+    let opened = there(0, &release);
+    assert_eq!(opened["done"], "moved");
+    let remarks = opened["remarks"].to_string();
+    assert!(remarks.contains("and not from lab/game/"), "{remarks}");
+
+    // With the server the newest one comes, although the first is here.
+    let (_server, _, link) = serve(&scene);
+    there(0, &["source", "remove", "lab"]);
+    there(0, &["source", "add", &link, "--yes"]);
+    there(0, &["sync"]);
+    fs::remove_file(scene.path("trees/main/bin/lib")).unwrap();
+    let opened = there(0, &open);
+    assert_eq!(opened["files"]["bin/lib"]["release"]["release"], second);
+    assert_eq!(opened["remarks"], serde_json::json!([]));
+    assert_eq!(scene.read("trees/main/bin/lib"), "second\n");
+    there(0, &release);
+    assert_eq!(scene.read("trees/look/bin/lib"), "second\n");
+}
+
+#[test]
+fn a_branch_travels_to_another_computer() {
+    use std::io::{Read, Write};
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    scene.write("agent/world.txt", "other\n");
+    scene.push("The world");
+    let second = scene.release();
+
+    let (_server, url, link) = serve(&scene);
+    // The computer of a person who has the project.
+    let there = |code: i32, args: &[&str]| {
+        let mut command = scene.rampe(args);
+        let store = scene.path("person");
+        answer(
+            code,
+            args,
+            command.env("RAMPE_STORE", store).env("DO", "cat bin/lib"),
+        )
+    };
+    there(0, &["source", "add", &link, "--yes"]);
+    let synced = there(0, &["sync"]);
+    let new = synced["sources"][0]["new"].as_array().unwrap();
+    let state = |id: &str| new.iter().find(|r| r["release"] == id).unwrap()["state"].clone();
+    assert_eq!(state(&first), "available");
+    assert_eq!(state(&second), "only-branch");
+    let error = there(5, &["run", "game", "--fetch"]);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("rampe project open --release"),
+        "{message}"
+    );
+    assert_eq!(
+        there(5, &["fetch", &second])["error"]["kind"],
+        "unavailable"
+    );
+    let open = ["project", "open", "--release", &second];
+    there(3, &open);
+    let url_of_game = scene.path("game.git");
+    let dir = scene.path("trees");
+    let add = [
+        "project",
+        "add",
+        url_of_game.to_str().unwrap(),
+        "--dir",
+        dir.to_str().unwrap(),
+    ];
+    there(0, &[&add[..], &["--yes"]].concat());
+    // The compiled file is downloaded with the build of the first.
+    let opened = there(0, &open);
+    assert_eq!(
+        opened["files"]["bin/lib"]["release"]["release"],
+        first.as_str()
+    );
+    assert_eq!(opened["files"]["bin/lib"]["release"]["source"], "lab");
+    // It doesn't count as expired, also after the next look.
+    there(0, &["sync"]);
+    assert_eq!(
+        there(0, &["releases", "show", &second])["state"],
+        "only-branch"
+    );
+
+    let address = url.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let ask = format!(
+        "GET /releases/game/{second} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(ask.as_bytes()).unwrap();
+    let mut page = String::new();
+    stream.read_to_string(&mut page).unwrap();
+    assert!(page.contains("Rampe opens it as the branch look"), "{page}");
+    assert!(
+        page.contains("rampe://release?") && !page.contains("expired"),
+        "{page}"
+    );
 }

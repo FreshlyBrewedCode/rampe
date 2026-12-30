@@ -62,6 +62,13 @@ impl SearchPath {
         Self::ask(shell, own.as_deref(), PATIENCE, go_on)
     }
 
+    /// The `PATH` of this process, for what somebody starts in a terminal.
+    pub fn of_this_process() -> Self {
+        let (dirs, _) = absolute(&std::env::var_os("PATH").unwrap_or_default());
+        let from = "which Rampe was started with".to_owned();
+        SearchPath { dirs, from }
+    }
+
     fn ask(
         shell: &Path,
         own: Option<&OsStr>,
