@@ -870,8 +870,10 @@ impl Ending {
     fn play(&mut self, release: &ReleaseRef) -> Id {
         let before = self.machine.store.runs().unwrap().len();
         self.desk.play(release, "play", None);
+        // The store has the end a moment before the engine takes the next start.
         self.data = self.desk.until("ended", |d| {
-            d.all_runs().len() > before && !d.all_runs()[0].is_running()
+            let is_free = d.release(release).is_some_and(|r| r.activity.is_none());
+            d.all_runs().len() > before && !d.all_runs()[0].is_running() && is_free
         });
         self.data.all_runs()[0].id.clone()
     }
