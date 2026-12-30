@@ -2,6 +2,8 @@
 //! Metal. `scripts/shot` prepares the two stores. The second one is served on loopback, and what
 //! the first one shows of it went through the real build server and client.
 
+#[path = "scenes/branches.rs"]
+mod branches;
 #[path = "scenes/projects.rs"]
 mod projects;
 
@@ -502,6 +504,7 @@ fn scenes(root: &Path, served: &Path, key: &str) -> Vec<Scene> {
     scenes.extend(repositories(root, &data, key));
     scenes.extend(building(root, &engine, &events));
     scenes.extend(projects::scenes(&data));
+    scenes.extend(branches::scenes(&data));
 
     // Paths and ports of this computer have no place in a picture.
     for scene in &mut scenes {

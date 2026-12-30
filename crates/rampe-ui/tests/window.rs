@@ -1,5 +1,7 @@
 //! The window without a display: real components, clicks and keys, on real temporary stores.
 
+#[path = "window/branches.rs"]
+mod branches;
 #[path = "window/building.rs"]
 mod building;
 mod common;
@@ -427,7 +429,8 @@ fn what_another_process_does_appears(cx: &mut TestAppContext) {
     let data = desk.until("the second", |d| d.releases().len() == 2);
     screen.show(&data);
     // Newest first, below the name of the app, and the selection stays.
-    assert_eq!(screen.label(("release", 1usize)), "Painted garden");
+    let line = screen.label(("release", 1usize));
+    assert_eq!(line, "Painted garden, not opened yet");
     assert_eq!(screen.label(("release", 2usize)), "Softer shadows");
     assert_eq!(screen.selected(), Some(first.clone()));
     machine.store.remove(&first).unwrap();

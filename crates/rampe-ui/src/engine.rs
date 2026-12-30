@@ -1923,6 +1923,8 @@ impl Watch {
         self.shown.sources = sources;
         self.shown.runs = load::runs(store, &releases).map_err(|e| words(&e));
         self.shown.library = Library::Open(releases);
+        // One that names a branch can be new, and its page waits for what the projects know of it.
+        self.work.look_again();
         if self.shown.storage.is_empty() {
             self.shown.storage.push(Place {
                 at: Where::Here,
@@ -1962,6 +1964,7 @@ impl Watch {
         let mut snapshot = self.shown.clone();
         add_live(&mut snapshot, &live);
         snapshot.projects = live.projects.shown();
+        snapshot.projects.name_branches(self.shown.releases());
         snapshot.projects.log = self.program_log.clone();
         drop(live);
         let event = Event::Changed(Box::new(snapshot));

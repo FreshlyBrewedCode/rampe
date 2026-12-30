@@ -92,6 +92,7 @@ impl Launcher {
             parts::mood_icon(run.mood(), cx),
             self.run.as_ref() == Some(&run.id),
             false,
+            false,
             move |this, window, cx| this.show_run(id.clone(), window, cx),
             cx,
         )

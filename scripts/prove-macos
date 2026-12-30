@@ -247,8 +247,8 @@ check "a project is added" "$bin" project add "$yard/garden.git" --name garden -
 git -C "$store/projects/garden/repository" config user.name Person
 git -C "$store/projects/garden/repository" config user.email person@example.com
 "$bin" project branches garden
-lamp() { "$bin" --json project status garden lamp --offline 2>/dev/null | field "['projects'][0]['worktrees'][0]$1"; }
-lamp_is() { [ "$(lamp "$1" 2>/dev/null)" = "$2" ]; }
+about() { "$bin" --json project status garden "$1" --offline 2>/dev/null | field "['projects'][0]['worktrees'][0]$2"; }
+lamp_is() { [ "$(about lamp "$1" 2>/dev/null)" = "$2" ]; }
 # A disk that ignores case would find a name in any other too, so this looks at the list of them.
 has_name() { ls "$tree" | grep -qx "$1"; }
 sent() { git -C "$yard/garden.git" "$@"; }
@@ -281,6 +281,46 @@ check "nothing looks changed after that" lamp_is '["changed"]' "[]"
 check "the folder is removed" "$bin" project close garden lamp
 check "and is gone" [ ! -e "$tree" ]
 check "what was sent is still there" sent rev-parse --verify --quiet "refs/heads/$side"
+
+say "A release that is a branch: it arrives, opens, is changed and sent, and the next one comes"
+moss="$HOME/Rampe/garden/moss"
+moss_is() { [ "$(about moss "$1" 2>/dev/null)" = "$2" ]; }
+is_opened() { ls "$store"/releases/local/garden/"$1"/opened >/dev/null 2>&1; }
+as_agent switch --quiet main; as_agent switch --quiet -c moss
+echo thin >"$yard/agent/moss.txt"; push "Moss"
+# The window sees within a second what is new in its store. A link before that finds nothing.
+publish() { "$bin" --json publish --manifest "$yard/agent/rampe.toml" --title "$1" --notes "Is it green enough?" | field "['release']"; }
+one=$(publish "Moss on the stones")
+check "it says which branch it is" [ "$("$bin" --json releases show "$one" | field "['checkout']['branch']")" = moss ]
+sleep 2; open "$(link garden "$one")"; sleep 5; shot branch-arrived
+check "a link opens nothing" [ ! -e "$moss" ]
+click 395 200
+check "one press opens it in a folder" eventually moss_is '["running"]' True
+check "with what the agent made" [ "$(cat "$moss/moss.txt")" = thin ]
+check "the store knows that it was opened" eventually is_opened "$one"
+echo thick >"$moss/moss.txt"
+check "what was changed is seen" eventually moss_is '["changed"].__len__()' 1
+sleep 5; touch "$moss/.closed"
+check "the editor is closed" eventually moss_is '["running"]' False
+sleep 3; key 'keystroke "Thicker"'; sleep 1; shot branch-changed
+key 'key code 36 using command down'
+is_sent() { [ "$(sent show rampe/moss/1:moss.txt 2>/dev/null)" = thick ]; }
+check "Send sends it from the page of the release" eventually is_sent
+check "with the words that were typed" [ "$(sent log -1 --format=%s rampe/moss/1)" = Thicker ]
+sleep 2; shot branch-sent
+echo tall >"$yard/agent/fern.txt"; push "Fern"
+two=$(publish "Ferns between the stones")
+sleep 2; open "$(link garden "$two")"; sleep 5; shot branch-next
+click 395 200
+check "the next one opens" eventually moss_is '["running"]' True
+check "in the same folder" [ "$(cat "$moss/fern.txt")" = tall ]
+check "with what the person had changed" [ "$(cat "$moss/moss.txt")" = thick ]
+check "the store knows that too" eventually is_opened "$two"
+check "putting both together is nothing to send" moss_is '["unsent_work"]' 0
+sleep 2; shot branch-next-open
+touch "$moss/.closed"
+check "and it ends" eventually moss_is '["running"]' False
+check "its folder is removed" "$bin" project close garden moss
 check "the project is removed" "$bin" project remove garden
 key 'keystroke "1" using command down'
 echo "that took $((SECONDS - began)) seconds"

@@ -119,7 +119,7 @@ What this does not cover: whoever controls the build machine's account can publi
 
 ### A release that is a branch
 
-*Built, without the window.* Why it is like this: [ADR 0004](adr/0004-a-release-can-be-a-branch.md).
+*Built*, also [in the window](ui.md#releases-that-are-a-branch). Why it is like this: [ADR 0004](adr/0004-a-release-can-be-a-branch.md).
 
 ```json
 "checkout": { "branch": "look/warm", "repository": "https://github.com/someone/game" }

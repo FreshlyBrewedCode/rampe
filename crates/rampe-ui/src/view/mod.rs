@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Role,
-    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, TestSupportExt,
-    UniformListScrollHandle, Window, actions,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    MouseDownEvent, Role, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    Task, TestSupportExt, UniformListScrollHandle, Window, actions,
     assets::IconName as Lucide,
     canvas,
     component::{
@@ -148,6 +148,8 @@ pub struct Launcher {
     /// Apps whose releases are folded away.
     folded: BTreeSet<(Id, Id)>,
     rows: Vec<Row>,
+    /// Releases that nobody has opened here yet.
+    unopened: BTreeSet<ReleaseRef>,
     /// A link that came before the releases were read, or before its build server answered.
     link: Option<Link>,
     search: Entity<InputState>,
@@ -220,6 +222,7 @@ impl Launcher {
             variants: BTreeMap::new(),
             folded: BTreeSet::new(),
             rows: Vec::new(),
+            unopened: BTreeSet::new(),
             link: None,
             search,
             note,
@@ -875,7 +878,8 @@ impl Launcher {
         searching
             || self.is_note_focused(window, cx)
             || self.form.is_focused(window, cx)
-            || self.section == Section::Projects && self.board.is_focused(window, cx)
+            || matches!(self.section, Section::Projects | Section::Releases)
+                && self.board.is_focused(window, cx)
     }
 
     fn leave_text(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1073,6 +1077,7 @@ impl Launcher {
         texts: (SharedString, SharedString),
         icon: AnyElement,
         selected: bool,
+        is_new: bool,
         dim: bool,
         pick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -1105,6 +1110,7 @@ impl Launcher {
                             .truncate()
                             .text_size(px(13.5))
                             .when(dim, |this| this.text_color(theme.muted_foreground))
+                            .when(is_new, |this| this.font_weight(FontWeight::SEMIBOLD))
                             .child(first),
                     )
                     .child(

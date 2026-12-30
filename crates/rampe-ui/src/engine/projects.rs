@@ -15,17 +15,18 @@ use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
     self as core, Address, Agreed, Closed, Got, HowToOpen, Offered, Opened, Opening, Patience,
-    Sending, Watched, Watcher, Worktree,
+    Sending, Watched, Watcher, Whereabouts, Worktree,
 };
+use rampe_core::release::Release;
 use rampe_core::run::{self, Outcome};
-use rampe_core::store::Store;
+use rampe_core::store::{ReleaseRef, Store};
 use rampe_core::{Error, Kind, Result};
 
 use super::{Event, Flag, LAST_RUNS, LOG_LINES, Wake, locked, words};
 use crate::model;
 use crate::project::{
-    self, Adding, At, Decision, Do, Here, Leaving, NotAdded, Problem, Project, Projects, Removable,
-    Tip, Work,
+    self, Adding, At, Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Project, Projects,
+    Removable, Stand, Tip, Work,
 };
 
 /// New commits that are listed. There can be hundreds, and nobody reads those here.
@@ -95,6 +96,15 @@ impl Threads {
 #[derive(Default)]
 pub(super) struct Live {
     known: BTreeMap<Id, Known>,
+    /// Whether anybody has looked.
+    looked: bool,
+    /// The releases that name a branch, and how they stand to the projects.
+    releases: Arc<Vec<Release>>,
+    stands: BTreeMap<ReleaseRef, Stand>,
+    /// Those that a repository was asked for, because nobody here knew their commits.
+    sought: BTreeSet<ReleaseRef>,
+    /// The release that this window has opened last as each of these branches.
+    opened: BTreeMap<At, ReleaseRef>,
     /// Why they can't be read.
     problem: Option<String>,
     /// Counts what this window has done, so that a look from before that doesn't undo it.
@@ -151,6 +161,8 @@ struct Failed {
     problem: Problem,
     /// What it was about.
     work: Option<Work>,
+    /// The release that was opened, if it was one.
+    release: Option<ReleaseRef>,
     /// The commits here and in the repository when it happened.
     between: (Option<String>, Option<String>),
 }
@@ -163,6 +175,75 @@ enum Done {
     /// Somebody can decide about this now.
     Ask(Leaving),
     Program(Opened),
+    /// That, but in another project than the one that was likely.
+    In(At, Box<Done>),
+}
+
+/// The releases that name a branch, read again only when one came or went, and compared with the
+/// projects only when something has changed there.
+#[derive(Default)]
+struct Named {
+    refs: Vec<ReleaseRef>,
+    releases: Arc<Vec<Release>>,
+    compared: Option<Vec<Seen>>,
+    stands: BTreeMap<ReleaseRef, Stand>,
+}
+
+/// What a stand depends on in a project.
+#[derive(PartialEq)]
+struct Seen {
+    project: core::Project,
+    tips: Vec<(String, String)>,
+    trees: Vec<(String, Option<String>)>,
+}
+
+impl Seen {
+    fn of(known: &Known) -> Self {
+        let tips = known.tips.iter();
+        let trees = known.trees.iter();
+        Seen {
+            project: known.project.clone(),
+            tips: tips
+                .map(|(b, tip)| (b.clone(), tip.commit.clone()))
+                .collect(),
+            trees: trees
+                .map(|(b, tree)| (b.clone(), tree.here.tree.commit.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl Named {
+    fn look(
+        &mut self,
+        projects: &core::Projects,
+        found: &BTreeMap<Id, Known>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let store = projects.store();
+        let refs = store.release_refs()?;
+        if self.refs != refs {
+            let mut releases = Vec::new();
+            for source in store.all_trusted()? {
+                // One that can't be read has nothing to open.
+                releases.extend(source.releases().unwrap_or_default().releases);
+            }
+            releases.retain(|r| r.record().checkout.is_some());
+            self.releases = Arc::new(releases);
+            self.refs = refs;
+            self.compared = None;
+        }
+        let now: Vec<_> = found.values().map(Seen::of).collect();
+        if self.compared.as_ref() != Some(&now) {
+            let trees = found.values().flat_map(|known| known.trees.values());
+            let trees: Vec<_> = trees.map(|tree| tree.here.tree.clone()).collect();
+            let all: Vec<_> = self.releases.iter().collect();
+            let standings = projects.standings(&all, &trees, patience)?;
+            self.stands = standings.into_iter().map(Stand::of).collect();
+            self.compared = Some(now);
+        }
+        Ok(())
+    }
 }
 
 impl Known {
@@ -258,6 +339,42 @@ impl Live {
         true
     }
 
+    /// The same for how the releases stand to the projects. Before the rest, which can note more
+    /// that this window knows better.
+    fn learn_stands(&mut self, began: u64, mut found: BTreeMap<ReleaseRef, Stand>) -> bool {
+        for (release, old) in &self.stands {
+            let is_newer = old
+                .at
+                .as_ref()
+                .is_some_and(|at| self.is_newer(began, &at.project, Some(&at.branch)));
+            if let Some(stand) = found.get_mut(release).filter(|_| is_newer) {
+                *stand = old.clone();
+            }
+        }
+        // A project can have come since.
+        let done = self.done.iter();
+        if done
+            .filter(|((_, branch), _)| branch.is_none())
+            .any(|(_, at)| *at > began)
+        {
+            found.retain(|_, stand| stand.commit != Whereabouts::NoProject);
+        }
+        std::mem::replace(&mut self.stands, found) != self.stands
+    }
+
+    /// The projects to ask for releases whose commits aren't here. Once for each of these.
+    fn seek(&mut self) -> BTreeSet<Id> {
+        let missing = self.stands.iter().filter_map(|(release, stand)| {
+            let at = stand.at.as_ref()?;
+            let is_missing = stand.commit == Whereabouts::NotHere && !self.sought.contains(release);
+            is_missing.then(|| (release.clone(), at.project.clone()))
+        });
+        let missing: Vec<_> = missing.collect();
+        let (releases, projects): (Vec<_>, _) = missing.into_iter().unzip();
+        self.sought.extend(releases);
+        projects
+    }
+
     /// Takes over how one folder is, from a look that began at `began`.
     fn set_tree(&mut self, began: u64, at: &At, mut tree: Option<Tree>) {
         // Two looks can overlap the end of a program. It ends once.
@@ -313,6 +430,8 @@ impl Live {
                 .iter()
                 .map(|(name, k)| self.show(name, k))
                 .collect(),
+            stands: self.stands.clone(),
+            looked: self.looked,
             adding: self.adding.as_ref().map(|(adding, stop)| Adding {
                 stopping: stop.load(Ordering::Relaxed),
                 ..adding.clone()
@@ -333,6 +452,13 @@ impl Live {
             (branch.clone(), here)
         });
         let mut branches = project::arrange(known.tips.iter().cloned(), trees.collect(), name);
+        // A release can be opened before anybody here has heard of its branch.
+        let busy = self.working.keys().chain(self.failed.keys());
+        for at in busy.filter(|at| at.project == *name) {
+            if !branches.iter().any(|branch| branch.at == *at) {
+                branches.push(Branch::unseen(at.clone()));
+            }
+        }
         for branch in &mut branches {
             let at = &branch.at;
             branch.how = match (known.trees.get(&at.branch), &branch.tip) {
@@ -341,14 +467,18 @@ impl Live {
                 (None, None) => None,
             };
             branch.work = self.working.get(at).map(|(work, stop)| match work {
-                Work::Opening { step, .. } => Work::Opening {
+                Work::Opening { step, release, .. } => Work::Opening {
+                    release: release.clone(),
                     step: step.clone(),
                     stopping: stop.load(Ordering::Relaxed),
                 },
                 work => work.clone(),
             });
             branch.how_far = self.how_far.get(at).cloned();
-            branch.problem = self.failed.get(at).map(|failed| failed.problem.clone());
+            let failed = self.failed.get(at);
+            branch.problem = failed.map(|failed| failed.problem.clone());
+            branch.problem_of = failed.and_then(|failed| failed.release.clone());
+            branch.opened = self.opened.get(at).cloned();
             branch.remarks = self.remarks.get(at).cloned().unwrap_or_default();
             branch.ended = self.ended.get(at).copied().unwrap_or_default();
             branch.said = self.said.get(at).copied().unwrap_or_default();
@@ -510,7 +640,7 @@ impl super::Work {
         thread::spawn(move || work.care_for_projects(&ask, &still));
     }
 
-    fn look_again(&self) {
+    pub(super) fn look_again(&self) {
         let _ = self.projects.look.send(());
     }
 
@@ -559,6 +689,7 @@ impl super::Work {
 
     fn look_at_projects(&self, nudged: &mpsc::Receiver<()>, alive: &Weak<()>) {
         let mut kept = Kept::default();
+        let mut named = Named::default();
         let mut watcher = Watcher::new(core::Pace {
             // The other thread does that.
             quiet: Duration::MAX,
@@ -566,7 +697,7 @@ impl super::Work {
             network: self.pace.projects.network.network,
         });
         while alive.strong_count() > 0 {
-            let changed = match self.look_once(&mut kept, &mut watcher) {
+            let changed = match self.look_once(&mut kept, &mut named, &mut watcher) {
                 Ok(changed) => changed,
                 Err(e) => {
                     let problem = Some(words(&e));
@@ -582,14 +713,15 @@ impl super::Work {
         }
     }
 
-    fn look_once(&self, kept: &mut Kept, watcher: &mut Watcher) -> Result<bool> {
+    fn look_once(&self, kept: &mut Kept, named: &mut Named, watcher: &mut Watcher) -> Result<bool> {
         let (began, before) = {
             let live = &locked(&self.live).projects;
             (live.clock, live.known.clone())
         };
         let mut found = BTreeMap::new();
         let mut problem = None;
-        if let Some(projects) = self.kept_projects(kept)? {
+        let kept = self.kept_projects(kept)?;
+        if let Some(projects) = kept {
             let unreadable = projects.unreadable()?.into_iter();
             let unreadable = unreadable.map(|(name, e)| format!("{name}: {}", words(&e)));
             let unreadable: Vec<_> = unreadable.collect();
@@ -601,10 +733,20 @@ impl super::Work {
                 let known = know(projects, watched, before.get(&name), patience);
                 found.insert(name, known);
             }
+            named.look(projects, &found, patience)?;
+        } else {
+            *named = Named::default();
         }
         let live = &mut locked(&self.live).projects;
+        let is_first = !std::mem::replace(&mut live.looked, true);
         let is_new = std::mem::replace(&mut live.problem, problem.clone()) != problem;
-        Ok(live.learn(began, found) || is_new)
+        live.releases = named.releases.clone();
+        let stands = live.learn_stands(began, named.stands.clone());
+        let known = live.learn(began, found);
+        for project in live.seek() {
+            let _ = self.projects.ask.send(project);
+        }
+        Ok(is_first || is_new || stands || known)
     }
 
     /// Asks the repositories now and then, and sends where somebody has switched that on.
@@ -733,11 +875,30 @@ impl super::Work {
             }),
             Do::Open { at, anyway } => {
                 let work = Work::Opening {
+                    release: None,
                     step: String::new(),
                     stopping: false,
                 };
                 self.with_branch(at, work, move |work, projects, at, patience| {
-                    work.open_branch(projects, at, anyway, patience)
+                    let opening = Opening { anyway };
+                    let opened = work.telling_steps(at, patience, |offered| {
+                        projects.open(&at.project, &at.branch, opening, offered, patience)
+                    });
+                    Ok(Done::Program(opened?))
+                });
+            }
+            Do::OpenRelease {
+                release,
+                at,
+                anyway,
+            } => {
+                let work = Work::Opening {
+                    release: Some(release.clone()),
+                    step: String::new(),
+                    stopping: false,
+                };
+                self.with_branch(at, work, move |work, projects, at, patience| {
+                    work.open_release(projects, &release, at, anyway, patience)
                 });
             }
             Do::KeepWords(at, words) => {
@@ -924,6 +1085,9 @@ impl super::Work {
                 live.adding = None;
                 match added {
                     Ok(known) => {
+                        // Nobody knows yet which of them it is for.
+                        live.stands
+                            .retain(|_, stand| stand.commit != Whereabouts::NoProject);
                         let name = known.project.name.clone();
                         live.touch(&name, None);
                         live.known.insert(name, known);
@@ -987,6 +1151,10 @@ impl super::Work {
     ) {
         let stop = Flag::default();
         let is_opening = matches!(doing, Work::Opening { .. });
+        let release = match &doing {
+            Work::Opening { release, .. } => release.clone(),
+            _ => None,
+        };
         {
             let live = &mut locked(&self.live).projects;
             // A double click is one.
@@ -996,6 +1164,10 @@ impl super::Work {
             live.failed.remove(&at);
             if is_opening {
                 live.remarks.remove(&at);
+                match &release {
+                    Some(release) => drop(live.opened.insert(at.clone(), release.clone())),
+                    None => drop(live.opened.remove(&at)),
+                }
             }
             let working = (doing.clone(), stop.clone());
             live.working.insert(at.clone(), working);
@@ -1020,8 +1192,16 @@ impl super::Work {
                 Ok((done, projects)) => (done, Some(projects)),
                 Err(e) => (Err(e), None),
             };
+            let (asked, (at, done)) = match done {
+                Ok(Done::In(other, done)) => (at, (other, Ok(*done))),
+                done => (at.clone(), (at, done)),
+            };
             let began = work.clock();
             let now = projects.as_ref().and_then(|p| work.look_at_branch(p, &at));
+            let stands = projects
+                .as_ref()
+                .zip(now.as_ref())
+                .map(|(projects, now)| work.stands_of(projects, &at, now.as_ref()));
             let mut program = None;
             let mut question = None;
             {
@@ -1037,20 +1217,28 @@ impl super::Work {
                     };
                     live.set_tree(began, &at, tree);
                 }
-                live.working.remove(&at);
-                live.how_far.remove(&at);
+                live.stands.extend(stands.into_iter().flatten());
+                live.working.remove(&asked);
+                live.how_far.remove(&asked);
+                if asked != at
+                    && let Some(release) = live.opened.remove(&asked)
+                {
+                    live.opened.insert(at.clone(), release);
+                }
                 let between = live.between(&at);
                 let failed = |live: &mut Live, problem| {
                     let work = Some(doing.clone());
                     let failed = Failed {
                         problem,
                         work,
+                        release,
                         between,
                     };
                     live.failed.insert(at.clone(), failed);
                 };
                 match done {
-                    Ok(Done::Nothing) => {}
+                    // That is only around one of the others.
+                    Ok(Done::Nothing | Done::In(..)) => {}
                     Ok(Done::Say(text)) => work.tell(text, false),
                     Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
                     Ok(Done::Ask(leaving)) => question = Some(leaving),
@@ -1095,22 +1283,46 @@ impl super::Work {
         }
     }
 
-    fn open_branch(
+    /// How the releases of a branch stand, now that something was done with it.
+    fn stands_of(
         &self,
         projects: &core::Projects,
         at: &At,
-        anyway: bool,
+        now: Option<&Tree>,
+    ) -> BTreeMap<ReleaseRef, Stand> {
+        let (releases, mut trees) = {
+            let live = &locked(&self.live).projects;
+            let trees = live.known.values().flat_map(|known| known.trees.values());
+            let trees = trees.map(|tree| tree.here.tree.clone());
+            (live.releases.clone(), trees.collect::<Vec<_>>())
+        };
+        trees.retain(|tree| tree.project != at.project || tree.branch != at.branch);
+        trees.extend(now.map(|tree| tree.here.tree.clone()));
+        let of_branch = releases.iter().filter(|release| {
+            let checkout = release.record().checkout.as_ref();
+            checkout.is_some_and(|checkout| checkout.branch.to_string() == at.branch)
+        });
+        let of_branch: Vec<_> = of_branch.collect();
+        let stop = AtomicBool::new(false);
+        // If that can't be said now, the next look says it.
+        let standings = projects.standings(&of_branch, &trees, patience(&stop));
+        let standings = standings.unwrap_or_default().into_iter();
+        standings.map(Stand::of).collect()
+    }
+
+    /// Opens something, and shows each step of that.
+    fn telling_steps<T>(
+        &self,
+        at: &At,
         patience: Patience<'_>,
-    ) -> Result<Done> {
-        let offered = Offered {
+        open: impl FnOnce(&Offered<'_>) -> Result<T>,
+    ) -> Result<T> {
+        open(&Offered {
             tell: &|line| {
                 let live = &mut locked(&self.live).projects;
                 live.how_far.remove(at);
-                if let Some((work, _)) = live.working.get_mut(at) {
-                    *work = Work::Opening {
-                        step: model::plain(line),
-                        stopping: false,
-                    };
+                if let Some((Work::Opening { step, .. }, _)) = live.working.get_mut(at) {
+                    *step = model::plain(line);
                 }
                 self.wake(Wake::Show);
             },
@@ -1118,10 +1330,48 @@ impl super::Work {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             },
-        };
+        })
+    }
+
+    /// Opens a release as its branch. Core decides from which project, and only from one that has
+    /// its commit where it belongs.
+    fn open_release(
+        &self,
+        projects: &core::Projects,
+        name: &ReleaseRef,
+        at: &At,
+        anyway: bool,
+        patience: Patience<'_>,
+    ) -> Result<Done> {
+        let source = projects.store().trusted(&name.source)?;
+        let release = source.release(&name.app, &name.release)?;
         let opening = Opening { anyway };
-        let opened = projects.open(&at.project, &at.branch, opening, &offered, patience)?;
-        Ok(Done::Program(opened))
+        let opened = self.telling_steps(at, patience, |offered| {
+            projects.open_release(&release, opening, offered, patience)
+        });
+        let opened = match opened {
+            Err(e) if e.kind == Kind::Unavailable && e.misfit().is_none() => {
+                // Its page has its own words for these, and a way on.
+                let now = projects.standings(&[&release], &[], patience);
+                let now = now.ok().and_then(|now| Some(now.first()?.commit));
+                return match now {
+                    Some(Whereabouts::NotOnBranch | Whereabouts::OnNoBranch) => Ok(Done::Nothing),
+                    _ => Err(e),
+                };
+            }
+            opened => opened?,
+        };
+        let done = match (opened.opened, opened.got) {
+            (Some(program), _) => Done::Program(program),
+            (None, Some(Got::Conflict { files })) => Done::Conflict(files),
+            // The branch was rewritten, and the page says so as long as it is like that.
+            (None, _) => Done::Nothing,
+        };
+        let there = At::new(&opened.project, &opened.branch);
+        Ok(match there == *at {
+            true => done,
+            false => Done::In(there, Box::new(done)),
+        })
     }
 
     /// Until it ends. Nobody stops it from here: it can have something in it that isn't saved.
@@ -1153,6 +1403,7 @@ impl super::Work {
                 let failed = Failed {
                     problem: Problem::Ended { heading },
                     work: None,
+                    release: live.opened.get(at).cloned(),
                     between: live.between(at),
                 };
                 live.failed.insert(at.clone(), failed);

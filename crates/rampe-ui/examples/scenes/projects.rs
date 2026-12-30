@@ -8,21 +8,20 @@ use rampe_core::project::{Change, ChangeKind, Fit, NewCommit, OnlyHere, Placed, 
 use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::Library;
 use rampe_ui::project::{
-    Adding, At, Branch, Decision, Here, Leaving, NotAdded, Problem, Project, Projects, Removable,
-    Tip, Work,
+    Adding, At, Branch, Decision, Here, Leaving, NotAdded, Problem, Project, Removable, Tip, Work,
 };
 use rampe_ui::view::Pick;
 
 use super::*;
 
-const URL: &str = "https://github.com/example/garden.git";
+pub const URL: &str = "https://github.com/example/garden.git";
 
-fn ago(minutes: i64) -> Timestamp {
+pub fn ago(minutes: i64) -> Timestamp {
     Timestamp::now() - SignedDuration::from_mins(minutes)
 }
 
 /// Looks like one, and is always the same.
-fn commit(subject: &str) -> String {
+pub fn commit(subject: &str) -> String {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut commit = String::new();
     for byte in subject.bytes().cycle().take(40) {
@@ -32,7 +31,7 @@ fn commit(subject: &str) -> String {
     commit
 }
 
-fn game() -> Id {
+pub fn game() -> Id {
     "garden".parse().expect("a name")
 }
 
@@ -56,6 +55,9 @@ fn branch(name: &str, subject: &str, minutes: i64) -> Branch {
         work: None,
         how_far: None,
         problem: None,
+        problem_of: None,
+        opened: None,
+        release: None,
         remarks: Vec::new(),
         ended: 0,
         said: 0,
@@ -77,6 +79,7 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
             changed: Vec::new(),
             own: 0,
             unsent: 0,
+            unsent_work: 0,
             new: 0,
             rewritten: false,
             gone: false,
@@ -94,7 +97,7 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
     branch
 }
 
-fn project(branches: Vec<Branch>) -> Project {
+pub fn project(branches: Vec<Branch>) -> Project {
     Project {
         name: game(),
         url: URL.into(),
@@ -115,7 +118,7 @@ fn change(path: &str, kind: ChangeKind) -> Change {
     }
 }
 
-fn changes() -> Vec<Change> {
+pub fn changes() -> Vec<Change> {
     vec![
         change("scenes/garden/lantern.tscn", ChangeKind::Changed),
         change("scenes/garden/path_stones.tscn", ChangeKind::Added),
@@ -125,11 +128,11 @@ fn changes() -> Vec<Change> {
 }
 
 /// The usual branches, the first of them as `with` leaves it.
-fn garden(with: impl FnOnce(&mut Branch)) -> Project {
+pub fn garden(with: impl FnOnce(&mut Branch)) -> Project {
     let mut first = here("lantern-light", "Lanterns flicker in the wind", 34);
     with(&mut first);
     let mut second = here("pond", "Fish follow the lantern", 60 * 26);
-    second.here.as_mut().expect("a folder").tree.new = 2;
+    here_of(&mut second).tree.new = 2;
     let mut branches = vec![first, second];
     for (name, subject, minutes) in [
         ("moss-on-stone", "Moss grows where it is damp", 9),
@@ -150,21 +153,44 @@ fn garden(with: impl FnOnce(&mut Branch)) -> Project {
     project(branches)
 }
 
-fn tree(branch: &mut Branch) -> &mut Here {
+pub fn here_of(branch: &mut Branch) -> &mut Here {
     branch.here.as_mut().expect("a folder")
 }
 
-pub fn scenes(data: &Snapshot) -> Vec<Scene> {
-    let with = |projects: Projects| Snapshot {
-        projects,
-        ..data.clone()
-    };
-    let of = |project: Project| {
-        with(Projects {
-            all: vec![project],
-            ..Projects::default()
+/// With what somebody changed on a side branch.
+pub fn sent(branch: &mut Branch) {
+    here_of(branch).tree.own = 2;
+    here_of(branch).sent = Some(ago(3));
+}
+
+/// Three that aren't in the folder.
+pub fn new_commits(branch: &mut Branch) {
+    branch.tip = Some(Tip {
+        commit: commit("Lanterns cast soft shadows"),
+        subject: "Lanterns cast soft shadows".into(),
+        author: "Agent".into(),
+        committed: ago(12),
+    });
+    let here = here_of(branch);
+    here.tree.new = 3;
+    let commits = [
+        ("Lanterns cast soft shadows", 12),
+        ("The wind comes from the pond", 31),
+        ("Lanterns hang from the gate", 33),
+    ];
+    here.new = commits
+        .iter()
+        .map(|(subject, minutes)| NewCommit {
+            commit: commit(subject),
+            subject: (*subject).into(),
+            author: "Agent".into(),
+            committed: ago(*minutes),
         })
-    };
+        .collect();
+}
+
+pub fn scenes(data: &Snapshot) -> Vec<Scene> {
+    let of = |project: Project| branches::inbox(data, project);
     let first = At::new(&game(), "lantern-light");
     let on = |pick: Pick| -> Look {
         Box::new(move |view, window, cx| view.show_pick(pick.clone(), window, cx))
@@ -206,49 +232,19 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         url: URL.into(),
         reason: "Git could not ask the repository: remote: Repository not found.".into(),
     });
-    let changed = |b: &mut Branch| tree(b).tree.changed = changes();
-    let sent = |b: &mut Branch| {
-        tree(b).tree.own = 2;
-        tree(b).sent = Some(ago(3));
-    };
-    let new = |b: &mut Branch| {
-        b.tip = Some(Tip {
-            commit: commit("Lanterns cast soft shadows"),
-            subject: "Lanterns cast soft shadows".into(),
-            author: "Agent".into(),
-            committed: ago(12),
-        });
-        let here = tree(b);
-        here.tree.new = 3;
-        let commits = [
-            ("Lanterns cast soft shadows", 12),
-            ("The wind comes from the pond", 31),
-            ("Lanterns hang from the gate", 33),
-        ];
-        here.new = commits
-            .iter()
-            .map(|(subject, minutes)| NewCommit {
-                commit: commit(subject),
-                subject: (*subject).into(),
-                author: "Agent".into(),
-                committed: ago(*minutes),
-            })
-            .collect();
-    };
+    let changed = |b: &mut Branch| here_of(b).tree.changed = changes();
+    let new = new_commits;
     let failed = |heading, text: &str, decision| Problem::Failed {
         heading,
         text: text.into(),
         decision,
     };
-    let nearest = data
-        .releases()
-        .iter()
-        .find(|release| release.title.starts_with("Painted garden"));
+    let nearest = branches::id_of(branches::BEFORE);
     let misfit = Decision::OpenAnyway(Misfit {
         file: "bin/libgarden.dylib".into(),
         why: NoFit::Other,
         made_from: vec!["native".into(), "modules/water".into()],
-        nearest: nearest.map(|release| release.id.clone()),
+        nearest: Some(nearest.clone()),
     });
     let unknown = Decision::OpenAnyway(Misfit {
         file: "bin/libgarden.dylib".into(),
@@ -282,6 +278,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "100-branch-opening",
             &|b| {
                 b.work = Some(Work::Opening {
+                    release: None,
                     step: "making /home/demo/Rampe/garden/lantern-light".into(),
                     stopping: false,
                 });
@@ -289,11 +286,15 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             },
             still,
         ),
-        page("101-branch-open", &|b| tree(b).tree.running = true, still),
+        page(
+            "101-branch-open",
+            &|b| here_of(b).tree.running = true,
+            still,
+        ),
         page(
             "102-branch-open-changed",
             &|b| {
-                tree(b).tree.running = true;
+                here_of(b).tree.running = true;
                 changed(b);
             },
             still,
@@ -306,7 +307,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             &|b| {
                 new(b);
                 sent(b);
-                tree(b).tree.running = true;
+                here_of(b).tree.running = true;
             },
             still,
         ),
@@ -332,8 +333,8 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "109-branch-rewritten",
             &|b| {
                 sent(b);
-                tree(b).tree.new = 4;
-                tree(b).tree.rewritten = true;
+                here_of(b).tree.new = 4;
+                here_of(b).tree.rewritten = true;
             },
             still,
         ),
@@ -363,7 +364,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             &|b| {
                 changed(b);
                 let file = change("captures/evening.mov", ChangeKind::Added);
-                tree(b).tree.changed.insert(0, file);
+                here_of(b).tree.changed.insert(0, file);
                 let text = explain(&large);
                 b.problem = Some(failed("It wasn't sent", &text, Some(large.clone())));
             },
@@ -385,24 +386,23 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "116-branch-again",
             &|b| {
                 sent(b);
-                tree(b).tree.new = 4;
-                tree(b).tree.rewritten = true;
+                here_of(b).tree.new = 4;
+                here_of(b).tree.rewritten = true;
             },
             |window, cx| window.click("again", cx),
         ),
         page(
             "117-branch-details",
             &|b| {
-                let release = nearest.expect("the release").id.clone();
                 let placed = Placed {
-                    release,
+                    release: nearest.clone(),
                     from: "bin/libgarden.dylib".into(),
                     fit: Fit::Same,
                     sha256: "0".repeat(64),
                     made_from: Vec::new(),
                     recipe: None,
                 };
-                tree(b).tree.files = [("bin/libgarden.dylib".to_owned(), placed)].into();
+                here_of(b).tree.files = [("bin/libgarden.dylib".to_owned(), placed)].into();
             },
             still,
         ),
@@ -410,7 +410,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "118-branch-gone",
             &|b| {
                 b.tip = None;
-                tree(b).tree.gone = true;
+                here_of(b).tree.gone = true;
                 sent(b);
             },
             still,
@@ -422,7 +422,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
                     let name = format!("textures/leaves/leaf_{at:02}.png");
                     change(&name, ChangeKind::Changed)
                 });
-                tree(b).tree.changed = files.collect();
+                here_of(b).tree.changed = files.collect();
             },
             still,
         ),
@@ -436,11 +436,11 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             },
         ),
         scene(
-            "121-branch-older",
+            "121-branch-others",
             of(garden(changed)),
             Some(Pick::Branch(first.clone())),
             |window, cx| {
-                window.click("older-garden", cx);
+                window.click("others-garden", cx);
             },
         ),
         scene(
@@ -458,8 +458,8 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
     ];
     let mut auto = garden(|b| {
         changed(b);
-        tree(b).tree.running = true;
-        tree(b).sent = Some(ago(6));
+        here_of(b).tree.running = true;
+        here_of(b).sent = Some(ago(6));
     });
     auto.auto = true;
     scenes.push(scene(
@@ -522,7 +522,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
     scenes.push(page(
         "134-branch-sent-before",
         &|b| {
-            tree(b).tree.running = true;
+            here_of(b).tree.running = true;
             b.remarks = vec!["What you sent before is not in it, because nobody has taken it over into “lantern-light” yet: rampe/lantern-light/1.".into()];
         },
         still,
@@ -530,7 +530,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
     scenes.push(page(
         "135-branch-trouble",
         &|b| {
-            tree(b).tree.trouble = Some("the folder /home/demo/Rampe/garden/lantern-light has another name now, /home/demo/Rampe/garden/lantern-old. Give it back the one that it had".into());
+            here_of(b).tree.trouble = Some("the folder /home/demo/Rampe/garden/lantern-light has another name now, /home/demo/Rampe/garden/lantern-old. Give it back the one that it had".into());
         },
         still,
     ));
@@ -595,7 +595,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         &|b| {
             changed(b);
             let kept = folder().join("lantern-light (kept)");
-            tree(b).tree.kept = vec![
+            here_of(b).tree.kept = vec![
                 kept.join("scenes/garden/lantern.tscn"),
                 kept.join("textures/moss_albedo.png"),
             ];
@@ -607,7 +607,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         &|b| {
             new(b);
             changed(b);
-            tree(b).tree.running = true;
+            here_of(b).tree.running = true;
         },
         still,
     ));
@@ -619,12 +619,14 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         }))
     };
     scenes.push(Scene {
-        look: on_section(Section::Releases),
+        look: Box::new(|view, window, cx| {
+            view.show_release(branches::id_of(branches::FIRST), window, cx);
+        }),
         then: Some(later(1)),
         size: (860., 520.),
         ..scene("130-branch-later", later(0), None, |window, cx| {
             window.click("search", cx);
-            window.input("garden", cx);
+            window.input("light", cx);
         })
     });
     for (name, wide) in [

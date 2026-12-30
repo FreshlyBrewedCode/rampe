@@ -6,18 +6,13 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    Address, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Sent, Worktree, kept_text,
+    Address, BranchRelease, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Sent,
+    Standing, Whereabouts, Worktree, kept_text,
 };
+use rampe_core::store::ReleaseRef;
 use rampe_core::{Misfit, NoFit};
 
-use crate::model::{self, count, sentence};
-
-/// A branch counts as current for this long after its last commit.
-const CURRENT: i64 = 14 * 24 * 60 * 60;
-
-/// How many branches are listed that aren't open here, before the older ones are asked for.
-const FEWEST: usize = 5;
-const MOST: usize = 20;
+use crate::model::{self, Release, count, sentence};
 
 /// A branch of a project.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +34,10 @@ impl At {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Projects {
     pub all: Vec<Project>,
+    /// How the releases that name a branch stand to them.
+    pub stands: BTreeMap<ReleaseRef, Stand>,
+    /// Whether anybody has looked. Before that nobody knows that there are none.
+    pub looked: bool,
     pub adding: Option<Adding>,
     /// Why the last address was not added.
     pub not_added: Option<NotAdded>,
@@ -46,6 +45,113 @@ pub struct Projects {
     pub problem: Option<String>,
     /// What the program of a branch prints, if somebody is looking at that.
     pub log: Option<(At, String)>,
+}
+
+/// How a release that names a branch stands to the projects here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stand {
+    /// The branch that it opens as, or would.
+    pub at: Option<At>,
+    pub commit: Whereabouts,
+    /// The app's words for opening it, or why that can't be done. None while nobody knows.
+    pub how: Option<HowToOpen>,
+    /// So many commits come into the folder with it. None without a folder.
+    pub brings: Option<usize>,
+}
+
+impl Stand {
+    pub fn nowhere(commit: Whereabouts) -> Self {
+        Stand {
+            at: None,
+            commit,
+            how: None,
+            brings: None,
+        }
+    }
+
+    pub fn of(standing: Standing) -> (ReleaseRef, Self) {
+        let project = standing.project.as_ref();
+        let stand = Stand {
+            at: project.map(|project| At::new(project, &standing.branch)),
+            commit: standing.commit,
+            how: standing.how,
+            brings: standing.brings,
+        };
+        (standing.release, stand)
+    }
+
+    /// Whether its page has a button that opens it. Otherwise the page says why not.
+    pub fn opens(&self) -> bool {
+        match self.commit {
+            Whereabouts::OnBranch => !matches!(self.how, Some(Err(_))),
+            Whereabouts::NotHere => true,
+            Whereabouts::NoProject | Whereabouts::NotOnBranch | Whereabouts::OnNoBranch => false,
+        }
+    }
+
+    /// Whether the branch in the repository still goes over this release, as far as is known.
+    fn is_on_branch(&self) -> bool {
+        matches!(self.commit, Whereabouts::OnBranch | Whereabouts::NotHere)
+    }
+}
+
+/// What a press on the button of a release does, and whether it can be pressed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub text: String,
+    pub ready: bool,
+}
+
+/// What a press opens and brings along, before somebody presses. `branch` is the one of the
+/// release, as far as anything is known of it.
+pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
+    let ready = |text: String| Press { text, ready: true };
+    let not = |text: &str| Press {
+        text: text.to_owned(),
+        ready: false,
+    };
+    let here = branch.and_then(|branch| branch.here.as_ref());
+    let (Some(branch), Some(here)) = (branch, here) else {
+        return ready(match stand.commit {
+            Whereabouts::NotHere => {
+                "A press gets it from the repository, makes a folder for it and opens it. That takes longer than the next times.".into()
+            }
+            _ => "A press makes a folder for it and opens it. The first time takes longer than the next ones.".into(),
+        });
+    };
+    let has_it = stand.brings == Some(0);
+    let new = match stand.brings {
+        Some(n) => count(n, "new commit"),
+        None => "the new commits".into(),
+    };
+    if here.tree.trouble.is_some() {
+        return not("");
+    }
+    match (branch.is_running(), has_it) {
+        (true, true) => return not("It is open. What you save there shows up here."),
+        (true, false) => {
+            return not(
+                "An earlier state of it is open. Close the editor first, then this one can come in.",
+            );
+        }
+        (false, true) => return ready("It is in its folder already. A press opens it.".into()),
+        (false, false) => {}
+    }
+    let conflicts = matches!(branch.problem, Some(Problem::Conflict { .. }));
+    if branch.is_stuck() || conflicts {
+        return not("It can't come in like this. What you can do about it is below.");
+    }
+    if !here.tree.changed.is_empty() {
+        return not(&format!(
+            "Send what you changed first. Then a press brings in {new}."
+        ));
+    }
+    ready(match stand.commit {
+        Whereabouts::NotHere => {
+            "A press gets it from the repository, brings it into its folder and opens it.".into()
+        }
+        _ => format!("A press brings in {new} and opens it."),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +203,12 @@ pub struct Branch {
     pub how_far: Option<String>,
     /// Why the last thing that somebody asked for didn't work.
     pub problem: Option<Problem>,
+    /// The release that this was about, if it was opened as one.
+    pub problem_of: Option<ReleaseRef>,
+    /// The release that was opened last in this window, if that was the last thing opened here.
+    pub opened: Option<ReleaseRef>,
+    /// The newest release of it.
+    pub release: Option<BranchRelease>,
     /// What to know about how it was opened.
     pub remarks: Vec<String>,
     /// How often this window has seen its program end.
@@ -129,6 +241,8 @@ pub struct Here {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
     Opening {
+        /// If it is opened for one of its releases.
+        release: Option<ReleaseRef>,
         step: String,
         stopping: bool,
     },
@@ -189,9 +303,29 @@ pub enum Problem {
 }
 
 impl Branch {
-    /// Whether there is something here that nobody else has.
+    /// One that nobody here knows anything about.
+    pub fn unseen(at: At) -> Self {
+        Branch {
+            at,
+            tip: None,
+            how: None,
+            here: None,
+            work: None,
+            how_far: None,
+            problem: None,
+            problem_of: None,
+            opened: None,
+            release: None,
+            remarks: Vec::new(),
+            ended: 0,
+            said: 0,
+        }
+    }
+
+    /// Whether there is something here that nobody else has. A merge that only Rampe has made
+    /// isn't, and nobody would know what it is that they should send.
     pub fn is_unsent(&self) -> bool {
-        self.here.as_ref().is_some_and(|h| h.tree.has_unsent())
+        self.here.as_ref().is_some_and(Here::is_unsent)
     }
 
     pub fn is_running(&self) -> bool {
@@ -209,6 +343,12 @@ impl Branch {
     pub fn is_stuck(&self) -> bool {
         let here = self.here.as_ref();
         here.is_some_and(|h| h.tree.rewritten && h.tree.own > 0 && !h.tree.gone)
+    }
+
+    /// What a person knows it by.
+    pub fn title(&self) -> &str {
+        let release = self.release.as_ref();
+        release.map_or(&self.at.branch, |release| &release.title)
     }
 
     /// The text on the main button.
@@ -247,7 +387,15 @@ impl Branch {
                 let doing = self.doing().unwrap_or_default();
                 doing.trim_end_matches('.').to_owned()
             }
-            (None, Some(tip)) => format!("{} · {}", model::ago(tip.committed, now), tip.subject),
+            (None, Some(tip)) => {
+                // Its title says what it is about, and is called by the name otherwise.
+                let about = match self.release {
+                    Some(_) => &self.at.branch,
+                    None => &tip.subject,
+                };
+                format!("{} · {about}", model::ago(tip.committed, now))
+            }
+            (None, None) if self.here.is_none() => "not looked for yet".into(),
             (None, None) => "not in the repository any more".into(),
         }
     }
@@ -268,23 +416,28 @@ impl Branch {
         let query = query.trim().to_lowercase();
         let subject = self.tip.as_ref().map(|tip| tip.subject.to_lowercase());
         self.at.branch.to_lowercase().contains(&query)
+            || self.title().to_lowercase().contains(&query)
             || subject.is_some_and(|subject| subject.contains(&query))
     }
 }
 
 impl Here {
+    fn is_unsent(&self) -> bool {
+        !self.tree.changed.is_empty() || self.tree.unsent_work > 0
+    }
+
     /// The side branch that has the changes here, if all of them went out and nobody has taken
     /// them over yet.
     pub fn sent_to(&self) -> Option<&str> {
         let tree = &self.tree;
-        let is_there = tree.own > 0 && !tree.has_unsent();
+        let is_there = tree.own > 0 && !self.is_unsent();
         tree.side.as_deref().filter(|_| is_there)
     }
 
     /// What waits to go, in a few words.
     pub fn waiting(&self) -> Option<String> {
         let files = self.tree.changed.len();
-        match (files, self.tree.unsent) {
+        match (files, self.tree.unsent_work) {
             (0, 0) => None,
             (0, commits) => Some(format!(
                 "{} not sent yet.",
@@ -328,6 +481,47 @@ impl Projects {
         self.all.iter().flat_map(|project| &project.branches)
     }
 
+    /// Finds the newest release of each branch: one that names it, or one that was made from its
+    /// last commit. `releases` are all that there are, the newest first.
+    pub fn name_branches(&mut self, releases: &[Release]) {
+        let mut named: BTreeMap<&At, &Release> = BTreeMap::new();
+        for release in releases {
+            let stand = self.stands.get(&release.id);
+            if let Some(at) = stand
+                .filter(|s| s.is_on_branch())
+                .and_then(|s| s.at.as_ref())
+            {
+                named.entry(at).or_insert(release);
+            }
+        }
+        let from = |tip: &Tip| {
+            releases.iter().find(|release| {
+                let commit = release.details.as_ref().and_then(|d| d.commit.as_ref());
+                commit.is_some_and(|c| !c.dirty && c.id == tip.commit)
+            })
+        };
+        for branch in self.all.iter_mut().flat_map(|p| &mut p.branches) {
+            let release = named.get(&branch.at).copied();
+            let release = release.or_else(|| from(branch.tip.as_ref()?));
+            branch.release = release.map(|release| BranchRelease {
+                name: release.id.clone(),
+                title: release.title.clone(),
+            });
+        }
+    }
+
+    /// The app's words for opening a release, or those for another branch of its project while
+    /// nobody has seen this one.
+    pub fn label(&self, stand: &Stand) -> String {
+        let label = |how: &Option<HowToOpen>| how.as_ref()?.as_ref().ok().cloned();
+        let branch = stand.at.as_ref().and_then(|at| self.branch(at));
+        let project = stand.at.as_ref().and_then(|at| self.project(&at.project));
+        label(&stand.how)
+            .or_else(|| label(&branch?.how))
+            .or_else(|| project?.branches.iter().find_map(|b| label(&b.how)))
+            .unwrap_or_else(|| "Open".into())
+    }
+
     /// The usual name for a project from there, or that with a number if it is taken.
     pub fn free_name(&self, url: &Address) -> Id {
         let usual = || "project".parse().ok();
@@ -344,34 +538,20 @@ impl Projects {
 }
 
 impl Project {
-    /// Which branches to list, and how many older ones there are besides those. The ones that are
-    /// open here are always there. What somebody searches for can be anywhere.
-    pub fn listed(&self, query: &str, with_older: bool, now: Timestamp) -> (Vec<&Branch>, usize) {
+    /// Which branches to list, and how many others there are: those with a folder here, and the one
+    /// that is `picked`. What somebody searches for can be anywhere.
+    pub fn listed(
+        &self,
+        query: &str,
+        with_others: bool,
+        picked: Option<&str>,
+    ) -> (Vec<&Branch>, usize) {
         let searching = !query.trim().is_empty();
         let matching = self.branches.iter().filter(|b| b.matches(query));
-        if searching || with_older {
-            return (matching.collect(), 0);
-        }
-        let (here, others): (Vec<_>, Vec<_>) = matching.partition(|b| b.here.is_some());
-        let is_current = |branch: &&&Branch| {
-            let age = branch.age().map(|at| now.duration_since(at).as_secs());
-            age.is_some_and(|age| age < CURRENT)
-        };
-        // The newest are first.
-        let current = others.iter().take_while(is_current).count();
-        let shown = current.clamp(FEWEST, MOST).min(others.len());
-        // One more line takes no more room than the one that says that it is missing.
-        let shown = match others.len() - shown {
-            1 => others.len(),
-            _ => shown,
-        };
-        let older = others.len() - shown;
-        (
-            here.into_iter()
-                .chain(others.into_iter().take(shown))
-                .collect(),
-            older,
-        )
+        let (shown, others): (Vec<_>, Vec<_>) = matching.partition(|b| {
+            searching || with_others || b.here.is_some() || picked == Some(&*b.at.branch)
+        });
+        (shown, others.len())
     }
 }
 
@@ -382,16 +562,9 @@ pub fn arrange(
     project: &Id,
 ) -> Vec<Branch> {
     let branch = |name: &str, tip, here| Branch {
-        at: At::new(project, name),
         tip,
-        how: None,
         here,
-        work: None,
-        how_far: None,
-        problem: None,
-        remarks: Vec::new(),
-        ended: 0,
-        said: 0,
+        ..Branch::unseen(At::new(project, name))
     };
     let mut branches: Vec<_> = tips
         .into_iter()
@@ -426,6 +599,12 @@ pub enum Do {
     Ask(Id),
     /// `anyway` also if no release has the files that fit.
     Open {
+        at: At,
+        anyway: bool,
+    },
+    /// Open a release as the branch that it names. `at` is where it is likely to be.
+    OpenRelease {
+        release: ReleaseRef,
         at: At,
         anyway: bool,
     },
@@ -710,33 +889,134 @@ mod tests {
     }
 
     #[test]
-    fn old_branches_dont_drown_the_current_ones() {
-        let counts = |days: Vec<i64>| {
-            let project = project("game", days);
-            let (shown, older) = project.listed("", false, now());
-            assert_eq!(project.listed("", true, now()).0.len(), shown.len() + older);
-            (shown.len(), older)
+    fn only_folders_are_listed_until_somebody_asks_for_more() {
+        let mut project = project("game", 1..40);
+        let names = |(shown, others): (Vec<&Branch>, usize)| {
+            let names = shown.iter().map(|b| b.at.branch.clone());
+            (names.collect::<Vec<_>>(), others)
         };
-        // Those of two weeks, but never a list that is nearly empty or endless.
-        assert_eq!(counts([1, 2, 3, 4, 5, 6, 7, 40, 50, 60].into()), (7, 3));
-        assert_eq!(counts([1, 40, 50, 60, 70, 80, 90].into()), (5, 2));
-        assert_eq!(counts(vec![1; 50]), (20, 30));
-        // A line that says "1 older branch" would take the room of that branch.
-        assert_eq!(counts([1, 40, 50, 60, 70, 80].into()), (6, 0));
-        assert_eq!(counts(vec![]), (0, 0));
-    }
+        assert_eq!(names(project.listed("", false, None)), (vec![], 39));
+        // The one on the page doesn't go from under it.
+        let picked = names(project.listed("", false, Some("b7")));
+        assert_eq!(picked, (vec!["b7".into()], 38));
+        assert_eq!(project.listed("", true, None).0.len(), 39);
 
-    #[test]
-    fn a_search_goes_through_names_and_subjects_of_all() {
-        let project = project("game", 1..40);
+        // A search goes through names, subjects and titles of all.
+        project.branches[4].release = Some(BranchRelease {
+            name: release("one"),
+            title: "Warmer light".into(),
+        });
         let found = |query| {
-            let (shown, older) = project.listed(query, false, now());
-            assert_eq!(older, 0);
+            let (shown, others) = project.listed(query, false, None);
+            assert!(shown.len() + others == 39 || others == 0);
             shown.len()
         };
         assert_eq!(found("DAY 39"), 1);
         assert_eq!(found(" b38 "), 1);
+        assert_eq!(found("warmer"), 1);
         assert_eq!(found("nothing"), 0);
+    }
+
+    fn release(id: &str) -> ReleaseRef {
+        ReleaseRef {
+            source: "local".parse().unwrap(),
+            app: "game".parse().unwrap(),
+            release: id.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_line_says_beforehand_what_a_press_does() {
+        let name: Id = "game".parse().unwrap();
+        let tree = Worktree {
+            project: name.clone(),
+            branch: "look".into(),
+            dir: "/work/look".into(),
+            side: None,
+            commit: Some("0".repeat(40)),
+            changed: Vec::new(),
+            unsent: 0,
+            unsent_work: 0,
+            own: 0,
+            new: 0,
+            rewritten: false,
+            gone: false,
+            running: false,
+            log: None,
+            files: BTreeMap::new(),
+            kept: Vec::new(),
+            trouble: None,
+            release: None,
+        };
+        let here = Here {
+            tree,
+            new: Vec::new(),
+            sent: None,
+            draft: None,
+            not_sent: None,
+        };
+        let mut branch = arrange([], BTreeMap::from([("look".into(), here)]), &name).remove(0);
+        let stand = |commit, brings| Stand {
+            at: Some(At::new(&name, "look")),
+            brings,
+            ..Stand::nowhere(commit)
+        };
+        let has = stand(Whereabouts::OnBranch, Some(0));
+        let new = stand(Whereabouts::OnBranch, Some(3));
+        let unknown = stand(Whereabouts::NotHere, None);
+        let says = |stand: &Stand, branch: Option<&Branch>, ready: bool, words: &str| {
+            let press = press(stand, branch);
+            assert_eq!(press.ready, ready, "{press:?}");
+            assert!(press.text.contains(words), "{press:?}");
+        };
+        let first = stand(Whereabouts::OnBranch, None);
+        says(&first, None, true, "makes a folder");
+        says(&unknown, None, true, "gets it from the repository, makes");
+        says(&has, Some(&branch), true, "in its folder already");
+        says(&new, Some(&branch), true, "brings in 3 new commits");
+        says(
+            &unknown,
+            Some(&branch),
+            true,
+            "gets it from the repository, brings",
+        );
+
+        // What isn't sent is only in the way of something new.
+        let change = |branch: &mut Branch, what: &dyn Fn(&mut Worktree)| {
+            what(&mut branch.here.as_mut().unwrap().tree);
+        };
+        change(&mut branch, &|tree| {
+            tree.changed = vec![rampe_core::project::Change {
+                path: "a.txt".into(),
+                kind: ChangeKind::Changed,
+            }];
+        });
+        says(&has, Some(&branch), true, "in its folder already");
+        says(
+            &new,
+            Some(&branch),
+            false,
+            "Send what you changed first. Then a press brings in 3",
+        );
+        says(
+            &unknown,
+            Some(&branch),
+            false,
+            "Send what you changed first",
+        );
+        change(&mut branch, &|tree| tree.running = true);
+        says(&has, Some(&branch), false, "It is open.");
+        says(&new, Some(&branch), false, "Close the editor first");
+
+        change(&mut branch, &|tree| {
+            (tree.running, tree.rewritten, tree.own) = (false, true, 1);
+            tree.changed.clear();
+        });
+        says(&new, Some(&branch), false, "below");
+        says(&has, Some(&branch), true, "in its folder already");
+        change(&mut branch, &|tree| tree.rewritten = false);
+        branch.problem = Some(Problem::Conflict { files: Vec::new() });
+        says(&new, Some(&branch), false, "below");
     }
 
     #[test]
