@@ -3443,6 +3443,42 @@ fn a_release_is_published_only_if_everybody_can_get_its_branch() {
 }
 
 #[test]
+fn an_address_that_can_have_a_login_in_it_is_left_out() {
+    let scene = Scene::new();
+    let real = scene.path("game.git");
+    let mut release = String::new();
+    for (url, says) in [
+        ("https://me:hunter2@example.invalid/game", None),
+        ("https://example.invalid/game?token=hunter2", None),
+        ("https://example.invalid/game#hunter2", None),
+        (
+            "https://example.invalid/game",
+            Some("https://example.invalid/game"),
+        ),
+    ] {
+        // The person's own settings lead to the repository.
+        scene.know(Some(&format!(
+            "[url \"{}\"]\ninsteadOf = \"{url}\"\n",
+            real.display()
+        )));
+        scene.git("agent", &["config", "remote.origin.url", url]);
+        let done = scene.publish_with(0, &[]);
+        assert_eq!(done["checkout"]["branch"], "look");
+        assert_eq!(done["checkout"]["repository"].as_str(), says, "{url}");
+        assert!(!done.to_string().contains("hunter2"), "{done:#}");
+        release = done["release"].as_str().unwrap().to_owned();
+    }
+    // Whoever has no project for it hears where it is from.
+    scene.json(0, &["remove", "game"]);
+    let standing = scene.standing(&release);
+    assert_eq!(standing["repository"], "https://example.invalid/game");
+    let text = scene.project(&["status", "--release", &release]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    let add = "`rampe project add https://example.invalid/game`";
+    assert!(text.contains(add), "{text}");
+}
+
+#[test]
 fn nothing_that_the_repository_names_is_started_for_publishing() {
     let scene = Scene::new();
     let ran = scene.path("ran");
@@ -3854,6 +3890,96 @@ fn a_release_adds_no_trust_and_no_project() {
         (&"game".into(), &true.into())
     );
     assert_eq!(opened["branch"], "look");
+}
+
+/// Many repositories merge like this. The commit is on no branch then, and the folder is still
+/// there with what the person has in it.
+#[test]
+fn a_folder_of_a_squashed_branch_is_named_and_opens() {
+    let scene = Scene::new();
+    let release = scene.release();
+    let commit = scene.head("agent");
+    scene.open_release(&release, "echo mine > mine.txt");
+    assert_eq!(scene.standing(&release)["in_folder"], true);
+    let squash = |message: &str| {
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git("agent", &["merge", "--quiet", "--squash", "look"]);
+        scene.push(message);
+        scene.git("agent", &["push", "--quiet", "origin", ":look"]);
+    };
+    squash("Warmer light, squashed");
+    let open = ["open", "--release", &release];
+    let said = scene.fails(5, &open, "on no branch at the remote of `game`");
+    assert!(said.contains("`rampe project open game look`"), "{said}");
+    let standing = scene.standing(&release);
+    assert_eq!(standing["commit"], "on-no-branch");
+    assert_eq!(standing["in_folder"], true);
+    let text = scene.project(&["status", "--release", &release]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    assert!(text.contains("`rampe project open game look`"), "{text}");
+    // And that works, with everything that wasn't sent.
+    let opened = scene.open("look", "cat mine.txt");
+    assert_eq!(opened["commit"], commit.as_str());
+    assert_eq!(opened["changed"][0]["path"], "mine.txt");
+
+    // Without the folder nobody is sent there.
+    scene.json(0, &["send", "game", "look"]);
+    scene.json(0, &["close", "game", "look"]);
+    let said = scene.fails(5, &open, "on no branch at the remote of `game`");
+    assert!(!said.contains("rampe project open"), "{said}");
+    assert_eq!(scene.standing(&release)["in_folder"], false);
+}
+
+/// `again` starts where the branch is, and there is none any more.
+#[test]
+fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
+    for is_sent in [true, false] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "echo mine > mine.txt");
+        scene.json(0, &["send", "game", "look"]);
+        if !is_sent {
+            scene.write(&format!("{tree}/more.txt"), "more\n");
+            scene.git(&tree, &["add", "more.txt"]);
+            scene.git(&tree, &["commit", "--quiet", "-m", "By hand"]);
+        }
+        scene.git("agent", &["reset", "--quiet", "--hard", "main"]);
+        scene.write("agent/look.txt", "another\n");
+        scene.push("Another");
+        let release = scene.release();
+        let commit = scene.head("agent");
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git(
+            "agent",
+            &["merge", "--quiet", "--no-ff", "-m", "Merge", "look"],
+        );
+        scene.git("agent", &["push", "--quiet", "origin", "main", ":look"]);
+
+        let open = ["open", "--release", &release];
+        let before = (scene.head(&tree), scene.files(&tree));
+        let text = scene.project(&open).output().unwrap();
+        assert_eq!(text.status.code(), Some(8));
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert_eq!((scene.head(&tree), scene.files(&tree)), before);
+        assert!(!text.contains("rampe project again"), "{text}");
+        assert_eq!(text.contains("`rampe project send game look`"), !is_sent);
+        assert!(text.contains("`rampe project close game look`"), "{text}");
+        let answer = scene.json(8, &open);
+        assert_eq!(
+            (&answer["done"], &answer["gone"]),
+            (&"rewritten".into(), &true.into())
+        );
+        // What it says works.
+        if !is_sent {
+            scene.json(0, &["send", "game", "look"]);
+        }
+        scene.json(0, &["close", "game", "look"]);
+        let opened = scene.open_release(&release, "true");
+        assert_eq!(opened["done"], "made");
+        assert_eq!(scene.head(&tree), commit);
+        let side = scene.git("game.git", &["show", "rampe/look/1:mine.txt"]);
+        assert_eq!(side, "mine");
+    }
 }
 
 impl Scene {

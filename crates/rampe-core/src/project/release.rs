@@ -21,7 +21,7 @@ use super::get::{Goal, Got};
 use super::git::{Call, Patience, text};
 use super::names::is_side;
 use super::open::{HowToOpen, Offered, Opened, Opening, how};
-use super::tree::{Record, Tree, Worktree, count, is_ancestor};
+use super::tree::{Record, Tree, Worktree, check_place, count, is_ancestor};
 use super::{Address, BranchRelease, Project, Projects, REMOTE, Refs, is_commit};
 
 /// Of the releases of a branch, so many of the newest are compared with a worktree.
@@ -69,6 +69,11 @@ pub struct Standing {
     pub worktree: Option<Worktree>,
     /// So many commits come into the folder if it is opened. Nothing without a folder.
     pub brings: Option<usize>,
+    /// The folder has the commit. So [`open`](Projects::open) opens it as it is, also if the
+    /// release can't be opened any more because the branch was merged with squash or rewritten.
+    pub in_folder: bool,
+    /// Where the publisher has the repository from. Text for a person who has no project for it.
+    pub repository: Option<Address>,
 }
 
 /// What a release says about its branch.
@@ -300,7 +305,7 @@ impl Projects {
                     let to = wanted.commit.clone();
                     return Ok((project, Goal { to, tip }));
                 }
-                place => refusals.push(self.refusal(&project, wanted, &place)),
+                place => refusals.push(self.refusal(&project, wanted, &place, patience)?),
             }
         }
         refusals.sort_by_key(|(order, _)| *order);
@@ -387,6 +392,17 @@ impl Projects {
                 .filter_map(|(tip, name)| Some((name.strip_prefix(REMOTE)?, tip)))
                 .filter(|(name, _)| !is_side(name));
             let found: BTreeMap<&str, &str> = found.collect();
+            // First, because nothing else about such a project helps.
+            let manifest = match manifest {
+                Ok(manifest) if manifest.app.id == wanted.app => manifest,
+                Ok(manifest) => {
+                    return Ok(Place::OfAnotherApp(format!(
+                        "is about the app `{}` and not `{}`",
+                        manifest.app.id, wanted.app
+                    )));
+                }
+                Err(what) => return Ok(Place::OfAnotherApp(what.clone())),
+            };
             let tip = match found.get(wanted.branch.as_str()) {
                 Some(tip) => tip,
                 None if refs.remote.contains_key(&wanted.branch) => {
@@ -398,29 +414,53 @@ impl Projects {
                     None => return Ok(Place::OnNoBranch),
                 },
             };
-            Ok(match manifest {
-                Ok(manifest) if manifest.app.id == wanted.app => Place::There {
-                    tip: (*tip).to_owned(),
-                    how: how(manifest),
-                },
-                Ok(manifest) => Place::OfAnotherApp(format!(
-                    "is about the app `{}` and not `{}`",
-                    manifest.app.id, wanted.app
-                )),
-                Err(what) => Place::OfAnotherApp(what.clone()),
+            let tip = (*tip).to_owned();
+            Ok(Place::There {
+                tip,
+                how: how(manifest),
             })
         };
         all.iter().map(place).collect()
     }
 
+    /// Whether the folder of the branch has the commit of a release.
+    fn is_in_folder(
+        &self,
+        project: &Project,
+        wanted: &Wanted,
+        patience: Patience<'_>,
+    ) -> Result<bool> {
+        let Some(record) = Record::read(&self.tree_home(&project.name, &wanted.branch))? else {
+            return Ok(false);
+        };
+        if check_place(&record.dir, &self.repository(&project.name)).is_err() {
+            return Ok(false);
+        }
+        let call = self.git.nowhere(patience).in_tree(&record.dir);
+        is_ancestor(&call, &wanted.commit, "HEAD")
+    }
+
     /// Why a release isn't opened from this project, and how much that explains.
-    fn refusal(&self, project: &Project, wanted: &Wanted, place: &Place) -> (u8, Error) {
+    fn refusal(
+        &self,
+        project: &Project,
+        wanted: &Wanted,
+        place: &Place,
+        patience: Patience<'_>,
+    ) -> Result<(u8, Error)> {
         let Wanted {
             release, branch, ..
         } = wanted;
         let (name, short) = (&project.name, wanted.short());
         let words = shell_word(branch);
-        match place {
+        // Nobody needs the remote for what is here already.
+        let in_folder = match self.is_in_folder(project, wanted, patience)? {
+            true => format!(
+                ". Its folder here has it, and `rampe project open {name} {words}` opens that as it is"
+            ),
+            false => String::new(),
+        };
+        Ok(match place {
             Place::There { .. } | Place::NotOnBranch => {
                 let is_open = Record::read(&self.tree_home(name, branch));
                 let is_open = is_open.is_ok_and(|record| record.is_some());
@@ -431,7 +471,7 @@ impl Projects {
                     false => format!("`rampe project open {name} {words}` opens it as it is now"),
                 };
                 let message = format!(
-                    "`{branch}` at the remote of `{name}` doesn't have the commit {short} of {release}. Most often it was rewritten since. {way}"
+                    "`{branch}` at the remote of `{name}` doesn't have the commit {short} of {release}. Most often it was rewritten since{in_folder}. {way}"
                 );
                 (0, Error::unavailable(message))
             }
@@ -443,7 +483,7 @@ impl Projects {
             }
             Place::OnNoBranch => {
                 let message = format!(
-                    "the commit {short} of {release} is on no branch at the remote of `{name}` that people work on, so it isn't opened"
+                    "the commit {short} of {release} is on no branch at the remote of `{name}` that people work on, so the release isn't opened{in_folder}"
                 );
                 (3, Error::unavailable(message))
             }
@@ -453,7 +493,7 @@ impl Projects {
                 );
                 (4, Error::unavailable(message))
             }
-        }
+        })
     }
 
     /// How these releases stand to the projects here, one for each that names a branch. Asks no
@@ -512,6 +552,8 @@ impl Projects {
                 how: None,
                 worktree: None,
                 brings: None,
+                in_folder: false,
+                repository: wanted.repository,
             };
             let Some((_, project, place)) = best else {
                 return Ok(standing);
@@ -536,7 +578,9 @@ impl Projects {
             if let Some(head) = head.filter(|_| is_here) {
                 let repository = self.repository(&project.name);
                 let call = self.git.nowhere(patience).in_repository(&repository);
-                standing.brings = Some(count(&call, &wanted.commit, &[head])?);
+                let brings = count(&call, &wanted.commit, &[head])?;
+                standing.brings = Some(brings);
+                standing.in_folder = brings == 0;
             }
             standing.project = Some(project.name);
             Ok(standing)
@@ -579,7 +623,7 @@ fn no_project(wanted: &Wanted, projects: &[Project]) -> Error {
 impl Tree<'_> {
     /// Whether the worktree goes on from a commit.
     fn has(&self, commit: &str, patience: Patience<'_>) -> Result<bool> {
-        if super::tree::check_place(self.dir(), &self.repository).is_err() {
+        if check_place(self.dir(), &self.repository).is_err() {
             return Ok(false);
         }
         match self.state_to_open(patience)?.commit {

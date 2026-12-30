@@ -785,6 +785,16 @@ mod tests {
                 json!("/home/me/demo"),
                 "a directory on the computer",
             ),
+            (
+                "/checkout/repository",
+                json!("https://example.com/demo?token=x"),
+                "a query in its address",
+            ),
+            (
+                "/checkout/repository",
+                json!("https://example.com/demo#x"),
+                "a query in its address",
+            ),
             ("/checkout/surprise", json!(1), "unknown field"),
             ("/checkout", json!(null), "at least one action"),
             ("/checkout", json!({}), "missing field `branch`"),

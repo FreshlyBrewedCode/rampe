@@ -596,9 +596,10 @@ pub struct ReleaseCheckout {
 }
 
 impl ReleaseCheckout {
-    /// An address without a login in it, that means the same on another computer.
+    /// An address without a login in it, that means the same on another computer. Behind a `?` or
+    /// a `#` there can be a login too, and no git server needs one.
     pub(crate) fn can_say(repository: &Address) -> bool {
-        !repository.as_str().starts_with('/')
+        !repository.as_str().starts_with('/') && !repository.as_str().contains(['?', '#'])
     }
 
     fn check(&self, commit: Option<&Commit>) -> Result<()> {
@@ -609,7 +610,7 @@ impl ReleaseCheckout {
         }
         if !self.repository.iter().all(Self::can_say) {
             return Err(Error::invalid(
-                "the repository of the release is a directory on the computer that published it",
+                "the repository of the release is a directory on the computer that published it, or has a query in its address",
             ));
         }
         Ok(())

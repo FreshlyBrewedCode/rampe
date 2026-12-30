@@ -126,7 +126,7 @@ What this does not cover: whoever controls the build machine's account can publi
 ```
 
 - **`branch` is the branch of the commit in the record**, and that commit is clean. The name is one that git takes, at most 244 bytes, without characters that can't be seen, and never one under `rampe/`: those are for what people send back.
-- **`repository` is only text for a person.** Nothing is ever cloned or fetched from it, and nobody is asked there. It is the address that the publisher's git has. One with a login in it and a directory on the publisher's computer are left out, and refused by a reader. The user name of ssh, such as `git@`, is no login. Everybody who can read the release can read it.
+- **`repository` is only text for a person.** Nothing is ever cloned or fetched from it, and nobody is asked there. It is the address that the publisher's git has. One with a login in it, one with a `?` or a `#`, behind which a token can be, and a directory on the publisher's computer are left out, and refused by a reader. The user name of ssh, such as `git@`, is no login. Everybody who can read the release can read it.
 - **The record has it if the manifest has `[checkout]`.** That counts only in the `rampe.toml` at the top of the repository, as it does for [opening](#checkout). `--no-branch` publishes as before, byte for byte.
 
 **Publishing makes sure that everybody can get the commit.** It asks the remote for the branch, and refuses
@@ -492,7 +492,7 @@ A worktree is on `rampe/<branch>/<n>`, a branch of its own. `send` commits every
 **A release adds no trust and no project.** It is only opened from a project that a person added, if all of this is so:
 
 - The clone has the commit, from the project's own remote.
-- The commit is on that branch there. If the branch is gone, as many are after their merge, it is on some other one. A side branch, a tag or a commit without a branch doesn't count.
+- The commit is on that branch there. If the branch is gone, as many are after their merge, it is on some other one. A side branch, a tag or a commit without a branch doesn't count. After a merge with squash the commit is on none, so the release can't be opened any more. If the folder of the branch is still here and has the commit, the refusal names `rampe project open NAME BRANCH`, which opens it as it is.
 - The `rampe.toml` at that commit is about the same app.
 
 So a signature alone opens nothing. If several projects have it, the one with the branch open counts, then the one with the address in the release. If none has it, Rampe asks the remotes of those that are for the app. The address in the release is only shown, with the `project add` that a person could decide for.
@@ -502,7 +502,7 @@ What happens to the folder:
 - **There is none**: it is made at the commit of the release.
 - **It has the commit**: it is opened as it is, with what the person has changed and whatever is new on the branch.
 - **It is behind**: it is brought to the commit by the rules of `get`, which is the same code. Changes have to be sent first, and the program has to be closed. Without own commits the folder is then exactly at that commit, otherwise both are merged. A conflict changes nothing, names the files and offers `again`.
-- **The branch was rewritten**: if it doesn't have the commit any more, that is refused, with the way to open the branch as it is now. If the folder has own commits on what the branch was before, nothing changes and `again` is offered.
+- **The branch was rewritten**: if it doesn't have the commit any more, that is refused, with the way to open the branch as it is now. If the folder has own commits on what the branch was before, nothing changes and `again` is offered. That needs a branch to start from. If the branch is gone and the release is on another one, which it was merged into, the way on is to send, to `close` the folder and to open the release again.
 - A release from a part of the branch that was merged into it, next to what is here, takes nothing away from the folder. Both are merged.
 
 `project status` says which release a worktree is at: the newest of the branch whose commit is in it. `project branches` names the newest release that is on a branch, also if the branch has gone on since. `project status --release` tells how a release stands to the projects here, and asks no remote.
@@ -566,7 +566,7 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 
 `Watcher::look` in `rampe-core` is for a timer. It says how all worktrees are, and does at most one thing over the network: it asks one remote for news, each once a minute, or sends one worktree where `project auto` is on and no file has changed for 15 seconds. It waits for no lock. A remote that is silent costs a minute, and what gets on may take longer, so it needs a thread of its own. If many files have a new time without new content, git would read all of them at every look, so a slow look lets git write the times down, at most every five minutes. A project whose `project.toml` can't be read stops no other: `Projects::unreadable` names it. After a failure it waits longer each time, up to a quarter of an hour. While something is in the way, such as a large file, it says so and sends nothing. **Without a window nothing is sent by itself.**
 
-**For a release that names a branch**: `Projects::standings` says for many releases at once whether a project has the commit, the label of its button, the folder with everything that isn't sent, and how many commits opening would bring in. It asks no remote, and takes the worktrees that the `Watcher` has just seen. `Projects::open_release` opens one. Its result has no program if there is a conflict or the branch was rewritten. `Worktree::release` is the release that a folder is at. The `Watcher` reads the records again only if a release came or went.
+**For a release that names a branch**: `Projects::standings` says for many releases at once whether a project has the commit, the label of its button, the folder with everything that isn't sent, and how many commits opening would bring in. `Standing::in_folder` says that the folder has the commit: then `Projects::open` opens it, also if the release itself is `OnNoBranch` or `NotOnBranch`. After a `Conflict` or `Rewritten`, `Worktree::gone` says that `again` has nothing to start from. It asks no remote, and takes the worktrees that the `Watcher` has just seen. `Projects::open_release` opens one. Its result has no program if there is a conflict or the branch was rewritten. `Worktree::release` is the release that a folder is at. The `Watcher` reads the records again only if a release came or went.
 
 `Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` says what `get` would bring. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Subcommand;
 use rampe_core::login::{self, SearchPath};
-use rampe_core::model::Id;
+use rampe_core::model::{Id, shell_word};
 use rampe_core::project::{
     Address, Agreed, Branch, Closed, Got, Offered, OnlyHere, Opening, Patience, Project, Projects,
     Sending, Whereabouts, Worktree, described as sizes, going_text, kept_text,
@@ -639,6 +639,21 @@ fn with_got(mut output: Output, got: &Got) -> Output {
 
 fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
     let (project, branch) = (&tree.project, &tree.branch);
+    let side = tree.side.as_deref().unwrap_or("its side branch");
+    // A release can be on another branch, because its own was merged and removed.
+    let way = match (tree.gone, tree.has_unsent()) {
+        (false, _) => format!(
+            "`rampe project again {project} {branch}` starts where the branch is now, and what you sent stays on {side}"
+        ),
+        (true, has_unsent) => format!(
+            "`{branch}` is gone at the remote, so there is nothing to start again from. {}`rampe project close {project} {branch}` removes the folder, and what you sent stays on {side}. Then the release opens in a new one",
+            match has_unsent {
+                true =>
+                    format!("`rampe project send {project} {branch}` sends what you have. Then "),
+                false => String::new(),
+            }
+        ),
+    };
     match got {
         Got::Unchanged => ("there is nothing new\n".to_owned(), 0),
         Got::Moved => (format!("the worktree is where `{branch}` is now\n"), 0),
@@ -648,18 +663,17 @@ fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
         ),
         Got::Conflict { files } => (
             format!(
-                "nothing was changed: you and `{branch}` have changed the same in\n{}`rampe project again {project} {branch}` starts where the branch is now, and what you sent stays on {}\n",
+                "nothing was changed: you and `{branch}` have changed the same in\n{}{way}\n",
                 files
                     .iter()
                     .map(|file| format!("  {file}\n"))
-                    .collect::<String>(),
-                tree.side.as_deref().unwrap_or("its side branch")
+                    .collect::<String>()
             ),
             exit_code(Kind::Busy),
         ),
         Got::Rewritten { own } => (
             format!(
-                "nothing was changed: `{branch}` was rewritten, and there are {} of yours on what it was before. `rampe project again {project} {branch}` starts where the branch is now\n",
+                "nothing was changed: `{branch}` was rewritten, and there are {} of yours on what it was before. {way}\n",
                 counted(*own, "commit")
             ),
             exit_code(Kind::Busy),
@@ -724,7 +738,16 @@ fn standing(projects: &Projects, release: &str, patience: Patience<'_>) -> Resul
     let mut text = format!("{name} is the branch `{branch}`: ");
     text += &match standing.commit {
         Whereabouts::NoProject => {
-            "no project here is about this app, `rampe project add URL` adds one".to_owned()
+            let (from, url) = match &standing.repository {
+                Some(url) => (
+                    format!(", and says that it is from {url}"),
+                    shell_word(url.as_str()),
+                ),
+                None => (String::new(), "URL".to_owned()),
+            };
+            format!(
+                "no project here is about this app{from}. If you trust everybody who can push there, `rampe project add {url}` adds one"
+            )
         }
         Whereabouts::NotHere => format!(
             "`{project}` doesn't know its commit yet, and opening the release asks the repository"
@@ -742,6 +765,12 @@ fn standing(projects: &Projects, release: &str, patience: Patience<'_>) -> Resul
             (_, Some(n)) => format!("opening it brings {} in", counted(n, "commit")),
         },
     };
+    if standing.in_folder && standing.commit != Whereabouts::OnBranch {
+        text += &format!(
+            ". Its folder has it, and `rampe project open {project} {}` opens that",
+            shell_word(branch.as_str())
+        );
+    }
     text += "\n";
     text += &standing
         .worktree
