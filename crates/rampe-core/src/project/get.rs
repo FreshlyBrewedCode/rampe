@@ -187,7 +187,7 @@ impl Tree<'_> {
                 before,
             });
         }
-        let (_, unsent) = self.own(&head, &refs, patience)?;
+        let unsent = self.unsent_work(&head, &refs, patience)?;
         if unsent > 0 {
             return Err(Error::busy(format!(
                 "{unsent} commits on `{before}` were never sent. Send them first with `rampe project send {} {branch}`",

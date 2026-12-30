@@ -11,6 +11,7 @@ gpui_kit::assets::icon_assets!(
         Download,
         FolderOpen,
         FolderPlus,
+        GitBranch,
         Hammer,
         MonitorOff,
         NotebookPen,

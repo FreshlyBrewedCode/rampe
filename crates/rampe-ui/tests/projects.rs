@@ -9,10 +9,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::Desk;
-use rampe_core::project::{ChangeKind, OnlyHere, Pace};
-use rampe_core::store::Store;
-use rampe_ui::model::Snapshot;
-use rampe_ui::project::{Decision, Do, Problem, Removable, Work};
+use rampe_core::project::{ChangeKind, OnlyHere, Pace, Whereabouts};
+use rampe_core::store::{ReleaseRef, Store};
+use rampe_ui::engine::ProjectsPace;
+use rampe_ui::model::{Snapshot, State};
+use rampe_ui::project::{Decision, Do, Problem, Removable, Stand, Work};
 use scene::{Scene, at, branch, here, library, manifest, quickly};
 
 fn problem(data: &Snapshot, name: &str) -> Option<Problem> {
@@ -211,7 +212,7 @@ fn new_commits_come_when_somebody_asks_for_them() {
     scene.write("work/look/world.txt", "mine\n");
     desk.send_words("look", "Mine");
     desk.until("it is sent", |d| {
-        here(d, "look").unwrap().sent_to().is_some()
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
     });
     scene.write("agent/world.txt", "theirs\n");
     scene.push("look", "Theirs");
@@ -276,7 +277,7 @@ fn somebody_can_start_again_and_remove_a_folder() {
     // Somebody rewrites the branch while there are own commits here.
     desk.send_words("look", "Mine");
     desk.until("it is sent", |d| {
-        here(d, "look").unwrap().sent_to().is_some()
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
     });
     scene.write("agent/look.txt", "rewritten\n");
     scene.git(
@@ -772,4 +773,339 @@ fn a_folder_that_somebody_works_in_is_there_from_the_first_look() {
     let mut desk = scene.desk();
     let data = desk.until("the project is read", |d| branch(d, "look").is_some());
     assert!(here(&data, "look").is_some());
+}
+
+/// How a release stands, once somebody has looked.
+fn stand(data: &Snapshot, release: &ReleaseRef) -> Option<Stand> {
+    data.stand(release)
+}
+
+#[test]
+fn a_release_opens_as_its_branch_and_the_next_one_comes_into_the_same_folder() {
+    let scene = Scene::added();
+    let one = scene.publish_branch("Warmer light", false);
+    let mut desk = scene.desk();
+    let data = desk.until("it can be opened", |d| {
+        stand(d, &one).is_some_and(|s| s.commit == Whereabouts::OnBranch)
+    });
+    let found = stand(&data, &one).unwrap();
+    assert_eq!(found.how, Some(Ok("Open in Godot".into())));
+    assert_eq!((found.at, found.brings), (Some(at("look")), None));
+    assert_eq!(data.release(&one).unwrap().state, State::OnlyBranch);
+    let named = branch(&data, "look").unwrap().release.as_ref().unwrap();
+    assert_eq!((&named.name, &*named.title), (&one, "Warmer light"));
+
+    desk.open_release(&one, "look");
+    // A double click is one.
+    desk.open_release(&one, "look");
+    let is_open = |d: &Snapshot| {
+        let look = branch(d, "look").unwrap();
+        look.is_running() && look.work.is_none()
+    };
+    // Whatever shows the open folder shows that it has the release, without a moment between.
+    let data = desk.until("it is open", is_open);
+    assert_eq!(stand(&data, &one).unwrap().brings, Some(0));
+    assert_eq!(branch(&data, "look").unwrap().opened.as_ref(), Some(&one));
+    // That is read by another thread, which can have been first.
+    if !data.release(&one).unwrap().opened {
+        desk.until("the store remembers it", |d| {
+            d.release(&one).unwrap().opened
+        });
+    }
+
+    // The agent goes on in the same branch while the person changes something.
+    scene.write("work/look/look.txt", "warmer\n");
+    scene.write("agent/world.txt", "one\ntwo\nfour\n");
+    scene.push("look", "Four, not three");
+    let two = scene.publish_branch("Four trees", false);
+    // Nobody here knows its commit yet.
+    let data = desk.until("the next one", |d| stand(d, &two).is_some());
+    let found = stand(&data, &two).unwrap();
+    assert_eq!(found.commit, Whereabouts::NotHere);
+    assert_eq!(found.at, Some(at("look")));
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.is_unsent()
+    });
+    desk.send_words("look", "Warmer");
+    desk.until("it is sent", |d| {
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
+    });
+    desk.open_release(&two, "look");
+    let data = desk.until("the next one is open", is_open);
+    assert_eq!(stand(&data, &two).unwrap().brings, Some(0));
+    let at_it = here(&data, "look").unwrap().tree.release.as_ref();
+    assert_eq!(at_it.unwrap().name, two);
+    assert_eq!(scene.read("work/look/world.txt"), "one\ntwo\nfour\n");
+    assert_eq!(scene.read("work/look/look.txt"), "warmer\n");
+    scene.close_editor(0);
+    desk.until("it is closed", |d| branch(d, "look").unwrap().ended == 2);
+}
+
+/// Git gets the commits of a branch before it says that the branch has them.
+#[test]
+fn while_the_repository_is_asked_no_release_is_called_left_behind() {
+    let scene = Scene::added();
+    let clone = "store/projects/game/repository";
+    let mut desk = scene.desk_with(slowly());
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    let lock = || {
+        let lock = fs::File::create(scene.path("store/projects/game/lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    };
+    let fetch = |what: &str| {
+        let url = scene.url();
+        let args = ["fetch", "--quiet", "--no-write-fetch-head", url.as_str()];
+        scene.git(clone, &[&args as &[&str], &[what]].concat());
+    };
+
+    let held = lock();
+    scene.write("agent/world.txt", "one\ntwo\nfour\n");
+    scene.push("look", "Four, not three");
+    fetch("refs/heads/look");
+    let one = scene.publish_branch("One", false);
+    let data = desk.until("it is there", |d| stand(d, &one).is_some());
+    assert_eq!(stand(&data, &one).unwrap().commit, Whereabouts::NotHere);
+    fetch("+refs/heads/look:refs/remotes/origin/look");
+    drop(held);
+    desk.until("it is on its branch", |d| {
+        stand(d, &one).unwrap().commit == Whereabouts::OnBranch
+    });
+
+    // Now it is really left behind, and that is said once nobody is at it.
+    let held = lock();
+    scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    scene.write("agent/world.txt", "another\n");
+    scene.push("look", "Another");
+    fetch("+refs/heads/look:refs/remotes/origin/look");
+    let data = desk.until("the branch has moved", |d| {
+        branch(d, "look").unwrap().tip.as_ref().unwrap().subject == "Another"
+    });
+    assert_eq!(stand(&data, &one).unwrap().commit, Whereabouts::OnBranch);
+    drop(held);
+    desk.until("it is left behind", |d| {
+        stand(d, &one).unwrap().commit == Whereabouts::NotOnBranch
+    });
+}
+
+#[test]
+fn a_release_that_cant_come_in_says_why_and_changes_nothing() {
+    let scene = Scene::added();
+    let one = scene.publish_branch("One", false);
+    let mut desk = scene.desk_with(slowly());
+    desk.until("it can be opened", |d| stand(d, &one).is_some());
+    desk.open_release(&one, "look");
+    desk.until("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    scene.write("work/look/look.txt", "mine\n");
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.is_unsent()
+    });
+    desk.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
+    });
+
+    // Both have changed the same place.
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("look", "Theirs");
+    let two = scene.publish_branch("Two", false);
+    desk.until("the next one", |d| stand(d, &two).is_some());
+    desk.open_release(&two, "look");
+    let data = desk.until("it says why", |d| problem(d, "look").is_some());
+    let files = vec!["look.txt".to_owned()];
+    assert_eq!(problem(&data, "look"), Some(Problem::Conflict { files }));
+    let look = branch(&data, "look").unwrap();
+    assert_eq!(look.problem_of.as_ref(), Some(&two));
+    assert_eq!(stand(&data, &two).unwrap().brings, Some(1));
+    assert_eq!(scene.read("work/look/look.txt"), "mine\n");
+    let (first, second) = (data.release(&one).unwrap(), data.release(&two).unwrap());
+    assert!(data.shows_problem(second, look) && !data.shows_problem(first, look));
+    // Opening has brought the news from the repository, and the window learns that only now.
+    let data = known(&mut desk, data, "Theirs");
+    assert!(problem(&data, "look").is_some(), "nobody has solved it");
+
+    // The branch goes on without that commit. The page says so, and it is no failure.
+    scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    scene.write("agent/look.txt", "another\n");
+    scene.push("look", "Another");
+    desk.open_release(&two, "look");
+    let data = desk.until("it is on no branch", |d| {
+        let look = branch(d, "look").unwrap();
+        look.work.is_none() && stand(d, &two).unwrap().commit == Whereabouts::NotOnBranch
+    });
+    assert_eq!(problem(&data, "look"), None);
+    assert!(!stand(&data, &two).unwrap().opens());
+
+    // One that the repository doesn't have at all.
+    scene.git("agent", &["switch", "--quiet", "-c", "away"]);
+    scene.write("agent/look.txt", "away\n");
+    scene.push("away", "Away");
+    let gone = scene.publish_branch("Gone", false);
+    scene.git("game.git", &["branch", "--quiet", "-D", "away"]);
+    desk.until("one more", |d| stand(d, &gone).is_some());
+    desk.open_release(&gone, "away");
+    // Although nobody here has ever heard of that branch.
+    let data = desk.until("it says why", |d| failure(d, "away").is_some());
+    let (text, _) = failure(&data, "away").unwrap();
+    assert!(text.contains("can push “away”"), "{text}");
+    assert!(!scene.path("work/away").exists());
+}
+
+#[test]
+fn a_release_waits_for_its_project() {
+    let scene = Scene::new();
+    let release = scene.publish_branch("Warmer light", false);
+    let mut desk = scene.desk();
+    let data = desk.until("somebody has looked", |d| {
+        d.release(&release).is_some() && stand(d, &release).is_some()
+    });
+    let found = stand(&data, &release).unwrap();
+    assert_eq!((found.commit, found.at), (Whereabouts::NoProject, None));
+    desk.project(Do::Add {
+        name: common::id("game"),
+        url: scene.url(),
+        dir: Some(scene.path("work")),
+    });
+    desk.until("it can be opened", |d| {
+        stand(d, &release).is_some_and(|s| s.commit == Whereabouts::OnBranch)
+    });
+}
+
+/// About as often as in real use. So a press is mostly done before the window looks again.
+fn slowly() -> ProjectsPace {
+    ProjectsPace {
+        look: Duration::from_millis(1500),
+        ..quickly()
+    }
+}
+
+/// Waits until the window knows the last commit of the branch in the repository. Without a subject
+/// until it knows that there is none.
+#[track_caller]
+fn known(desk: &mut Desk, data: Snapshot, subject: &str) -> Snapshot {
+    let is_known = |d: &Snapshot| {
+        let tip = branch(d, "look").and_then(|b| b.tip.as_ref());
+        tip.map_or("", |tip| &tip.subject) == subject
+    };
+    match is_known(&data) {
+        true => data,
+        false => desk.until("the news is known", is_known),
+    }
+}
+
+/// Opens a release, changes a file and sends that.
+#[track_caller]
+fn work_on(scene: &Scene, desk: &mut Desk, release: &ReleaseRef) {
+    desk.until("it can be opened", |d| stand(d, release).is_some());
+    desk.open_release(release, "look");
+    desk.until("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    scene.write("work/look/mine.txt", "mine\n");
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.is_unsent()
+    });
+    desk.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
+    });
+}
+
+/// As many repositories merge. The commit is on no branch any more, and the folder has it.
+#[test]
+fn a_release_in_its_folder_opens_also_after_a_squash() {
+    for is_known in [true, false] {
+        let scene = Scene::added();
+        let one = scene.publish_branch("One", false);
+        let mut desk = scene.desk();
+        work_on(&scene, &mut desk, &one);
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git("agent", &["merge", "--quiet", "--squash", "look"]);
+        scene.push("main", "One, squashed");
+        scene.git("agent", &["push", "--quiet", "origin", ":look"]);
+        let is_left = |d: &Snapshot| {
+            stand(d, &one).is_some_and(|stand| stand.commit == Whereabouts::OnNoBranch)
+        };
+        if is_known {
+            desk.project(Do::Ask(common::id("game")));
+            let data = desk.until("nobody has it any more", is_left);
+            assert!(stand(&data, &one).unwrap().opens());
+            // Nobody needs the repository for what is here.
+            fs::rename(scene.path("game.git"), scene.path("away.git")).unwrap();
+        }
+        desk.open_release(&one, "look");
+        let data = desk.until("it is open", |d| {
+            branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+        });
+        assert_eq!(problem(&data, "look"), None);
+        assert_eq!(branch(&data, "look").unwrap().opened.as_ref(), Some(&one));
+        assert_eq!(scene.read("work/look/mine.txt"), "mine\n");
+        scene.close_editor(0);
+        desk.until("it is closed", |d| branch(d, "look").unwrap().ended == 2);
+        if is_known {
+            fs::rename(scene.path("away.git"), scene.path("game.git")).unwrap();
+        }
+
+        // Without the folder there is nothing to open, and that is no failure.
+        let data = desk.close_folder("look");
+        assert!(is_left(&data));
+        let left = stand(&data, &one).unwrap();
+        assert_eq!((left.opens(), left.brings), (false, None));
+        desk.open_release(&one, "look");
+        desk.until("somebody tries", |d| {
+            branch(d, "look").is_some_and(|b| b.work.is_some())
+        });
+        let data = desk.until("it stays like that", |d| {
+            branch(d, "look").is_none_or(|b| b.work.is_none())
+        });
+        assert_eq!(problem(&data, "look"), None);
+        assert!(!scene.path("work/look").exists());
+    }
+}
+
+/// There is no branch to start again from. The folder has to go, and then the release opens.
+#[test]
+fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
+    let scene = Scene::added();
+    let one = scene.publish_branch("One", false);
+    let mut desk = scene.desk_with(slowly());
+    work_on(&scene, &mut desk, &one);
+    scene.git("agent", &["reset", "--quiet", "--hard", "main"]);
+    scene.write("agent/look.txt", "another\n");
+    scene.push("look", "Another");
+    let two = scene.publish_branch("Two", false);
+    scene.git("agent", &["switch", "--quiet", "main"]);
+    let merge = ["merge", "--quiet", "--no-ff", "-m", "Merge", "look"];
+    scene.git("agent", &merge);
+    scene.git("agent", &["push", "--quiet", "origin", "main", ":look"]);
+    desk.until("the next one", |d| stand(d, &two).is_some());
+    desk.open_release(&two, "look");
+    let data = desk.until("it says why", |d| problem(d, "look").is_some());
+    assert_eq!(problem(&data, "look"), Some(Problem::Rewritten));
+    let look = branch(&data, "look").unwrap();
+    assert_eq!(look.problem_of.as_ref(), Some(&two));
+    assert!(look.here.as_ref().unwrap().tree.gone && !look.is_stuck());
+    assert!(problem(&known(&mut desk, data, ""), "look").is_some());
+    assert_eq!(scene.read("work/look/mine.txt"), "mine\n");
+
+    let data = desk.close_folder("look");
+    assert_eq!(problem(&data, "look"), None);
+    desk.open_release(&two, "look");
+    desk.until("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    assert_eq!(scene.read("work/look/look.txt"), "another\n");
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        branch(d, "look").is_some_and(|b| !b.is_running())
+    });
 }

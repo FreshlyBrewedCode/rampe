@@ -1923,6 +1923,8 @@ impl Watch {
         self.shown.sources = sources;
         self.shown.runs = load::runs(store, &releases).map_err(|e| words(&e));
         self.shown.library = Library::Open(releases);
+        // One that names a branch can be new, and its page waits for what the projects know of it.
+        self.work.look_again();
         if self.shown.storage.is_empty() {
             self.shown.storage.push(Place {
                 at: Where::Here,
@@ -1962,6 +1964,7 @@ impl Watch {
         let mut snapshot = self.shown.clone();
         add_live(&mut snapshot, &live);
         snapshot.projects = live.projects.shown();
+        snapshot.projects.name_branches(self.shown.releases());
         snapshot.projects.log = self.program_log.clone();
         drop(live);
         let event = Event::Changed(Box::new(snapshot));
@@ -1993,12 +1996,14 @@ fn add_live(snapshot: &mut Snapshot, live: &Live) {
             run.stopped = live.stopped.contains(&run.id);
             let outbox = live.outboxes.get(&run.release.source);
             if outbox.is_some_and(|outbox| outbox.now.as_ref() == Some(&run.id)) {
-                // Once the report is there, only the note can be on its way.
-                let what = match run.sending {
-                    Some(Sending::Sent) => &mut run.note_sending,
-                    _ => &mut run.sending,
-                };
-                *what = Some(Sending::Now);
+                match run.sending {
+                    // Once the report is there, only the note can be on its way. Without one, the
+                    // outbox just hasn't noticed yet that nothing is left.
+                    Some(Sending::Sent) => {
+                        run.note_sending = run.note_sending.take().map(|_| Sending::Now);
+                    }
+                    _ => run.sending = Some(Sending::Now),
+                }
             }
             if run.is_running() {
                 running
@@ -2093,4 +2098,63 @@ fn add_ahead(release: &mut model::Release, live: &Live) {
             failed.map(model::Ahead::Failed)
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use rampe_core::run::Outcome;
+
+    use super::*;
+
+    /// The report has arrived, and the outbox is about to find out that this was all.
+    #[test]
+    fn nobody_hears_of_a_note_that_doesnt_exist() {
+        let id = |text: &str| text.parse::<Id>().unwrap();
+        let shown = |sending, note_sending| {
+            let run = model::Run {
+                id: id("run"),
+                release: ReleaseRef {
+                    source: id("lab"),
+                    app: id("court"),
+                    release: id("r1"),
+                },
+                app: String::new(),
+                title: String::new(),
+                action: String::new(),
+                variant: None,
+                made_here: None,
+                note: String::new(),
+                started: Timestamp::now(),
+                ended: None,
+                outcome: Outcome::Exited { code: 0 },
+                files: Vec::new(),
+                files_dropped: 0,
+                folder: PathBuf::new(),
+                here: true,
+                stopping: false,
+                stopped: false,
+                sending,
+                note_sending,
+                reports: true,
+                note_arrived: None,
+                from: None,
+            };
+            let mut snapshot = Snapshot {
+                runs: Ok(vec![run]),
+                ..Snapshot::default()
+            };
+            let mut live = Live::default();
+            live.outboxes.entry(id("lab")).or_default().now = Some(id("run"));
+            add_live(&mut snapshot, &live);
+            let run = snapshot.all_runs()[0].clone();
+            (run.sending, run.note_sending)
+        };
+        let (unsent, sent, now) = (Sending::Unsent, Sending::Sent, Sending::Now);
+        assert_eq!(shown(Some(sent.clone()), None), (Some(sent.clone()), None));
+        assert_eq!(
+            shown(Some(sent.clone()), Some(unsent.clone())),
+            (Some(sent), Some(now.clone()))
+        );
+        assert_eq!(shown(Some(unsent), None), (Some(now), None));
+    }
 }

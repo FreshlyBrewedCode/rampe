@@ -336,9 +336,7 @@ fn a_change_goes_to_an_agent_and_comes_back() {
     let tree = scene.tree("look");
     assert_eq!(scene.read(&format!("{tree}/mine.txt")), "mine\n");
     assert_eq!(scene.read(&format!("{tree}/theirs.txt")), "theirs\n");
-    // The merge is a commit that nobody else has.
-    scene.fails(8, &["again", "game", "look"], "never sent");
-    scene.json(0, &["send", "game", "look"]);
+    // Nobody else has the merge, but everything that is in it.
     let again = scene.json(0, &["again", "game", "look"]);
     assert_eq!(
         (&again["side"], &again["before"]),
@@ -665,7 +663,20 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
 
     // What else is in it still counts: something that isn't committed,
     merge("four");
-    assert_eq!(scene.status("look")["unsent"], 1);
+    let unsent = |all: usize, work: usize| {
+        let status = scene.status("look");
+        assert_eq!(
+            (&status["unsent"], &status["unsent_work"]),
+            (&all.into(), &work.into())
+        );
+    };
+    unsent(1, 0);
+    // Whoever starts again loses nothing by it either.
+    let again = scene.json(0, &["again", "game", "look"]);
+    assert_eq!(again["before"], "rampe/look/3");
+    unsent(0, 0);
+    merge("five");
+    unsent(1, 0);
     scene.write(&format!("{tree}/more.txt"), "more\n");
     scene.fails(8, &close, "more.txt");
     fs::remove_file(scene.path(&format!("{tree}/more.txt"))).unwrap();
@@ -675,7 +686,8 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
     scene.write("agent/theirs.txt", "once more\n");
     scene.push("Theirs");
     assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
-    for command in [&close[..], &["remove", "game"]] {
+    unsent(3, 1);
+    for command in [&close[..], &["again", "game", "look"], &["remove", "game"]] {
         let error = scene.fails(8, command, "never sent");
         assert!(!error.contains("2 commits"), "{error}");
     }
@@ -3347,6 +3359,12 @@ impl Scene {
         self.json(0, &["status", "--release", release])
     }
 
+    /// Whether the store remembers that somebody opened it.
+    fn was_opened(&self, release: &str) -> bool {
+        let store = rampe_core::store::Store::open(&self.path("store")).unwrap();
+        store.is_opened(&store.find(release).unwrap())
+    }
+
     fn head(&self, dir: &str) -> String {
         self.git(dir, &["rev-parse", "HEAD"])
     }
@@ -3565,6 +3583,7 @@ fn what_an_earlier_release_has_is_not_built_again() {
     for words in [
         "nothing was built",
         &format!("is in game/{first_id}"),
+        "the button \"Open in the editor\"",
         "rampe project open --release game/",
         "`rampe/look/…`",
         "`git fetch`",
@@ -3874,11 +3893,13 @@ fn a_release_opens_at_its_commit_and_not_at_the_tip() {
     let standing = scene.standing(&first);
     assert_eq!(standing["commit"], "not-here");
     assert_eq!(standing["project"], "game");
+    assert!(!scene.was_opened(&first));
     let opened = scene.open_release(&first, "true");
     assert_eq!(
         (&opened["done"], &opened["branch"]),
         (&"made".into(), &"look".into())
     );
+    assert!(scene.was_opened(&first) && !scene.was_opened(&second));
     assert_eq!(opened["side"], "rampe/look/1");
     assert_eq!(scene.head(&tree), first_commit);
     assert_eq!((&opened["new"], &opened["own"]), (&2.into(), &0.into()));
@@ -3953,8 +3974,10 @@ fn a_release_that_conflicts_or_was_left_behind_changes_nothing() {
     let text = scene.project(&open).output().unwrap();
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("rampe project again game look"), "{text}");
+    assert!(!scene.was_opened(&release));
     scene.json(0, &["again", "game", "look"]);
     assert_eq!(scene.open_release(&release, "true")["done"], "unchanged");
+    assert!(scene.was_opened(&release));
 
     // The branch goes on without it.
     scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);

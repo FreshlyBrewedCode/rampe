@@ -2,25 +2,24 @@
 
 use std::fs;
 
-use jiff::{SignedDuration, Timestamp};
 use rampe_core::project::{Change, ChangeKind};
 use rampe_core::{Misfit, NoFit};
-use rampe_ui::project::{Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Removable, Tip};
+use rampe_ui::project::{Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Removable};
 use rampe_ui::view::Pick;
 
 use super::scene::{Scene, at, branch, here};
 use super::*;
 
 /// The projects page in front of a repository with the branches `main` and `look`.
-struct Yard<'a> {
-    screen: Screen<'a>,
-    desk: Desk,
-    data: Snapshot,
-    scene: Scene,
+pub(super) struct Yard<'a> {
+    pub screen: Screen<'a>,
+    pub desk: Desk,
+    pub data: Snapshot,
+    pub scene: Scene,
 }
 
 impl<'a> Yard<'a> {
-    fn open(cx: &'a mut TestAppContext, scene: Scene) -> Self {
+    pub fn open(cx: &'a mut TestAppContext, scene: Scene) -> Self {
         let mut desk = scene.desk();
         let added = scene.path("store/projects/game").exists();
         let data = desk.until("the first look", |d| !added || branch(d, "look").is_some());
@@ -40,6 +39,7 @@ impl<'a> Yard<'a> {
     /// With the page of `look`.
     fn at_look(cx: &'a mut TestAppContext) -> Self {
         let mut yard = Self::open(cx, Scene::added());
+        yard.screen.click("others-game");
         yard.screen.click("branch-game/look");
         yard
     }
@@ -57,13 +57,16 @@ impl<'a> Yard<'a> {
     }
 
     #[track_caller]
-    fn wait(&mut self, what: &str, fits: impl Fn(&Snapshot) -> bool) {
-        self.data = self.desk.until(what, fits);
+    pub fn wait(&mut self, what: &str, fits: impl Fn(&Snapshot) -> bool) {
+        // It may have come with what somebody else waited for.
+        if !fits(&self.data) {
+            self.data = self.desk.until(what, fits);
+        }
         self.screen.show(&self.data);
     }
 
     /// Lets the engine do what was asked for.
-    fn pass_on(&mut self) -> Vec<Do> {
+    pub fn pass_on(&mut self) -> Vec<Do> {
         let all = self.screen.asked.take();
         for intent in all.clone() {
             self.desk.engine.send(intent);
@@ -84,7 +87,7 @@ impl<'a> Yard<'a> {
         panic!("never: {:?}", self.desk.told);
     }
 
-    fn ask(&mut self, leaving: &Leaving) {
+    pub fn ask(&mut self, leaving: &Leaving) {
         let launcher = self.screen.launcher.clone();
         self.screen.with(|window, cx| {
             launcher.update(cx, |view, cx| {
@@ -93,7 +96,7 @@ impl<'a> Yard<'a> {
         });
     }
 
-    fn asked(&mut self) -> Vec<Do> {
+    pub fn asked(&mut self) -> Vec<Do> {
         done(self.screen.asked.take())
     }
 
@@ -103,7 +106,7 @@ impl<'a> Yard<'a> {
         self.screen.show(&self.data);
     }
 
-    fn picked(&mut self) -> Option<Pick> {
+    pub fn picked(&mut self) -> Option<Pick> {
         let launcher = self.screen.launcher.clone();
         launcher.read_with(self.screen.cx, |view, _| view.selected_branch().cloned())
     }
@@ -190,7 +193,7 @@ fn a_project_is_added_after_a_question(cx: &mut TestAppContext) {
     yard.wait("it is there", |d| branch(d, "look").is_some());
     // Whoever has added it sees it.
     assert_eq!(yard.picked(), Some(Pick::Project(id("game"))));
-    assert!(yard.screen.has("branch-game/look") && yard.screen.has("branch-game/main"));
+    assert_eq!(yard.screen.label("others-game"), "2 other branches");
 }
 
 #[gpui_kit::test]
@@ -567,34 +570,42 @@ fn a_folder_goes_only_with_everything_sent_and_after_a_question(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn old_branches_wait_behind_a_line(cx: &mut TestAppContext) {
-    let mut yard = Yard::at_look(cx);
-    let project = &mut yard.data.projects.all[0];
-    for n in 1..=30 {
-        let mut old = project.branches.last().unwrap().clone();
-        old.at = at(&format!("old-{n:02}"));
-        old.tip = Some(Tip {
-            commit: format!("{n:040}"),
-            subject: format!("Study {n}"),
-            author: "Agent".into(),
-            committed: Timestamp::now() - SignedDuration::from_hours(24 * (30 + n)),
-        });
-        project.branches.push(old);
-    }
-    yard.screen.show(&yard.data);
-    // `main` and `look` are new, and a few more so that the list isn't short.
-    assert!(yard.screen.has("branch-game/old-03"));
-    assert!(!yard.screen.has("branch-game/old-04"));
-    assert_eq!(yard.screen.label("older-game"), "27 older branches");
+fn only_folders_are_listed_and_the_rest_waits_behind_a_line(cx: &mut TestAppContext) {
+    let mut yard = Yard::open(cx, Scene::added());
+    // Without any folder it says where new things are.
+    assert_eq!(yard.picked(), Some(Pick::Project(id("game"))));
+    let about = yard.screen.label("about-project");
+    assert!(about.contains("appear under Releases"), "{about}");
+    assert_eq!(yard.screen.label("others-game"), "2 other branches");
+    assert!(!yard.screen.has("branch-game/look"));
+
     // A search finds them, by name and by what was done.
     yard.screen.with(|w, cx| w.press(&shortcut("f"), cx));
-    yard.screen.type_text("study 29");
-    assert!(yard.screen.has("branch-game/old-29"));
-    assert!(!yard.screen.has("branch-game/main") && !yard.screen.has("older-game"));
+    yard.screen.type_text("warmer LIGHT");
+    assert!(yard.screen.has("branch-game/look"));
+    assert!(!yard.screen.has("branch-game/main") && !yard.screen.has("others-game"));
+    yard.screen.click("branch-game/look");
+    yard.screen.with(|w, cx| w.press(&shortcut("f"), cx));
     yard.screen.with(|w, cx| w.press(&shortcut("a"), cx));
     yard.screen.with(|w, cx| w.press("backspace", cx));
-    yard.screen.click("older-game");
-    assert!(yard.screen.has("branch-game/old-10") && !yard.screen.has("older-game"));
+    // The one on the page stays in the list.
+    assert!(yard.screen.has("branch-game/look") && !yard.screen.has("branch-game/main"));
+    assert_eq!(yard.screen.label("others-game"), "1 other branch");
+    yard.screen.click("others-game");
+    assert!(yard.screen.has("branch-game/main") && !yard.screen.has("others-game"));
+
+    yard.desk.opened("main");
+    yard.scene.close_editor(0);
+    let scene = {
+        yard.wait("a folder", |d| {
+            branch(d, "main").is_some_and(|b| b.here.is_some() && b.ended == 1)
+        });
+        yard.scene
+    };
+    // The next window begins with that.
+    let mut yard = Yard::open(cx, scene);
+    yard.wait("the folder", |d| here(d, "main").is_some());
+    assert!(yard.screen.has("branch-game/main") && !yard.screen.has("branch-game/look"));
 }
 
 #[gpui_kit::test]

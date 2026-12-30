@@ -18,8 +18,8 @@ use rampe_core::store::{self, ReleaseRef, Store};
 use rampe_core::token::Advice;
 
 use crate::model::{
-    self, Action, Building, BuiltOn, Choice, Cleanup, Details, Item, Kept, Release, Run, Source,
-    SourceKind, State, Where,
+    self, Action, Building, BuiltOn, Checkout, Choice, Cleanup, Details, Item, Kept, Release, Run,
+    Source, SourceKind, State, Where,
 };
 use crate::repository::{Repository, Standing};
 use crate::settings::Changing;
@@ -69,6 +69,7 @@ pub fn releases(store: &Store, offered: Vec<Refused>) -> Result<Vec<Release>> {
             activity: None,
             ahead: None,
             problem: None,
+            opened: false,
             stored,
             id,
         };
@@ -184,8 +185,8 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             store::State::BuildingNotAllowed => State::BuildingNotAllowed,
             store::State::NeedsBuilding => State::NeedsBuilding,
             store::State::BuiltHere => State::BuiltHere,
-            // Until its page can open it.
-            store::State::NotForThisPlatform | store::State::OnlyBranch => State::OtherPlatform,
+            store::State::NotForThisPlatform => State::OtherPlatform,
+            store::State::OnlyBranch => State::OnlyBranch,
         },
         pinned: store.is_pinned(&id),
         details: Some(Details {
@@ -193,6 +194,10 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
             notes: record.notes.clone(),
             created: record.created,
             commit: record.commit.clone(),
+            checkout: record.checkout.as_ref().map(|checkout| Checkout {
+                branch: checkout.branch.to_string(),
+                repository: checkout.repository.clone(),
+            }),
             revision: record.revision.clone(),
             key: release.key().id(),
             size: size(record, target),
@@ -216,6 +221,7 @@ fn release(store: &Store, release: &Verified, target: &Target) -> Release {
         ahead: (store.is_prepared(&id) && store.is_unpacked(release, target))
             .then_some(model::Ahead::Done),
         problem: None,
+        opened: store.is_opened(&id),
         stored: true,
         id,
     }

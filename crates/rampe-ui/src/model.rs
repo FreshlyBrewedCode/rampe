@@ -1,6 +1,7 @@
 //! What the window shows, as plain data and words. `load` makes it from the store. Nothing in
 //! here knows GPUI or reads files.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -9,13 +10,17 @@ use rampe_core::building::BuildingQuestion;
 use rampe_core::cleanup::{Decision, Detail, LastCleanup, OverLimit, Policy, Reason, Settings};
 use rampe_core::linked::{Linked, Preparation, Preparing};
 use rampe_core::model::{Commit, Id, is_deceptive};
+use rampe_core::project::{Address, Whereabouts};
 use rampe_core::repositories::LinkedRepository;
 use rampe_core::run::{MadeHere, Outcome, RunFile};
 use rampe_core::store::{ReleaseRef, Store};
 
-use crate::project::{Do, Projects};
+use crate::project::{At, Branch, Do, Projects, Stand, Work};
 use crate::repository::{Repository, Secret};
 use crate::settings::{Changing, PolicyChange, Saving};
+
+/// Something counts as current for this long, in seconds.
+const CURRENT: i64 = 14 * 24 * 60 * 60;
 
 /// Everything there is to show at one moment. A part that can't be read says why, and the other
 /// parts still work.
@@ -99,6 +104,142 @@ impl Snapshot {
 
     pub fn source(&self, name: &Id) -> Option<&Source> {
         self.sources.iter().find(|s| s.name == *name)
+    }
+
+    // Releases that are a branch
+
+    /// The branch that a release opens as, or the one that it would.
+    pub fn branch_of(&self, release: &Release) -> Option<&Branch> {
+        let at = self.projects.stands.get(&release.id)?.at.as_ref()?;
+        self.projects.branch(at)
+    }
+
+    /// Whether what is in the folder of its branch belongs on the page of this release: the folder
+    /// is at it or at an earlier one, or it was the last one that was opened there.
+    pub fn is_about(&self, release: &Release, branch: &Branch) -> bool {
+        if branch.opened.as_ref() == Some(&release.id) {
+            return true;
+        }
+        let Some(here) = &branch.here else {
+            return false;
+        };
+        let created = |release: &Release| Some(release.details.as_ref()?.created);
+        let at = here.tree.release.as_ref();
+        let at = at.and_then(|at| created(self.release(&at.name)?));
+        // Without one that is known, the folder is at something older than all of them.
+        at.is_none_or(|at| created(release).is_some_and(|created| created >= at))
+    }
+
+    /// The branch whose folder is shown on the page of this release.
+    pub fn folder_of(&self, release: &Release) -> Option<&Branch> {
+        let branch = self.branch_of(release);
+        branch.filter(|branch| self.is_about(release, branch))
+    }
+
+    /// The release that what goes on in the folder of a branch belongs to: the one that is being
+    /// opened, the one that somebody has opened there, or the one that the folder is at.
+    pub fn release_for(&self, at: &At) -> Option<&Release> {
+        let branch = self.projects.branch(at)?;
+        let here = branch.here.as_ref().and_then(|h| h.tree.release.as_ref());
+        let known = |id: &ReleaseRef| {
+            let release = self.release(id)?;
+            let stand = self.projects.stands.get(id)?;
+            (stand.at.as_ref() == Some(at)).then_some(release)
+        };
+        let opening = match &branch.work {
+            Some(Work::Opening { release, .. }) => release.as_ref().and_then(known),
+            _ => None,
+        };
+        let opened = || branch.opened.as_ref().and_then(known);
+        opening.or_else(opened).or_else(|| known(&here?.name))
+    }
+
+    /// Whether what went wrong last with a branch is said on the page of this release.
+    pub fn shows_problem(&self, release: &Release, branch: &Branch) -> bool {
+        let of = branch.problem_of.as_ref();
+        self.is_about(release, branch) && of.is_none_or(|of| *of == release.id)
+    }
+
+    /// How a release that names a branch stands here, if it can be opened as that. What goes on in
+    /// a folder is said once, on the release that somebody has open there.
+    pub fn mark(&self, release: &Release) -> Option<Mark> {
+        let stand = self.projects.stands.get(&release.id)?;
+        if let Some(branch) = self.branch_of(release) {
+            let at = self.release_for(&branch.at).map(|r| r.id == release.id);
+            // Something older than all of them.
+            let is_at = at.unwrap_or_else(|| self.newer(release).is_none());
+            match branch {
+                _ if !is_at => {}
+                _ if branch.work.is_some() => return Some(Mark::Busy),
+                _ if branch.is_running() => return Some(Mark::Open),
+                _ if branch.is_unsent() => return Some(Mark::Unsent),
+                _ => {}
+            }
+        }
+        match stand.is_in_folder() {
+            true => Some(Mark::Folder),
+            false => stand.opens().then_some(Mark::Nothing),
+        }
+    }
+
+    /// The newest release of the same branch, if this one isn't it.
+    pub fn newer(&self, release: &Release) -> Option<&Release> {
+        let branch = |r: &Release| Some(r.details.as_ref()?.checkout.as_ref()?.branch.clone());
+        let created = |r: &Release| r.details.as_ref().map(|d| d.created);
+        let name = branch(release)?;
+        let same = self.releases().iter().filter(|r| {
+            r.id.source == release.id.source
+                && r.id.app == release.id.app
+                && branch(r).as_ref() == Some(&name)
+        });
+        let newest = same.max_by_key(|r| created(r))?;
+        (created(newest) > created(release)).then_some(newest)
+    }
+
+    /// Those that somebody has not opened yet and probably wants to: what came after the last one
+    /// of the same branch that they opened, or the newest if they have opened none of it. For a
+    /// release without a branch the app counts.
+    pub fn unopened(&self, now: Timestamp) -> BTreeSet<ReleaseRef> {
+        let started = self.all_runs().iter();
+        let started = started.filter(|run| !run.is_build() && run.from.is_none());
+        let started: BTreeSet<_> = started.map(|run| &run.release).collect();
+        let mut groups: BTreeMap<_, Vec<(&Release, &Details)>> = BTreeMap::new();
+        for release in self.releases() {
+            if let Some(details) = &release.details {
+                let branch = details.checkout.as_ref().map(|c| &c.branch);
+                let group = (&release.id.source, &release.id.app, branch);
+                groups.entry(group).or_default().push((release, details));
+            }
+        }
+        let mut unopened = BTreeSet::new();
+        for releases in groups.values() {
+            let is_opened = |release: &Release| {
+                let stand = self.projects.stands.get(&release.id);
+                release.opened
+                    || started.contains(&release.id)
+                    || stand.is_some_and(Stand::is_in_folder)
+            };
+            let opened = releases.iter().filter(|(release, _)| is_opened(release));
+            let opened = opened.map(|(_, details)| details.created).max();
+            // The newest is first. Of what nobody has ever looked at, one is enough.
+            let most = if opened.is_some() { usize::MAX } else { 1 };
+            let new = releases.iter().filter(|(release, details)| {
+                opened.is_none_or(|opened| details.created > opened)
+                    && now.duration_since(details.created).as_secs() < CURRENT
+                    && release.is_of_use()
+            });
+            unopened.extend(new.take(most).map(|(release, _)| release.id.clone()));
+        }
+        unopened
+    }
+
+    /// How a release that names a branch stands to the projects here. Nothing as long as nobody
+    /// has looked.
+    pub fn stand(&self, release: &ReleaseRef) -> Option<Stand> {
+        let projects = &self.projects;
+        let nobody = projects.looked && projects.all.is_empty() && projects.problem.is_none();
+        let known = projects.stands.get(release).cloned();
+        known.or_else(|| nobody.then(|| Stand::nowhere(Whereabouts::NoProject)))
     }
 
     /// What a release takes on this computer.
@@ -205,6 +346,32 @@ pub enum Library {
     Open(Vec<Release>),
 }
 
+/// How a release that names a branch stands on this computer, for the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Busy,
+    /// Its program runs.
+    Open,
+    /// There are changes in its folder that weren't sent.
+    Unsent,
+    /// A folder has it.
+    Folder,
+    /// It can be opened, and nobody has.
+    Nothing,
+}
+
+impl Mark {
+    /// For whoever has the list read aloud.
+    pub fn words(self) -> Option<&'static str> {
+        match self {
+            Mark::Busy | Mark::Nothing => None,
+            Mark::Open => Some("open now"),
+            Mark::Unsent => Some("changes not sent"),
+            Mark::Folder => Some("in its folder"),
+        }
+    }
+}
+
 /// Something in a release that has a name for people.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -276,6 +443,8 @@ pub struct Release {
     pub ahead: Option<Ahead>,
     /// Why the last start or download from this window didn't work.
     pub problem: Option<Problem>,
+    /// Whether somebody has opened it here as the branch that it names.
+    pub opened: bool,
     /// Whether it is in the store. A build server can offer a release that is refused, and
     /// nothing of that is kept.
     pub stored: bool,
@@ -293,6 +462,8 @@ pub struct Details {
     pub notes: String,
     pub created: Timestamp,
     pub commit: Option<Commit>,
+    /// The branch that it was made from, if it can be opened as that.
+    pub checkout: Option<Checkout>,
     /// What people call the state of the app, if its publisher said so.
     pub revision: Option<String>,
     /// The fingerprint of the key that signed it.
@@ -314,6 +485,14 @@ pub struct Details {
     pub needs: Option<String>,
     /// How it is built on this computer. Only if it is, so not if there is a build for it.
     pub building: Option<Building>,
+}
+
+/// The branch that a release names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkout {
+    pub branch: String,
+    /// Where the publisher has the repository from. Nothing asks it unless a person adds it.
+    pub repository: Option<Address>,
 }
 
 /// The commands of the publisher. Each argument is text that can be told from the next one.
@@ -353,6 +532,8 @@ pub enum State {
     BuiltHere,
     Expired,
     OtherPlatform,
+    /// Nothing was built for it. It is there to be opened as a branch.
+    OnlyBranch,
     Refused {
         reason: String,
     },
@@ -368,6 +549,7 @@ impl State {
             State::BuiltHere => "Built here",
             State::Expired => "Expired",
             State::OtherPlatform => "Not for this computer",
+            State::OnlyBranch => "A branch",
             State::Refused { .. } => "Refused",
         }
     }
@@ -547,6 +729,7 @@ impl Release {
                 };
                 format!("{made_for} {source} {}", self.how_to_get_source())
             }
+            (State::OnlyBranch, _) => "It has no build, only its branch.".into(),
             (State::Refused { reason }, _) => sentence(reason),
         }
     }
@@ -613,7 +796,20 @@ impl Release {
 
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        self.title.to_lowercase().contains(&query) || self.id.release.as_str().contains(&query)
+        let checkout = self.details.as_ref().and_then(|d| d.checkout.as_ref());
+        self.title.to_lowercase().contains(&query)
+            || self.id.release.as_str().contains(&query)
+            || checkout.is_some_and(|c| c.branch.to_lowercase().contains(&query))
+    }
+
+    /// Whether this computer can do something with it.
+    fn is_of_use(&self) -> bool {
+        let is_branch = self.details.as_ref().is_some_and(|d| d.checkout.is_some());
+        let has_build = !matches!(
+            self.state,
+            State::Expired | State::OtherPlatform | State::OnlyBranch | State::Refused { .. }
+        );
+        is_branch || has_build
     }
 }
 
@@ -1307,6 +1503,7 @@ mod tests {
                     id: "3e4942a6061c58eae7bf0fa2ccf1eddc70cb0897".into(),
                     dirty: true,
                 }),
+                checkout: None,
                 revision: revision.map(str::to_owned),
                 key: String::new(),
                 size: 0,

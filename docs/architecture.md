@@ -119,7 +119,7 @@ What this does not cover: whoever controls the build machine's account can publi
 
 ### A release that is a branch
 
-*Built, without the window.* Why it is like this: [ADR 0004](adr/0004-a-release-can-be-a-branch.md).
+*Built*, also [in the window](ui.md#releases-that-are-a-branch). Why it is like this: [ADR 0004](adr/0004-a-release-can-be-a-branch.md).
 
 ```json
 "checkout": { "branch": "look/warm", "repository": "https://github.com/someone/game" }
@@ -515,7 +515,7 @@ What happens to the folder:
 
 ### Nothing that wasn't sent is lost
 
-- `get`, `again`, `close` and `remove` refuse while files are changed and not sent, and while the program runs. The last three also refuse while there are commits that nobody sent. For `close` and `remove`, a merge that `get` has made from commits that are all at the remote isn't one of them. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
+- `get`, `again`, `close` and `remove` refuse while files are changed and not sent, and while the program runs. The last three also refuse while there are commits that nobody sent. A merge that `get` has made from commits that are all at the remote isn't one of them. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
 - **The program has to be closed before `get`**, because an editor keeps the files that it has read. After a `get` it would save the old ones over the new, and that looks like a change of the person's. There is no switch for it. Looking for new commits goes on.
 - **What git ignores is only on this computer.** `status` names it with its size. `get` and `again` never write over it. `close` and `remove` would take it away, so they list it and want a yes: a question in a terminal, `--yes` in a script. What Rampe has placed there itself doesn't count. Where a large file is named, the advice says so too: whoever puts it into `.gitignore` keeps it only here.
 - **`close` refuses if there is a repository inside** that has anything its own remote doesn't: a change, a stash, a commit on a branch or on none. Git says nothing of one in a directory whose files the outer one tracks too, so Rampe looks for them itself. If everything is at its remote, it is listed too, and the question says that it is a repository of its own. `close` also refuses for a submodule that somebody has set up, and for changes that git was told to overlook. Each refusal says how to go on. `remove` checks all worktrees before it closes the first.
@@ -648,7 +648,8 @@ keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
                                     `lease` (its time says when somebody last fetched or ran it),
                                     `expired` (the server lost the files) and `prepared`
-                                    (got unasked, and not fetched or run since). Also
+                                    (got unasked, and not fetched or run since), and `opened`
+                                    (somebody opened its branch as this release). Also
                                     `repository`, if it came from one on GitHub: which one. And
                                     `checkout.json`, if it was published here and names a branch:
                                     which release has each of its compiled files

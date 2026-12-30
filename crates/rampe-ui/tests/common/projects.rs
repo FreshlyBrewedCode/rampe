@@ -13,6 +13,7 @@ use rampe_core::login::SearchPath;
 use rampe_core::model::Target;
 use rampe_core::project::{self, Address, Patience};
 use rampe_core::publish;
+use rampe_core::store::ReleaseRef;
 use rampe_ui::engine::{Pace, ProjectsPace};
 use rampe_ui::model::Snapshot;
 use rampe_ui::project::{At, Branch, Do, Here, Leaving, Removable};
@@ -131,6 +132,24 @@ impl Scene {
         publish::publish(&self.machine.store, &plan.unwrap(), &mut |_| {}).unwrap();
     }
 
+    /// Publishes the branch that the agent is on, into the store of the person. What was committed
+    /// has to be pushed. `built` also with a build for this computer.
+    pub fn publish_branch(&self, title: &str, built: bool) -> ReleaseRef {
+        fs::create_dir_all(self.path("agent/out")).unwrap();
+        write_program(&self.path("agent/out/app"), "true");
+        let plan = publish::plan(publish::Request {
+            manifest: self.path("agent/rampe.toml"),
+            title: Some(title.to_owned()),
+            notes: format!("What is new in {title}."),
+            ..publish::Request::default()
+        });
+        let mut plan = plan.unwrap();
+        plan.use_earlier(&self.machine.store, built).unwrap();
+        assert_eq!(plan.builds_nothing(), !built);
+        let release = publish::publish(&self.machine.store, &plan, &mut |_| {});
+        ReleaseRef::from(&release.unwrap())
+    }
+
     /// The side branches in the repository.
     pub fn sides(&self) -> Vec<String> {
         let args = [
@@ -234,6 +253,14 @@ impl Desk {
         self.project(Do::Open { at, anyway: false });
     }
 
+    pub fn open_release(&self, release: &ReleaseRef, branch: &str) {
+        self.project(Do::OpenRelease {
+            release: release.clone(),
+            at: at(branch),
+            anyway: false,
+        });
+    }
+
     pub fn send_words(&self, branch: &str, words: &str) {
         self.project(Do::Send {
             at: at(branch),
@@ -261,12 +288,13 @@ impl Desk {
 
     /// Removes the folder of a branch with what the question has shown.
     #[track_caller]
-    pub fn close_folder(&mut self, branch: &str) {
+    pub fn close_folder(&mut self, branch: &str) -> Snapshot {
         let leaving = self.asked(&Removable::Folder(at(branch)));
         self.project(Do::Close(at(branch), leaving.files));
+        // If the repository doesn't have the branch either, nothing is left of it.
         self.until("the folder is gone", |d| {
-            self::branch(d, branch).is_some_and(|b| b.here.is_none() && b.work.is_none())
-        });
+            self::branch(d, branch).is_none_or(|b| b.here.is_none() && b.work.is_none())
+        })
     }
 
     /// Opens a branch and waits until its editor runs.

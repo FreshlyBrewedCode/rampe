@@ -736,7 +736,11 @@ fn standing(projects: &Projects, release: &str, patience: Patience<'_>) -> Resul
     let branch = &standing.branch;
     let project = standing.project.as_ref().map_or("", Id::as_str);
     let mut text = format!("{name} is the branch `{branch}`: ");
-    text += &match standing.commit {
+    let commit = match standing.is_unsettled {
+        true => Whereabouts::NotHere,
+        false => standing.commit,
+    };
+    text += &match commit {
         Whereabouts::NoProject => {
             let (from, url) = match &standing.repository {
                 Some(url) => (

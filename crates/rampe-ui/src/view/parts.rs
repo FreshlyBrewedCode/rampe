@@ -207,6 +207,7 @@ pub fn state_icon(state: &State, cx: &App) -> AnyElement {
         State::BuiltHere => icon(IconName::CircleCheck, theme.primary),
         State::Expired => icon(Lucide::Archive, quiet),
         State::OtherPlatform => icon(Lucide::MonitorOff, quiet),
+        State::OnlyBranch => icon(Lucide::GitBranch, quiet),
         State::Refused { .. } => icon(Lucide::ShieldX, theme.danger),
     }
     .into_any_element()
@@ -598,4 +599,34 @@ pub fn centred(id: impl Into<gpui_kit::ElementId>, content: Div) -> AnyElement {
                 .child(content.w_full().max_w(COLUMN).px_10().pt_8().pb_12()),
         )
         .into_any_element()
+}
+
+/// Something that changes by itself, for whoever has the page read aloud.
+pub fn status(id: &'static str, text: String, cx: &App) -> Div {
+    div().child(
+        muted(text.clone(), cx)
+            .id(id)
+            .role(Role::Status)
+            .aria_label(text)
+            .test_support(),
+    )
+}
+
+/// A thing to decide where nobody did anything wrong and nothing is lost, so that it doesn't look
+/// like an error.
+pub fn calm(
+    heading: &'static str,
+    id: &'static str,
+    text: String,
+    below: Option<Div>,
+    cx: &App,
+) -> Div {
+    panel(cx).child(
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+            .child(status(id, text, cx))
+            .children(below),
+    )
 }

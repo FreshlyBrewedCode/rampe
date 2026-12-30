@@ -1,9 +1,12 @@
 //! The list of releases and the page of one.
 
+mod branch;
+
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, SharedString, StyleRefinement, TestSupportExt, Window,
+    AnyElement, App, Context, Div, FontWeight, SharedString, StyleRefinement, TestSupportExt,
+    Window,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -24,13 +27,16 @@ use gpui_kit::{
     px, rems, size,
 };
 use rampe_core::model::Id;
+use rampe_core::project::Whereabouts;
 use rampe_core::store::{ReleaseRef, Store};
 
 use super::parts::{self, dot, fact, muted, part};
+use super::projects::{Pick, SHOW_FOLDER, copied_as, short};
 use super::{Launcher, Section, is_selected};
 use crate::model::{
-    self, Action, Activity, Details, Intent, Library, Release, Run, State, Step, Where,
+    self, Action, Activity, Details, Intent, Library, Mark, Release, Run, State, Step, Where,
 };
+use crate::project::{Branch, Stand};
 use crate::repository::{Repository, Standing};
 
 /// A line of the list: an app, or one of its releases.
@@ -102,6 +108,7 @@ impl Launcher {
             self.release = next.or_else(|| before.iter().rev().find_map(release));
         }
         self.rows = rows;
+        self.unopened = self.data.unopened(self.now());
     }
 
     pub(super) fn is_row(&self, row: &Row, id: &ReleaseRef) -> bool {
@@ -304,23 +311,33 @@ impl Launcher {
             } => return self.app_row((source, id), name, *count, cx),
             Row::Release(at) => &self.data.releases()[*at],
         };
+        let branch = release.details.as_ref().and_then(|d| d.checkout.as_ref());
+        let mark = branch.and_then(|_| self.data.mark(release));
+        let opening = match mark {
+            Some(Mark::Busy) => self.data.branch_of(release).and_then(Branch::doing),
+            _ => None,
+        };
         let second = match (&release.details, release.activity) {
+            _ if opening.is_some() => {
+                let opening = opening.unwrap_or_default();
+                opening.trim_end_matches('.').to_owned()
+            }
             (_, Some(Activity::Preparing)) => "Starting".to_owned(),
             (_, Some(Activity::Running)) => "Running".to_owned(),
             (_, Some(Activity::Building { .. })) => "Building".to_owned(),
             _ if matches!(release.state, State::Downloading { .. }) => release.explain(),
             (Some(details), _) => {
                 let ago = model::ago(details.created, self.now());
-                match release.quietly() {
-                    Some(quietly) => format!("{ago} · {quietly}"),
-                    None => ago,
-                }
+                let name = branch.map(|checkout| checkout.branch.clone());
+                let parts = [Some(ago), name, release.quietly()];
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
             (None, _) => release.id.release.to_string(),
         };
-        let icon = match release.activity {
-            Some(_) => parts::busy(cx),
-            None => parts::state_icon(&release.state, cx),
+        let icon = match (release.activity, mark) {
+            (Some(_), _) => parts::busy(cx),
+            (None, Some(mark)) => self.mark(at, release, mark, cx),
+            (None, None) => parts::state_icon(&release.state, cx),
         };
         let icon = match release.pinned {
             true => h_flex()
@@ -331,23 +348,64 @@ impl Launcher {
             false => icon,
         };
         let id = release.id.clone();
+        let unopened = self.unopened.contains(&id);
+        let words = mark.and_then(Mark::words);
+        let words = words
+            .into_iter()
+            .chain(unopened.then_some("not opened yet"));
+        let label = std::iter::once(&*release.title).chain(words);
         self.row(
             ("release", at).into(),
-            release.title.clone().into(),
+            label.collect::<Vec<_>>().join(", ").into(),
             (release.title.clone().into(), second.into()),
             icon,
             is_selected(release, self.release.as_ref()),
-            !matches!(
-                release.state,
-                State::Ready
-                    | State::Available
-                    | State::Downloading { .. }
-                    | State::NeedsBuilding
-                    | State::BuiltHere
-            ),
+            unopened,
+            mark.is_none()
+                && !matches!(
+                    release.state,
+                    State::Ready
+                        | State::OnlyBranch
+                        | State::Available
+                        | State::Downloading { .. }
+                        | State::NeedsBuilding
+                        | State::BuiltHere
+                ),
             move |this, window, cx| this.show_release(id.clone(), window, cx),
             cx,
         )
+    }
+
+    /// How a release that is a branch stands here.
+    fn mark(&self, at: usize, release: &Release, mark: Mark, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let icon = match mark {
+            Mark::Busy => return parts::busy(cx),
+            Mark::Open => div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(theme.primary)
+                .into_any_element(),
+            Mark::Unsent => parts::icon(Lucide::Pencil, theme.foreground).into_any_element(),
+            Mark::Folder => parts::state_icon(&State::Ready, cx),
+            // Also if it has a build that is here. The list says whether somebody has the branch.
+            Mark::Nothing => match release.state {
+                State::Downloading { .. } => return parts::state_icon(&release.state, cx),
+                _ => parts::state_icon(&State::Available, cx),
+            },
+        };
+        let words = match mark {
+            Mark::Open => "Open now",
+            Mark::Unsent => "Changes that aren't sent",
+            Mark::Folder => "In its folder here",
+            Mark::Busy | Mark::Nothing => "Not opened here yet",
+        };
+        div()
+            .id(("mark", at))
+            .flex_none()
+            .tooltip(move |window, cx| Tooltip::new(words).build(window, cx))
+            .child(icon)
+            .into_any_element()
     }
 
     fn app_row(
@@ -408,6 +466,25 @@ impl Launcher {
 
     fn release_detail(&self, release: &Release, cx: &mut Context<Self>) -> Div {
         let details = release.details.as_ref();
+        let checkout = details.and_then(|d| d.checkout.as_ref());
+        // Nothing is known of it in the first moment.
+        let stand = checkout.and_then(|_| self.data.stand(&release.id));
+        let opens = checkout.is_some() && stand.as_ref().is_none_or(Stand::opens);
+        let folder = checkout.and_then(|_| self.data.folder_of(release));
+        let instead = checkout.zip(stand.as_ref()).filter(|(_, stand)| {
+            // One that is in its folder opens there, and it can be time to start again. If that
+            // takes more than a press, it is said with the folder.
+            let is_behind = stand.commit == Whereabouts::NotOnBranch;
+            !opens || is_behind && !folder.is_some_and(Branch::is_stuck)
+        });
+        let alone = release.state == State::OnlyBranch && !opens;
+        let problem = folder.is_some_and(|b| self.data.shows_problem(release, b));
+        let is_running = self.latest_run().is_some_and(Run::is_running);
+        let unreadable = self.data.projects.problem.clone();
+        let unreadable = unreadable.filter(|_| {
+            let commit = stand.as_ref().map(|stand| stand.commit);
+            checkout.is_some() && matches!(commit, None | Some(Whereabouts::NoProject))
+        });
         let runs: Vec<&Run> = {
             let runs = self.data.all_runs().iter();
             runs.filter(|r| r.release == release.id).collect()
@@ -416,17 +493,43 @@ impl Launcher {
             .child(self.release_header(release, cx))
             .children(match &release.state {
                 State::Refused { reason } => Some(self.refused(release, reason, cx)),
+                _ if opens => {
+                    let main = self.open_as_branch(release, stand.as_ref(), cx);
+                    Some(main.into_any_element())
+                }
+                State::OnlyBranch => None,
                 // The card of the run says it all, and has Stop where Play was.
-                _ if self.latest_run().is_some_and(Run::is_running) => None,
+                _ if is_running => None,
                 _ => Some(self.actions(release, cx).into_any_element()),
             })
+            .children(
+                instead.map(|(checkout, stand)| {
+                    self.not_as_branch(release, checkout, stand, alone, cx)
+                }),
+            )
+            .children(
+                unreadable.map(|text| parts::trouble("Not every project can be read", text, cx)),
+            )
             .children(
                 release
                     .problem
                     .as_ref()
                     .map(|problem| parts::trouble(problem.heading, problem.text.clone(), cx)),
             )
-            .children(self.latest_run().map(|run| self.run_card(release, run, cx)))
+            .children(
+                folder
+                    .map(|branch| self.about_folder(branch, problem, cx))
+                    .unwrap_or_default(),
+            )
+            .children(
+                folder
+                    .filter(|branch| problem || branch.problem.is_none())
+                    .and_then(|branch| self.what_it_printed(branch, cx)),
+            )
+            .children(
+                self.latest_run()
+                    .map(|run| self.run_card(release, run, opens || alone, cx)),
+            )
             .children(
                 details
                     .filter(|d| !d.notes.trim().is_empty())
@@ -440,8 +543,22 @@ impl Launcher {
 
     fn release_header(&self, release: &Release, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let meta = match &release.details {
-            Some(details) => h_flex()
+        let checkout = release.details.as_ref().and_then(|d| d.checkout.as_ref());
+        let meta = match (&release.details, checkout) {
+            (Some(details), Some(checkout)) => h_flex()
+                .flex_wrap()
+                .gap_2()
+                .text_color(theme.muted_foreground)
+                .child(model::ago(details.created, self.now()))
+                .child(dot())
+                .child(
+                    parts::mono(checkout.branch.clone(), cx)
+                        .id("branch-of-release")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(checkout.branch.clone())
+                        .test_support(),
+                ),
+            (Some(details), None) => h_flex()
                 .flex_wrap()
                 .gap_2()
                 .text_color(theme.muted_foreground)
@@ -465,7 +582,7 @@ impl Launcher {
                 })
                 .child(dot())
                 .child(model::bytes(details.size)),
-            None => {
+            (None, _) => {
                 parts::mono(release.id.release.to_string(), cx).text_color(theme.muted_foreground)
             }
         };
@@ -484,6 +601,7 @@ impl Launcher {
             )
             .child(parts::title(release.title.clone()))
             .child(meta)
+            .children(self.newer_release(release, cx).map(|link| link.pt_1()))
     }
 
     /// Refused is not a state among others: it leaves nothing to press but Remove.
@@ -541,18 +659,6 @@ impl Launcher {
                     .child(h_flex().flex_wrap().gap_2().children(buttons))
             })
             .collect();
-        let percent = |have: u64, size: u64| 100. * have as f32 / size.max(1) as f32;
-        let progress = match (&release.state, release.activity) {
-            (State::Downloading { have, size, .. }, _) => Some(percent(*have, *size)),
-            (
-                _,
-                Some(Activity::Building {
-                    step: Step::Source { have, size },
-                    ..
-                }),
-            ) => Some(percent(have, size)),
-            _ => None,
-        };
         let built_here = (release.state == State::BuiltHere).then(|| {
             let text = "built on this computer";
             muted(text, cx)
@@ -577,21 +683,6 @@ impl Launcher {
                 .test_support()
                 .child(text),
         );
-        // What somebody else wrote stands apart from what Rampe says.
-        let needs = release.needs().map(|(heading, text)| {
-            v_flex()
-                .id("needs")
-                .role(gpui_kit::Role::Note)
-                .aria_label(format!("{heading} {text}"))
-                .test_support()
-                .w_full()
-                .gap_1()
-                .pl_3()
-                .border_l_2()
-                .border_color(cx.theme().border)
-                .child(muted(heading, cx))
-                .child(div().child(text))
-        });
         v_flex()
             .w_full()
             .gap_3()
@@ -600,23 +691,57 @@ impl Launcher {
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(self.primary(release, cx))
+                    .child(self.primary(release, true, cx))
                     .children(others)
                     .child(self.more(release, cx))
                     .children(built_here),
             )
-            .children(progress.map(|percent| {
-                Progress::new("progress")
-                    .accessibility_label("Download")
-                    .value(percent)
-                    .small()
-                    .w_full()
-                    .max_w(px(420.))
-            }))
+            .children(self.progress(release))
             .child(state)
-            .children(needs)
+            .children(self.needs(release, cx))
             .children(self.commands(release, cx))
             .children(further)
+    }
+
+    /// How much of it is here.
+    fn progress(&self, release: &Release) -> Option<AnyElement> {
+        let (have, size) = match (&release.state, release.activity) {
+            (State::Downloading { have, size, .. }, _) => (*have, *size),
+            (
+                _,
+                Some(Activity::Building {
+                    step: Step::Source { have, size },
+                    ..
+                }),
+            ) => (have, size),
+            _ => return None,
+        };
+        let percent = 100. * have as f32 / size.max(1) as f32;
+        let progress = Progress::new("progress")
+            .accessibility_label("Download")
+            .value(percent)
+            .small()
+            .w_full()
+            .max_w(px(420.));
+        Some(progress.into_any_element())
+    }
+
+    /// What somebody else wrote stands apart from what Rampe says.
+    fn needs(&self, release: &Release, cx: &App) -> Option<AnyElement> {
+        let (heading, text) = release.needs()?;
+        let needs = v_flex()
+            .id("needs")
+            .role(gpui_kit::Role::Note)
+            .aria_label(format!("{heading} {text}"))
+            .test_support()
+            .w_full()
+            .gap_1()
+            .pl_3()
+            .border_l_2()
+            .border_color(cx.theme().border)
+            .child(muted(heading, cx))
+            .child(div().child(text));
+        Some(needs.into_any_element())
     }
 
     /// What Build and Play are going to start, whole and before somebody presses one of them.
@@ -682,8 +807,13 @@ impl Launcher {
             }))
     }
 
-    fn primary(&self, release: &Release, cx: &mut Context<Self>) -> Button {
-        let button = Button::new("primary").primary().large().min_w(px(132.));
+    /// The button for its build. `is_main` if there is none that comes before it.
+    fn primary(&self, release: &Release, is_main: bool, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("primary").large();
+        let button = match is_main {
+            true => button.primary().min_w(px(132.)),
+            false => button.outline(),
+        };
         let action = release.details.as_ref().and_then(|d| d.actions.first());
         let id = release.id.clone();
         match (&release.state, release.activity, action) {
@@ -853,8 +983,16 @@ impl Launcher {
     }
 
     /// Pin and remove, a step away from Play.
-    fn more(&self, release: &Release, cx: &mut Context<Self>) -> impl IntoElement {
+    fn more(&self, release: &Release, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity();
+        let branch = self.data.branch_of(release);
+        let folder = self.data.folder_of(release);
+        let folder = folder.and_then(|branch| {
+            let tree = &branch.here.as_ref()?.tree;
+            let shows_log = tree.log.is_some().then(|| self.shows_log(branch));
+            Some((branch.at.clone(), tree.dir.clone(), shows_log))
+        });
+        let branch = branch.map(|branch| branch.at.clone());
         let id = release.id.clone();
         let pinned = release.pinned;
         let running = release.activity.is_some();
@@ -871,6 +1009,46 @@ impl Launcher {
             .icon(IconName::Ellipsis)
             .accessibility_label("More")
             .dropdown_menu(move |menu, _, _| {
+                let menu = match folder.clone() {
+                    Some((at, dir, shows_log)) => menu
+                        .item(
+                            PopupMenuItem::new(SHOW_FOLDER)
+                                .icon(Icon::new(Lucide::FolderOpen))
+                                .on_click(move |_, _, cx| cx.reveal_path(&dir)),
+                        )
+                        .when_some(shows_log, |menu, shows_log| {
+                            let log = this.clone();
+                            menu.item(
+                                PopupMenuItem::new(match shows_log {
+                                    true => "Hide what it printed",
+                                    false => "Show what it printed",
+                                })
+                                .icon(Icon::new(Lucide::ScrollText))
+                                .on_click(move |_, _, cx| {
+                                    log.update(cx, |this, cx| {
+                                        this.show_log_of(at.clone(), !shows_log, cx);
+                                    });
+                                }),
+                            )
+                        }),
+                    None => menu,
+                };
+                let menu = match branch.clone() {
+                    Some(at) => {
+                        let view = this.clone();
+                        menu.item(
+                            PopupMenuItem::new("Show its branch")
+                                .icon(Icon::new(Lucide::GitBranch))
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.show_pick(Pick::Branch(at.clone()), window, cx);
+                                    });
+                                }),
+                        )
+                        .separator()
+                    }
+                    None => menu,
+                };
                 let (pin, remove) = (this.clone(), this.clone());
                 let (pin_id, remove_id) = (id.clone(), id.clone());
                 let (pin_label, icon) = match pinned {
@@ -924,7 +1102,14 @@ impl Launcher {
     }
 
     /// The run that is going on, or the one that has just ended.
-    fn run_card(&self, release: &Release, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+    /// `has_more` if the page has the menu of the release already.
+    fn run_card(
+        &self,
+        release: &Release,
+        run: &Run,
+        has_more: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = run.id.clone();
         let log = Button::new("show-log")
             .ghost()
@@ -998,7 +1183,7 @@ impl Launcher {
                     })
                     .child(log)
                     .child(div().flex_1())
-                    .child(self.more(release, cx)),
+                    .when(!has_more, |this| this.child(self.more(release, cx))),
             )
             .into_any_element()
     }
@@ -1104,6 +1289,13 @@ impl Launcher {
         let id = release.id.release.to_string();
         let revision = details.revision.clone();
         let commit = details.commit.as_ref().map(|c| c.id.clone());
+        let checkout = details.checkout.as_ref();
+        let branch = checkout.map(|checkout| parts::mono(checkout.branch.clone(), cx));
+        let folder = checkout.and_then(|_| self.data.folder_of(release)?.here.as_ref());
+        let folder = folder.map(|here| {
+            let whole = here.tree.dir.display().to_string();
+            copied_as("copy-folder", short(&here.tree.dir), &whole, cx)
+        });
         let commit_name = match revision {
             Some(_) => "Packaging",
             None => "Commit",
@@ -1120,8 +1312,12 @@ impl Launcher {
             .child(fact("Published", model::date(details.created), cx))
             .child(fact("Release", copied("copy-release", id), cx))
             .children(revision.map(|r| fact("Revision", copied("copy-revision", r), cx)))
+            .children(branch.map(|branch| fact("Branch", branch, cx)))
             .children(commit.map(|c| fact(commit_name, copied("copy-commit", c), cx)))
-            .child(fact("Builds for", platforms.join(", "), cx))
+            .children(folder.map(|folder| fact("Folder", folder, cx)))
+            .when(!platforms.is_empty(), |this| {
+                this.child(fact("Builds for", platforms.join(", "), cx))
+            })
             .children(
                 details
                     .source

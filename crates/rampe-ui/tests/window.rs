@@ -1,5 +1,7 @@
 //! The window without a display: real components, clicks and keys, on real temporary stores.
 
+#[path = "window/branches.rs"]
+mod branches;
 #[path = "window/building.rs"]
 mod building;
 mod common;
@@ -427,7 +429,8 @@ fn what_another_process_does_appears(cx: &mut TestAppContext) {
     let data = desk.until("the second", |d| d.releases().len() == 2);
     screen.show(&data);
     // Newest first, below the name of the app, and the selection stays.
-    assert_eq!(screen.label(("release", 1usize)), "Painted garden");
+    let line = screen.label(("release", 1usize));
+    assert_eq!(line, "Painted garden, not opened yet");
     assert_eq!(screen.label(("release", 2usize)), "Softer shadows");
     assert_eq!(screen.selected(), Some(first.clone()));
     machine.store.remove(&first).unwrap();
@@ -867,8 +870,10 @@ impl Ending {
     fn play(&mut self, release: &ReleaseRef) -> Id {
         let before = self.machine.store.runs().unwrap().len();
         self.desk.play(release, "play", None);
+        // The store has the end a moment before the engine takes the next start.
         self.data = self.desk.until("ended", |d| {
-            d.all_runs().len() > before && !d.all_runs()[0].is_running()
+            let is_free = d.release(release).is_some_and(|r| r.activity.is_none());
+            d.all_runs().len() > before && !d.all_runs()[0].is_running() && is_free
         });
         self.data.all_runs()[0].id.clone()
     }
@@ -1155,6 +1160,32 @@ fn an_empty_or_broken_store_says_what_to_do(cx: &mut TestAppContext) {
     ] {
         screen.show(&library(data));
         assert_eq!(screen.label("empty"), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn keys_lead_away_from_a_page_with_nothing_on_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::open(cx);
+    screen.with(|window, _| window.activate_window());
+    for library in [
+        Library::Missing("/tmp/none".into()),
+        Library::Open(Vec::new()),
+    ] {
+        screen.show(&Snapshot {
+            library,
+            ..Snapshot::default()
+        });
+        for (key, section) in [
+            ("2", Section::Projects),
+            ("3", Section::Runs),
+            ("1", Section::Releases),
+            ("4", Section::Storage),
+            ("2", Section::Projects),
+            ("1", Section::Releases),
+        ] {
+            screen.with(|window, cx| window.press(&shortcut(key), cx));
+            assert_eq!(screen.section(), section);
+        }
     }
 }
 

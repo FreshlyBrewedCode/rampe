@@ -1,7 +1,7 @@
 //! The page of a branch: opening it, what changed there, sending it, and what is new.
 
 use gpui_kit::{
-    App, Context, Div, FontWeight, Role, TestSupportExt,
+    App, Context, Div, Role, TestSupportExt,
     assets::IconName as Lucide,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -18,8 +18,8 @@ use gpui_kit::{
 use rampe_core::project::{Change, Fit};
 
 use super::super::Launcher;
-use super::super::parts::{self, dot, fact, mono, muted, part};
-use super::{copied, copied_as, has_field, short, status};
+use super::super::parts::{self, dot, fact, mono, muted, part, status};
+use super::{copied, copied_as, has_field, short};
 use crate::model::{self, count};
 use crate::project::{At, Branch, Decision, Do, Here, Problem, Work, kind};
 
@@ -30,26 +30,76 @@ const FILES: usize = 10;
 const NAMED: usize = 6;
 
 /// How this system calls the place that shows a folder.
-const SHOW_FOLDER: &str = match cfg!(target_os = "macos") {
+pub(in super::super) const SHOW_FOLDER: &str = match cfg!(target_os = "macos") {
     true => "Show in Finder",
     false => "Show in folder",
 };
 
 impl Launcher {
     pub(super) fn branch_detail(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
+        let here = branch.here.as_ref();
+        v_flex()
+            .child(self.branch_header(branch, cx))
+            .child(self.opening(branch, cx))
+            .children(self.about_folder(branch, true, cx))
+            .children(here.and_then(|here| self.new_commits(branch, here, cx)))
+            .children(self.what_it_printed(branch, cx))
+            .children(here.map(|here| self.branch_facts(here, cx)))
+    }
+
+    /// Everything there is to say and to do about the folder of a branch, the same on its own page
+    /// and on that of a release. `with_problem` is whether this page is the place for what went
+    /// wrong last.
+    pub(in super::super) fn about_folder(
+        &self,
+        branch: &Branch,
+        with_problem: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
         let project = self.data.projects.project(&branch.at.project);
         let auto = project.is_some_and(|p| p.auto);
         let here = branch.here.as_ref();
         let trouble = here.and_then(|here| here.tree.trouble.clone());
-        let gone = here.is_some_and(|here| here.tree.gone).then(|| {
+        let trouble = trouble.map(|text| {
+            parts::trouble(
+                "The folder isn't as Rampe left it",
+                model::sentence(&text),
+                cx,
+            )
+        });
+        let is_apart = matches!(
+            branch.problem,
+            Some(Problem::Conflict { .. } | Problem::Rewritten)
+        );
+        // The way out of the other problem says it too.
+        let gone = here.is_some_and(|here| here.tree.gone) && !(is_apart && with_problem);
+        let gone = gone.then(|| {
             let text = "The repository doesn't have this branch any more. What is here stays, and can still be sent. When you don't need it any more, remove the folder.";
             status("gone", text.into(), cx)
         });
         // With a rewritten branch, that is the reason and says more.
-        let problem = branch.problem.as_ref();
+        let problem = branch.problem.as_ref().filter(|_| with_problem);
         let problem =
             problem.filter(|p| !(branch.is_stuck() && matches!(p, Problem::Conflict { .. })));
-        let log = self.shows_log(branch).then(|| {
+        let parts = [
+            trouble,
+            gone,
+            problem.map(|p| self.problem(branch, p, cx)),
+            here.and_then(|here| kept(here, cx)),
+            branch.is_stuck().then(|| self.rewritten(branch, cx)),
+            here.and_then(|here| self.changes(branch, here, auto, cx)),
+            here.and_then(|here| self.sent(branch, here, auto, cx)),
+        ];
+        parts.into_iter().flatten().collect()
+    }
+
+    /// The end of what its program printed, if somebody wants to see that.
+    pub(in super::super) fn what_it_printed(
+        &self,
+        branch: &Branch,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        self.shows_log(branch).then(|| {
             let log = match &self.data.projects.log {
                 Some((at, log)) if *at == branch.at => {
                     parts::log(log.clone(), &self.board.log_scroll, cx)
@@ -57,71 +107,65 @@ impl Launcher {
                 _ => muted("Reading…", cx).into_any_element(),
             };
             part("What it printed", log)
-        });
-        v_flex()
-            .child(self.branch_header(branch, cx))
-            .child(self.opening(branch, cx))
-            .children(trouble.map(|text| {
-                parts::trouble(
-                    "The folder isn't as Rampe left it",
-                    model::sentence(&text),
-                    cx,
-                )
-            }))
-            .children(gone)
-            .children(problem.map(|p| self.problem(branch, p, cx)))
-            .children(here.and_then(|here| kept(here, cx)))
-            .children(branch.is_stuck().then(|| self.rewritten(branch, cx)))
-            .children(here.and_then(|here| self.changes(branch, here, auto, cx)))
-            .children(here.and_then(|here| self.sent(branch, here, auto, cx)))
-            .children(here.and_then(|here| self.new_commits(branch, here, cx)))
-            .children(log)
-            .children(here.map(|here| self.branch_facts(here, cx)))
+        })
     }
 
     fn branch_header(&self, branch: &Branch, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let release = branch.tip.as_ref().and_then(|tip| {
-            let mut releases = self.data.releases().iter();
-            releases.find(|release| {
-                let commit = release.details.as_ref().and_then(|d| d.commit.as_ref());
-                commit.is_some_and(|c| !c.dirty && c.id == tip.commit)
-            })
+        let release = branch.release.as_ref().map(|release| {
+            let id = release.name.clone();
+            div()
+                .id("release-of-branch")
+                .role(Role::Link)
+                .aria_label("Its newest release")
+                .test_support()
+                .cursor_pointer()
+                .text_color(theme.link)
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_release(id.clone(), window, cx);
+                }))
+                .child("Its newest release")
         });
-        let release = release.map(|release| {
-            let id = release.id.clone();
-            h_flex().gap_2().child(dot()).child(
-                div()
-                    .id("release-of-branch")
-                    .role(Role::Link)
-                    .aria_label(release.title.clone())
-                    .test_support()
-                    .cursor_pointer()
-                    .text_color(theme.link)
-                    .hover(|s| s.underline())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_release(id.clone(), window, cx);
-                    }))
-                    .child("Release"),
-            )
+        // Where the title is that of the release, the name is said below.
+        let name = release.is_some().then(|| {
+            mono(branch.at.branch.clone(), cx)
+                .id("name-of-branch")
+                .role(Role::Label)
+                .aria_label(branch.at.branch.clone())
+                .test_support()
+                .into_any_element()
         });
-        let meta = branch.tip.as_ref().map(|tip| {
+        let tip = branch.tip.iter().flat_map(|tip| {
+            // A release is often called like its commit.
+            let subject = (tip.subject != branch.title())
+                .then(|| div().max_w_full().child(tip.subject.clone()));
+            subject.into_iter().chain([
+                div().child(model::ago(tip.committed, self.now())),
+                div().child(tip.author.clone()),
+            ])
+        });
+        let tip = tip.map(IntoElement::into_any_element);
+        let meta = name.into_iter().chain(tip);
+        let meta = meta.chain(release.map(IntoElement::into_any_element));
+        let meta = meta.enumerate().map(|(at, one)| {
             h_flex()
-                .flex_wrap()
-                .gap_x_2()
-                .text_color(theme.muted_foreground)
-                .child(div().max_w_full().child(tip.subject.clone()))
-                .child(dot())
-                .child(model::ago(tip.committed, self.now()))
-                .child(dot())
-                .child(tip.author.clone())
-                .children(release)
+                .max_w_full()
+                .gap_2()
+                .when(at > 0, |this| this.child(dot()))
+                .child(one)
         });
         v_flex()
             .gap_1()
             .child(muted(branch.at.project.to_string(), cx))
-            .child(parts::title(branch.at.branch.clone()))
-            .children(meta)
+            .child(parts::title(branch.title().to_owned()))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .text_color(theme.muted_foreground)
+                    .children(meta),
+            )
     }
 
     /// The main button, and what to know about it.
@@ -134,15 +178,7 @@ impl Launcher {
             .is_some_and(|h| h.tree.trouble.is_some());
         let cannot = branch.cannot_open().filter(|_| !branch.is_running());
         let primary = match &branch.work {
-            Some(Work::Opening { stopping, .. }) => Button::new("stop-opening")
-                .outline()
-                .large()
-                .icon(Icon::new(Lucide::Square).size_3p5())
-                .label(if *stopping { "Stopping" } else { "Stop" })
-                .disabled(*stopping)
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.do_project(Do::StopOpening(at.clone()));
-                })),
+            Some(Work::Opening { stopping, .. }) => self.stop_opening(&at, *stopping, cx),
             work => Button::new("open-branch")
                 .primary()
                 .large()
@@ -167,9 +203,6 @@ impl Launcher {
             ),
             None => None,
         };
-        let remarks = branch.remarks.iter().filter(|_| !is_opening);
-        let remarks = remarks.map(|remark| muted(remark.clone(), cx).text_size(px(13.)));
-        let remarks: Vec<_> = remarks.collect();
         v_flex()
             .w_full()
             .gap_3()
@@ -187,7 +220,26 @@ impl Launcher {
                     .when(is_opening, |this| this.child(parts::busy(cx)))
                     .child(status("branch-state", text, cx).flex_1().min_w_0())
             }))
-            .children(remarks)
+            .children(remarks(branch, cx))
+    }
+
+    /// Takes the place of the button that has begun it.
+    pub(in super::super) fn stop_opening(
+        &self,
+        at: &At,
+        stopping: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let at = at.clone();
+        Button::new("stop-opening")
+            .outline()
+            .large()
+            .icon(Icon::new(Lucide::Square).size_3p5())
+            .label(if stopping { "Stopping" } else { "Stop" })
+            .disabled(stopping)
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.do_project(Do::StopOpening(at.clone()));
+            }))
     }
 
     /// What is seldom wanted, or can't be undone.
@@ -205,6 +257,7 @@ impl Launcher {
             _ => None,
         };
         let is_empty = here.is_none_or(|h| h.tree.own == 0 && !branch.has_new());
+        let is_gone = here.is_some_and(|here| here.tree.gone);
         Button::new("more-of-branch")
             .outline()
             .large()
@@ -243,18 +296,19 @@ impl Launcher {
                 .item(
                     item(label.into(), Lucide::ScrollText, has_log).on_click(move |_, _, cx| {
                         log.update(cx, |this, cx| {
-                            this.board.log = Some((log_at.clone(), !shows_log));
-                            this.follow_program();
-                            cx.notify();
+                            this.show_log_of(log_at.clone(), !shows_log, cx);
                         });
                     }),
                 )
                 .separator()
                 .item(
                     item(
-                        with("Start again…"),
+                        match is_gone {
+                            true => "Start again… (the branch is gone)".into(),
+                            false => with("Start again…"),
+                        },
                         Lucide::RotateCcw,
-                        why_not.is_none() && !is_empty,
+                        why_not.is_none() && !is_empty && !is_gone,
                     )
                     .on_click(move |_, window, cx| {
                         again.update(cx, |this, cx| {
@@ -276,7 +330,6 @@ impl Launcher {
 
     /// Why the last thing didn't work, and the way out.
     fn problem(&self, branch: &Branch, problem: &Problem, cx: &mut Context<Self>) -> Div {
-        let at = branch.at.clone();
         match problem {
             Problem::Ended { heading } => {
                 parts::trouble(heading.clone(), "What it printed is below.", cx)
@@ -290,8 +343,8 @@ impl Launcher {
                 let from = named(from, misfit.made_from.len());
                 let from = (!misfit.made_from.is_empty())
                     .then(|| muted(format!("It is made from {from}."), cx).text_size(px(13.)));
-                calm(heading, "misfit", text.clone(), from, cx)
-                    .child(self.decision(&at, decision, cx))
+                parts::calm(heading, "misfit", text.clone(), from, cx)
+                    .child(self.decision(branch, decision, cx))
             }
             Problem::Failed {
                 heading,
@@ -299,20 +352,31 @@ impl Launcher {
                 decision,
             } => {
                 let shown = self.explained(heading, text, cx);
-                shown.children(decision.as_ref().map(|d| self.decision(&at, d, cx)))
+                shown.children(decision.as_ref().map(|d| self.decision(branch, d, cx)))
             }
             Problem::Conflict { files } => {
                 let named = named(files.iter().map(String::as_str), files.len());
                 let side = side_of(branch);
+                if branch.here.as_ref().is_some_and(|here| here.tree.gone) {
+                    let why = format!("Somebody else has changed the same places in {named}.");
+                    let text = without_branch(branch, &why);
+                    let heading = "The new commits don't fit your changes";
+                    return self.way_out(branch, heading, text, cx);
+                }
                 let first = match branch.is_unsent() {
                     true => "Send your changes, then ask",
                     false => "Ask",
                 };
                 let text = format!(
                     "Somebody else has changed the same places in {named}. Nothing here was touched. {first} whoever works on “{}” to take over {side}, and the new commits come in after that. Or start again from the newest commit: what you have sent stays on {side}.",
-                    at.branch
+                    branch.at.branch
                 );
                 self.way_out(branch, "The new commits don't fit your changes", text, cx)
+            }
+            Problem::Rewritten => {
+                let why = "Its older commits were replaced, so yours have nothing to go on from.";
+                let text = without_branch(branch, why);
+                self.way_out(branch, "This branch was rewritten", text, cx)
             }
         }
     }
@@ -328,7 +392,7 @@ impl Launcher {
     }
 
     /// For changes that can't be joined with the new commits here.
-    fn way_out(
+    pub(in super::super) fn way_out(
         &self,
         branch: &Branch,
         heading: &'static str,
@@ -341,30 +405,36 @@ impl Launcher {
             (true, _) => Some("Close the editor first."),
             _ => None,
         };
-        let again = Button::new("again")
-            .outline()
-            .label("Start again…")
-            .disabled(why_not.is_some() || branch.work.is_some())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_again(at.clone(), window, cx);
-            }));
-        calm(heading, "way-out", text, None, cx).child(
+        // There is nothing to start again from without a branch.
+        let is_gone = branch.here.as_ref().is_some_and(|here| here.tree.gone);
+        let button = match is_gone {
+            true => Button::new("remove-folder")
+                .label("Remove folder…")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.do_project(Do::AskToClose(at.clone()));
+                })),
+            false => Button::new("again")
+                .label("Start again…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_again(at.clone(), window, cx);
+                })),
+        };
+        let button = button.outline();
+        let button = button.disabled(why_not.is_some() || branch.work.is_some());
+        parts::calm(heading, "way-out", text, None, cx).child(
             h_flex()
                 .w_full()
                 .gap_3()
-                .child(again)
+                .child(button)
                 .children(why_not.map(|why| muted(why, cx).text_size(px(13.)))),
         )
     }
 
     /// The button that does it all the same.
-    fn decision(&self, at: &At, decision: &Decision, cx: &mut Context<Self>) -> Div {
-        let at = at.clone();
-        let idle = self
-            .data
-            .projects
-            .branch(&at)
-            .is_some_and(|b| b.work.is_none());
+    fn decision(&self, branch: &Branch, decision: &Decision, cx: &mut Context<Self>) -> Div {
+        let at = branch.at.clone();
+        let release = branch.problem_of.clone();
+        let idle = branch.work.is_none();
         let (button, text) = match decision {
             Decision::OpenAnyway(misfit) => {
                 let nearest = misfit.nearest.as_ref();
@@ -381,8 +451,10 @@ impl Launcher {
                 let button = Button::new("open-anyway")
                     .outline()
                     .label("Open anyway")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_branch(at.clone(), true, window, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| match &release {
+                        // The same as was refused.
+                        Some(release) => this.open_release(release, true, window, cx),
+                        None => this.open_branch(at.clone(), true, window, cx),
                     }));
                 (button, text)
             }
@@ -455,7 +527,7 @@ impl Launcher {
         });
         let not_sent = here.not_sent.as_ref().map(|(why, decision)| {
             self.explained("It didn't go by itself", why, cx)
-                .children(decision.as_ref().map(|d| self.decision(&branch.at, d, cx)))
+                .children(decision.as_ref().map(|d| self.decision(branch, d, cx)))
         });
         let content = v_flex()
             .w_full()
@@ -668,6 +740,15 @@ impl Launcher {
     }
 }
 
+/// What to know about how it was opened, once it is.
+pub(in super::super) fn remarks(branch: &Branch, cx: &App) -> Vec<Div> {
+    let is_opening = matches!(branch.work, Some(Work::Opening { .. }));
+    let remarks = branch.remarks.iter().filter(|_| !is_opening);
+    remarks
+        .map(|remark| muted(remark.clone(), cx).text_size(px(13.)))
+        .collect()
+}
+
 /// The person's files that couldn't stay where they were, as long as they are there.
 fn kept(here: &Here, cx: &App) -> Option<Div> {
     let kept = &here.tree.kept;
@@ -694,7 +775,21 @@ fn kept(here: &Here, cx: &App) -> Option<Div> {
         .label(SHOW_FOLDER)
         .on_click(move |_, _, cx| cx.reveal_path(&first));
     let heading = "Some files of yours are beside the folder";
-    Some(calm(heading, "kept", text.into(), Some(below), cx).child(h_flex().child(show)))
+    Some(parts::calm(heading, "kept", text.into(), Some(below), cx).child(h_flex().child(show)))
+}
+
+/// How to go on where a release can't come into the folder, and its branch isn't there any more
+/// because it was merged.
+fn without_branch(branch: &Branch, why: &str) -> String {
+    let first = match branch.is_unsent() {
+        true => "Send your changes, then remove the folder",
+        false => "Remove the folder",
+    };
+    format!(
+        "{why} Nothing here was touched. The repository doesn't have “{}” any more, so there is nothing to start again from. {first}: what you have sent stays on {}, for whoever takes it over. After that, the release opens in a new folder.",
+        branch.at.branch,
+        side_of(branch)
+    )
 }
 
 /// The branch in the repository that has what was changed here.
@@ -710,25 +805,6 @@ fn named<'a>(names: impl Iterator<Item = &'a str>, all: usize) -> String {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
     }
-}
-
-/// A thing to decide where nobody did anything wrong and nothing is lost, so that it doesn't look
-/// like an error.
-fn calm(
-    heading: &'static str,
-    id: &'static str,
-    text: String,
-    below: Option<Div>,
-    cx: &App,
-) -> Div {
-    parts::panel(cx).child(
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
-            .child(status(id, text, cx))
-            .children(below),
-    )
 }
 
 fn capital(text: &str) -> String {

@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Role,
-    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, TestSupportExt,
-    UniformListScrollHandle, Window, actions,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    MouseDownEvent, Role, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    Task, TestSupportExt, UniformListScrollHandle, Window, actions,
     assets::IconName as Lucide,
     canvas,
     component::{
@@ -148,6 +148,8 @@ pub struct Launcher {
     /// Apps whose releases are folded away.
     folded: BTreeSet<(Id, Id)>,
     rows: Vec<Row>,
+    /// Releases that nobody has opened here yet.
+    unopened: BTreeSet<ReleaseRef>,
     /// A link that came before the releases were read, or before its build server answered.
     link: Option<Link>,
     search: Entity<InputState>,
@@ -220,6 +222,7 @@ impl Launcher {
             variants: BTreeMap::new(),
             folded: BTreeSet::new(),
             rows: Vec::new(),
+            unopened: BTreeSet::new(),
             link: None,
             search,
             note,
@@ -875,7 +878,8 @@ impl Launcher {
         searching
             || self.is_note_focused(window, cx)
             || self.form.is_focused(window, cx)
-            || self.section == Section::Projects && self.board.is_focused(window, cx)
+            || matches!(self.section, Section::Projects | Section::Releases)
+                && self.board.is_focused(window, cx)
     }
 
     fn leave_text(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1073,6 +1077,7 @@ impl Launcher {
         texts: (SharedString, SharedString),
         icon: AnyElement,
         selected: bool,
+        is_new: bool,
         dim: bool,
         pick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -1105,6 +1110,7 @@ impl Launcher {
                             .truncate()
                             .text_size(px(13.5))
                             .when(dim, |this| this.text_color(theme.muted_foreground))
+                            .when(is_new, |this| this.font_weight(FontWeight::SEMIBOLD))
                             .child(first),
                     )
                     .child(
@@ -1123,6 +1129,16 @@ impl Launcher {
     /// Whether there is a store without any release in it.
     fn is_empty(&self) -> bool {
         matches!(&self.data.library, Library::Open(releases) if releases.is_empty())
+    }
+
+    /// Whether the page has a list at its side.
+    fn has_rows(&self) -> bool {
+        match self.section {
+            Section::Releases => true,
+            Section::Projects => !self.data.projects.all.is_empty(),
+            Section::Runs => !self.data.all_runs().is_empty(),
+            Section::Storage | Section::Settings => false,
+        }
     }
 
     /// What to show instead of the pages when there is nothing for them.
@@ -1310,7 +1326,9 @@ fn is_selected(release: &Release, selected: Option<&ReleaseRef>) -> bool {
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bar = self.bar(cx).into_any_element();
-        let content = match self.nothing(cx) {
+        let nothing = self.nothing(cx);
+        let has_rows = nothing.is_none() && self.has_rows();
+        let content = match nothing {
             Some(nothing) => nothing,
             None => match self.section {
                 Section::Releases => self.releases_page(cx),
@@ -1356,6 +1374,14 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &SaveNote, _, _| this.save_note()))
             .child(self.touches(cx))
             .child(bar)
-            .child(div().flex_1().min_h_0().w_full().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    // Keys do nothing while something has the keyboard that isn't drawn.
+                    .when(!has_rows, |this| this.track_focus(&self.rows_focus))
+                    .child(content),
+            )
     }
 }

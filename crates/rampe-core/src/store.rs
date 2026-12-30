@@ -537,6 +537,19 @@ impl Store {
         self.mark(&self.lock()?, release, "pinned", pinned)
     }
 
+    /// Whether somebody has opened it here as the branch that it names. A run says for itself that
+    /// there was one.
+    pub fn is_opened(&self, release: &ReleaseRef) -> bool {
+        self.release_dir(release).join("opened").exists()
+    }
+
+    pub(crate) fn set_opened(&self, release: &ReleaseRef) -> Result<()> {
+        match self.is_opened(release) {
+            true => Ok(()),
+            false => self.mark(&self.lock()?, release, "opened", true),
+        }
+    }
+
     /// Whether it was got before anybody asked for it, and nobody has fetched or started it since.
     pub fn is_prepared(&self, release: &ReleaseRef) -> bool {
         self.release_dir(release).join("prepared").exists()

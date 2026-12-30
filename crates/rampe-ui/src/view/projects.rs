@@ -29,7 +29,8 @@ use gpui_kit::{
 use rampe_core::model::Id;
 use rampe_core::project::Address;
 
-use super::parts::{self, Question, fact, mono, muted, part};
+pub(super) use self::branch::{SHOW_FOLDER, remarks};
+use super::parts::{self, Question, fact, mono, muted, part, status};
 use super::{AT_IT, Launcher, Section, settings};
 use crate::model::{self, Intent, Notice};
 use crate::project::{self, Advice, At, Branch, Do, Leaving, Problem, Project, Removable};
@@ -52,8 +53,8 @@ pub enum Pick {
 enum Line {
     Project(Id),
     Branch(At),
-    /// The way to the older branches of a project, and how many those are.
-    Older(Id, usize),
+    /// The way to the branches of a project that have no folder here, and how many those are.
+    Others(Id, usize),
 }
 
 /// What belongs to looking at projects.
@@ -76,8 +77,8 @@ pub(super) struct Board {
     sending: BTreeMap<At, (String, u64)>,
     lines: Vec<Line>,
     scroll: VirtualListScrollHandle,
-    /// Projects whose older branches are listed too.
-    older: BTreeSet<Id>,
+    /// Projects whose other branches are listed too.
+    others: BTreeSet<Id>,
     /// The branch whose changed files are all listed.
     all_files: Option<At>,
     /// The branch whose log somebody wants to see, or doesn't: it shows by itself after an error.
@@ -158,7 +159,7 @@ impl Board {
             sending: BTreeMap::new(),
             lines: Vec::new(),
             scroll: VirtualListScrollHandle::new(),
-            older: BTreeSet::new(),
+            others: BTreeSet::new(),
             all_files: None,
             log: None,
             log_scroll: ScrollHandle::new(),
@@ -182,16 +183,20 @@ impl Launcher {
         self.board.pick.as_ref()
     }
 
-    fn picked_branch(&self) -> Option<&Branch> {
-        match &self.board.pick {
-            Some(Pick::Branch(at)) if self.section == Section::Projects => {
-                self.data.projects.branch(at)
+    /// The branch whose folder the page on the screen is about: its own page, or that of one of
+    /// its releases.
+    fn branch_on_page(&self) -> Option<&Branch> {
+        match (self.section, &self.board.pick) {
+            (Section::Projects, Some(Pick::Branch(at))) => self.data.projects.branch(at),
+            (Section::Releases, _) => {
+                let release = self.data.release(self.release.as_ref()?)?;
+                self.data.folder_of(release)
             }
             _ => None,
         }
     }
 
-    fn do_project(&self, what: Do) {
+    pub(super) fn do_project(&self, what: Do) {
         self.ask(Intent::Project(what));
     }
 
@@ -216,19 +221,28 @@ impl Launcher {
             let before = old.branch(&branch.at);
             let problem = branch.problem.as_ref();
             let is_new = problem.is_some() && before.is_none_or(|b| b.problem != branch.problem);
-            let is_shown = self.section == Section::Projects
-                && self.board.pick == Some(Pick::Branch(branch.at.clone()));
+            let is_shown = match self.section {
+                Section::Projects => self.board.pick == Some(Pick::Branch(branch.at.clone())),
+                Section::Releases => {
+                    let release = self.release.as_ref().and_then(|id| data.release(id));
+                    release.is_some_and(|release| {
+                        data.branch_of(release).is_some_and(|b| b.at == branch.at)
+                            && data.shows_problem(release, branch)
+                    })
+                }
+                _ => false,
+            };
             if is_new && !is_shown {
+                let title = branch.title();
                 notices.push(match problem {
                     Some(Problem::Failed { heading, .. }) => {
-                        format!("“{}”: {heading}. Its page says why.", branch.at.branch)
+                        format!("“{title}”: {heading}. Its page says why.")
                     }
                     Some(Problem::Ended { heading }) => {
-                        format!("“{}”: {heading}.", branch.at.branch)
+                        format!("“{title}”: {heading}.")
                     }
                     _ => format!(
-                        "“{}”: the new commits don't fit your changes. Its page says what now.",
-                        branch.at.branch
+                        "“{title}”: the new commits don't fit your changes. Its page says what now."
                     ),
                 });
             }
@@ -238,6 +252,7 @@ impl Launcher {
         if let Some(not_added) = &new.not_added
             && old.not_added.is_none()
             && !on_add
+            && !self.is_waiting_for(&not_added.url, data)
         {
             notices.push(format!(
                 "{} wasn't added. {}",
@@ -254,6 +269,8 @@ impl Launcher {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             match on_add {
                 true => self.board.pick = Some(Pick::Project(adding.name.clone())),
+                // Its button is there now.
+                false if self.is_waiting_for(&adding.url, data) => {}
                 false => {
                     let text = format!("{} is added.", adding.name);
                     self.tell(Notice { text, bad: false }, window, cx);
@@ -326,15 +343,19 @@ impl Launcher {
         let projects = &self.data.projects;
         let mut lines = Vec::new();
         for project in &projects.all {
-            let with_older = self.board.older.contains(&project.name);
-            let (branches, older) = project.listed(&query, with_older, self.now());
+            let with_others = self.board.others.contains(&project.name);
+            let picked = match &self.board.pick {
+                Some(Pick::Branch(at)) if at.project == project.name => Some(&*at.branch),
+                _ => None,
+            };
+            let (branches, others) = project.listed(&query, with_others, picked);
             if branches.is_empty() && !query.trim().is_empty() {
                 continue;
             }
             lines.push(Line::Project(project.name.clone()));
             lines.extend(branches.into_iter().map(|b| Line::Branch(b.at.clone())));
-            if older > 0 {
-                lines.push(Line::Older(project.name.clone(), older));
+            if others > 0 {
+                lines.push(Line::Others(project.name.clone(), others));
             }
         }
         self.board.lines = lines;
@@ -349,11 +370,16 @@ impl Launcher {
                 Some(Pick::Branch(at)) => at.project == project.name,
                 _ => false,
             };
-            let project = projects.all.iter().find(same).or(projects.all.first());
-            self.board.pick = project.map(|project| match project.branches.first() {
-                Some(branch) => Pick::Branch(branch.at.clone()),
-                None => Pick::Project(project.name.clone()),
-            });
+            // Those with a folder are first.
+            let first = |project: &Project| {
+                let first = project.branches.first().filter(|b| b.here.is_some())?;
+                Some(Pick::Branch(first.at.clone()))
+            };
+            let page = |project: &Project| Pick::Project(project.name.clone());
+            let same = projects.all.iter().find(same);
+            let same = same.map(|project| first(project).unwrap_or_else(|| page(project)));
+            let same = same.or_else(|| projects.all.iter().find_map(first));
+            self.board.pick = same.or_else(|| projects.all.first().map(page));
         }
     }
 
@@ -393,7 +419,9 @@ impl Launcher {
 
     /// Only what is on the screen is worth reading again and again.
     pub(super) fn follow_program(&mut self) {
-        let shown = self.picked_branch().filter(|branch| self.shows_log(branch));
+        let shown = self
+            .branch_on_page()
+            .filter(|branch| self.shows_log(branch));
         let shown = shown.map(|branch| branch.at.clone());
         if self.board.log_of != shown {
             self.board.log_of.clone_from(&shown);
@@ -401,7 +429,18 @@ impl Launcher {
         }
     }
 
-    fn shows_log(&self, branch: &Branch) -> bool {
+    pub(super) fn show_log_of(&mut self, at: At, wanted: bool, cx: &mut Context<Self>) {
+        self.board.log = Some((at, wanted));
+        self.follow_program();
+        cx.notify();
+    }
+
+    /// Whoever opens something again is done with what the last one printed.
+    pub(super) fn forget_log(&mut self) {
+        self.board.log = None;
+    }
+
+    pub(super) fn shows_log(&self, branch: &Branch) -> bool {
         let has_one = branch.here.as_ref().is_some_and(|h| h.tree.log.is_some());
         let wanted = match &self.board.log {
             Some((at, wanted)) if *at == branch.at => *wanted,
@@ -444,7 +483,7 @@ impl Launcher {
 
     /// The branch whose page has a field for words now.
     fn branch_for_words(&self) -> Option<&At> {
-        let branch = self.picked_branch()?;
+        let branch = self.branch_on_page()?;
         let project = self.data.projects.project(&branch.at.project)?;
         (has_field(branch) && !project.auto).then_some(&branch.at)
     }
@@ -474,7 +513,7 @@ impl Launcher {
         }
         match self.is_busy(window, cx) {
             false => self.show_words(at, window, cx),
-            true if self.picked_branch().is_some_and(|b| b.at == at) => {}
+            true if self.branch_on_page().is_some_and(|b| b.at == at) => {}
             true => {
                 self.board.later.insert(at);
             }
@@ -483,9 +522,28 @@ impl Launcher {
 
     pub(super) fn show_words(&mut self, at: At, window: &mut Window, cx: &mut Context<Self>) {
         self.board.later.remove(&at);
-        self.show_pick(Pick::Branch(at.clone()), window, cx);
+        self.show_folder(&at, window, cx);
         if self.board.words_of.as_ref() == Some(&at) {
             self.board.words.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// Shows what somebody changed in a folder: on the page of the release that they have opened,
+    /// or of the one that it is at, and otherwise on that of the branch. Whoever sees it already
+    /// stays where they are.
+    fn show_folder(&mut self, at: &At, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_on_page().is_some_and(|branch| branch.at == *at) {
+            return;
+        }
+        // A filter that somebody typed stays, as for a run.
+        let release = self.data.release_for(at).map(|r| r.id.clone());
+        let release = release.filter(|id| {
+            let filtered = !self.search.read(cx).value().trim().is_empty();
+            !filtered || self.rows.iter().any(|row| self.is_row(row, id))
+        });
+        match release {
+            Some(id) => self.show_release(id, window, cx),
+            None => self.show_pick(Pick::Branch(at.clone()), window, cx),
         }
     }
 
@@ -496,17 +554,25 @@ impl Launcher {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        Some((format!("{}{more} changed, not sent", at.branch), at.clone()))
+        let branch = self.data.projects.branch(at);
+        let title = branch.map_or(&*at.branch, Branch::title);
+        Some((format!("{title}{more} changed, not sent"), at.clone()))
     }
 
     // Doing
 
     /// Somebody turns to a program that they open. What it leaves is asked for when it ends.
-    fn open_branch(&mut self, at: At, anyway: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_branch(
+        &mut self,
+        at: At,
+        anyway: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The button may be older than the data.
         let branch = self.data.projects.branch(&at);
         if branch.is_some_and(|b| b.work.is_none() && !b.is_running()) {
-            self.board.log = None;
+            self.forget_log();
             self.turn_to_app(window, cx);
             self.do_project(Do::Open { at, anyway });
         }
@@ -537,20 +603,31 @@ impl Launcher {
         });
     }
 
-    /// Shows what adding this address means, and adds it only if that is agreed.
+    /// Offers to add the address that somebody typed.
     fn offer_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.board.address.read(cx).value().trim().to_owned();
         if typed.is_empty() || self.data.projects.adding.is_some() {
             return;
         }
         cx.notify();
-        let url = match Address::typed(&typed) {
-            Ok(url) => url,
+        match Address::typed(&typed) {
+            Ok(url) => self.offer_address(url, window, cx),
             Err(e) => {
                 self.board.address_problem = Some(model::plain(&model::sentence(&e.message)));
-                return;
             }
-        };
+        }
+    }
+
+    /// Shows what adding this address means, and adds it only if that is agreed.
+    pub(super) fn offer_address(
+        &mut self,
+        url: Address,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.projects.adding.is_some() {
+            return;
+        }
         let mut known = self.data.projects.all.iter();
         if let Some(known) = known.find(|project| project.url == url.as_str()) {
             let name = known.name.clone();
@@ -577,7 +654,7 @@ impl Launcher {
         parts::confirm_question(question, done, window, cx);
     }
 
-    fn start_again(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_again(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.data.projects.branch(&at).and_then(|b| b.here.as_ref());
         let side = here.and_then(|here| here.tree.side.clone());
         let own = here.is_some_and(|here| here.tree.own > 0);
@@ -605,7 +682,14 @@ impl Launcher {
             Removable::Folder(at) => Pick::Branch(at.clone()),
             Removable::Project(name) => Pick::Project(name.clone()),
         };
-        let is_there = self.section == Section::Projects && self.board.pick == Some(pick);
+        // The way out on the page of a release asks for it too.
+        let shown = self.release.as_ref().and_then(|id| self.data.release(id));
+        let shown = shown.and_then(|release| self.data.folder_of(release));
+        let is_there = match (self.section, &leaving.target) {
+            (Section::Projects, _) => self.board.pick == Some(pick),
+            (Section::Releases, Removable::Folder(at)) => shown.is_some_and(|b| b.at == *at),
+            _ => false,
+        };
         if !is_there || window.has_active_dialog(cx) {
             return;
         }
@@ -696,42 +780,52 @@ impl Launcher {
     fn adding(&self, cx: &mut Context<Self>) -> Div {
         let projects = &self.data.projects;
         if let Some(adding) = &projects.adding {
-            let name = &adding.name;
-            let text = match (&adding.how_far, adding.stopping) {
-                (_, true) => "Stopping.".to_owned(),
-                (Some(how_far), _) => format!("Getting {name} · {how_far}"),
-                (None, _) => {
-                    format!("Getting {name}. A large repository can take some minutes.")
-                }
-            };
-            return parts::panel(cx).child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .child(parts::busy(cx))
-                    .child(
-                        div()
-                            .id("adding")
-                            .role(Role::Status)
-                            .aria_label(text.clone())
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text)
-                            .child(mono(adding.url.clone(), cx).truncate().opacity(0.7)),
-                    )
-                    .child(
-                        Button::new("stop-adding")
-                            .outline()
-                            .icon(Icon::new(Lucide::Square).size_3p5())
-                            .label("Stop")
-                            .disabled(adding.stopping)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.do_project(Do::StopAdding);
-                            })),
-                    ),
-            );
+            return self.adding_now(adding, cx);
         }
+        self.address_field(cx)
+    }
+
+    /// How far the copy of a repository is.
+    pub(super) fn adding_now(&self, adding: &project::Adding, cx: &mut Context<Self>) -> Div {
+        let name = &adding.name;
+        let text = match (&adding.how_far, adding.stopping) {
+            (_, true) => "Stopping.".to_owned(),
+            (Some(how_far), _) => format!("Getting {name} · {how_far}"),
+            (None, _) => {
+                format!("Getting {name}. A large repository can take some minutes.")
+            }
+        };
+        parts::panel(cx).child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .child(parts::busy(cx))
+                .child(
+                    div()
+                        .id("adding")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text)
+                        .child(mono(adding.url.clone(), cx).truncate().opacity(0.7)),
+                )
+                .child(
+                    Button::new("stop-adding")
+                        .outline()
+                        .icon(Icon::new(Lucide::Square).size_3p5())
+                        .label("Stop")
+                        .disabled(adding.stopping)
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.do_project(Do::StopAdding);
+                        })),
+                ),
+        )
+    }
+
+    fn address_field(&self, cx: &mut Context<Self>) -> Div {
+        let projects = &self.data.projects;
         // What was refused is about the address that is still in the field.
         let typed = self.board.address.read(cx).value().trim().to_owned();
         let refused = projects.not_added.as_ref().filter(|n| n.url == typed);
@@ -766,7 +860,7 @@ impl Launcher {
     }
 
     /// A refusal, with the lines that core wants in a terminal as such.
-    fn explained(&self, heading: &'static str, text: &str, cx: &App) -> Div {
+    pub(super) fn explained(&self, heading: &'static str, text: &str, cx: &App) -> Div {
         let advice = project::advice(text);
         v_flex()
             .w_full()
@@ -780,7 +874,7 @@ impl Launcher {
     fn branch_list(&self, cx: &mut Context<Self>) -> Div {
         let sizes = self.board.lines.iter().map(|line| match line {
             Line::Branch(_) => size(px(1.), px(BRANCH_HEIGHT)),
-            Line::Project(_) | Line::Older(..) => size(px(1.), px(PROJECT_HEIGHT)),
+            Line::Project(_) | Line::Others(..) => size(px(1.), px(PROJECT_HEIGHT)),
         });
         let sizes = Rc::new(sizes.collect::<Vec<_>>());
         let list = match self.board.lines.is_empty() {
@@ -886,20 +980,20 @@ impl Launcher {
                         this.show_pick(Pick::Project(name.clone()), window, cx);
                     }))
             }
-            Some(Line::Older(name, older)) => {
+            Some(Line::Others(name, others)) => {
                 let name = name.clone();
-                let label = match older {
-                    1 => "1 older branch".to_owned(),
-                    n => format!("{n} older branches"),
+                let label = match others {
+                    1 => "1 other branch".to_owned(),
+                    n => format!("{n} other branches"),
                 };
-                small(format!("older-{name}").into())
+                small(format!("others-{name}").into())
                     .role(Role::Button)
                     .aria_label(label.clone())
                     .child(label)
                     .child(div().flex_1())
                     .child(Icon::new(IconName::ChevronDown).size_3())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.board.older.insert(name.clone());
+                        this.board.others.insert(name.clone());
                         this.arrange_projects(cx);
                         cx.notify();
                     }))
@@ -937,16 +1031,20 @@ impl Launcher {
             Some(_) => parts::busy(cx),
             None => marks.into_any_element(),
         };
-        let mut label = vec![branch.at.branch.clone()];
+        let mut label = vec![branch.title().to_owned()];
         label.extend(branch.marks().into_iter().map(str::to_owned));
         let selected = self.board.pick == Some(Pick::Branch(branch.at.clone()));
         let pick = Pick::Branch(branch.at.clone());
         self.row(
             SharedString::from(format!("branch-{}/{}", at.project, at.branch)).into(),
             label.join(", ").into(),
-            (at.branch.clone().into(), branch.second(self.now()).into()),
+            (
+                branch.title().to_owned().into(),
+                branch.second(self.now()).into(),
+            ),
             icon,
             selected,
+            false,
             branch.here.is_none(),
             move |this, window, cx| this.show_pick(pick.clone(), window, cx),
             cx,
@@ -986,10 +1084,15 @@ impl Launcher {
             (None, None) => "Not asked for new commits yet.".into(),
         };
         let ask = name.clone();
-        let count = project.branches.len();
-        let text = match count {
-            0 => "It has no branches yet.",
-            _ => "Pick a branch on the left to open it.",
+        let has_folder = project.branches.iter().any(|b| b.here.is_some());
+        let text = match (project.branches.is_empty(), has_folder) {
+            (true, _) => "It has no branches yet.",
+            (_, true) => {
+                "What you have opened of it is on the left. New things appear under Releases."
+            }
+            (_, false) => {
+                "New things appear under Releases. What you open there gets a folder here, and is on the left then."
+            }
         };
         let unsent = project.branches.iter().any(Branch::is_unsent);
         let open = project.branches.iter().any(Branch::is_running);
@@ -1006,7 +1109,7 @@ impl Launcher {
                     .gap_1()
                     .child(muted("Project", cx))
                     .child(parts::title(name.to_string()))
-                    .child(muted(text, cx)),
+                    .child(status("about-project", text.into(), cx)),
             )
             .children(problem.map(|text| parts::trouble("Something can't be read", text, cx)))
             .child(
@@ -1085,7 +1188,7 @@ impl Launcher {
     }
 }
 
-const ABOUT_ADDING: &str = "Give the address of an app's git repository. Its branches show up here, and each of them can be opened with one press. What you change can go back the same way.";
+const ABOUT_ADDING: &str = "Give the address of an app's git repository. Then what somebody puts under Releases from there opens in its editor with one click, and what you change can go back the same way.";
 
 /// Whether its page has a field for words, unless they go by themselves. Also while they are on
 /// their way: if that fails, they are still there.
@@ -1094,23 +1197,12 @@ fn has_field(branch: &Branch) -> bool {
     here.is_some_and(|here| !here.tree.changed.is_empty() && here.tree.trouble.is_none())
 }
 
-/// Something that changes by itself, for whoever has the page read aloud.
-fn status(id: &'static str, text: String, cx: &App) -> Div {
-    div().child(
-        muted(text.clone(), cx)
-            .id(id)
-            .role(Role::Status)
-            .aria_label(text)
-            .test_support(),
-    )
-}
-
 fn copied(id: &'static str, text: &str, cx: &App) -> Div {
     copied_as(id, text.to_owned(), text, cx)
 }
 
 /// Something to take elsewhere, shown shorter than it is.
-fn copied_as(id: &'static str, shown: String, whole: &str, cx: &App) -> Div {
+pub(super) fn copied_as(id: &'static str, shown: String, whole: &str, cx: &App) -> Div {
     h_flex()
         .min_w_0()
         .gap_1()
@@ -1127,7 +1219,7 @@ fn copied_as(id: &'static str, shown: String, whole: &str, cx: &App) -> Div {
 }
 
 /// With `~` for the home of this person, as they know it.
-fn short(path: &Path) -> String {
+pub(super) fn short(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let below = home
         .filter(|home| home.parent().is_some())
