@@ -261,13 +261,19 @@ impl Launcher {
             (Whereabouts::NotOnBranch, _) => {
                 let here = branch.and_then(|branch| branch.here.as_ref());
                 let is_behind = here.is_some_and(|here| here.tree.rewritten);
+                let still = match stand.is_in_folder() {
+                    true => {
+                        " Your folder still has them. To go on with what the branch is now, start again."
+                    }
+                    false => "",
+                };
                 let text = format!(
-                    "“{name}” was rewritten since, and doesn't have the commits of this release any more."
+                    "“{name}” was rewritten since, and doesn't have the commits of this release any more.{still}"
                 );
                 // With a folder that is behind too, the way on is to start again. If there is
                 // something of the person in it, that is said below.
                 let button = match (is_behind, branch, stand.at.clone()) {
-                    (false, _, Some(at)) => {
+                    (false, _, Some(at)) if !stand.is_in_folder() => {
                         let button = Button::new("open-as-it-is").outline();
                         let button = button.label("Open the branch as it is now");
                         // Its own page shows how that goes.

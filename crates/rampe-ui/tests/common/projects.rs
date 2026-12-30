@@ -288,12 +288,13 @@ impl Desk {
 
     /// Removes the folder of a branch with what the question has shown.
     #[track_caller]
-    pub fn close_folder(&mut self, branch: &str) {
+    pub fn close_folder(&mut self, branch: &str) -> Snapshot {
         let leaving = self.asked(&Removable::Folder(at(branch)));
         self.project(Do::Close(at(branch), leaving.files));
+        // If the repository doesn't have the branch either, nothing is left of it.
         self.until("the folder is gone", |d| {
-            self::branch(d, branch).is_some_and(|b| b.here.is_none() && b.work.is_none())
-        });
+            self::branch(d, branch).is_none_or(|b| b.here.is_none() && b.work.is_none())
+        })
     }
 
     /// Opens a branch and waits until its editor runs.

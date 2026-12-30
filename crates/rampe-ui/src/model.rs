@@ -176,9 +176,9 @@ impl Snapshot {
                 _ => {}
             }
         }
-        match stand.brings {
-            Some(0) => Some(Mark::Folder),
-            _ => stand.opens().then_some(Mark::Nothing),
+        match stand.is_in_folder() {
+            true => Some(Mark::Folder),
+            false => stand.opens().then_some(Mark::Nothing),
         }
     }
 
@@ -217,7 +217,7 @@ impl Snapshot {
                 let stand = self.projects.stands.get(&release.id);
                 release.opened
                     || started.contains(&release.id)
-                    || stand.is_some_and(|stand| stand.brings == Some(0))
+                    || stand.is_some_and(Stand::is_in_folder)
             };
             let opened = releases.iter().filter(|(release, _)| is_opened(release));
             let opened = opened.map(|(_, details)| details.created).max();

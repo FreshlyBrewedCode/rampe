@@ -228,6 +228,10 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
     };
     let changed = |data: &mut Snapshot| here_of(first(data)).tree.changed = changes();
     let running = |data: &mut Snapshot| here_of(first(data)).tree.running = true;
+    let gone = |data: &mut Snapshot| {
+        first(data).tip = None;
+        here_of(first(data)).tree.gone = true;
+    };
     let failed = |data: &mut Snapshot, heading, text: &str, decision| {
         first(data).problem = Some(Problem::Failed {
             heading,
@@ -455,6 +459,49 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             NEWEST,
             |window, cx| window.click("more", cx),
         ),
+        scene(
+            "175-inbox-squashed",
+            &with(&current, &|data| {
+                gone(data);
+                (stand(data, NEWEST).commit, stand(data, NEWEST).how) =
+                    (Whereabouts::OnNoBranch, None);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "176-inbox-rewritten-in-folder",
+            &with(&current, &|data| {
+                here_of(first(data)).tree.rewritten = true;
+                (stand(data, NEWEST).commit, stand(data, NEWEST).how) =
+                    (Whereabouts::NotOnBranch, None);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "177-inbox-rewritten-gone",
+            &with(&behind, &|data| {
+                sent(first(data));
+                gone(data);
+                first(data).problem = Some(Problem::Rewritten);
+                first(data).problem_of = Some(id_of(NEWEST));
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "178-inbox-conflict-gone-unsent",
+            &with(&behind, &|data| {
+                changed(data);
+                gone(data);
+                let files = vec!["scenes/garden/lantern.tscn".into()];
+                first(data).problem = Some(Problem::Conflict { files });
+                first(data).problem_of = Some(id_of(NEWEST));
+            }),
+            NEWEST,
+            still,
+        ),
         Scene {
             look: on_section(Section::Projects),
             ..scene("169-project-no-folder", &bare, NEWEST, still)
@@ -466,6 +513,10 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         ("172-inbox-conflict-narrow", "151-inbox-conflict"),
         ("173-inbox-no-project-narrow", "157-inbox-no-project"),
         ("174-inbox-left-behind-narrow", "153-inbox-left-behind"),
+        (
+            "179-inbox-rewritten-gone-narrow",
+            "177-inbox-rewritten-gone",
+        ),
     ] {
         let found = scenes.iter().find(|s| s.name == wide).expect("the scene");
         let title = match wide.contains("left") {

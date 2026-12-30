@@ -85,8 +85,15 @@ impl Stand {
         match self.commit {
             Whereabouts::OnBranch => !matches!(self.how, Some(Err(_))),
             Whereabouts::NotHere => true,
-            Whereabouts::NoProject | Whereabouts::NotOnBranch | Whereabouts::OnNoBranch => false,
+            Whereabouts::NotOnBranch | Whereabouts::OnNoBranch => self.is_in_folder(),
+            Whereabouts::NoProject => false,
         }
+    }
+
+    /// Whether the folder has the commit. Then nobody needs the repository to open it, and it
+    /// doesn't matter if the branch was removed or rewritten since.
+    pub fn is_in_folder(&self) -> bool {
+        self.brings == Some(0)
     }
 
     /// Whether the branch in the repository still goes over this release, as far as is known.
@@ -119,7 +126,6 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
             _ => "A press makes a folder for it and opens it. The first time takes longer than the next ones.".into(),
         });
     };
-    let has_it = stand.brings == Some(0);
     let new = match stand.brings {
         Some(n) => count(n, "new commit"),
         None => "the new commits".into(),
@@ -127,7 +133,7 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
     if here.tree.trouble.is_some() {
         return not("");
     }
-    match (branch.is_running(), has_it) {
+    match (branch.is_running(), stand.is_in_folder()) {
         (true, true) => return not("It is open. What you save there shows up here."),
         (true, false) => {
             return not(
@@ -137,8 +143,11 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
         (false, true) => return ready("It is in its folder already. A press opens it.".into()),
         (false, false) => {}
     }
-    let conflicts = matches!(branch.problem, Some(Problem::Conflict { .. }));
-    if branch.is_stuck() || conflicts {
+    let is_apart = matches!(
+        branch.problem,
+        Some(Problem::Conflict { .. } | Problem::Rewritten)
+    );
+    if branch.is_stuck() || is_apart {
         return not("It can't come in like this. What you can do about it is below.");
     }
     if !here.tree.changed.is_empty() {
@@ -298,6 +307,9 @@ pub enum Problem {
     },
     /// The same places were changed on both sides. Nothing was touched.
     Conflict { files: Vec<String> },
+    /// The own commits go on from what the branch was before, and by now the repository doesn't
+    /// have the branch either. As long as it has it, that is said without this.
+    Rewritten,
     /// The program that it was opened with ended with an error.
     Ended { heading: String },
 }
@@ -1015,8 +1027,27 @@ mod tests {
         says(&new, Some(&branch), false, "below");
         says(&has, Some(&branch), true, "in its folder already");
         change(&mut branch, &|tree| tree.rewritten = false);
-        branch.problem = Some(Problem::Conflict { files: Vec::new() });
-        says(&new, Some(&branch), false, "below");
+        for problem in [Problem::Conflict { files: Vec::new() }, Problem::Rewritten] {
+            branch.problem = Some(problem);
+            says(&new, Some(&branch), false, "below");
+        }
+    }
+
+    #[test]
+    fn what_a_folder_has_opens_also_if_the_branch_has_left_it_behind() {
+        use Whereabouts::*;
+        for commit in [NoProject, NotHere, OnBranch, NotOnBranch, OnNoBranch] {
+            let opens = |brings| {
+                let stand = Stand {
+                    brings,
+                    ..Stand::nowhere(commit)
+                };
+                stand.opens()
+            };
+            let is_there = matches!(commit, OnBranch | NotHere);
+            assert_eq!((opens(None), opens(Some(2))), (is_there, is_there));
+            assert_eq!(opens(Some(0)), commit != NoProject, "{commit:?}");
+        }
     }
 
     #[test]

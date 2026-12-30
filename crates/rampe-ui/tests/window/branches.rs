@@ -5,7 +5,9 @@ use rampe_core::project::{Whereabouts, Worktree};
 use rampe_core::store::ReleaseRef;
 use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::{Mark, Release};
-use rampe_ui::project::{Adding, At, Branch, Decision, Do, NotAdded, Problem, Stand, Work};
+use rampe_ui::project::{
+    Adding, At, Branch, Decision, Do, Leaving, NotAdded, Problem, Removable, Stand, Work,
+};
 use rampe_ui::view::Pick;
 
 use super::projects::Yard;
@@ -328,6 +330,82 @@ fn a_release_that_its_branch_has_left_behind_says_so(cx: &mut TestAppContext) {
     let text = yard.screen.label("not-as-branch");
     assert!(text.contains("push “look”"), "{text}");
     assert!(!yard.screen.has("again") && !yard.screen.has("open-as-it-is"));
+}
+
+/// What the folder has already doesn't need the branch.
+#[gpui_kit::test]
+fn a_release_in_its_folder_opens_also_if_its_branch_has_left_it_behind(cx: &mut TestAppContext) {
+    let (mut yard, one, _) = between(cx, Scene::added());
+    yard.change(|d| {
+        d.projects.stands.get_mut(&one).unwrap().commit = Whereabouts::OnNoBranch;
+        tree(d).gone = true;
+    });
+    yard.screen.click(("release", 2usize));
+    assert_eq!(yard.screen.label("title"), "One");
+    assert!(!yard.screen.has("not-as-branch"));
+    assert!(yard.state().starts_with("It is in its folder already."));
+    assert!(yard.screen.label("gone").contains("What is here stays"));
+    assert_eq!(yard.line("One"), "One, in its folder");
+    yard.screen.click("open-release");
+    assert_eq!(yard.asked(), [open(&one, false)]);
+
+    // While there is one, somebody can also go on with what it is now.
+    yard.change(|d| {
+        d.projects.stands.get_mut(&one).unwrap().commit = Whereabouts::NotOnBranch;
+        (tree(d).gone, tree(d).rewritten) = (false, true);
+    });
+    let text = yard.screen.label("not-as-branch");
+    assert!(text.contains("Your folder still has them."), "{text}");
+    assert!(!yard.screen.disabled("open-release") && !yard.screen.disabled("again"));
+    // With own commits that is said once, together with where they are.
+    yard.change(|d| tree(d).own = 1);
+    assert!(!yard.screen.has("not-as-branch"));
+    assert!(yard.screen.label("way-out").contains("were replaced"));
+    assert!(!yard.screen.disabled("open-release"));
+}
+
+/// Without a branch there is nothing to start again from.
+#[gpui_kit::test]
+fn where_the_branch_is_gone_the_folder_makes_room(cx: &mut TestAppContext) {
+    let (mut yard, _, two) = between(cx, Scene::added());
+    let conflict = Problem::Conflict {
+        files: vec!["world.txt".into()],
+    };
+    let leaving = Leaving {
+        target: Removable::Folder(at("look")),
+        files: Vec::new(),
+    };
+    for problem in [conflict, Problem::Rewritten] {
+        yard.change(|d| {
+            tree(d).side = Some("rampe/look/1".into());
+            (tree(d).own, tree(d).gone) = (1, true);
+            look(d).problem = Some(problem.clone());
+            look(d).problem_of = Some(two.clone());
+            change_file(d);
+        });
+        assert!(yard.screen.disabled("open-release"));
+        assert!(!yard.screen.has("again") && !yard.screen.has("gone"));
+        assert!(
+            yard.screen.disabled("remove-folder"),
+            "not everything is sent"
+        );
+        let text = yard.screen.label("way-out");
+        assert!(text.contains("Send your changes, then remove"), "{text}");
+        assert!(text.contains("stays on rampe/look/1"), "{text}");
+        yard.change(|d| tree(d).changed.clear());
+        assert!(yard.screen.label("way-out").contains("Remove the folder"));
+        yard.screen.click("remove-folder");
+        assert_eq!(yard.asked(), [Do::AskToClose(at("look"))]);
+        // The question comes to this page.
+        yard.ask(&leaving);
+        yard.screen.click("remove");
+        assert_eq!(yard.asked(), [Do::Close(at("look"), Vec::new())]);
+    }
+    // Whoever has gone to another release isn't called back.
+    yard.screen.click(("release", 2usize));
+    yard.change(|d| d.projects.stands.clear());
+    yard.ask(&leaving);
+    assert!(!yard.screen.has("question"));
 }
 
 #[gpui_kit::test]

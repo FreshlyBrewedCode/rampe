@@ -682,7 +682,14 @@ impl Launcher {
             Removable::Folder(at) => Pick::Branch(at.clone()),
             Removable::Project(name) => Pick::Project(name.clone()),
         };
-        let is_there = self.section == Section::Projects && self.board.pick == Some(pick);
+        // The way out on the page of a release asks for it too.
+        let shown = self.release.as_ref().and_then(|id| self.data.release(id));
+        let shown = shown.and_then(|release| self.data.folder_of(release));
+        let is_there = match (self.section, &leaving.target) {
+            (Section::Projects, _) => self.board.pick == Some(pick),
+            (Section::Releases, Removable::Folder(at)) => shown.is_some_and(|b| b.at == *at),
+            _ => false,
+        };
         if !is_there || window.has_active_dialog(cx) {
             return;
         }

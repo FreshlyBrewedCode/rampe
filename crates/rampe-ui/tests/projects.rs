@@ -922,3 +922,113 @@ fn a_release_waits_for_its_project() {
         stand(d, &release).is_some_and(|s| s.commit == Whereabouts::OnBranch)
     });
 }
+
+/// Opens a release, changes a file and sends that.
+#[track_caller]
+fn work_on(scene: &Scene, desk: &mut Desk, release: &ReleaseRef) {
+    desk.until("it can be opened", |d| stand(d, release).is_some());
+    desk.open_release(release, "look");
+    desk.until("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    scene.write("work/look/mine.txt", "mine\n");
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        let look = branch(d, "look").unwrap();
+        look.ended == 1 && look.is_unsent()
+    });
+    desk.send_words("look", "Mine");
+    desk.until("it is sent", |d| {
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
+    });
+}
+
+/// As many repositories merge. The commit is on no branch any more, and the folder has it.
+#[test]
+fn a_release_in_its_folder_opens_also_after_a_squash() {
+    for is_known in [true, false] {
+        let scene = Scene::added();
+        let one = scene.publish_branch("One", false);
+        let mut desk = scene.desk();
+        work_on(&scene, &mut desk, &one);
+        scene.git("agent", &["switch", "--quiet", "main"]);
+        scene.git("agent", &["merge", "--quiet", "--squash", "look"]);
+        scene.push("main", "One, squashed");
+        scene.git("agent", &["push", "--quiet", "origin", ":look"]);
+        let is_left = |d: &Snapshot| {
+            stand(d, &one).is_some_and(|stand| stand.commit == Whereabouts::OnNoBranch)
+        };
+        if is_known {
+            desk.project(Do::Ask(common::id("game")));
+            let data = desk.until("nobody has it any more", is_left);
+            assert!(stand(&data, &one).unwrap().opens());
+            // Nobody needs the repository for what is here.
+            fs::rename(scene.path("game.git"), scene.path("away.git")).unwrap();
+        }
+        desk.open_release(&one, "look");
+        let data = desk.until("it is open", |d| {
+            branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+        });
+        assert_eq!(problem(&data, "look"), None);
+        assert_eq!(branch(&data, "look").unwrap().opened.as_ref(), Some(&one));
+        assert_eq!(scene.read("work/look/mine.txt"), "mine\n");
+        scene.close_editor(0);
+        desk.until("it is closed", |d| branch(d, "look").unwrap().ended == 2);
+        if is_known {
+            fs::rename(scene.path("away.git"), scene.path("game.git")).unwrap();
+        }
+
+        // Without the folder there is nothing to open, and that is no failure.
+        let data = desk.close_folder("look");
+        assert!(is_left(&data));
+        let left = stand(&data, &one).unwrap();
+        assert_eq!((left.opens(), left.brings), (false, None));
+        desk.open_release(&one, "look");
+        desk.until("somebody tries", |d| {
+            branch(d, "look").is_some_and(|b| b.work.is_some())
+        });
+        let data = desk.until("it stays like that", |d| {
+            branch(d, "look").is_none_or(|b| b.work.is_none())
+        });
+        assert_eq!(problem(&data, "look"), None);
+        assert!(!scene.path("work/look").exists());
+    }
+}
+
+/// There is no branch to start again from. The folder has to go, and then the release opens.
+#[test]
+fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
+    let scene = Scene::added();
+    let one = scene.publish_branch("One", false);
+    let mut desk = scene.desk();
+    work_on(&scene, &mut desk, &one);
+    scene.git("agent", &["reset", "--quiet", "--hard", "main"]);
+    scene.write("agent/look.txt", "another\n");
+    scene.push("look", "Another");
+    let two = scene.publish_branch("Two", false);
+    scene.git("agent", &["switch", "--quiet", "main"]);
+    let merge = ["merge", "--quiet", "--no-ff", "-m", "Merge", "look"];
+    scene.git("agent", &merge);
+    scene.git("agent", &["push", "--quiet", "origin", "main", ":look"]);
+    desk.until("the next one", |d| stand(d, &two).is_some());
+    desk.open_release(&two, "look");
+    let data = desk.until("it says why", |d| problem(d, "look").is_some());
+    assert_eq!(problem(&data, "look"), Some(Problem::Rewritten));
+    let look = branch(&data, "look").unwrap();
+    assert_eq!(look.problem_of.as_ref(), Some(&two));
+    assert!(look.here.as_ref().unwrap().tree.gone && !look.is_stuck());
+    assert_eq!(scene.read("work/look/mine.txt"), "mine\n");
+
+    let data = desk.close_folder("look");
+    assert_eq!(problem(&data, "look"), None);
+    desk.open_release(&two, "look");
+    desk.until("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    assert_eq!(scene.read("work/look/look.txt"), "another\n");
+    assert_eq!(scene.sides(), ["rampe/look/1"]);
+    scene.close_editor(0);
+    desk.until("it is closed", |d| {
+        branch(d, "look").is_some_and(|b| !b.is_running())
+    });
+}

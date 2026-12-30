@@ -470,9 +470,14 @@ impl Launcher {
         // Nothing is known of it in the first moment.
         let stand = checkout.and_then(|_| self.data.stand(&release.id));
         let opens = checkout.is_some() && stand.as_ref().is_none_or(Stand::opens);
-        let instead = checkout.zip(stand.as_ref()).filter(|_| !opens);
-        let alone = release.state == State::OnlyBranch;
         let folder = checkout.and_then(|_| self.data.folder_of(release));
+        let instead = checkout.zip(stand.as_ref()).filter(|(_, stand)| {
+            // One that is in its folder opens there, and it can be time to start again. If that
+            // takes more than a press, it is said with the folder.
+            let is_behind = stand.commit == Whereabouts::NotOnBranch;
+            !opens || is_behind && !folder.is_some_and(Branch::is_stuck)
+        });
+        let alone = release.state == State::OnlyBranch && !opens;
         let problem = folder.is_some_and(|b| self.data.shows_problem(release, b));
         let is_running = self.latest_run().is_some_and(Run::is_running);
         let unreadable = self.data.projects.problem.clone();

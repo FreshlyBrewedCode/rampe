@@ -67,7 +67,13 @@ impl Launcher {
                 cx,
             )
         });
-        let gone = here.is_some_and(|here| here.tree.gone).then(|| {
+        let is_apart = matches!(
+            branch.problem,
+            Some(Problem::Conflict { .. } | Problem::Rewritten)
+        );
+        // The way out of the other problem says it too.
+        let gone = here.is_some_and(|here| here.tree.gone) && !(is_apart && with_problem);
+        let gone = gone.then(|| {
             let text = "The repository doesn't have this branch any more. What is here stays, and can still be sent. When you don't need it any more, remove the folder.";
             status("gone", text.into(), cx)
         });
@@ -251,6 +257,7 @@ impl Launcher {
             _ => None,
         };
         let is_empty = here.is_none_or(|h| h.tree.own == 0 && !branch.has_new());
+        let is_gone = here.is_some_and(|here| here.tree.gone);
         Button::new("more-of-branch")
             .outline()
             .large()
@@ -296,9 +303,12 @@ impl Launcher {
                 .separator()
                 .item(
                     item(
-                        with("Start again…"),
+                        match is_gone {
+                            true => "Start again… (the branch is gone)".into(),
+                            false => with("Start again…"),
+                        },
                         Lucide::RotateCcw,
-                        why_not.is_none() && !is_empty,
+                        why_not.is_none() && !is_empty && !is_gone,
                     )
                     .on_click(move |_, window, cx| {
                         again.update(cx, |this, cx| {
@@ -347,6 +357,12 @@ impl Launcher {
             Problem::Conflict { files } => {
                 let named = named(files.iter().map(String::as_str), files.len());
                 let side = side_of(branch);
+                if branch.here.as_ref().is_some_and(|here| here.tree.gone) {
+                    let why = format!("Somebody else has changed the same places in {named}.");
+                    let text = without_branch(branch, &why);
+                    let heading = "The new commits don't fit your changes";
+                    return self.way_out(branch, heading, text, cx);
+                }
                 let first = match branch.is_unsent() {
                     true => "Send your changes, then ask",
                     false => "Ask",
@@ -356,6 +372,11 @@ impl Launcher {
                     branch.at.branch
                 );
                 self.way_out(branch, "The new commits don't fit your changes", text, cx)
+            }
+            Problem::Rewritten => {
+                let why = "Its older commits were replaced, so yours have nothing to go on from.";
+                let text = without_branch(branch, why);
+                self.way_out(branch, "This branch was rewritten", text, cx)
             }
         }
     }
@@ -384,18 +405,27 @@ impl Launcher {
             (true, _) => Some("Close the editor first."),
             _ => None,
         };
-        let again = Button::new("again")
-            .outline()
-            .label("Start again…")
-            .disabled(why_not.is_some() || branch.work.is_some())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_again(at.clone(), window, cx);
-            }));
+        // There is nothing to start again from without a branch.
+        let is_gone = branch.here.as_ref().is_some_and(|here| here.tree.gone);
+        let button = match is_gone {
+            true => Button::new("remove-folder")
+                .label("Remove folder…")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.do_project(Do::AskToClose(at.clone()));
+                })),
+            false => Button::new("again")
+                .label("Start again…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_again(at.clone(), window, cx);
+                })),
+        };
+        let button = button.outline();
+        let button = button.disabled(why_not.is_some() || branch.work.is_some());
         parts::calm(heading, "way-out", text, None, cx).child(
             h_flex()
                 .w_full()
                 .gap_3()
-                .child(again)
+                .child(button)
                 .children(why_not.map(|why| muted(why, cx).text_size(px(13.)))),
         )
     }
@@ -746,6 +776,20 @@ fn kept(here: &Here, cx: &App) -> Option<Div> {
         .on_click(move |_, _, cx| cx.reveal_path(&first));
     let heading = "Some files of yours are beside the folder";
     Some(parts::calm(heading, "kept", text.into(), Some(below), cx).child(h_flex().child(show)))
+}
+
+/// How to go on where a release can't come into the folder, and its branch isn't there any more
+/// because it was merged.
+fn without_branch(branch: &Branch, why: &str) -> String {
+    let first = match branch.is_unsent() {
+        true => "Send your changes, then remove the folder",
+        false => "Remove the folder",
+    };
+    format!(
+        "{why} Nothing here was touched. The repository doesn't have “{}” any more, so there is nothing to start again from. {first}: what you have sent stays on {}, for whoever takes it over. After that, the release opens in a new folder.",
+        branch.at.branch,
+        side_of(branch)
+    )
 }
 
 /// The branch in the repository that has what was changed here.

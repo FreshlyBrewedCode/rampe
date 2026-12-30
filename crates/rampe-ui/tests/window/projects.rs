@@ -87,7 +87,7 @@ impl<'a> Yard<'a> {
         panic!("never: {:?}", self.desk.told);
     }
 
-    fn ask(&mut self, leaving: &Leaving) {
+    pub fn ask(&mut self, leaving: &Leaving) {
         let launcher = self.screen.launcher.clone();
         self.screen.with(|window, cx| {
             launcher.update(cx, |view, cx| {

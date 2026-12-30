@@ -172,6 +172,7 @@ enum Done {
     Nothing,
     Say(String),
     Conflict(Vec<String>),
+    Rewritten,
     /// Somebody can decide about this now.
     Ask(Leaving),
     Program(Opened),
@@ -410,7 +411,9 @@ impl Live {
         let stays = |at: &At, failed: &Failed| {
             let tree = self.tree(at).map(|tree| &tree.here.tree);
             match (&failed.problem, &failed.work) {
-                (Problem::Conflict { .. }, _) => self.between(at) == failed.between,
+                (Problem::Conflict { .. } | Problem::Rewritten, _) => {
+                    self.between(at) == failed.between
+                }
                 (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
                 (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
                 (_, Some(_)) => tree.is_some(),
@@ -939,8 +942,7 @@ impl super::Work {
                         Done::Say("The new commits are here, together with your changes.".into())
                     }
                     Got::Conflict { files } => Done::Conflict(files),
-                    // The page says so as long as it is like that.
-                    Got::Rewritten { .. } => Done::Nothing,
+                    Got::Rewritten { .. } => Done::Rewritten,
                 })
             }),
             Do::Again(at) => self.with_branch(at, Work::StartingAgain, |_, projects, at, patience| {
@@ -1241,6 +1243,12 @@ impl super::Work {
                     Ok(Done::Nothing | Done::In(..)) => {}
                     Ok(Done::Say(text)) => work.tell(text, false),
                     Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
+                    // While there is a branch, the page says so as long as it is like that.
+                    Ok(Done::Rewritten) => {
+                        if live.tree(&at).is_some_and(|tree| tree.here.tree.gone) {
+                            failed(live, Problem::Rewritten);
+                        }
+                    }
                     Ok(Done::Ask(leaving)) => question = Some(leaving),
                     Ok(Done::Program(opened)) => {
                         live.remarks.insert(at.clone(), spoken(opened.remarks()));
@@ -1343,20 +1351,43 @@ impl super::Work {
         anyway: bool,
         patience: Patience<'_>,
     ) -> Result<Done> {
+        let opening = Opening { anyway };
         let source = projects.store().trusted(&name.source)?;
         let release = source.release(&name.app, &name.release)?;
-        let opening = Opening { anyway };
+        // Its branch can have left it behind: merged with squash, or rewritten.
+        let is_left = |stand: &Stand| {
+            let left = [Whereabouts::NotOnBranch, Whereabouts::OnNoBranch];
+            left.contains(&stand.commit)
+        };
+        let left_behind = || {
+            let trees = projects.all_worktrees(patience).ok()?;
+            let now = projects.standings(&[&release], &trees, patience).ok()?;
+            let (_, stand) = Stand::of(now.into_iter().next()?);
+            Some(stand).filter(is_left)
+        };
+        // The folder as it is, and nobody asks the repository for that.
+        let is_here = |stand: &Stand| stand.is_in_folder() && stand.at.as_ref() == Some(at);
+        let as_it_is = || {
+            let opened = self.telling_steps(at, patience, |offered| {
+                projects.open(&at.project, &at.branch, opening, offered, patience)
+            });
+            Ok(Done::Program(opened?))
+        };
+        let known = locked(&self.live).projects.stands.get(name).cloned();
+        if known.is_some_and(|stand| is_left(&stand)) && left_behind().is_some_and(|s| is_here(&s))
+        {
+            return as_it_is();
+        }
         let opened = self.telling_steps(at, patience, |offered| {
             projects.open_release(&release, opening, offered, patience)
         });
         let opened = match opened {
+            // That can have been found only now. Its page has its own words for it, and a way on.
             Err(e) if e.kind == Kind::Unavailable && e.misfit().is_none() => {
-                // Its page has its own words for these, and a way on.
-                let now = projects.standings(&[&release], &[], patience);
-                let now = now.ok().and_then(|now| Some(now.first()?.commit));
-                return match now {
-                    Some(Whereabouts::NotOnBranch | Whereabouts::OnNoBranch) => Ok(Done::Nothing),
-                    _ => Err(e),
+                return match left_behind() {
+                    Some(stand) if is_here(&stand) => as_it_is(),
+                    Some(_) => Ok(Done::Nothing),
+                    None => Err(e),
                 };
             }
             opened => opened?,
@@ -1364,8 +1395,7 @@ impl super::Work {
         let done = match (opened.opened, opened.got) {
             (Some(program), _) => Done::Program(program),
             (None, Some(Got::Conflict { files })) => Done::Conflict(files),
-            // The branch was rewritten, and the page says so as long as it is like that.
-            (None, _) => Done::Nothing,
+            (None, _) => Done::Rewritten,
         };
         let there = At::new(&opened.project, &opened.branch);
         Ok(match there == *at {
