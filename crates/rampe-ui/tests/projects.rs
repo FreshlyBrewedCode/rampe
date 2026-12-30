@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use common::Desk;
 use rampe_core::project::{ChangeKind, OnlyHere, Pace, Whereabouts};
 use rampe_core::store::{ReleaseRef, Store};
+use rampe_ui::engine::ProjectsPace;
 use rampe_ui::model::{Snapshot, State};
 use rampe_ui::project::{Decision, Do, Problem, Removable, Stand, Work};
 use scene::{Scene, at, branch, here, library, manifest, quickly};
@@ -211,7 +212,7 @@ fn new_commits_come_when_somebody_asks_for_them() {
     scene.write("work/look/world.txt", "mine\n");
     desk.send_words("look", "Mine");
     desk.until("it is sent", |d| {
-        here(d, "look").unwrap().sent_to().is_some()
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
     });
     scene.write("agent/world.txt", "theirs\n");
     scene.push("look", "Theirs");
@@ -276,7 +277,7 @@ fn somebody_can_start_again_and_remove_a_folder() {
     // Somebody rewrites the branch while there are own commits here.
     desk.send_words("look", "Mine");
     desk.until("it is sent", |d| {
-        here(d, "look").unwrap().sent_to().is_some()
+        branch(d, "look").unwrap().work.is_none() && here(d, "look").unwrap().sent_to().is_some()
     });
     scene.write("agent/look.txt", "rewritten\n");
     scene.git(
@@ -805,9 +806,12 @@ fn a_release_opens_as_its_branch_and_the_next_one_comes_into_the_same_folder() {
     let data = desk.until("it is open", is_open);
     assert_eq!(stand(&data, &one).unwrap().brings, Some(0));
     assert_eq!(branch(&data, "look").unwrap().opened.as_ref(), Some(&one));
-    desk.until("the store remembers it", |d| {
-        d.release(&one).unwrap().opened
-    });
+    // That is read by another thread, which can have been first.
+    if !data.release(&one).unwrap().opened {
+        desk.until("the store remembers it", |d| {
+            d.release(&one).unwrap().opened
+        });
+    }
 
     // The agent goes on in the same branch while the person changes something.
     scene.write("work/look/look.txt", "warmer\n");
@@ -843,7 +847,7 @@ fn a_release_opens_as_its_branch_and_the_next_one_comes_into_the_same_folder() {
 fn a_release_that_cant_come_in_says_why_and_changes_nothing() {
     let scene = Scene::added();
     let one = scene.publish_branch("One", false);
-    let mut desk = scene.desk();
+    let mut desk = scene.desk_with(slowly());
     desk.until("it can be opened", |d| stand(d, &one).is_some());
     desk.open_release(&one, "look");
     desk.until("it is open", |d| {
@@ -875,6 +879,9 @@ fn a_release_that_cant_come_in_says_why_and_changes_nothing() {
     assert_eq!(scene.read("work/look/look.txt"), "mine\n");
     let (first, second) = (data.release(&one).unwrap(), data.release(&two).unwrap());
     assert!(data.shows_problem(second, look) && !data.shows_problem(first, look));
+    // Opening has brought the news from the repository, and the window learns that only now.
+    let data = known(&mut desk, data, "Theirs");
+    assert!(problem(&data, "look").is_some(), "nobody has solved it");
 
     // The branch goes on without that commit. The page says so, and it is no failure.
     scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);
@@ -921,6 +928,28 @@ fn a_release_waits_for_its_project() {
     desk.until("it can be opened", |d| {
         stand(d, &release).is_some_and(|s| s.commit == Whereabouts::OnBranch)
     });
+}
+
+/// About as often as in real use. So a press is mostly done before the window looks again.
+fn slowly() -> ProjectsPace {
+    ProjectsPace {
+        look: Duration::from_millis(1500),
+        ..quickly()
+    }
+}
+
+/// Waits until the window knows the last commit of the branch in the repository. Without a subject
+/// until it knows that there is none.
+#[track_caller]
+fn known(desk: &mut Desk, data: Snapshot, subject: &str) -> Snapshot {
+    let is_known = |d: &Snapshot| {
+        let tip = branch(d, "look").and_then(|b| b.tip.as_ref());
+        tip.map_or("", |tip| &tip.subject) == subject
+    };
+    match is_known(&data) {
+        true => data,
+        false => desk.until("the news is known", is_known),
+    }
 }
 
 /// Opens a release, changes a file and sends that.
@@ -1000,7 +1029,7 @@ fn a_release_in_its_folder_opens_also_after_a_squash() {
 fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
     let scene = Scene::added();
     let one = scene.publish_branch("One", false);
-    let mut desk = scene.desk();
+    let mut desk = scene.desk_with(slowly());
     work_on(&scene, &mut desk, &one);
     scene.git("agent", &["reset", "--quiet", "--hard", "main"]);
     scene.write("agent/look.txt", "another\n");
@@ -1017,6 +1046,7 @@ fn a_release_of_a_branch_that_was_rewritten_merged_and_removed_has_a_way_on() {
     let look = branch(&data, "look").unwrap();
     assert_eq!(look.problem_of.as_ref(), Some(&two));
     assert!(look.here.as_ref().unwrap().tree.gone && !look.is_stuck());
+    assert!(problem(&known(&mut desk, data, ""), "look").is_some());
     assert_eq!(scene.read("work/look/mine.txt"), "mine\n");
 
     let data = desk.close_folder("look");

@@ -163,8 +163,15 @@ struct Failed {
     work: Option<Work>,
     /// The release that was opened, if it was one.
     release: Option<ReleaseRef>,
-    /// The commits here and in the repository when it happened.
-    between: (Option<String>, Option<String>),
+    between: Between,
+}
+
+/// The commits that something came between: the one here, and where the branch was in the
+/// repository. A press fetches first, and this window can hear only later what that brought. So
+/// where the branch was before counts too, until the window has caught up.
+struct Between {
+    here: Option<String>,
+    tips: Vec<Option<String>>,
 }
 
 /// What came of something that somebody asked for.
@@ -272,11 +279,26 @@ impl Live {
         self.known.get(&at.project)?.trees.get(&at.branch)
     }
 
-    fn between(&self, at: &At) -> (Option<String>, Option<String>) {
-        let known = self.known.get(&at.project);
-        let tip = known.and_then(|known| known.tip(&at.branch));
-        let here = self.tree(at).and_then(|tree| tree.here.tree.commit.clone());
-        (here, tip.map(|tip| tip.commit.clone()))
+    /// Where the branch is in the repository, as far as this window has heard.
+    fn tip(&self, at: &At) -> Option<String> {
+        let tip = self.known.get(&at.project)?.tip(&at.branch)?;
+        Some(tip.commit.clone())
+    }
+
+    /// `tips` are those that the branch had besides the one that is known now.
+    fn between(&self, at: &At, tips: impl IntoIterator<Item = Option<String>>) -> Between {
+        let tree = self.tree(at);
+        Between {
+            here: tree.and_then(|tree| tree.here.tree.commit.clone()),
+            tips: tips.into_iter().chain([self.tip(at)]).collect(),
+        }
+    }
+
+    /// Whether neither side has moved since.
+    fn is_still(&self, at: &At, between: &Between) -> bool {
+        let tree = self.tree(at);
+        let here = tree.and_then(|tree| tree.here.tree.commit.as_ref());
+        between.here.as_ref() == here && between.tips.contains(&self.tip(at))
     }
 
     /// Notes that this window has done something with a project or one of its branches.
@@ -412,7 +434,7 @@ impl Live {
             let tree = self.tree(at).map(|tree| &tree.here.tree);
             match (&failed.problem, &failed.work) {
                 (Problem::Conflict { .. } | Problem::Rewritten, _) => {
-                    self.between(at) == failed.between
+                    self.is_still(at, &failed.between)
                 }
                 (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
                 (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
@@ -1157,7 +1179,7 @@ impl super::Work {
             Work::Opening { release, .. } => release.clone(),
             _ => None,
         };
-        {
+        let tip = {
             let live = &mut locked(&self.live).projects;
             // A double click is one.
             if live.working.contains_key(&at) || live.stop.load(Ordering::Relaxed) {
@@ -1173,7 +1195,8 @@ impl super::Work {
             }
             let working = (doing.clone(), stop.clone());
             live.working.insert(at.clone(), working);
-        }
+            live.tip(&at)
+        };
         self.wake(Wake::Show);
         self.aside(move |work| {
             let hold = is_opening.then(|| work.hold());
@@ -1204,6 +1227,16 @@ impl super::Work {
                 .as_ref()
                 .zip(now.as_ref())
                 .map(|(projects, now)| work.stands_of(projects, &at, now.as_ref()));
+            // Both sides of a conflict, also the one that the window hasn't heard of.
+            let is_apart = matches!(done, Ok(Done::Conflict(_) | Done::Rewritten));
+            let tips = projects.as_ref().filter(|_| is_apart).and_then(|projects| {
+                let stop = AtomicBool::new(false);
+                let branches = projects.branches(&at.project, patience(&stop)).ok()?;
+                let found = branches.into_iter().find(|b| b.branch == at.branch);
+                let before = (asked == at).then_some(tip);
+                Some(before.into_iter().chain([found.map(|b| b.commit)]))
+            });
+            let tips: Vec<_> = tips.into_iter().flatten().collect();
             let mut program = None;
             let mut question = None;
             {
@@ -1227,7 +1260,7 @@ impl super::Work {
                 {
                     live.opened.insert(at.clone(), release);
                 }
-                let between = live.between(&at);
+                let between = live.between(&at, tips);
                 let failed = |live: &mut Live, problem| {
                     let work = Some(doing.clone());
                     let failed = Failed {
@@ -1434,7 +1467,7 @@ impl super::Work {
                     problem: Problem::Ended { heading },
                     work: None,
                     release: live.opened.get(at).cloned(),
-                    between: live.between(at),
+                    between: live.between(at, []),
                 };
                 live.failed.insert(at.clone(), failed);
             }
@@ -1509,5 +1542,58 @@ fn bad_end(outcome: &Outcome) -> Option<String> {
         Outcome::Killed { signal: 2 | 9 | 15 } => None,
         Outcome::Killed { signal } => Some(format!("It crashed with signal {signal}")),
         Outcome::Failed { error } => Some(model::sentence(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(commit: &str) -> BTreeMap<Id, Known> {
+        let name: Id = "game".parse().unwrap();
+        let tip = Tip {
+            commit: commit.into(),
+            subject: "Theirs".into(),
+            author: "Agent".into(),
+            committed: Timestamp::UNIX_EPOCH,
+        };
+        let known = Known {
+            project: core::Project {
+                name: name.clone(),
+                url: "https://example.com/somebody/game.git".parse().unwrap(),
+                dir: "/tmp/game".into(),
+                auto: false,
+            },
+            problem: None,
+            asked: None,
+            tips: vec![("look".into(), tip)],
+            how: BTreeMap::new(),
+            trees: BTreeMap::new(),
+        };
+        BTreeMap::from([(name, known)])
+    }
+
+    /// A press brings the news from the repository, and the window hears of it only after that.
+    #[test]
+    fn a_conflict_stays_until_the_branch_moves_on() {
+        let mut live = Live::default();
+        let at = At::new(&"game".parse().unwrap(), "look");
+        live.learn(0, known("old"));
+        for problem in [Problem::Conflict { files: Vec::new() }, Problem::Rewritten] {
+            live.learn(0, known("old"));
+            let failed = Failed {
+                problem,
+                work: None,
+                release: None,
+                between: live.between(&at, [Some("new".into())]),
+            };
+            live.failed.insert(at.clone(), failed);
+            for commit in ["new", "old", "new"] {
+                live.learn(0, known(commit));
+                assert!(live.failed.contains_key(&at), "{commit}");
+            }
+            live.learn(0, known("newer"));
+            assert!(!live.failed.contains_key(&at));
+        }
     }
 }
