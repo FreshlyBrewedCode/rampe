@@ -187,7 +187,7 @@ git push origin look/warm                                  # first: a release is
 rampe publish --title "Warmer light" --notes "Is the lamp too bright? Move it if you like."
 ```
 
-The title and the notes are what the person sees, so say there what to look at. `publish` refuses what nobody could open and names the command that fixes it. It builds only if something that has to be compiled has changed, so most rounds take seconds. It prints how the person opens the release. Tell them that something is there. They need the project once: `rampe project add URL`, and that is their decision.
+The title and the notes are what the person sees, so say there what to look at. `publish` refuses what nobody could open and names the command that fixes it. It builds only if something that has to be compiled has changed, so most rounds take seconds. It prints how the person opens the release, with the name of the button that they press in the window. Tell them that something is there. They need the project once: `rampe project add URL`, and that is their decision.
 
 What they change comes back on `rampe/look/warm/<n>`, at any time:
 

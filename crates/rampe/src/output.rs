@@ -356,7 +356,8 @@ pub fn published(store: &Store, plan: &Plan, release: &Release) -> Output {
         text.push_str(&format!("run it with: rampe run {app} {id}\n"));
     }
     if let Some(checkout) = &record.checkout {
-        text.push_str(&opening(&short, checkout));
+        let label = plan.manifest.checkout.as_ref().map(|c| c.label.as_str());
+        text.push_str(&opening(&short, checkout, label));
     }
     let output = Output::new(release_json(store, release), text);
     match record.checkout {
@@ -367,10 +368,13 @@ pub fn published(store: &Store, plan: &Plan, release: &Release) -> Output {
 
 /// What somebody does with a release that names a branch, and what the one who published it does
 /// meanwhile.
-fn opening(release: &str, checkout: &ReleaseCheckout) -> String {
+fn opening(release: &str, checkout: &ReleaseCheckout, label: Option<&str>) -> String {
     let branch = &checkout.branch;
+    let button = label.map_or(String::new(), |label| {
+        format!("the button \"{label}\" on its page, or: ")
+    });
     format!(
-        "open it with: rampe project open --release {release}\nchanges come back on `rampe/{branch}/…`, `git fetch` gets them. Go on in `{branch}` meanwhile: another branch is another folder for them\n"
+        "open it with {button}rampe project open --release {release}\nchanges come back on `rampe/{branch}/…`, `git fetch` gets them. Go on in `{branch}` meanwhile: another branch is another folder for them\n"
     )
 }
 
