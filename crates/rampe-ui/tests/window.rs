@@ -1159,6 +1159,32 @@ fn an_empty_or_broken_store_says_what_to_do(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn keys_lead_away_from_a_page_with_nothing_on_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::open(cx);
+    screen.with(|window, _| window.activate_window());
+    for library in [
+        Library::Missing("/tmp/none".into()),
+        Library::Open(Vec::new()),
+    ] {
+        screen.show(&Snapshot {
+            library,
+            ..Snapshot::default()
+        });
+        for (key, section) in [
+            ("2", Section::Projects),
+            ("3", Section::Runs),
+            ("1", Section::Releases),
+            ("4", Section::Storage),
+            ("2", Section::Projects),
+            ("1", Section::Releases),
+        ] {
+            screen.with(|window, cx| window.press(&shortcut(key), cx));
+            assert_eq!(screen.section(), section);
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn both_themes_are_ours(cx: &mut TestAppContext) {
     let screen = Screen::open(cx);
     screen.cx.update(|cx| {
