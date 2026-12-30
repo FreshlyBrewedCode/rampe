@@ -336,9 +336,7 @@ fn a_change_goes_to_an_agent_and_comes_back() {
     let tree = scene.tree("look");
     assert_eq!(scene.read(&format!("{tree}/mine.txt")), "mine\n");
     assert_eq!(scene.read(&format!("{tree}/theirs.txt")), "theirs\n");
-    // The merge is a commit that nobody else has.
-    scene.fails(8, &["again", "game", "look"], "never sent");
-    scene.json(0, &["send", "game", "look"]);
+    // Nobody else has the merge, but everything that is in it.
     let again = scene.json(0, &["again", "game", "look"]);
     assert_eq!(
         (&again["side"], &again["before"]),
@@ -665,7 +663,20 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
 
     // What else is in it still counts: something that isn't committed,
     merge("four");
-    assert_eq!(scene.status("look")["unsent"], 1);
+    let unsent = |all: usize, work: usize| {
+        let status = scene.status("look");
+        assert_eq!(
+            (&status["unsent"], &status["unsent_work"]),
+            (&all.into(), &work.into())
+        );
+    };
+    unsent(1, 0);
+    // Whoever starts again loses nothing by it either.
+    let again = scene.json(0, &["again", "game", "look"]);
+    assert_eq!(again["before"], "rampe/look/3");
+    unsent(0, 0);
+    merge("five");
+    unsent(1, 0);
     scene.write(&format!("{tree}/more.txt"), "more\n");
     scene.fails(8, &close, "more.txt");
     fs::remove_file(scene.path(&format!("{tree}/more.txt"))).unwrap();
@@ -675,7 +686,8 @@ fn a_merge_that_rampe_has_made_is_nothing_to_lose() {
     scene.write("agent/theirs.txt", "once more\n");
     scene.push("Theirs");
     assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
-    for command in [&close[..], &["remove", "game"]] {
+    unsent(3, 1);
+    for command in [&close[..], &["again", "game", "look"], &["remove", "game"]] {
         let error = scene.fails(8, command, "never sent");
         assert!(!error.contains("2 commits"), "{error}");
     }
@@ -3571,6 +3583,7 @@ fn what_an_earlier_release_has_is_not_built_again() {
     for words in [
         "nothing was built",
         &format!("is in game/{first_id}"),
+        "the button \"Open in the editor\"",
         "rampe project open --release game/",
         "`rampe/look/…`",
         "`git fetch`",

@@ -144,6 +144,9 @@ pub struct Worktree {
     pub own: usize,
     /// Those of them that were never sent.
     pub unsent: usize,
+    /// Those of them that have work of the person's. A merge that only puts together what is at
+    /// the remote isn't one.
+    pub unsent_work: usize,
     /// Commits of the branch that aren't here.
     pub new: usize,
     /// The branch doesn't go on from where it was when it came here.
@@ -432,6 +435,7 @@ pub(super) struct Counted {
     about: Vec<Option<String>>,
     own: usize,
     unsent: usize,
+    unsent_work: usize,
     new: usize,
     rewritten: bool,
     release: Option<BranchRelease>,
@@ -474,6 +478,7 @@ pub(super) fn look(
         changed: Vec::new(),
         own: 0,
         unsent: 0,
+        unsent_work: 0,
         new: 0,
         rewritten: false,
         gone: tip.is_none(),
@@ -526,12 +531,16 @@ pub(super) fn look(
                 given.extend(tip.map(String::as_str));
                 let own = count(&call, head, &given)?;
                 given.extend(refs.sent_of(&record.branch));
+                let unsent = match own {
+                    0 => 0,
+                    _ => count(&call, head, &given)?,
+                };
                 Counted {
                     own,
-                    unsent: if own == 0 {
-                        0
-                    } else {
-                        count(&call, head, &given)?
+                    unsent,
+                    unsent_work: match unsent {
+                        0 => 0,
+                        _ => record.work(&call, head, &given)?,
                     },
                     new: tip.map_or(Ok(0), |tip| count(&call, tip, &[head]))?,
                     rewritten: is_rewritten(&call, record, tip.map(String::as_str))?,
@@ -541,6 +550,7 @@ pub(super) fn look(
             }
         };
         (tree.own, tree.unsent) = (now.own, now.unsent);
+        tree.unsent_work = now.unsent_work;
         (tree.new, tree.rewritten) = (now.new, now.rewritten);
         tree.release = now.release.clone();
         *counted = Some(now);
@@ -557,6 +567,19 @@ fn is_rewritten(call: &Call<'_>, record: &Record, tip: Option<&str>) -> Result<b
 }
 
 impl Record {
+    fn made(&self, commit: &str) -> bool {
+        self.merges.iter().any(|merge| merge == commit)
+    }
+
+    /// How many commits in `from` and not in `without` have work of the person's.
+    fn work(&self, call: &Call<'_>, from: &str, without: &[&str]) -> Result<usize> {
+        let mut args = vec!["rev-list", "--ignore-missing", from, "--not"];
+        args.extend(without);
+        let out = call.run(args)?.or(Kind::Io, "compare commits")?;
+        let out = text(&out);
+        Ok(out.lines().filter(|commit| !self.made(commit)).count())
+    }
+
     fn trouble(&self) -> Option<String> {
         let what = match (&self.moving, self.closing) {
             (Some(_), _) => "getting its files was interrupted, and some can look like changes",
@@ -740,19 +763,16 @@ impl<'a> Tree<'a> {
     /// [`own`](Tree::own), one that only puts together what is at the remote doesn't count.
     pub fn unsent_work(&self, from: &str, refs: &Refs, patience: Patience<'_>) -> Result<usize> {
         let call = self.repository_call(patience);
-        let mut args = vec!["rev-list", "--ignore-missing", from, "--not"];
-        args.extend(self.record.given());
-        args.extend(refs.remote.get(&self.record.branch).map(String::as_str));
-        args.extend(refs.sent_of(&self.record.branch));
-        let out = call.run(args)?.or(Kind::Io, "compare commits")?;
-        let out = text(&out);
-        Ok(out.lines().filter(|commit| !self.made(commit)).count())
+        let mut known: Vec<&str> = self.record.given().collect();
+        known.extend(refs.remote.get(&self.record.branch).map(String::as_str));
+        known.extend(refs.sent_of(&self.record.branch));
+        self.record.work(&call, from, &known)
     }
 
     /// Whether [`get`](Projects::get_new) has made this commit. Its name is that of everything in
     /// it, so nobody has changed anything about it since.
     pub fn made(&self, commit: &str) -> bool {
-        self.record.merges.iter().any(|merge| merge == commit)
+        self.record.made(commit)
     }
 
     pub fn is_ancestor(&self, one: &str, of: &str, patience: Patience<'_>) -> Result<bool> {
