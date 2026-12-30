@@ -295,9 +295,10 @@ check "it says which branch it is" [ "$("$bin" --json releases show "$one" | fie
 sleep 2; open "$(link garden "$one")"; sleep 5; shot branch-arrived
 check "a link opens nothing" [ ! -e "$moss" ]
 click 395 200
-check "one press opens it in a folder" eventually moss_is '["running"]' True
-check "with what the agent made" [ "$(cat "$moss/moss.txt")" = thin ]
-check "the store knows that it was opened" eventually is_opened "$one"
+# A folder counts as open from the moment on that Rampe begins to fill it. The mark comes last.
+check "one press opens it, and the store knows that" eventually is_opened "$one"
+check "its program runs" moss_is '["running"]' True
+check "in a folder with what the agent made" [ "$(cat "$moss/moss.txt")" = thin ]
 echo thick >"$moss/moss.txt"
 check "what was changed is seen" eventually moss_is '["changed"].__len__()' 1
 sleep 5; touch "$moss/.closed"
@@ -312,10 +313,10 @@ echo tall >"$yard/agent/fern.txt"; push "Fern"
 two=$(publish "Ferns between the stones")
 sleep 2; open "$(link garden "$two")"; sleep 5; shot branch-next
 click 395 200
-check "the next one opens" eventually moss_is '["running"]' True
+check "the next one opens, and the store knows that too" eventually is_opened "$two"
+check "its program runs" moss_is '["running"]' True
 check "in the same folder" [ "$(cat "$moss/fern.txt")" = tall ]
 check "with what the person had changed" [ "$(cat "$moss/moss.txt")" = thick ]
-check "the store knows that too" eventually is_opened "$two"
 check "putting both together is nothing to send" moss_is '["unsent_work"]' 0
 sleep 2; shot branch-next-open
 touch "$moss/.closed"
