@@ -3347,6 +3347,12 @@ impl Scene {
         self.json(0, &["status", "--release", release])
     }
 
+    /// Whether the store remembers that somebody opened it.
+    fn was_opened(&self, release: &str) -> bool {
+        let store = rampe_core::store::Store::open(&self.path("store")).unwrap();
+        store.is_opened(&store.find(release).unwrap())
+    }
+
     fn head(&self, dir: &str) -> String {
         self.git(dir, &["rev-parse", "HEAD"])
     }
@@ -3874,11 +3880,13 @@ fn a_release_opens_at_its_commit_and_not_at_the_tip() {
     let standing = scene.standing(&first);
     assert_eq!(standing["commit"], "not-here");
     assert_eq!(standing["project"], "game");
+    assert!(!scene.was_opened(&first));
     let opened = scene.open_release(&first, "true");
     assert_eq!(
         (&opened["done"], &opened["branch"]),
         (&"made".into(), &"look".into())
     );
+    assert!(scene.was_opened(&first) && !scene.was_opened(&second));
     assert_eq!(opened["side"], "rampe/look/1");
     assert_eq!(scene.head(&tree), first_commit);
     assert_eq!((&opened["new"], &opened["own"]), (&2.into(), &0.into()));
@@ -3953,8 +3961,10 @@ fn a_release_that_conflicts_or_was_left_behind_changes_nothing() {
     let text = scene.project(&open).output().unwrap();
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("rampe project again game look"), "{text}");
+    assert!(!scene.was_opened(&release));
     scene.json(0, &["again", "game", "look"]);
     assert_eq!(scene.open_release(&release, "true")["done"], "unchanged");
+    assert!(scene.was_opened(&release));
 
     // The branch goes on without it.
     scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);

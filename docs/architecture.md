@@ -648,7 +648,8 @@ keys/publish.key, publish.pub       only where something is published
 releases/<source>/<app>/<release>/  release.json, release.sig, and the markers `pinned`,
                                     `lease` (its time says when somebody last fetched or ran it),
                                     `expired` (the server lost the files) and `prepared`
-                                    (got unasked, and not fetched or run since). Also
+                                    (got unasked, and not fetched or run since), and `opened`
+                                    (somebody opened its branch as this release). Also
                                     `repository`, if it came from one on GitHub: which one. And
                                     `checkout.json`, if it was published here and names a branch:
                                     which release has each of its compiled files

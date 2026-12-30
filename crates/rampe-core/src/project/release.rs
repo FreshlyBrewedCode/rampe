@@ -252,7 +252,11 @@ impl Projects {
                 if is_new {
                     (offered.tell)(&format!("making {}", tree.dir().display()));
                 }
-                Some(tree.open(running, opening, Some(release), offered, remarks, patience)?)
+                let release = Some(release);
+                let opened = tree.open(running, opening, release, offered, remarks, patience)?;
+                // It only says what is new to somebody. The program runs, whatever comes of it.
+                let _ = self.store().set_opened(&wanted.release);
+                Some(opened)
             }
         };
         Ok(OpenedRelease {
