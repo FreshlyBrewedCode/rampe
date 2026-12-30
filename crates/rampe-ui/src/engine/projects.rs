@@ -15,7 +15,7 @@ use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
     self as core, Address, Agreed, Closed, Got, HowToOpen, Offered, Opened, Opening, Patience,
-    Sending, Watched, Watcher, Whereabouts, Worktree,
+    Sending, Standing, Watched, Watcher, Whereabouts, Worktree,
 };
 use rampe_core::release::Release;
 use rampe_core::run::{self, Outcome};
@@ -226,6 +226,7 @@ impl Named {
         &mut self,
         projects: &core::Projects,
         found: &BTreeMap<Id, Known>,
+        before: &BTreeMap<ReleaseRef, Stand>,
         patience: Patience<'_>,
     ) -> Result<()> {
         let store = projects.store();
@@ -247,8 +248,11 @@ impl Named {
             let trees: Vec<_> = trees.map(|tree| tree.here.tree.clone()).collect();
             let all: Vec<_> = self.releases.iter().collect();
             let standings = projects.standings(&all, &trees, patience)?;
-            self.stands = standings.into_iter().map(Stand::of).collect();
-            self.compared = Some(now);
+            // The next look asks again.
+            let is_settled = !standings.iter().any(|standing| standing.is_unsettled);
+            let stands = standings.into_iter();
+            self.stands = stands.map(|now| stand(now, before)).collect();
+            self.compared = is_settled.then_some(now);
         }
         Ok(())
     }
@@ -530,6 +534,32 @@ fn patience(stop: &AtomicBool) -> Patience<'_> {
     }
 }
 
+/// Whether its branch has left a release behind: merged with squash, or rewritten.
+fn is_left(stand: &Stand) -> bool {
+    matches!(
+        stand.commit,
+        Whereabouts::NotOnBranch | Whereabouts::OnNoBranch
+    )
+}
+
+/// How a release stands, for the page. That its branch lacks it counts only once nobody is asking
+/// the repository, unless that was known before.
+fn stand(now: Standing, before: &BTreeMap<ReleaseRef, Stand>) -> (ReleaseRef, Stand) {
+    let is_unsettled = now.is_unsettled;
+    let (release, mut stand) = Stand::of(now);
+    if is_unsettled && is_left(&stand) {
+        match before.get(&release) {
+            Some(old) if is_left(old) => {}
+            Some(old) => stand = old.clone(),
+            None => {
+                stand.commit = Whereabouts::NotHere;
+                stand.brings = None;
+            }
+        }
+    }
+    (release, stand)
+}
+
 /// How a folder is, with what the page shows of it. `before` is what was known of it.
 fn tree(
     projects: &core::Projects,
@@ -739,9 +769,9 @@ impl super::Work {
     }
 
     fn look_once(&self, kept: &mut Kept, named: &mut Named, watcher: &mut Watcher) -> Result<bool> {
-        let (began, before) = {
+        let (began, before, stands) = {
             let live = &locked(&self.live).projects;
-            (live.clock, live.known.clone())
+            (live.clock, live.known.clone(), live.stands.clone())
         };
         let mut found = BTreeMap::new();
         let mut problem = None;
@@ -758,7 +788,7 @@ impl super::Work {
                 let known = know(projects, watched, before.get(&name), patience);
                 found.insert(name, known);
             }
-            named.look(projects, &found, patience)?;
+            named.look(projects, &found, &stands, patience)?;
         } else {
             *named = Named::default();
         }
@@ -1331,11 +1361,12 @@ impl super::Work {
         at: &At,
         now: Option<&Tree>,
     ) -> BTreeMap<ReleaseRef, Stand> {
-        let (releases, mut trees) = {
+        let (releases, before, mut trees) = {
             let live = &locked(&self.live).projects;
             let trees = live.known.values().flat_map(|known| known.trees.values());
             let trees = trees.map(|tree| tree.here.tree.clone());
-            (live.releases.clone(), trees.collect::<Vec<_>>())
+            let trees: Vec<_> = trees.collect();
+            (live.releases.clone(), live.stands.clone(), trees)
         };
         trees.retain(|tree| tree.project != at.project || tree.branch != at.branch);
         trees.extend(now.map(|tree| tree.here.tree.clone()));
@@ -1348,7 +1379,7 @@ impl super::Work {
         // If that can't be said now, the next look says it.
         let standings = projects.standings(&of_branch, &trees, patience(&stop));
         let standings = standings.unwrap_or_default().into_iter();
-        standings.map(Stand::of).collect()
+        standings.map(|now| stand(now, &before)).collect()
     }
 
     /// Opens something, and shows each step of that.
@@ -1387,11 +1418,6 @@ impl super::Work {
         let opening = Opening { anyway };
         let source = projects.store().trusted(&name.source)?;
         let release = source.release(&name.app, &name.release)?;
-        // Its branch can have left it behind: merged with squash, or rewritten.
-        let is_left = |stand: &Stand| {
-            let left = [Whereabouts::NotOnBranch, Whereabouts::OnNoBranch];
-            left.contains(&stand.commit)
-        };
         let left_behind = || {
             let trees = projects.all_worktrees(patience).ok()?;
             let now = projects.standings(&[&release], &trees, patience).ok()?;

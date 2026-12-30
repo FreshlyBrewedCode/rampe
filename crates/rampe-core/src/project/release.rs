@@ -22,7 +22,7 @@ use super::git::{Call, Patience, text};
 use super::names::is_side;
 use super::open::{HowToOpen, Offered, Opened, Opening, how};
 use super::tree::{Record, Tree, Worktree, check_place, count, is_ancestor};
-use super::{Address, BranchRelease, Project, Projects, REMOTE, Refs, is_commit};
+use super::{Address, BranchRelease, Held, Project, Projects, REMOTE, Refs, is_commit};
 
 /// Of the releases of a branch, so many of the newest are compared with a worktree.
 const MOST_COMPARED: usize = 50;
@@ -74,6 +74,11 @@ pub struct Standing {
     pub in_folder: bool,
     /// Where the publisher has the repository from. Text for a person who has no project for it.
     pub repository: Option<Address>,
+    /// Somebody else is at work in the clone, most often asking the remote. The commit can be here
+    /// already, and its branch or its files not yet. So don't tell a person who hasn't heard it
+    /// before that the branch lacks it.
+    #[serde(skip)]
+    pub is_unsettled: bool,
 }
 
 /// What a release says about its branch.
@@ -97,6 +102,17 @@ enum Place {
     /// Its `rampe.toml` isn't one of this app, for a sentence that begins with the commit.
     OfAnotherApp(String),
     NotHere,
+}
+
+impl Place {
+    /// Whether it can look like this only because git is fetching: the commits come first, then
+    /// their files, and the branches last.
+    fn is_doubtful(&self) -> bool {
+        matches!(
+            self,
+            Place::NotOnBranch | Place::OnNoBranch | Place::OfAnotherApp(_)
+        )
+    }
 }
 
 /// The releases that a store has, for whoever shows what a branch or a worktree is about. The
@@ -516,10 +532,30 @@ impl Projects {
         type Order = (u8, bool, bool);
         let mut best = Vec::new();
         best.resize_with(all.len(), || None::<(Order, Project, Place)>);
+        let mut unsettled = vec![false; all.len()];
         if !all.is_empty() {
             for project in self.list()? {
                 let refs = self.refs(&project.name, patience)?;
-                let places = self.places(&project.name, &wanted, &refs, patience)?;
+                let mut places = self.places(&project.name, &wanted, &refs, patience)?;
+                if places.iter().any(Place::is_doubtful) {
+                    // Nobody fetches while this has the lock.
+                    let path = self.home_of(&project.name).join("lock");
+                    let at_once = Patience {
+                        lock: Duration::ZERO,
+                        ..patience
+                    };
+                    if let Some(_held) = Held::take(&path, &at_once)? {
+                        let refs = self.refs(&project.name, patience)?;
+                        places = self.places(&project.name, &wanted, &refs, patience)?;
+                    } else {
+                        for (place, unsettled) in places.iter_mut().zip(&mut unsettled) {
+                            *unsettled |= place.is_doubtful();
+                            if matches!(place, Place::OfAnotherApp(_)) {
+                                *place = Place::NotHere;
+                            }
+                        }
+                    }
+                }
                 let mut apps: BTreeMap<&Id, bool> = BTreeMap::new();
                 for ((wanted, place), best) in all.iter().zip(places).zip(&mut best) {
                     let (is_closed, is_other) = self.order(&project, wanted)?;
@@ -547,7 +583,8 @@ impl Projects {
                 }
             }
         }
-        let standing = |(wanted, best): (Wanted, Option<(_, Project, Place)>)| {
+        type Best = Option<(Order, Project, Place)>;
+        let standing = |((wanted, best), is_unsettled): ((Wanted, Best), bool)| {
             let mut standing = Standing {
                 release: wanted.release,
                 branch: wanted.branch,
@@ -558,6 +595,7 @@ impl Projects {
                 brings: None,
                 in_folder: false,
                 repository: wanted.repository,
+                is_unsettled,
             };
             let Some((_, project, place)) = best else {
                 return Ok(standing);
@@ -568,6 +606,8 @@ impl Projects {
             let mut is_here = true;
             standing.commit = match place {
                 Place::There { how, .. } => {
+                    // Whatever goes on in another project.
+                    standing.is_unsettled = false;
                     standing.how = Some(how);
                     Whereabouts::OnBranch
                 }
@@ -582,14 +622,21 @@ impl Projects {
             if let Some(head) = head.filter(|_| is_here) {
                 let repository = self.repository(&project.name);
                 let call = self.git.nowhere(patience).in_repository(&repository);
-                let brings = count(&call, &wanted.commit, &[head])?;
-                standing.brings = Some(brings);
-                standing.in_folder = brings == 0;
+                match count(&call, &wanted.commit, &[head]) {
+                    Ok(brings) => {
+                        standing.brings = Some(brings);
+                        standing.in_folder = brings == 0;
+                    }
+                    // What it goes on from can still be on its way.
+                    Err(_) if standing.is_unsettled => {}
+                    Err(e) => return Err(e),
+                }
             }
             standing.project = Some(project.name);
             Ok(standing)
         };
-        all.into_iter().zip(best).map(standing).collect()
+        let all = all.into_iter().zip(best).zip(unsettled);
+        all.map(standing).collect()
     }
 
     /// The manifest that each of these commits has at its top, or what is wrong with it, for a

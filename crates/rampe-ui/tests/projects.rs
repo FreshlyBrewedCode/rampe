@@ -843,6 +843,53 @@ fn a_release_opens_as_its_branch_and_the_next_one_comes_into_the_same_folder() {
     desk.until("it is closed", |d| branch(d, "look").unwrap().ended == 2);
 }
 
+/// Git gets the commits of a branch before it says that the branch has them.
+#[test]
+fn while_the_repository_is_asked_no_release_is_called_left_behind() {
+    let scene = Scene::added();
+    let clone = "store/projects/game/repository";
+    let mut desk = scene.desk_with(slowly());
+    desk.until("the project is read", |d| branch(d, "look").is_some());
+    let lock = || {
+        let lock = fs::File::create(scene.path("store/projects/game/lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    };
+    let fetch = |what: &str| {
+        let url = scene.url();
+        let args = ["fetch", "--quiet", "--no-write-fetch-head", url.as_str()];
+        scene.git(clone, &[&args as &[&str], &[what]].concat());
+    };
+
+    let held = lock();
+    scene.write("agent/world.txt", "one\ntwo\nfour\n");
+    scene.push("look", "Four, not three");
+    fetch("refs/heads/look");
+    let one = scene.publish_branch("One", false);
+    let data = desk.until("it is there", |d| stand(d, &one).is_some());
+    assert_eq!(stand(&data, &one).unwrap().commit, Whereabouts::NotHere);
+    fetch("+refs/heads/look:refs/remotes/origin/look");
+    drop(held);
+    desk.until("it is on its branch", |d| {
+        stand(d, &one).unwrap().commit == Whereabouts::OnBranch
+    });
+
+    // Now it is really left behind, and that is said once nobody is at it.
+    let held = lock();
+    scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~1"]);
+    scene.write("agent/world.txt", "another\n");
+    scene.push("look", "Another");
+    fetch("+refs/heads/look:refs/remotes/origin/look");
+    let data = desk.until("the branch has moved", |d| {
+        branch(d, "look").unwrap().tip.as_ref().unwrap().subject == "Another"
+    });
+    assert_eq!(stand(&data, &one).unwrap().commit, Whereabouts::OnBranch);
+    drop(held);
+    desk.until("it is left behind", |d| {
+        stand(d, &one).unwrap().commit == Whereabouts::NotOnBranch
+    });
+}
+
 #[test]
 fn a_release_that_cant_come_in_says_why_and_changes_nothing() {
     let scene = Scene::added();
