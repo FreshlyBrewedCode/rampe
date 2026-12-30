@@ -68,6 +68,8 @@ pub struct Plan {
     pub checkout: Option<ReleaseCheckout>,
     /// The compiled files that they need for that, if there is a branch.
     pub compiled: Vec<Compiled>,
+    /// The commit that the working tree was on.
+    head: Option<String>,
 }
 
 pub fn plan(request: Request) -> Result<Plan> {
@@ -151,6 +153,7 @@ pub fn plan(request: Request) -> Result<Plan> {
         unpublished: Vec::new(),
         checkout,
         compiled,
+        head,
     };
     plan.describe_source()?;
     // Finds a bad title now and not after a long build.
@@ -223,27 +226,33 @@ impl Plan {
     }
 
     /// What is not as the commit has it any more, because somebody went on there during the
-    /// build. It can be in the build then, and nobody could tell later. What a build leaves where
-    /// the manifest says is no change, also if git doesn't ignore it.
+    /// build. It can be in the build then, and nobody could tell later. A build may leave files
+    /// that git doesn't know, so those count only where a compiled file is made from.
     fn changed_meanwhile(&self) -> Option<String> {
-        let commit = self.commit.as_ref().filter(|commit| !commit.dirty)?;
-        if self.builds_nothing() {
+        if self.builds_nothing() || self.commit.as_ref().is_none_or(|commit| commit.dirty) {
             return None;
         }
-        if git::head(&self.dir).as_ref() != Some(&commit.id) {
+        // Without a repository there is nothing to compare with.
+        self.head.as_ref()?;
+        if git::head(&self.dir) != self.head {
             return Some("somebody committed or switched branches".to_owned());
         }
         let status = git::status(&self.dir).zip(git::prefix(&self.dir));
         let Some(((mut changed, unknown), prefix)) = status else {
             return Some("git doesn't say any more what has changed".to_owned());
         };
-        let place = |target| prefix.join(self.build(target).output.as_str());
-        let outputs: Vec<PathBuf> = self.targets.iter().map(place).collect();
-        let is_output = |path: &Path| {
-            let mut outputs = outputs.iter();
-            outputs.any(|output| path.starts_with(output) || output.starts_with(path))
+        let checkout = self.manifest.checkout.iter();
+        let sources = checkout.flat_map(|c| &c.files).flat_map(|f| &f.made_from);
+        let sources: Vec<PathBuf> = sources.map(|path| prefix.join(path.as_str())).collect();
+        let outputs = self.targets.iter().map(|target| &self.build(target).output);
+        let outputs: Vec<PathBuf> = outputs.map(|path| prefix.join(path.as_str())).collect();
+        let is_source = |path: &Path| {
+            let is_output = outputs
+                .iter()
+                .any(|output| path.starts_with(output) || output.starts_with(path));
+            !is_output && sources.iter().any(|source| path.starts_with(source))
         };
-        changed.extend(unknown.into_iter().filter(|path| !is_output(path)));
+        changed.extend(unknown.into_iter().filter(|path| is_source(path)));
         let names = changed.iter().map(|path| archive::shown(path));
         (!changed.is_empty()).then(|| format!("there are changes in {}", project::some_of(names)))
     }
