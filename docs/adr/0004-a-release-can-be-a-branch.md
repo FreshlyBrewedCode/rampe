@@ -21,7 +21,7 @@ One round showed how the two ways miss each other. A person sent changes from a 
 
 ## Consequences
 
-- The record gets a new field and may have no build, so this is format 4. Every other release is written as before, byte for byte. The build server is updated first, then the launchers. An older one says "update Rampe" about such a release.
+- The record gets a new field and may have no build, so this is format 4. Every other release is written as before, byte for byte. An older Rampe says "update Rampe" about such a release, also if it has a build. So everybody who should open it is updated before the first one is published, and `--no-branch` helps until then.
 - A build that other releases take a compiled file from must not be cleaned up before them.
 - A release without a build can't be opened by a computer without the project. The publisher decides that, with `--build`.
 - A new branch for each round costs a new folder and a first opening each time. Going on in the same branch while somebody tries it is better, and Rampe can only say so.

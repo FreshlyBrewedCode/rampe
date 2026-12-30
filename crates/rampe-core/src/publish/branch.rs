@@ -213,7 +213,7 @@ pub(super) fn compiled(dir: &Path, manifest: &Manifest, commit: &str) -> Result<
             release: None,
             changed: Vec::new(),
             why: None,
-            key: key(&file.target, &from, &paths, &content),
+            key: key(manifest, file, &paths, &content),
             from,
         });
     }
@@ -224,9 +224,10 @@ fn made_from(file: &CheckoutFile) -> Result<Vec<PlainPath>> {
     file.made_from.iter().map(PlainPath::try_from).collect()
 }
 
-fn key(target: &Target, from: &PlainPath, paths: &[PlainPath], content: &Content) -> String {
+fn key(manifest: &Manifest, file: &CheckoutFile, paths: &[PlainPath], content: &Content) -> String {
     let mut hash = Sha256::new();
-    hash.update(format!("{target}\n{from}\n"));
+    let recipe = manifest.recipe(file).map(|recipe| recipe.key());
+    hash.update(format!("{}\n{}\n", file.target, recipe.unwrap_or_default()));
     for (path, object) in paths.iter().zip(content) {
         let object = object.as_deref().unwrap_or_default();
         hash.update(format!("{object} {path}\n"));
@@ -261,6 +262,7 @@ pub(super) fn find_earlier(
             || (remote.as_ref()).is_some_and(|(remote, _)| git::is_at_remote(dir, remote, of))
     };
     let mut looked_into: BTreeMap<(String, PlainPath), bool> = BTreeMap::new();
+    let mut manifests: BTreeMap<String, Option<Manifest>> = BTreeMap::new();
     for (file, compiled) in files.into_iter().zip(compiled) {
         let built: Vec<(&Release, &str, &Payload)> = releases
             .iter()
@@ -275,20 +277,30 @@ pub(super) fn find_earlier(
         commits.push(commit);
         let known = git::contents(dir, &commits, &paths).unwrap_or_default();
         let own = known.get(commit);
-        let mut expired = None;
-        let mut without = None;
-        let mut unsent = None;
+        // What is wrong with the newest that was made from the same.
+        let mut why = None;
         for (release, of, payload) in &built {
             if own.is_none() || known.get(*of) != own {
                 continue;
             }
+            let name = ReleaseRef::from(*release);
+            let then = manifests.entry((*of).to_owned()).or_insert_with(|| {
+                let text = git::file_at(dir, of, MANIFEST)?;
+                Manifest::parse(&text).ok()
+            });
+            if let Some(what) = differs(then.as_ref(), manifest, file) {
+                why.get_or_insert(format!("{what} {name}"));
+                continue;
+            }
             if !can_be_got(of) {
-                unsent.get_or_insert(*release);
+                why.get_or_insert(format!(
+                    "{name} has it, and its commit is on no branch at the remote, so nobody else could tell that it fits"
+                ));
                 continue;
             }
             // As a launcher would get it. One that is only unpacked here can't be downloaded.
             if !store.has_file(&payload.sha256) {
-                expired.get_or_insert(*release);
+                why.get_or_insert(format!("the files of {name} have expired"));
                 continue;
             }
             let which = (payload.sha256.to_string(), compiled.from.clone());
@@ -301,39 +313,51 @@ pub(super) fn find_earlier(
                 }
             };
             if has_it {
-                compiled.release = Some(ReleaseRef::from(*release));
+                compiled.release = Some(name);
                 break;
             }
-            without.get_or_insert(*release);
+            why.get_or_insert(format!("the build of {name} has no `{}`", file.from));
         }
         if compiled.release.is_some() {
             continue;
         }
-        let name = |release: &Release| ReleaseRef::from(release);
         let nearest = built.iter().find(|(_, of, _)| known.contains_key(*of));
-        compiled.why = Some(match (expired, without, unsent, nearest) {
-            (Some(release), ..) => format!("the files of {} have expired", name(release)),
-            (_, Some(release), ..) => {
-                format!("the build of {} has no `{}`", name(release), file.from)
-            }
-            (_, _, Some(release), _) => format!(
-                "{} has it, and its commit is on no branch at the remote, so nobody else could tell that it fits",
-                name(release)
-            ),
-            (.., Some((release, of, _))) => {
+        compiled.why = Some(match (why, nearest) {
+            (Some(why), _) => why,
+            (_, Some((release, of, _))) => {
                 let (then, now) = (&known[*of], own.into_iter().flatten());
                 let pairs = paths.iter().zip(then.iter().zip(now));
                 let changed = pairs.filter(|(_, (then, now))| then != now);
                 compiled.changed = changed.map(|(path, _)| path.to_string()).collect();
                 let names: Vec<_> = compiled.changed.iter().map(|p| format!("`{p}`")).collect();
                 let has = if names.len() == 1 { "has" } else { "have" };
-                format!("{} {has} changed since {}", names.join(", "), name(release))
+                let name = ReleaseRef::from(*release);
+                format!("{} {has} changed since {name}", names.join(", "))
             }
             _ if built.is_empty() => format!("no release has a build for {}", file.target),
             _ => "the commits of the earlier releases are not here".to_owned(),
         });
     }
     Ok(())
+}
+
+/// What a manifest says in another way than an earlier one about how a file is made, in words that
+/// a release goes on from.
+fn differs(then: Option<&Manifest>, now: &Manifest, file: &CheckoutFile) -> Option<String> {
+    let Some(then) = then else {
+        return Some(format!("nobody can read the {MANIFEST} of"));
+    };
+    let target = &file.target;
+    match (then.recipe(file), now.recipe(file)) {
+        (Some(then), Some(now)) if then == now => None,
+        (Some(then), Some(now)) if then.build != now.build => {
+            Some(format!("`[build.{target}]` has changed since"))
+        }
+        _ => Some(format!(
+            "the `[[checkout.file]]` for `{}` has changed since",
+            file.to
+        )),
+    }
 }
 
 impl Note {

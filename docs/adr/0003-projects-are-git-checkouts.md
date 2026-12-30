@@ -30,7 +30,7 @@ command = ["tools/edit"]                  # started at the top of the worktree
 target = "macos-arm64"
 from = "App/bin/libengine.dylib"          # in the build of a release
 to = "engine/bin/libengine.dylib"         # in the worktree, has to be ignored by git
-made_from = ["engine/native", "models"]   # it fits where these are the same
+made_from = ["engine/native", "models", "tools/build"]   # it fits where these are the same, with the scripts that make it
 ```
 
 ## Consequences

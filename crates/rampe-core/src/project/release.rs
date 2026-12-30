@@ -252,7 +252,7 @@ impl Projects {
                 if is_new {
                     (offered.tell)(&format!("making {}", tree.dir().display()));
                 }
-                Some(tree.open(running, opening, offered, remarks, patience)?)
+                Some(tree.open(running, opening, Some(release), offered, remarks, patience)?)
             }
         };
         Ok(OpenedRelease {

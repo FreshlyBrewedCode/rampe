@@ -1090,6 +1090,18 @@ fn compiled_files_come_from_a_release_that_fits() {
             .contains("something else")
     );
 
+    // The nearest is one that the branch goes on from, and not the newest of all.
+    scene.git("agent", &["switch", "--quiet", "--detach", "main"]);
+    scene.write("agent/native/lib.txt", "engine elsewhere\n");
+    scene.commit("Elsewhere");
+    let elsewhere = scene.publish();
+    scene.git("agent", &["switch", "--quiet", "look"]);
+    let error = scene.fails(5, &args, "made from what this branch has in native");
+    assert!(
+        error.contains(&first) && !error.contains(&elsewhere),
+        "{error}"
+    );
+
     // One with changes that nobody has committed counts only while there is no other.
     scene.write("agent/world.txt", "not committed\n");
     let dirty = scene.publish();
@@ -3624,6 +3636,148 @@ fn what_an_earlier_release_has_is_not_built_again() {
     assert_eq!(plan["builds"].as_array().unwrap().len(), 2);
 }
 
+/// The command and what the manifest says about the file count like the files that it is made from.
+#[test]
+fn a_changed_build_is_noticed_and_reaches_the_folder() {
+    let scene = Scene::new();
+    let lib = format!("{}/bin/lib", scene.tree("look"));
+    let script = "mkdir -p out/bin; echo \"$(cat native/lib.txt) $1\" > out/bin/lib; cp build.sh out/app; chmod +x out/app\n";
+    scene.write("agent/build.sh", script);
+    let with = |command: &str, files: &str| {
+        let manifest = manifest(files);
+        let build = format!("command = [\"sh\", \"build.sh\", \"{command}\"]");
+        manifest.replace("command = [\"sh\", \"build.sh\"]", &build)
+    };
+    let files = library("bin/lib");
+    scene.write("agent/rampe.toml", &with("debug", &files));
+    scene.push("The library");
+    let first = scene.release();
+    scene.open_release(&first, "true");
+    assert_eq!(scene.read(&lib), "engine one debug\n");
+    let why = |words: &str| {
+        let plan = scene.publish_with(0, &["--dry-run"]);
+        let why = plan["checkout_files"][0]["why"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(why.contains(words), "{words}: {plan:#}");
+        assert_eq!(plan["builds"].as_array().unwrap().len(), 1);
+    };
+
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("Build it as a release");
+    why(&format!(
+        "`[build.{}]` has changed since game/{first}",
+        target()
+    ));
+    let second = scene.release();
+    let opened = scene.open_release(&second, "true");
+    assert_eq!(
+        opened["files"]["bin/lib"]["release"]["release"],
+        second.as_str()
+    );
+    assert_eq!(scene.read(&lib), "engine one release\n");
+
+    // Something else in the manifest makes no other file.
+    let text = with("release", &files).replace("name = \"Game\"", "name = \"Another name\"");
+    scene.write("agent/rampe.toml", &text);
+    scene.push("Another name");
+    let third = scene.publish_with(0, &[]);
+    assert_eq!(third["payloads"], serde_json::json!([]));
+    let third = third["release"].as_str().unwrap();
+
+    // One who never opened the second one gets its file with the third.
+    scene.json(0, &["close", "game", "look"]);
+    scene.git("agent", &["branch", "--quiet", "before", "HEAD~2"]);
+    scene.git(
+        "agent",
+        &["push", "--quiet", "--force", "origin", "before:look"],
+    );
+    scene.open_release(&first, "true");
+    scene.git("agent", &["push", "--quiet", "origin", "look"]);
+    assert_eq!(scene.read(&lib), "engine one debug\n");
+    let opened = scene.open_release(third, "true");
+    assert_eq!(
+        opened["files"]["bin/lib"]["release"]["release"],
+        second.as_str()
+    );
+    assert_eq!(scene.read(&lib), "engine one release\n");
+
+    // What the file is made from is in another place, or there is more of it.
+    let more = files.replace("[\"native\"]", "[\"native\", \"build.sh\"]");
+    scene.write("agent/rampe.toml", &with("release", &more));
+    scene.push("The script counts too");
+    why(&format!(
+        "the `[[checkout.file]]` for `bin/lib` has changed since game/{second}"
+    ));
+
+    // Nobody can say what a manifest means that can't be read.
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("As before");
+    assert_eq!(
+        scene.publish_with(0, &["--dry-run"])["builds"],
+        serde_json::json!([])
+    );
+    scene.write("agent/rampe.toml", "[app]\nsomething = \"else\"\n");
+    scene.push("For another Rampe");
+    let strange = scene.head("agent");
+    scene.write("agent/rampe.toml", &with("release", &files));
+    scene.push("As before again");
+    for release in [&first, &second] {
+        scene.sign_changed(release, |r| r["commit"]["id"] = strange.clone().into());
+    }
+    why("nobody can read the rampe.toml of game/");
+}
+
+/// `--build` is the way out for an agent whose manifest doesn't name all that the file is made
+/// from.
+#[test]
+fn a_release_brings_the_file_of_its_own_build() {
+    let scene = Scene::new();
+    let lib = format!("{}/bin/lib", scene.tree("look"));
+    let build = scene.read("agent/build.sh");
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    scene.open_release(&first, "true");
+    assert_eq!(scene.read(&lib), "engine one\n");
+    scene.write("agent/build.sh", &(build + "echo another > out/bin/lib\n"));
+    scene.push("Another script");
+    // Nobody can see that here.
+    assert_eq!(
+        scene.publish_with(0, &["--dry-run"])["builds"],
+        serde_json::json!([])
+    );
+    let second = scene.publish_with(0, &["--build"]);
+    let second = second["release"].as_str().unwrap();
+    let from = |opened: &Value| opened["files"]["bin/lib"]["release"]["release"].clone();
+    let opened = scene.open_release(second, "true");
+    assert_eq!(
+        (&opened["done"], from(&opened)),
+        (&"moved".into(), second.into())
+    );
+    assert_eq!(scene.read(&lib), "another\n");
+    // The folder stays at the second one, so its file does too.
+    let opened = scene.open_release(&first, "true");
+    assert_eq!(
+        (&opened["done"], from(&opened)),
+        (&"unchanged".into(), second.into())
+    );
+    // As a branch it gets the newest.
+    fs::remove_file(scene.path(&lib)).unwrap();
+    assert_eq!(from(&scene.open("look", "true")), second);
+    assert_eq!(scene.read(&lib), "another\n");
+    // One that the person has put there stays.
+    scene.write(&lib, "mine\n");
+    let opened = scene.open_release(second, "true");
+    assert!(
+        opened["remarks"][0]
+            .as_str()
+            .unwrap()
+            .contains("so it stays")
+    );
+    assert_eq!(scene.read(&lib), "mine\n");
+}
+
 /// It would be in the build, and the release would say that it is that of the commit. Every later
 /// one would take the compiled file from it.
 #[test]
@@ -4332,6 +4486,21 @@ fn cleanup_keeps_the_build_that_a_branch_needs() {
     let plan = scene.publish_with(0, &["--dry-run"]);
     let why = plan["checkout_files"][0]["why"].as_str().unwrap();
     assert!(why.contains("have expired"), "{why}");
+
+    // One that was built in another way is no other place for the same file.
+    let third = scene.release();
+    let text = scene.read("agent/rampe.toml");
+    let other = "[\"sh\", \"-c\", \". ./build.sh; echo x > out/x\"]";
+    let other = text.replace("[\"sh\", \"build.sh\"]", other);
+    scene.write("agent/rampe.toml", &other);
+    scene.push("Another way");
+    let fourth = scene.release();
+    scene.write("agent/rampe.toml", &text);
+    scene.push("As before");
+    scene.release();
+    let cleaned = clean();
+    assert_eq!(cleaned(&fourth), Some((true, "newest".to_owned())));
+    assert_eq!(cleaned(&third), Some((true, "needed".to_owned())));
 }
 
 /// Ends with the test, also with a failed one.
@@ -4344,17 +4513,9 @@ impl Drop for Ends {
     }
 }
 
-#[test]
-fn a_branch_travels_to_another_computer() {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let scene = Scene::new();
-    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
-    scene.push("The library");
-    let first = scene.release();
-    scene.write("agent/world.txt", "other\n");
-    scene.push("The world");
-    let second = scene.release();
-
+/// Shows the store to other computers. Returns where, and the link to trust it.
+fn serve(scene: &Scene) -> (Ends, String, String) {
+    use std::io::{BufRead, BufReader};
     let serve = ["serve", "--listen", "127.0.0.1:0"];
     let mut server =
         scene.rampe(&[&serve[..], &["--unauthenticated-for-development", "--json"]].concat());
@@ -4366,7 +4527,80 @@ fn a_branch_travels_to_another_computer() {
     let url = said["listening"].as_str().unwrap().to_owned();
     let invite = ["server", "invite", "--url", &url, "--name", "lab"];
     let link = answer(0, &invite, &mut scene.rampe(&invite))["link"].clone();
+    (server, url, link.as_str().unwrap().to_owned())
+}
 
+/// Two people have the same file for the same branch, whatever they had before.
+#[test]
+fn a_new_folder_gets_the_newest_file_that_fits() {
+    let scene = Scene::new();
+    let build =
+        "mkdir -p out/bin; echo first > out/bin/lib; cp build.sh out/app; chmod +x out/app\n";
+    scene.write("agent/build.sh", build);
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    scene.git("agent", &["push", "--quiet", "origin", "look:main"]);
+    let first = scene.release();
+    let (server, _, link) = serve(&scene);
+    let there = |code: i32, args: &[&str]| {
+        let mut command = scene.rampe(args);
+        answer(code, args, command.env("RAMPE_STORE", scene.path("person")))
+    };
+    let (url, dir) = (scene.path("game.git"), scene.path("trees"));
+    let (url, dir) = (url.to_str().unwrap(), dir.to_str().unwrap());
+    there(0, &["source", "add", &link, "--yes"]);
+    there(0, &["sync"]);
+    there(0, &["project", "add", url, "--dir", dir, "--yes"]);
+    there(0, &["project", "open", "--release", &first]);
+    assert_eq!(scene.read("trees/look/bin/lib"), "first\n");
+
+    // The script isn't in `made_from`, so nothing but the release says that this one is another.
+    scene.write("agent/build.sh", &build.replace("first", "second"));
+    scene.push("Another script");
+    let second = scene.publish_with(0, &["--build"]);
+    let second = second["release"].as_str().unwrap();
+    there(0, &["sync"]);
+    // While nobody can be asked, one that is here is better than none. It says so.
+    drop(server);
+    let open = ["project", "open", "game", "main"];
+    let opened = there(0, &open);
+    assert_eq!(scene.read("trees/main/bin/lib"), "first\n");
+    let remarks = opened["remarks"].to_string();
+    assert!(remarks.contains("and not from lab/game/"), "{remarks}");
+    assert!(remarks.contains(second), "{remarks}");
+    // The same for the release itself, where the older one is in place.
+    let release = ["project", "open", "--release", second];
+    let opened = there(0, &release);
+    assert_eq!(opened["done"], "moved");
+    let remarks = opened["remarks"].to_string();
+    assert!(remarks.contains("and not from lab/game/"), "{remarks}");
+
+    // With the server the newest one comes, although the first is here.
+    let (_server, _, link) = serve(&scene);
+    there(0, &["source", "remove", "lab"]);
+    there(0, &["source", "add", &link, "--yes"]);
+    there(0, &["sync"]);
+    fs::remove_file(scene.path("trees/main/bin/lib")).unwrap();
+    let opened = there(0, &open);
+    assert_eq!(opened["files"]["bin/lib"]["release"]["release"], second);
+    assert_eq!(opened["remarks"], serde_json::json!([]));
+    assert_eq!(scene.read("trees/main/bin/lib"), "second\n");
+    there(0, &release);
+    assert_eq!(scene.read("trees/look/bin/lib"), "second\n");
+}
+
+#[test]
+fn a_branch_travels_to_another_computer() {
+    use std::io::{Read, Write};
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    scene.write("agent/world.txt", "other\n");
+    scene.push("The world");
+    let second = scene.release();
+
+    let (_server, url, link) = serve(&scene);
     // The computer of a person who has the project.
     let there = |code: i32, args: &[&str]| {
         let mut command = scene.rampe(args);
@@ -4377,7 +4611,7 @@ fn a_branch_travels_to_another_computer() {
             command.env("RAMPE_STORE", store).env("DO", "cat bin/lib"),
         )
     };
-    there(0, &["source", "add", link.as_str().unwrap(), "--yes"]);
+    there(0, &["source", "add", &link, "--yes"]);
     let synced = there(0, &["sync"]);
     let new = synced["sources"][0]["new"].as_array().unwrap();
     let state = |id: &str| new.iter().find(|r| r["release"] == id).unwrap()["state"].clone();

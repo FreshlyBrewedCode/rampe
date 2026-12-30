@@ -74,7 +74,7 @@ With `remote_policy = true` in `server.toml`, and after a restart, launchers can
 
 **Update Rampe here, and restart the server, before the first release that says [how its source is built](architecture.md#source-payloads).** That is record format 3. An older server can't read such a release and shows it as refused. And while one record can't be read, no cleanup removes anything in the whole store, because Rampe can't tell which files that release needs.
 
-**The same before the first release that [names a branch](architecture.md#a-release-that-is-a-branch)**, which is record format 4.
+**The same before the first release that [names a branch](architecture.md#a-release-that-is-a-branch)**, which is record format 4. There the launchers come before the server: an older one can't open such a release, also if it has a build.
 
 **A launcher can build such a release itself**, if a person there allowed it. When that fails, its log arrives here as a report with the action `build` and `made_here: "build"`. A run of something that was built there has `made_here: "run"`. A server from before this leaves the field out, but the first line of the log says it too.
 

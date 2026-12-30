@@ -17,6 +17,7 @@ use crate::files as disk;
 use crate::git::OF_ANOTHER_REPOSITORY;
 use crate::manifest::Manifest;
 use crate::model::{Id, Launch, Target, arguments};
+use crate::release::Release;
 use crate::run::Outcome;
 
 use super::git::{Call, Patience, text};
@@ -117,7 +118,7 @@ impl Projects {
         if is_new || !tree.dir().is_dir() {
             (offered.tell)(&format!("making {}", tree.dir().display()));
         }
-        tree.open(running, opening, offered, remarks, patience)
+        tree.open(running, opening, None, offered, remarks, patience)
     }
 }
 
@@ -229,16 +230,17 @@ fn launch(manifest: &Manifest) -> std::result::Result<Launch, String> {
 
 impl Tree<'_> {
     /// Starts the program, once everything is there that it needs. `running` is the proof that
-    /// nobody else has.
+    /// nobody else has. `release` is the one that is opened, if it is one.
     pub(super) fn open(
         &mut self,
         running: File,
         opening: Opening,
+        release: Option<&Release>,
         offered: &Offered<'_>,
         mut remarks: Vec<String>,
         patience: Patience<'_>,
     ) -> Result<Opened> {
-        let done = self.make_ready(opening, offered, patience);
+        let done = self.make_ready(opening, release, offered, patience);
         let (launch, more) = self.telling(done)?;
         remarks.extend(more);
         if patience.has_stopped() {
@@ -255,6 +257,7 @@ impl Tree<'_> {
     fn make_ready(
         &mut self,
         opening: Opening,
+        release: Option<&Release>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<(Launch, Vec<String>)> {
@@ -269,7 +272,9 @@ impl Tree<'_> {
         }
         let state = self.state_to_open(patience)?;
         let (manifest, launch) = self.manifest()?;
-        remarks.extend(self.place_files(&manifest, &state, opening.anyway, offered, patience)?);
+        let anyway = opening.anyway;
+        let files = self.place_files(&manifest, &state, anyway, release, offered, patience);
+        remarks.extend(files?);
         if !self.kept.is_empty() {
             remarks.push(super::tree::kept_text(&self.kept));
         }

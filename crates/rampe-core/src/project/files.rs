@@ -23,7 +23,7 @@ use crate::store::{ReleaseRef, State as ReleaseState};
 
 use super::git::{Patience, text};
 use super::open::Offered;
-use super::tree::{State, Tree, shown};
+use super::tree::{State, Tree, is_ancestor, shown};
 use super::{gone, is_commit, there};
 
 /// So many of the newest releases are asked for at the remote if their commits aren't here.
@@ -57,6 +57,10 @@ pub struct Placed {
     /// What git calls the files that it was made from.
     #[serde(default)]
     pub made_from: Vec<String>,
+    /// How the manifest of its commit says that it is made, as a [key](crate::manifest::Recipe).
+    /// Nothing if that couldn't be read, or an older Rampe has put it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
 }
 
 /// A file that is about to be put in place.
@@ -75,6 +79,30 @@ struct Candidate {
     dirty: bool,
     ready: bool,
 }
+
+/// One of the releases that a file can come from.
+struct Fitting {
+    candidate: Candidate,
+    fit: Fit,
+    /// How its manifest says that the file is made.
+    recipe: Option<String>,
+    /// The worktree's manifest says the same.
+    is_alike: bool,
+}
+
+/// Where a file goes, and what is there.
+struct Spot<'a> {
+    to: &'a PlainPath,
+    /// What the worktree has at the paths that it is made from.
+    content: Option<&'a Content>,
+    /// The release that the one is from that is there.
+    here: Option<&'a ReleaseRef>,
+    /// That one was made from the same.
+    fits: bool,
+}
+
+/// The files of a release were cleaned up.
+struct Expired;
 
 /// That no release has a file that fits.
 struct Nothing {
@@ -100,15 +128,27 @@ pub(super) fn hash_of(path: &Path) -> Result<Option<String>> {
     }
 }
 
+impl Spot<'_> {
+    fn made_from(&self) -> Vec<String> {
+        self.content
+            .into_iter()
+            .flatten()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
 impl Tree<'_> {
     /// Puts everything in place that the manifest says for this platform, if it isn't there.
-    /// `anyway` also takes what was made from something else, or does without. Returns what a
-    /// person should know about it.
+    /// `anyway` also takes what was made from something else, or does without. If a release is
+    /// opened, its own build comes before all others. Returns what a person should know about it.
     pub fn place_files(
         &mut self,
         manifest: &Manifest,
         state: &State,
         anyway: bool,
+        opened: Option<&Release>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<Vec<String>> {
@@ -135,11 +175,26 @@ impl Tree<'_> {
                 continue;
             }
             let content = self.content_of(file, state, patience)?;
-            if let (Some(placed), Some(content), true) = (&placed, &content, hash.is_some())
-                && placed.fit == Fit::Same
-                && placed.from == file.from.as_str()
-                && placed.made_from.iter().eq(content.iter().flatten())
-            {
+            let wanted = manifest.recipe(file).map(|recipe| recipe.key());
+            let here = placed.filter(|p| hash.is_some() && p.from == file.from.as_str());
+            // It was made from the same, as far as the paths in the manifest say.
+            let fits = here.as_ref().is_some_and(|here| {
+                let content = content.as_ref();
+                here.fit == Fit::Same
+                    && content.is_some_and(|c| here.made_from.iter().eq(c.iter().flatten()))
+            });
+            let is_alike = fits && here.as_ref().is_some_and(|here| here.recipe == wanted);
+            let own = match (opened, &content) {
+                (Some(release), Some(content)) => {
+                    self.own_build(release, file, content, wanted.as_ref(), patience)?
+                }
+                _ => None,
+            };
+            let is_own = |here: &Placed| {
+                own.as_ref()
+                    .is_none_or(|own| ReleaseRef::from(&own.candidate.release) == here.release)
+            };
+            if is_alike && here.as_ref().is_some_and(is_own) {
                 continue;
             }
             let listing = match &mut listing {
@@ -149,10 +204,16 @@ impl Tree<'_> {
                     listing.insert(Listing::merged(&sources)?)
                 }
             };
+            if let (true, Some(here), Some(own)) = (is_alike, &here, &own)
+                && self.is_of_a_later(here, &own.candidate.release, listing, patience)?
+            {
+                continue;
+            }
             let found = self.choose(manifest, file, content.as_ref(), listing, patience)?;
-            let (candidate, fit) = match found {
-                Ok(found) => found,
-                Err(Nothing { words, nearest, .. }) if anyway => {
+            let mut fitting = match (found, &own) {
+                (Ok(found), _) => found,
+                (Err(_), Some(_)) => Vec::new(),
+                (Err(Nothing { words, nearest, .. }), None) if anyway => {
                     let Some(nearest) = nearest else {
                         remarks.push(format!("{to} is missing or old: {words}"));
                         continue;
@@ -161,13 +222,21 @@ impl Tree<'_> {
                     remarks.push(format!(
                         "{to} is from {name}, which was made from something else: {words}"
                     ));
-                    (nearest, Fit::Other)
+                    vec![Fitting {
+                        candidate: nearest,
+                        fit: Fit::Other,
+                        recipe: None,
+                        is_alike: true,
+                    }]
                 }
-                Err(Nothing {
-                    why,
-                    words,
-                    nearest,
-                }) => {
+                (
+                    Err(Nothing {
+                        why,
+                        words,
+                        nearest,
+                    }),
+                    None,
+                ) => {
                     let nearest = nearest.map(|nearest| ReleaseRef::from(&nearest.release));
                     let with = nearest.as_ref().map_or_else(String::new, |nearest| {
                         format!(" with the nearest one, {nearest}")
@@ -186,23 +255,159 @@ impl Tree<'_> {
                     return Err(Error { misfit, ..error });
                 }
             };
-            let name = ReleaseRef::from(&candidate.release);
-            if fit == Fit::Uncommitted {
-                remarks.push(format!(
-                    "{to} is from {name}, which was made with changes that nobody has committed. No other release fits"
-                ));
+            if let Some(own) = own {
+                let is_other = |f: &Fitting| {
+                    ReleaseRef::from(&f.candidate.release)
+                        != ReleaseRef::from(&own.candidate.release)
+                };
+                fitting.retain(is_other);
+                fitting.insert(0, own);
             }
-            let is_it = |p: &Placed| p.release == name && p.from == file.from.as_str();
-            let is_there = placed.as_ref().is_some_and(is_it) && hash.is_some();
-            if !is_there {
-                self.place(file, &to, &candidate, fit, content.as_ref(), offered)?;
-            } else if let Some(placed) = self.record.placed.get_mut(to.as_str()) {
-                placed.fit = fit;
-                placed.made_from = content.into_iter().flatten().flatten().collect();
-                self.save()?;
-            }
+            let spot = Spot {
+                to: &to,
+                content: content.as_ref(),
+                here: here.as_ref().map(|here| &here.release),
+                fits,
+            };
+            remarks.extend(self.use_best(file, &spot, fitting, offered, patience)?);
         }
         Ok(remarks)
+    }
+
+    /// The build of the release that is opened, if the file can come from there.
+    fn own_build(
+        &self,
+        release: &Release,
+        file: &CheckoutFile,
+        content: &Content,
+        wanted: Option<&String>,
+        patience: Patience<'_>,
+    ) -> Result<Option<Fitting>> {
+        let Some(candidate) = self.candidate(release, &file.target).ok().flatten() else {
+            return Ok(None);
+        };
+        // The folder can be further than the release, with something else to compile.
+        let commit = candidate.commit.as_str();
+        let known = self.contents(&[commit], &plain(file)?, patience)?;
+        if candidate.dirty || known.get(commit) != Some(content) {
+            return Ok(None);
+        }
+        let recipe = self.recipes(file, &[commit], patience)?.remove(commit);
+        Ok((recipe.as_ref() == wanted).then_some(Fitting {
+            candidate,
+            fit: Fit::Same,
+            recipe,
+            is_alike: true,
+        }))
+    }
+
+    /// Whether a file is from a release that came after the one that is opened, and that is in the
+    /// folder too. Opening the older one takes nothing back.
+    fn is_of_a_later(
+        &self,
+        here: &Placed,
+        opened: &Release,
+        listing: &Listing,
+        patience: Patience<'_>,
+    ) -> Result<bool> {
+        let mut all = listing.releases.iter();
+        let Some(of) = all.find(|r| ReleaseRef::from(*r) == here.release) else {
+            return Ok(false);
+        };
+        let commit = of.record().commit.as_ref();
+        let Some(commit) = commit.filter(|c| is_commit(&c.id)) else {
+            return Ok(false);
+        };
+        Ok(of.record().created > opened.record().created
+            && self.is_in_folder(&commit.id, patience)?)
+    }
+
+    /// Whether the folder goes on from a commit. The clone has a `HEAD` too, which is another one.
+    fn is_in_folder(&self, commit: &str, patience: Patience<'_>) -> Result<bool> {
+        is_ancestor(&self.call(patience), commit, "HEAD")
+    }
+
+    /// How the manifests of these commits say that a file is made. Nothing about one that isn't
+    /// here or says nothing.
+    fn recipes(
+        &self,
+        file: &CheckoutFile,
+        commits: &[&str],
+        patience: Patience<'_>,
+    ) -> Result<BTreeMap<String, String>> {
+        let manifests = self
+            .projects
+            .manifests(&self.project.name, commits, patience)?;
+        let recipes = manifests.into_iter().filter_map(|(commit, manifest)| {
+            let recipe = manifest.ok()?.recipe(file)?.key();
+            Some((commit, recipe))
+        });
+        Ok(recipes.collect())
+    }
+
+    /// Puts the file there from the first of these that can be had, or leaves the one that is
+    /// there. Returns what a person should know about it.
+    fn use_best(
+        &mut self,
+        file: &CheckoutFile,
+        spot: &Spot<'_>,
+        fitting: Vec<Fitting>,
+        offered: &Offered<'_>,
+        patience: Patience<'_>,
+    ) -> Result<Option<String>> {
+        let &Spot { to, here, .. } = spot;
+        let other_way = |name: &ReleaseRef| {
+            format!(
+                "{to} is from {name}, and `[build.{}]` or its `[[checkout.file]]` in the manifest was another one there. No release here was built as this branch says",
+                file.target
+            )
+        };
+        let mut missed: Option<(ReleaseRef, Error)> = None;
+        let mut is_away = false;
+        for found in fitting {
+            let name = ReleaseRef::from(&found.candidate.release);
+            if here == Some(&name) {
+                if let Some(placed) = self.record.placed.get_mut(to.as_str()) {
+                    placed.fit = found.fit;
+                    placed.made_from = spot.made_from();
+                    placed.recipe = found.recipe.clone();
+                    self.save()?;
+                }
+            } else if spot.fits && !found.is_alike {
+                // It is no better than the one that is there.
+                break;
+            } else if is_away && !found.candidate.ready {
+                continue;
+            } else {
+                match self.place(file, spot, &found, offered) {
+                    Err(e) if can_be_another(&e) && !has_stopped(offered, patience) => {
+                        is_away |= e.kind == Kind::Unreachable;
+                        missed.get_or_insert((name, e));
+                        continue;
+                    }
+                    placed => placed?,
+                }
+            }
+            return Ok(match (missed, found.fit) {
+                (Some((missed, e)), _) => {
+                    Some(format!("{to} is from {name} and not from {missed}: {e}"))
+                }
+                (_, Fit::Uncommitted) => Some(format!(
+                    "{to} is from {name}, which was made with changes that nobody has committed. No other release fits"
+                )),
+                _ if !found.is_alike => Some(other_way(&name)),
+                _ => None,
+            });
+        }
+        match (here.filter(|_| spot.fits), missed) {
+            (Some(name), Some((missed, e))) => Ok(Some(format!(
+                "{to} is still from {name} and not from {missed}: {e}"
+            ))),
+            (Some(name), None) => Ok(Some(other_way(name))),
+            (_, Some((_, e))) => Err(e),
+            // There is always one, or this isn't called.
+            (_, None) => Ok(None),
+        }
     }
 
     /// Whether a file can be put there at all: it stays in the worktree, no link leads to it, and
@@ -289,6 +494,7 @@ impl Tree<'_> {
     }
 
     /// The release to take a file from, or why there is none and which is the nearest.
+    /// The releases that a file can come from, the best first.
     fn choose(
         &self,
         manifest: &Manifest,
@@ -296,9 +502,8 @@ impl Tree<'_> {
         content: Option<&Content>,
         listing: &Listing,
         patience: Patience<'_>,
-    ) -> Result<std::result::Result<(Candidate, Fit), Nothing>> {
+    ) -> Result<std::result::Result<Vec<Fitting>, Nothing>> {
         let app = &manifest.app.id;
-        let store = &self.projects.store;
         let mut expired = 0;
         let mut candidates = Vec::new();
         for release in listing
@@ -306,24 +511,9 @@ impl Tree<'_> {
             .iter()
             .filter(|r| r.record().app.id == *app)
         {
-            // Any text can be there, and git would take some of it for something else.
-            let commit = release
-                .record()
-                .commit
-                .as_ref()
-                .filter(|c| is_commit(&c.id));
-            let Some(commit) = commit else { continue };
-            match store.state(release, &file.target) {
-                state @ (ReleaseState::Ready | ReleaseState::Available) => {
-                    candidates.push(Candidate {
-                        release: release.clone(),
-                        commit: commit.id.clone(),
-                        dirty: commit.dirty,
-                        ready: state == ReleaseState::Ready,
-                    });
-                }
-                ReleaseState::Expired => expired += 1,
-                _ => {}
+            match self.candidate(release, &file.target) {
+                Ok(candidate) => candidates.extend(candidate),
+                Err(Expired) => expired += 1,
             }
         }
         if candidates.is_empty() {
@@ -368,19 +558,29 @@ impl Tree<'_> {
                 }
             }
         }
-        // In order: what was committed, then what is here already, then the newest.
-        let order = |c: &Candidate| (c.dirty, !c.ready);
-        let fitting = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| fits(&known, c));
-        if let Some((index, _)) = fitting.min_by_key(|(index, c)| (order(c), *index)) {
-            let found = candidates.swap_remove(index);
-            let fit = match found.dirty {
-                true => Fit::Uncommitted,
-                false => Fit::Same,
-            };
-            return Ok(Ok((found, fit)));
+        if candidates.iter().any(|c| fits(&known, c)) {
+            candidates.retain(|c| fits(&known, c));
+            let commits: Vec<&str> = candidates.iter().map(|c| c.commit.as_str()).collect();
+            let recipes = self.recipes(file, &commits, patience)?;
+            let wanted = manifest.recipe(file).map(|recipe| recipe.key());
+            let fitting = candidates.into_iter().map(|candidate| {
+                let recipe = recipes.get(&candidate.commit).cloned();
+                Fitting {
+                    fit: match candidate.dirty {
+                        true => Fit::Uncommitted,
+                        false => Fit::Same,
+                    },
+                    is_alike: recipe == wanted,
+                    recipe,
+                    candidate,
+                }
+            });
+            // In order: what was committed, then what was built as the worktree says, then the
+            // newest. Whether it is here already doesn't count: two people would have different
+            // files for the same commit.
+            let mut fitting: Vec<_> = fitting.collect();
+            fitting.sort_by_key(|f| (f.candidate.dirty, !f.is_alike));
+            return Ok(Ok(fitting));
         }
         let (why, words) = match content {
             None => (
@@ -402,7 +602,7 @@ impl Tree<'_> {
         let mut nearest = 0;
         for (index, candidate) in candidates.iter().enumerate().take(MOST_COMPARED) {
             if known.contains_key(&candidate.commit)
-                && self.is_ancestor(&candidate.commit, "HEAD", patience)?
+                && self.is_in_folder(&candidate.commit, patience)?
             {
                 nearest = index;
                 break;
@@ -415,16 +615,40 @@ impl Tree<'_> {
         }))
     }
 
+    /// A release that has a build for this platform and says its commit.
+    fn candidate(
+        &self,
+        release: &Release,
+        target: &Target,
+    ) -> std::result::Result<Option<Candidate>, Expired> {
+        // Any text can be there, and git would take some of it for something else.
+        let commit = release.record().commit.as_ref();
+        let Some(commit) = commit.filter(|c| is_commit(&c.id)) else {
+            return Ok(None);
+        };
+        let ready = match self.projects.store.state(release, target) {
+            ReleaseState::Ready => true,
+            ReleaseState::Available => false,
+            ReleaseState::Expired => return Err(Expired),
+            _ => return Ok(None),
+        };
+        Ok(Some(Candidate {
+            release: release.clone(),
+            commit: commit.id.clone(),
+            dirty: commit.dirty,
+            ready,
+        }))
+    }
+
     /// Takes a file out of a build, which is the end of the chain that checks a release.
     fn place(
         &mut self,
         file: &CheckoutFile,
-        to: &PlainPath,
-        candidate: &Candidate,
-        fit: Fit,
-        content: Option<&Content>,
+        spot: &Spot<'_>,
+        found: &Fitting,
         offered: &Offered<'_>,
     ) -> Result<()> {
+        let (to, candidate) = (spot.to, &found.candidate);
         let store = &self.projects.store;
         let release = &candidate.release;
         let name = ReleaseRef::from(release);
@@ -455,9 +679,10 @@ impl Tree<'_> {
             file: Placed {
                 release: name,
                 from: file.from.as_str().to_owned(),
-                fit,
+                fit: found.fit,
                 sha256,
-                made_from: content.into_iter().flatten().flatten().cloned().collect(),
+                made_from: spot.made_from(),
+                recipe: found.recipe.clone(),
             },
         };
         self.record.placing = Some(placing.clone());
@@ -483,6 +708,19 @@ impl Tree<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether the same file of another release helps: the server is away, or hasn't this one any more.
+/// Not if something is wrong with what came.
+fn can_be_another(e: &Error) -> bool {
+    matches!(
+        e.kind,
+        Kind::Unreachable | Kind::NotFound | Kind::Unavailable
+    )
+}
+
+fn has_stopped(offered: &Offered<'_>, patience: Patience<'_>) -> bool {
+    patience.has_stopped() || (offered.go_on)().is_break()
 }
 
 /// Never over a file that is there: a program that has it open would see it change, and a Mac

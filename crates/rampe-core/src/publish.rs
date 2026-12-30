@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::archive::{self, Packed};
@@ -237,12 +237,7 @@ impl Plan {
         let Some(((mut changed, unknown), prefix)) = status else {
             return Some("git doesn't say any more what has changed".to_owned());
         };
-        let place = |target| {
-            let path = prefix.join(self.build(target).output.as_str());
-            let parts = path.components();
-            let parts = parts.filter(|part| matches!(part, Component::Normal(_)));
-            parts.collect::<PathBuf>()
-        };
+        let place = |target| prefix.join(self.build(target).output.as_str());
         let outputs: Vec<PathBuf> = self.targets.iter().map(place).collect();
         let is_output = |path: &Path| {
             let mut outputs = outputs.iter();

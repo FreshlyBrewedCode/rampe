@@ -231,6 +231,12 @@ pub(crate) fn contents(
     is_whole.then(|| read_contents(&answer, commits, paths))
 }
 
+/// A file of a commit, if that is here and has it.
+pub(crate) fn file_at(dir: &Path, commit: &str, name: &str) -> Option<String> {
+    let file = succeeded(command(dir).args(["cat-file", "blob", &format!("{commit}:{name}")]))?;
+    String::from_utf8(file).ok()
+}
+
 /// The first line of a commit's message.
 pub(crate) fn subject(dir: &Path, commit: &Commit) -> Option<String> {
     text(dir, &["log", "-1", "--format=%s", &commit.id])

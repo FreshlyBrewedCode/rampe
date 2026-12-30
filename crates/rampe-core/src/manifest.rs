@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::archive::is_repository_name;
 use crate::error::{At, Error, Result};
@@ -51,6 +52,39 @@ pub struct CheckoutFile {
     pub to: RelativePath,
     /// The files and directories of the repository that it is made from.
     pub made_from: Vec<RelativePath>,
+}
+
+/// All that a manifest says about how a compiled file is made. Two builds with the same files at
+/// `made_from` can still differ if this does.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Recipe<'a> {
+    pub build: (Option<&'a BuildCommand>, &'a RelativePath),
+    pub file: (&'a RelativePath, &'a [RelativePath]),
+}
+
+impl Recipe<'_> {
+    /// The same for two that are the same.
+    pub fn key(&self) -> String {
+        let (command, output) = self.build;
+        let (from, made_from) = self.file;
+        let command = command.map(|command| command.words());
+        let made_from: Vec<&str> = made_from.iter().map(RelativePath::as_str).collect();
+        let all = serde_json::json!([command, output.as_str(), from.as_str(), made_from]);
+        hex::encode(&Sha256::digest(all.to_string())[..16])
+    }
+}
+
+impl Manifest {
+    /// How the file is made that goes to the place of this one, if any is.
+    pub(crate) fn recipe(&self, file: &CheckoutFile) -> Option<Recipe<'_>> {
+        let build = self.build.get(&file.target)?;
+        let mut files = self.checkout.iter().flat_map(|c| &c.files);
+        let file = files.find(|f| f.target == file.target && f.to == file.to)?;
+        Some(Recipe {
+            build: (build.command.as_ref(), &build.output),
+            file: (&file.from, &file.made_from),
+        })
+    }
 }
 
 impl Checkout {
