@@ -14,8 +14,9 @@ use jiff::Timestamp;
 use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    self as core, Address, Agreed, Closed, Getting, Got, HowToOpen, Offered, Opened, Opening,
-    Patience, Sending, Standing, Watched, Watcher, Whereabouts, Worktree,
+    self as core, Address, Agreed, Aside, BroughtBack, Closed, Getting, Got, HowToOpen, Offered,
+    OnlyHere, Opened, Opening, Patience, Sending, SettingAside, Standing, Watched, Watcher,
+    Whereabouts, Worktree,
 };
 use rampe_core::release::Release;
 use rampe_core::run::{self, Outcome};
@@ -25,8 +26,8 @@ use rampe_core::{Error, Kind, Result};
 use super::{Event, Flag, LAST_RUNS, LOG_LINES, Wake, locked, words};
 use crate::model;
 use crate::project::{
-    self, Adding, At, Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Project, Projects,
-    Removable, Stand, Tip, Work,
+    self, Adding, At, Branch, Decision, Do, Here, Leaving, Left, NotAdded, Problem, Project,
+    Projects, Removable, Stand, Tip, Undo, Work,
 };
 
 /// New commits that are listed. There can be hundreds, and nobody reads those here.
@@ -116,6 +117,12 @@ pub(super) struct Live {
     how_far: BTreeMap<At, String>,
     failed: BTreeMap<At, Failed>,
     remarks: BTreeMap<At, Vec<String>>,
+    /// What was discarded last, until somebody goes on.
+    undo: BTreeMap<At, Undo>,
+    /// Where the folder has started again without the person's work.
+    left: BTreeMap<At, Left>,
+    /// The side branches that something set aside went to.
+    sent_as_it_was: BTreeMap<At, Vec<String>>,
     ended: BTreeMap<At, u64>,
     /// Typed words that aren't on the disk yet.
     typed: BTreeMap<At, String>,
@@ -163,6 +170,8 @@ struct Failed {
     work: Option<Work>,
     /// The release that was opened, if it was one.
     release: Option<ReleaseRef>,
+    /// Changes were set aside for it all the same.
+    aside: bool,
     between: Between,
 }
 
@@ -180,6 +189,10 @@ enum Done {
     Say(String),
     Conflict(Vec<String>),
     Rewritten,
+    /// This was set aside and doesn't fit into the folder because of these files.
+    Unfit(Id, Vec<String>),
+    /// This can be brought back with a press.
+    Discarded(Undo),
     /// Somebody can decide about this now.
     Ask(Leaving),
     Program(Opened),
@@ -440,7 +453,19 @@ impl Live {
                 (Problem::Conflict { .. } | Problem::Rewritten, _) => {
                     self.is_still(at, &failed.between)
                 }
+                // It can be gone, and other changes in the folder can make room for it.
+                (Problem::Unfit { aside, .. }, _) => {
+                    let mut asides = tree.iter().flat_map(|tree| &tree.aside);
+                    let here = tree.and_then(|tree| tree.commit.as_ref());
+                    asides.any(|one| one.id == *aside) && failed.between.here.as_ref() == here
+                }
                 (_, Some(Work::Sending)) => tree.is_some_and(Worktree::has_unsent),
+                (_, Some(Work::SettingAside | Work::Discarding)) => {
+                    tree.is_some_and(|tree| !tree.changed.is_empty() || !tree.aside.is_empty())
+                }
+                (_, Some(Work::BringingBack | Work::SendingAside(_))) => {
+                    tree.is_some_and(|tree| !tree.aside.is_empty())
+                }
                 (_, Some(Work::Opening { .. }) | None) => !tree.is_some_and(|tree| tree.running),
                 (_, Some(_)) => tree.is_some(),
             }
@@ -507,8 +532,12 @@ impl Live {
             let failed = self.failed.get(at);
             branch.problem = failed.map(|failed| failed.problem.clone());
             branch.problem_of = failed.and_then(|failed| failed.release.clone());
+            branch.aside_all_the_same = failed.is_some_and(|failed| failed.aside);
             branch.opened = self.opened.get(at).cloned();
             branch.remarks = self.remarks.get(at).cloned().unwrap_or_default();
+            branch.undo = self.undo.get(at).cloned();
+            branch.left = self.left.get(at).cloned();
+            branch.sent_as_it_was = self.sent_as_it_was.get(at).cloned().unwrap_or_default();
             branch.ended = self.ended.get(at).copied().unwrap_or_default();
             branch.said = self.said.get(at).copied().unwrap_or_default();
         }
@@ -898,7 +927,12 @@ impl super::Work {
                 let stop = AtomicBool::new(false);
                 let files = projects.before_closing(name, None, patience(&stop))?;
                 let target = Removable::Project(name.clone());
-                Ok(Done::Ask(Leaving { target, files }))
+                let changes = Vec::new();
+                Ok(Done::Ask(Leaving {
+                    target,
+                    files,
+                    changes,
+                }))
             }),
             Do::Remove(name, files) => self.with_project(name, move |work, projects, name| {
                 let stop = AtomicBool::new(false);
@@ -949,6 +983,7 @@ impl super::Work {
                 release,
                 at,
                 anyway,
+                words,
             } => {
                 let work = Work::Opening {
                     release: Some(release.clone()),
@@ -956,7 +991,12 @@ impl super::Work {
                     stopping: false,
                 };
                 self.with_branch(at, work, move |work, projects, at, patience| {
-                    work.open_release(projects, &release, at, anyway, patience)
+                    let opening = Opening {
+                        anyway,
+                        aside: true,
+                        words: Some(&words).filter(|w| !w.is_empty()).map(|w| &**w),
+                    };
+                    work.open_release(projects, &release, at, opening, patience)
                 });
             }
             Do::KeepWords(at, words) => {
@@ -988,26 +1028,99 @@ impl super::Work {
                     Ok(text.map_or(Done::Nothing, Done::Say))
                 })
             }
-            Do::Get(at) => self.with_branch(at, Work::Getting, |_, projects, at, patience| {
-                let got = projects.get_new(
-                    &at.project,
-                    &at.branch,
-                    Getting::default(),
-                    patience,
-                )?;
-                Ok(match got.got {
-                    Got::Unchanged => Done::Say("There is nothing new.".into()),
-                    Got::Moved => Done::Say("The new commits are here.".into()),
-                    Got::Again { before, .. } => Done::Say(format!(
-                        "The new commits are here. Yours don't go together with them, so the folder has started again. What was sent of them stays on {before}."
-                    )),
-                    Got::Merged => {
-                        Done::Say("The new commits are here, together with your changes.".into())
-                    }
-                    Got::Conflict { files } => Done::Conflict(files),
-                    Got::Rewritten { .. } => Done::Rewritten,
-                })
-            }),
+            Do::Get { at, words } => {
+                self.with_branch(at, Work::Getting, move |_, projects, at, patience| {
+                    let getting = Getting {
+                        aside: true,
+                        words: Some(&*words).filter(|words| !words.is_empty()),
+                    };
+                    let got = projects.get_new(&at.project, &at.branch, getting, patience)?;
+                    Ok(match got.got {
+                        Got::Conflict { files } => Done::Conflict(files),
+                        Got::Rewritten { .. } => Done::Rewritten,
+                        Got::Unchanged => Done::Say("There is nothing new.".into()),
+                        // The page says it, for as long as somebody needs to read it.
+                        Got::Again { .. } => Done::Nothing,
+                        _ if got.aside.is_some() => Done::Say(
+                            "The new commits are here. What you hadn't sent is set aside.".into(),
+                        ),
+                        Got::Moved => Done::Say("The new commits are here.".into()),
+                        Got::Merged => Done::Say(
+                            "The new commits are here, together with your changes.".into(),
+                        ),
+                    })
+                });
+            }
+            Do::SetAside { at, words } => {
+                self.with_branch(at, Work::SettingAside, move |work, projects, at, patience| {
+                    let setting = SettingAside {
+                        words: Some(&*words).filter(|words| !words.is_empty()),
+                        ..SettingAside::default()
+                    };
+                    let (name, branch) = (&at.project, &at.branch);
+                    let aside = projects.set_aside(name, branch, setting, patience)?;
+                    work.took_words(projects, at, aside.as_ref());
+                    Ok(Done::Nothing)
+                });
+            }
+            Do::Discard { at, files, words } => {
+                self.with_branch(at, Work::Discarding, move |work, projects, at, patience| {
+                    let paths = files.map(|files| {
+                        let files = files.into_iter().map(PathBuf::from);
+                        files.collect::<Vec<_>>()
+                    });
+                    let setting = SettingAside {
+                        paths: paths.as_deref(),
+                        words: Some(&*words).filter(|words| !words.is_empty()),
+                        discard: true,
+                    };
+                    let (name, branch) = (&at.project, &at.branch);
+                    let aside = projects.set_aside(name, branch, setting, patience)?;
+                    work.took_words(projects, at, aside.as_ref());
+                    Ok(aside.map_or(Done::Nothing, |aside| {
+                        Done::Discarded(Undo {
+                            id: aside.id,
+                            from_folder: true,
+                        })
+                    }))
+                });
+            }
+            Do::BringBack(at, id) => {
+                self.with_branch(at, Work::BringingBack, move |_, projects, at, patience| {
+                    let (name, branch) = (&at.project, &at.branch);
+                    let back = projects.bring_back(name, branch, Some(&id), patience)?;
+                    Ok(match back {
+                        BroughtBack::Back { .. } => Done::Nothing,
+                        BroughtBack::Conflict { aside, files } => Done::Unfit(aside.id, files),
+                    })
+                });
+            }
+            Do::DiscardAside(at, id) => {
+                self.with_branch(at, Work::Discarding, move |_, projects, at, patience| {
+                    let (name, branch) = (&at.project, &at.branch);
+                    let aside = projects.discard_aside(name, branch, &id, patience)?;
+                    Ok(Done::Discarded(Undo {
+                        id: aside.id,
+                        from_folder: false,
+                    }))
+                });
+            }
+            Do::SendAside { at, id, large } => {
+                let doing = Work::SendingAside(id.clone());
+                self.with_branch(at, doing, move |work, projects, at, patience| {
+                    let sending = Sending {
+                        message: None,
+                        large,
+                    };
+                    let (name, branch) = (&at.project, &at.branch);
+                    let sent = projects.send_aside(name, branch, Some(&id), sending, patience)?;
+                    let live = &mut locked(&work.live).projects;
+                    let sides = live.sent_as_it_was.entry(at.clone()).or_default();
+                    sides.retain(|side| *side != sent.side);
+                    sides.insert(0, sent.side);
+                    Ok(Done::Nothing)
+                });
+            }
             Do::Again(at) => self.with_branch(at, Work::StartingAgain, |_, projects, at, patience| {
                 let again = projects.again(&at.project, &at.branch, patience)?;
                 let branch = &at.branch;
@@ -1021,16 +1134,27 @@ impl super::Work {
             }),
             Do::AskToClose(at) => {
                 self.with_branch(at, Work::Looking, |_, projects, at, patience| {
-                    let branch = Some(&*at.branch);
-                    let files = projects.before_closing(&at.project, branch, patience)?;
+                    let (name, branch) = (&at.project, &*at.branch);
+                    let files = projects.before_discarding_and_closing(name, branch, patience)?;
+                    let changes = projects.status(name, branch, patience)?;
+                    let size = |path: &str| {
+                        let path = changes.dir.join(path);
+                        std::fs::symlink_metadata(path).map_or(0, |meta| meta.len())
+                    };
+                    let changed = changes.changed.iter();
+                    let changes = changed.map(|c| (c.clone(), size(&c.path))).collect();
                     let target = Removable::Folder(at.clone());
-                    Ok(Done::Ask(Leaving { target, files }))
+                    Ok(Done::Ask(Leaving {
+                        target,
+                        files,
+                        changes,
+                    }))
                 });
             }
-            Do::Close(at, files) => {
+            Do::Close(at, files, changes) => {
                 self.with_branch(at, Work::Removing, move |work, projects, at, patience| {
-                    let agreed = Agreed::To(&files);
-                    let closed = projects.close(&at.project, &at.branch, agreed, patience)?;
+                    let closed = close_folder(projects, at, &files, &changes, patience)?;
+                    locked(&work.live).projects.sent_as_it_was.remove(at);
                     let branch = &at.branch;
                     let text = match closed.was_there {
                         true => format!("The folder of “{branch}” is removed."),
@@ -1041,6 +1165,13 @@ impl super::Work {
                     Ok(work.removed(text, &[closed]))
                 });
             }
+        }
+    }
+
+    /// What was typed is with what was set aside now, and comes back with it.
+    fn took_words(&self, projects: &core::Projects, at: &At, aside: Option<&Aside>) {
+        if let Some(words) = aside.and_then(|aside| aside.words.as_ref()) {
+            self.forget_words(projects, at, words);
         }
     }
 
@@ -1220,13 +1351,16 @@ impl super::Work {
             Work::Opening { release, .. } => release.clone(),
             _ => None,
         };
-        let tip = {
+        let (tip, before) = {
             let live = &mut locked(&self.live).projects;
             // A double click is one.
             if live.working.contains_key(&at) || live.stop.load(Ordering::Relaxed) {
                 return;
             }
             live.failed.remove(&at);
+            if doing.moves_on() {
+                live.left.remove(&at);
+            }
             if is_opening {
                 live.remarks.remove(&at);
                 match &release {
@@ -1236,7 +1370,8 @@ impl super::Work {
             }
             let working = (doing.clone(), stop.clone());
             live.working.insert(at.clone(), working);
-            live.tip(&at)
+            let before = live.tree(&at).map(|tree| tree.here.tree.clone());
+            (live.tip(&at), before)
         };
         self.wake(Wake::Show);
         self.aside(move |work| {
@@ -1264,6 +1399,17 @@ impl super::Work {
             };
             let began = work.clock();
             let now = projects.as_ref().and_then(|p| work.look_at_branch(p, &at));
+            // Also if it failed after that: the program can be what didn't start.
+            let brings = matches!(doing, Work::Opening { .. } | Work::Getting);
+            let before = before.filter(|_| brings && asked == at);
+            let made = before.zip(now.as_ref().and_then(Option::as_ref));
+            let (aside, left) = match &made {
+                Some((before, now)) => what_became(before, &now.here.tree),
+                None => (None, None),
+            };
+            if let Some(projects) = &projects {
+                work.took_words(projects, &at, aside.as_ref());
+            }
             let stands = projects
                 .as_ref()
                 .zip(now.as_ref())
@@ -1294,6 +1440,8 @@ impl super::Work {
                     live.set_tree(began, &at, tree);
                 }
                 live.stands.extend(stands.into_iter().flatten());
+                let is_left = left.is_some();
+                live.left.extend(left.map(|left| (at.clone(), left)));
                 live.working.remove(&asked);
                 live.how_far.remove(&asked);
                 if asked != at
@@ -1302,27 +1450,35 @@ impl super::Work {
                     live.opened.insert(at.clone(), release);
                 }
                 let between = live.between(&at, tips);
+                // Also what an earlier attempt has set aside, if this one failed too.
+                let is_aside = match &done {
+                    Err(e) => e.aside().is_some(),
+                    Ok(_) => aside.is_some(),
+                };
                 let failed = |live: &mut Live, problem| {
                     let work = Some(doing.clone());
                     let failed = Failed {
                         problem,
                         work,
                         release,
+                        aside: is_aside,
                         between,
                     };
                     live.failed.insert(at.clone(), failed);
                 };
+                if doing.moves_on()
+                    && matches!(done, Ok(Done::Nothing | Done::Say(_) | Done::Program(_)))
+                {
+                    live.undo.remove(&at);
+                }
                 match done {
                     // That is only around one of the others.
                     Ok(Done::Nothing | Done::In(..)) => {}
                     Ok(Done::Say(text)) => work.tell(text, false),
                     Ok(Done::Conflict(files)) => failed(live, Problem::Conflict { files }),
-                    // While there is a branch, the page says so as long as it is like that.
-                    Ok(Done::Rewritten) => {
-                        if live.tree(&at).is_some_and(|tree| tree.here.tree.gone) {
-                            failed(live, Problem::Rewritten);
-                        }
-                    }
+                    Ok(Done::Rewritten) => failed(live, Problem::Rewritten),
+                    Ok(Done::Unfit(aside, files)) => failed(live, Problem::Unfit { aside, files }),
+                    Ok(Done::Discarded(undo)) => drop(live.undo.insert(at.clone(), undo)),
                     Ok(Done::Ask(leaving)) => question = Some(leaving),
                     Ok(Done::Program(opened)) => {
                         live.remarks.insert(at.clone(), spoken(opened.remarks()));
@@ -1330,7 +1486,7 @@ impl super::Work {
                     }
                     Err(_) if stop.load(Ordering::Relaxed) => {}
                     Err(e) => {
-                        let problem = problem(&doing, &e, live.tree(&at));
+                        let problem = problem(&doing, &e, live.tree(&at), &at, is_left);
                         failed(live, problem);
                     }
                 }
@@ -1423,13 +1579,9 @@ impl super::Work {
         projects: &core::Projects,
         name: &ReleaseRef,
         at: &At,
-        anyway: bool,
+        opening: Opening<'_>,
         patience: Patience<'_>,
     ) -> Result<Done> {
-        let opening = Opening {
-            anyway,
-            ..Opening::default()
-        };
         let source = projects.store().trusted(&name.source)?;
         let release = source.release(&name.app, &name.release)?;
         let left_behind = || {
@@ -1465,12 +1617,12 @@ impl super::Work {
             }
             opened => opened?,
         };
+        let there = At::new(&opened.project, &opened.branch);
         let done = match (opened.opened, opened.got) {
             (Some(program), _) => Done::Program(program),
             (None, Some(Got::Conflict { files })) => Done::Conflict(files),
             (None, _) => Done::Rewritten,
         };
-        let there = At::new(&opened.project, &opened.branch);
         Ok(match there == *at {
             true => done,
             false => Done::In(there, Box::new(done)),
@@ -1507,6 +1659,7 @@ impl super::Work {
                     problem: Problem::Ended { heading },
                     work: None,
                     release: live.opened.get(at).cloned(),
+                    aside: false,
                     between: live.between(at, []),
                 };
                 live.failed.insert(at.clone(), failed);
@@ -1538,11 +1691,16 @@ impl Live {
     }
 }
 
-/// `now` is how the folder is after that.
-fn problem(doing: &Work, e: &Error, now: Option<&Tree>) -> Problem {
+/// `now` is how the folder is after that. `is_left` if the page says what of the person's stayed on
+/// another side branch.
+fn problem(doing: &Work, e: &Error, now: Option<&Tree>, at: &At, is_left: bool) -> Problem {
     let decision = match doing {
         Work::Opening { .. } => e.misfit().cloned().map(Decision::OpenAnyway),
         Work::Sending if e.kind == Kind::Invalid => now.and_then(|now| large(&now.here.tree)),
+        // The name of its option is all that tells this from a git that doesn't know the person.
+        Work::SendingAside(id) if e.kind == Kind::Invalid && e.message.contains("--large") => {
+            Some(Decision::SendAside(id.clone()))
+        }
         _ => None,
     };
     Problem::Failed {
@@ -1551,11 +1709,95 @@ fn problem(doing: &Work, e: &Error, now: Option<&Tree>) -> Problem {
             _ => doing.failed(),
         },
         text: project::explain(
-            &model::sentence(&project::without_kept(&words(e))),
+            &model::sentence(&project::without_kept(&without_aside(e, at, is_left))),
             decision.as_ref(),
         ),
         decision,
     }
+}
+
+/// Removes the folder of a branch with these changes in it, which somebody has agreed to. They are
+/// discarded first, so they can come back for a while. If the folder stays, so do they.
+fn close_folder(
+    projects: &core::Projects,
+    at: &At,
+    files: &[OnlyHere],
+    changes: &[String],
+    patience: Patience<'_>,
+) -> Result<Closed> {
+    let (name, branch) = (&at.project, &at.branch);
+    let agreed = Agreed::To(files);
+    if changes.is_empty() {
+        return projects.close(name, branch, agreed, patience);
+    }
+    let setting = SettingAside {
+        discard: true,
+        ..SettingAside::default()
+    };
+    let Some(aside) = projects.set_aside(name, branch, setting, patience)? else {
+        return projects.close(name, branch, agreed, patience);
+    };
+    let new = aside.files.iter().map(|file| &file.path);
+    let new: Vec<_> = new.filter(|path| !changes.contains(path)).collect();
+    let closed = match new.first() {
+        None => projects.close(name, branch, agreed, patience),
+        Some(first) => Err(Error::busy(format!(
+            "something else was changed in it meanwhile, such as {first}. Look at it once more"
+        ))),
+    };
+    let Err(why) = closed else {
+        return closed;
+    };
+    // Whoever stopped it wants them back too.
+    let still = AtomicBool::new(false);
+    let patience = Patience {
+        stop: &still,
+        ..patience
+    };
+    match projects.bring_back(name, branch, Some(&aside.id), patience) {
+        Ok(BroughtBack::Back { .. }) => Err(why),
+        _ => Err(Error::new(
+            why.kind,
+            format!(
+                "{}. Your changes were discarded before that, and can be brought back from the menu",
+                why.message
+            ),
+        )),
+    }
+}
+
+/// Without core's words about what isn't in the folder any more. The page has that itself, with
+/// buttons in place of a command.
+fn without_aside(e: &Error, at: &At, is_left: bool) -> String {
+    let about = e.aside().map(|aside| core::aside_text(&at.project, aside));
+    // Up to the names of the files or the command, which don't stay as they are.
+    let about = about
+        .as_deref()
+        .and_then(|text| text.split([':', '`']).next());
+    let about = about.map(|text| text.trim_end_matches([' ', '.']));
+    let is_said = |line: &str| {
+        about.is_some_and(|about| line.starts_with(about))
+            || is_left && line.starts_with("The folder has started again on ")
+    };
+    let text = words(e);
+    let lines = text.lines().filter(|line| !is_said(line));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// What was set aside while something new came into a folder, and whether that has started again
+/// without what was sent.
+fn what_became(before: &Worktree, now: &Worktree) -> (Option<Aside>, Option<Left>) {
+    let is_new = |aside: &&Aside| {
+        aside.discarded.is_none() && !before.aside.iter().any(|old| old.id == aside.id)
+    };
+    let aside = now.aside.iter().find(is_new).cloned();
+    let has_moved = before.side.is_some() && now.side.is_some() && before.side != now.side;
+    let left = has_moved.then(|| Left {
+        // Without anything that went there, nobody would find it.
+        side: before.side.clone().filter(|_| before.own > before.unsent),
+        aside: aside.is_some(),
+    });
+    (aside, left.filter(|left| left.side.is_some() || left.aside))
 }
 
 /// Core's remarks as sentences.
@@ -1625,6 +1867,7 @@ mod tests {
                 problem,
                 work: None,
                 release: None,
+                aside: false,
                 between: live.between(&at, [Some("new".into())]),
             };
             live.failed.insert(at.clone(), failed);

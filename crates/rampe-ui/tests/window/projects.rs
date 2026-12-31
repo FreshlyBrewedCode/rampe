@@ -4,7 +4,7 @@ use std::fs;
 
 use rampe_core::project::{Change, ChangeKind};
 use rampe_core::{Misfit, NoFit};
-use rampe_ui::project::{Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Removable};
+use rampe_ui::project::{Branch, Decision, Do, Here, Leaving, NotAdded, Problem, Removable, Work};
 use rampe_ui::view::Pick;
 
 use super::scene::{Scene, at, branch, here};
@@ -140,6 +140,13 @@ fn send(words: &str) -> Do {
         at: at("look"),
         words: words.into(),
         large: false,
+    }
+}
+
+fn get(words: &str) -> Do {
+    Do::Get {
+        at: at("look"),
+        words: words.into(),
     }
 }
 
@@ -308,7 +315,7 @@ fn a_branch_goes_out_and_comes_back(cx: &mut TestAppContext) {
     yard.wait("a new commit", has_new);
     yard.screen.click("branch-game/look");
     yard.screen.click("get-new");
-    assert_eq!(yard.pass_on(), [Do::Get(at("look"))]);
+    assert_eq!(yard.pass_on(), [get("")]);
     yard.wait("it is here", |d| {
         !has_new(d) && branch(d, "look").unwrap().work.is_none()
     });
@@ -375,15 +382,16 @@ fn new_commits_wait_until_the_editor_is_closed(cx: &mut TestAppContext) {
     });
     let line = |yard: &mut Yard<'_>| yard.screen.label("get-state");
     assert!(yard.screen.disabled("get-new"));
-    let words = line(&mut yard);
-    assert_eq!(
-        words,
-        "Send your changes and close the editor first, then get them."
-    );
-    // They would have to be joined with something that is nowhere yet.
+    assert_eq!(line(&mut yard), "Close the editor first, then get them.");
+    // Changes keep nothing out, and it is said before where they go.
     yard.pretend(|b| tree(b).tree.running = false);
-    assert!(yard.screen.disabled("get-new"));
-    assert!(line(&mut yard).contains("Send your changes first"));
+    assert!(!yard.screen.disabled("get-new"));
+    let aside = "1 changed file is set aside first. You can bring it back.";
+    assert_eq!(line(&mut yard), aside);
+    yard.screen.click("words-area");
+    yard.screen.type_text("Warmer");
+    yard.screen.click("get-new");
+    assert_eq!(yard.asked(), [get("Warmer")]);
     yard.pretend(|b| {
         tree(b).tree.running = true;
         tree(b).tree.changed.clear();
@@ -399,7 +407,7 @@ fn new_commits_wait_until_the_editor_is_closed(cx: &mut TestAppContext) {
     });
     assert!(!yard.screen.disabled("get-new") && !yard.screen.has("get-state"));
     yard.screen.click("get-new");
-    assert_eq!(yard.asked(), [Do::Get(at("look"))]);
+    assert_eq!(yard.asked(), [get("")]);
 }
 
 #[gpui_kit::test]
@@ -427,9 +435,21 @@ fn changes_that_dont_fit_have_a_way_out(cx: &mut TestAppContext) {
     assert_eq!(yard.asked(), [Do::Again(at("look"))]);
 
     // A rewritten branch says that instead, and has nothing to get.
-    yard.pretend(|b| tree(b).tree.rewritten = true);
+    yard.pretend(|b| {
+        tree(b).tree.rewritten = true;
+        b.problem = None;
+    });
     assert!(yard.screen.label("way-out").contains("were replaced"));
     assert!(!yard.screen.has("get-new"));
+    // What isn't sent is no reason to wait there: it is set aside, and the question says so.
+    yard.pretend(|b| {
+        let path = "look.txt".into();
+        let kind = ChangeKind::Changed;
+        tree(b).tree.changed = vec![Change { path, kind }];
+    });
+    yard.screen.click("again");
+    yard.screen.click("ok");
+    assert_eq!(yard.asked(), [get("")]);
     // Nobody closes an editor for them.
     yard.pretend(|b| tree(b).tree.running = true);
     assert!(yard.screen.disabled("again"));
@@ -517,15 +537,32 @@ fn from_menu(screen: &mut Screen, down: usize) {
 }
 
 #[gpui_kit::test]
-fn a_folder_goes_only_with_everything_sent_and_after_a_question(cx: &mut TestAppContext) {
+fn a_folder_goes_after_a_question_that_lists_what_was_never_sent(cx: &mut TestAppContext) {
     let mut yard = Yard::changed(cx);
-    // Three entries can be used. The fourth would be one of those that take something away.
-    from_menu(&mut yard.screen, 4);
-    assert!(!yard.screen.has("ok"));
-    assert_eq!(yard.asked(), [Do::Ask(id("game"))], "the first one again");
     yard.screen.click("project-game");
     assert!(yard.screen.disabled("remove-project"));
     yard.screen.click("branch-game/look");
+    // Look for new commits, show folder, what it printed, set aside, and then the two that take
+    // something away. Starting again would find changes in its way, and is off.
+    from_menu(&mut yard.screen, 5);
+    assert_eq!(yard.pass_on(), [Do::AskToClose(at("look"))]);
+    let leaving = yard.question();
+    assert_eq!(leaving.changes.len(), 1);
+    let words = yard.screen.label("question");
+    assert!(
+        words.contains("weren't sent") || words.contains("wasn't sent"),
+        "{words}"
+    );
+    assert!(words.contains("look.txt, 7 B"), "{words}");
+    assert!(words.contains("within 14 days"), "{words}");
+    yard.screen.click("remove");
+    let changes = vec!["look.txt".to_owned()];
+    let close = Do::Close(at("look"), leaving.files, changes);
+    assert_eq!(yard.asked(), [close]);
+    // A commit that is nowhere else has no way back.
+    yard.pretend(|b| tree(b).tree.unsent_work = 1);
+    from_menu(&mut yard.screen, 5);
+    assert_eq!(yard.asked(), [Do::Ask(id("game"))], "the first one again");
 
     yard.desk.send_words("look", "Warmer");
     yard.wait("it is sent", |d| {
@@ -535,6 +572,7 @@ fn a_folder_goes_only_with_everything_sent_and_after_a_question(cx: &mut TestApp
     fs::create_dir(yard.scene.path("work/look/out")).unwrap();
     yard.scene.write("work/look/out/cache.txt", "12345");
     let folder = Removable::Folder(at("look"));
+    // One less than before, because there is nothing to set aside.
     from_menu(&mut yard.screen, 5);
     assert_eq!(yard.pass_on(), [Do::AskToClose(at("look"))]);
     let leaving = yard.question();
@@ -553,7 +591,10 @@ fn a_folder_goes_only_with_everything_sent_and_after_a_question(cx: &mut TestApp
     yard.screen.click("branch-game/look");
     yard.ask(&leaving);
     yard.screen.click("remove");
-    assert_eq!(yard.pass_on(), [Do::Close(at("look"), leaving.files)]);
+    assert_eq!(
+        yard.pass_on(),
+        [Do::Close(at("look"), leaving.files, Vec::new())]
+    );
     yard.wait("the folder is gone", |d| {
         branch(d, "look").is_some_and(|b| b.here.is_none() && b.work.is_none())
     });
@@ -695,4 +736,257 @@ fn words_that_nobody_sees_dont_go_along(cx: &mut TestAppContext) {
     yard.screen.show(&data);
     yard.screen.click("send-changes");
     assert_eq!(yard.asked(), [send("Not yet")]);
+}
+
+/// With two files changed, and the page of `look`.
+fn two_changed(cx: &mut TestAppContext) -> Yard<'_> {
+    let mut yard = Yard::changed(cx);
+    yard.scene.write("work/look/new.txt", "new\n");
+    yard.wait("both", |d| changes(d) == 2);
+    yard
+}
+
+fn changes(data: &Snapshot) -> usize {
+    here(data, "look").map_or(0, |here| here.tree.changed.len())
+}
+
+/// Whether nothing is being done, with so many changes in the folder.
+fn rests(data: &Snapshot, left: usize) -> bool {
+    changes(data) == left && branch(data, "look").unwrap().work.is_none()
+}
+
+fn discard(files: Option<&str>, words: &str) -> Do {
+    Do::Discard {
+        at: at("look"),
+        files: files.map(|file| vec![file.to_owned()]),
+        words: words.into(),
+    }
+}
+
+/// Without a question, and with a way back.
+#[gpui_kit::test]
+fn what_nobody_needs_is_gone_with_a_press_and_back_with_another(cx: &mut TestAppContext) {
+    let mut yard = two_changed(cx);
+    assert!(!yard.screen.has("undo-discard"));
+    yard.screen.click("words-area");
+    yard.screen.type_text("Too bright");
+    // One file. The words are about the rest too, so they stay.
+    assert_eq!(
+        yard.screen.label(("discard-file", 0usize)),
+        "Discard look.txt"
+    );
+    // Nobody sees it before they go to the line.
+    let is_seen = |yard: &mut Yard<'_>| {
+        let button = ("discard-file", 0usize);
+        yard.screen.with(|window, _| window.find(button).visible())
+    };
+    assert!(!is_seen(&mut yard));
+    let line = ("changed-file", 0usize);
+    yard.screen.with(|window, cx| window.hover(line, cx));
+    assert!(is_seen(&mut yard));
+    yard.screen.click(("discard-file", 0usize));
+    assert!(!yard.screen.has("question"));
+    assert_eq!(yard.pass_on(), [discard(Some("look.txt"), "")]);
+    yard.wait("one is gone", |d| rests(d, 1));
+    assert_eq!(yard.screen.label("discarded"), "look.txt discarded");
+    assert_eq!(yard.screen.label("undo-discard"), "Undo");
+    assert_eq!(yard.scene.read("work/look/look.txt"), "warm\n");
+    let undone = |yard: &mut Yard<'_>, left| {
+        let undo = branch(&yard.data, "look").unwrap().undoable().unwrap();
+        let id = undo.0.id.clone();
+        yard.screen.click("undo-discard");
+        assert_eq!(yard.pass_on(), [Do::BringBack(at("look"), id)]);
+        yard.wait("it is back", |d| rests(d, left));
+        assert!(!yard.screen.has("undo-discard") && !yard.screen.has("discarded"));
+    };
+    undone(&mut yard, 2);
+    assert_eq!(yard.scene.read("work/look/look.txt"), "warmer\n");
+
+    // All of them, with what was typed about them.
+    yard.screen.click("discard-all");
+    assert!(!yard.screen.has("question"));
+    assert_eq!(yard.pass_on(), [discard(None, "Too bright")]);
+    yard.wait("both are gone", |d| rests(d, 0));
+    assert_eq!(yard.screen.label("discarded"), "2 files discarded");
+    assert!(!yard.screen.has("send-changes") && !yard.screen.has("discard-all"));
+    // It isn't called something to keep.
+    assert!(!yard.screen.has("aside-state"));
+    let row = yard.screen.label("branch-game/look");
+    assert!(!row.contains("not sent"), "{row}");
+    undone(&mut yard, 2);
+    yard.screen.click("send-changes");
+    assert_eq!(yard.asked(), [send("Too bright")], "the words came back");
+}
+
+/// The small button is there for the pointer and for the keyboard.
+#[gpui_kit::test]
+fn one_file_can_be_discarded_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut yard = two_changed(cx);
+    let is_there = |yard: &mut Yard<'_>| {
+        let button = ("discard-file", 1usize);
+        yard.screen
+            .with(|window, _| window.find(button).focused() == Some(true))
+    };
+    let steps = (0..60).take_while(|_| {
+        yard.screen.with(|window, cx| window.press("tab", cx));
+        !is_there(&mut yard)
+    });
+    assert!(steps.count() < 60, "no key leads there");
+    yard.screen.with(|window, cx| window.press("enter", cx));
+    assert_eq!(yard.asked(), [discard(Some("new.txt"), "")]);
+}
+
+#[gpui_kit::test]
+fn an_open_editor_keeps_all_of_it_off_and_the_page_says_why(cx: &mut TestAppContext) {
+    let mut yard = two_changed(cx);
+    // Something is set aside, and something else is changed.
+    yard.desk.project(Do::SetAside {
+        at: at("look"),
+        words: String::new(),
+    });
+    yard.wait("it is set aside", |d| rests(d, 0));
+    yard.scene.write("work/look/look.txt", "hotter\n");
+    yard.wait("another change", |d| rests(d, 1));
+    let id = here(&yard.data, "look").unwrap().kept_aside().next();
+    let id = id.unwrap().id.clone();
+    let buttons = ["bring-back", "send-aside", "discard-aside"];
+    let buttons = buttons.map(|name| format!("{name}-{id}"));
+    for button in &buttons {
+        assert!(!yard.screen.disabled(button.clone()), "{button}");
+    }
+    assert!(!yard.screen.has("aside-off") && !yard.screen.has("discard-state"));
+    yard.pretend(|b| tree(b).tree.running = true);
+    for button in &buttons {
+        assert!(yard.screen.disabled(button.clone()), "{button}");
+        yard.screen.click(button.clone());
+    }
+    assert!(yard.screen.disabled("discard-all"));
+    yard.screen.click("discard-all");
+    assert!(!yard.screen.has(("discard-file", 0usize)));
+    for reason in ["aside-off", "discard-state"] {
+        assert_eq!(yard.screen.label(reason), "Close the editor first.");
+    }
+    assert_eq!(yard.asked(), []);
+    // Sending isn't.
+    assert!(!yard.screen.disabled("send-changes"));
+    // While something is being done, they are off too, and nobody is told to close anything.
+    yard.pretend(|b| {
+        tree(b).tree.running = false;
+        b.work = Some(Work::Sending);
+    });
+    assert!(yard.screen.disabled("discard-all") && !yard.screen.has("discard-state"));
+}
+
+#[gpui_kit::test]
+fn what_is_set_aside_has_its_place_and_three_ways(cx: &mut TestAppContext) {
+    let mut yard = two_changed(cx);
+    yard.screen.click("words-area");
+    yard.screen.type_text("Too bright");
+    // It is in the menu, and beside no other button.
+    from_menu(&mut yard.screen, 4);
+    let set_aside = Do::SetAside {
+        at: at("look"),
+        words: "Too bright".into(),
+    };
+    assert_eq!(yard.pass_on(), [set_aside]);
+    yard.wait("it is set aside", |d| rests(d, 0));
+    let id = here(&yard.data, "look").unwrap().kept_aside().next();
+    let id = id.unwrap().id.clone();
+    let about = yard.screen.label(format!("aside-{id}"));
+    assert!(about.ends_with("· 2 files"), "{about}");
+    assert!(
+        yard.screen
+            .label("aside-state")
+            .contains("only on this computer")
+    );
+    let row = yard.screen.label("branch-game/look");
+    assert!(!row.contains("not sent"), "{row}");
+
+    // Something else is in the same place now.
+    yard.scene.write("work/look/look.txt", "hotter\n");
+    yard.wait("another change", |d| rests(d, 1));
+    let back = format!("bring-back-{id}");
+    yard.screen.click(back.clone());
+    assert_eq!(yard.pass_on(), [Do::BringBack(at("look"), id.clone())]);
+    yard.wait("it doesn't fit", |d| {
+        branch(d, "look").unwrap().problem.is_some() && rests(d, 1)
+    });
+    let text = yard.screen.label("unfit");
+    assert!(text.contains("look.txt has changed"), "{text}");
+    assert!(text.contains("Nothing was touched"), "{text}");
+    assert_eq!(yard.screen.notices(), 0, "the page says it");
+    assert_eq!(yard.scene.read("work/look/look.txt"), "hotter\n");
+    // Whatever becomes of the words, those for the other change are still nobody's.
+    yard.screen.click("send-changes");
+    assert_eq!(yard.asked(), [send("")]);
+
+    let send_aside = Do::SendAside {
+        at: at("look"),
+        id: id.clone(),
+        large: false,
+    };
+    yard.screen.click(format!("send-aside-{id}"));
+    assert_eq!(yard.pass_on(), [send_aside]);
+    yard.wait("it is sent", |d| {
+        here(d, "look").unwrap().kept_aside().next().is_none() && rests(d, 1)
+    });
+    assert!(!yard.screen.has(back) && !yard.screen.has("unfit"));
+    let side = yard.screen.label("copy-as-it-was-0-text");
+    let subject = ["log", "-1", "--format=%s", &side];
+    assert_eq!(yard.scene.git("game.git", &subject), "Too bright");
+    // What is in the folder has nothing to do with that branch.
+    assert!(!yard.screen.disabled("send-changes"));
+}
+
+#[gpui_kit::test]
+fn what_was_discarded_can_still_be_found(cx: &mut TestAppContext) {
+    let mut yard = two_changed(cx);
+    from_menu(&mut yard.screen, 4);
+    assert!(matches!(&yard.pass_on()[..], [Do::SetAside { .. }]));
+    yard.wait("it is set aside", |d| rests(d, 0));
+    let id = here(&yard.data, "look").unwrap().kept_aside().next();
+    let id = id.unwrap().id.clone();
+    yard.screen.click(format!("discard-aside-{id}"));
+    assert_eq!(yard.pass_on(), [Do::DiscardAside(at("look"), id.clone())]);
+    yard.wait("it is discarded", |d| {
+        branch(d, "look").unwrap().undoable().is_some() && rests(d, 0)
+    });
+    assert!(!yard.screen.has("aside-state"));
+    assert_eq!(yard.screen.label("discarded"), "2 files discarded");
+    // It wouldn't be where it was before.
+    assert_eq!(yard.screen.label("undo-discard"), "Bring back");
+    // Another window knows nothing about the last press.
+    yard.pretend(|b| b.undo = None);
+    let back = format!("bring-back-{id}");
+    assert!(!yard.screen.has("undo-discard") && !yard.screen.has(back.clone()));
+    from_menu(&mut yard.screen, 4);
+    let about = yard.screen.label(format!("aside-{id}"));
+    assert!(about.ends_with("forgotten in 14 days"), "{about}");
+    // Nobody sends that, or discards it once more.
+    assert!(!yard.screen.has(format!("send-aside-{id}")));
+    assert!(!yard.screen.has(format!("discard-aside-{id}")));
+    yard.screen.click(back.clone());
+    assert_eq!(yard.pass_on(), [Do::BringBack(at("look"), id)]);
+    yard.wait("it is back", |d| rests(d, 2));
+    assert!(!yard.screen.has(back));
+}
+
+#[gpui_kit::test]
+fn large_files_that_are_set_aside_go_only_after_a_press(cx: &mut TestAppContext) {
+    let mut yard = Yard::changed(cx);
+    let id: rampe_core::model::Id = id("20261231-101200-abcdef");
+    yard.pretend(|b| {
+        b.problem = Some(Problem::Failed {
+            heading: "It wasn't sent",
+            text: "film.mov (51 MB) is large.".into(),
+            decision: Some(Decision::SendAside(id.clone())),
+        });
+    });
+    yard.screen.click("send-large");
+    let large = Do::SendAside {
+        at: at("look"),
+        id,
+        large: true,
+    };
+    assert_eq!(yard.asked(), [large]);
 }

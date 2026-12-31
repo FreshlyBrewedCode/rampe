@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Role, ScrollHandle,
+    AnyElement, App, Context, Div, ElementId, Entity, Focusable, FontWeight, Role, ScrollHandle,
     ScrollStrategy, SharedString, Subscription, Task, TestSupportExt, Window,
     assets::IconName as Lucide,
     component::{
@@ -81,6 +81,10 @@ pub(super) struct Board {
     others: BTreeSet<Id>,
     /// The branch whose changed files are all listed.
     all_files: Option<At>,
+    /// The branch where somebody wants to see what was discarded.
+    discarded: Option<At>,
+    /// What somebody brings back that has words, until it is in the folder again.
+    returning: BTreeMap<At, (Id, String)>,
     /// The branch whose log somebody wants to see, or doesn't: it shows by itself after an error.
     log: Option<(At, bool)>,
     log_scroll: ScrollHandle,
@@ -161,6 +165,8 @@ impl Board {
             scroll: VirtualListScrollHandle::new(),
             others: BTreeSet::new(),
             all_files: None,
+            discarded: None,
+            returning: BTreeMap::new(),
             log: None,
             log_scroll: ScrollHandle::new(),
             log_of: None,
@@ -241,6 +247,9 @@ impl Launcher {
                     Some(Problem::Ended { heading }) => {
                         format!("“{title}”: {heading}.")
                     }
+                    Some(Problem::Unfit { .. }) => format!(
+                        "“{title}”: what was set aside doesn't fit any more, and nothing was touched. Its page says what now."
+                    ),
                     _ => format!(
                         "“{title}”: the new commits don't fit your changes. Its page says what now."
                     ),
@@ -316,6 +325,22 @@ impl Launcher {
             }
             !went && is_there(at)
         });
+        // Its words come back with it, if nobody has typed others.
+        let mut is_back = false;
+        board.returning.retain(|at, (id, words)| {
+            let here = projects.branch(at).and_then(|b| b.here.as_ref());
+            let Some(here) = here else {
+                return is_there(at);
+            };
+            if here.tree.aside.iter().any(|aside| aside.id == *id) {
+                return true;
+            }
+            if !here.tree.changed.is_empty() && !board.drafts.contains_key(at) {
+                board.drafts.insert(at.clone(), std::mem::take(words));
+                is_back = true;
+            }
+            false
+        });
         board
             .pressed
             .retain(|name, _| projects.project(name).is_some_and(|p| p.busy));
@@ -329,6 +354,9 @@ impl Launcher {
             if branch.ended > known.unwrap_or_default() && branch.is_unsent() && !auto {
                 ended.push(branch.at.clone());
             }
+        }
+        if is_back {
+            self.keep_words_later(cx);
         }
         self.follow_program();
         self.sync_words(window, cx);
@@ -578,27 +606,122 @@ impl Launcher {
         }
     }
 
+    /// What was typed about the changes of a branch, for whatever they go into now.
+    fn words_for(&self, at: &At) -> String {
+        // Where changes go by themselves there is no field, and nobody would see what goes along.
+        let project = self.data.projects.project(&at.project);
+        match project.is_some_and(|p| p.auto) {
+            true => String::new(),
+            false => self.board.drafts.get(at).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The same, and they are gone from the field once they are in a commit.
+    fn hand_over_words(&mut self, at: &At) -> String {
+        let words = self.words_for(at);
+        let said = self.data.projects.branch(at).map_or(0, |b| b.said);
+        self.keep_words();
+        self.board.sending.insert(at.clone(), (words.clone(), said));
+        words.trim().to_owned()
+    }
+
+    /// The same if something is in the way that is set aside for it.
+    pub(super) fn words_to_set_aside(&mut self, at: &At) -> String {
+        let here = self.data.projects.branch(at).and_then(|b| b.here.as_ref());
+        match here.is_some_and(|here| !here.tree.changed.is_empty()) {
+            true => self.hand_over_words(at),
+            false => String::new(),
+        }
+    }
+
+    /// Whether the files in the folder of a branch can be changed. The button may be older than
+    /// the data.
+    fn can_change(&self, at: &At) -> bool {
+        let branch = self.data.projects.branch(at);
+        branch.is_some_and(|b| b.here.is_some() && b.why_not_change().is_none())
+    }
+
+    fn get_new(&mut self, at: &At) {
+        if self.can_change(at) {
+            let words = self.words_to_set_aside(at);
+            let at = at.clone();
+            self.do_project(Do::Get { at, words });
+        }
+    }
+
+    pub(super) fn set_aside(&mut self, at: &At) {
+        if self.can_change(at) {
+            let words = self.words_to_set_aside(at);
+            let at = at.clone();
+            self.do_project(Do::SetAside { at, words });
+        }
+    }
+
+    /// Discards one file, or all. Only with all of them go the words that are about them.
+    fn discard(&mut self, at: &At, file: Option<String>) {
+        if self.can_change(at) {
+            let words = match file {
+                Some(_) => String::new(),
+                None => self.words_to_set_aside(at),
+            };
+            self.do_project(Do::Discard {
+                at: at.clone(),
+                files: file.map(|file| vec![file]),
+                words,
+            });
+        }
+    }
+
+    fn bring_back(&mut self, at: &At, id: &Id) {
+        if !self.can_change(at) {
+            return;
+        }
+        let here = self.data.projects.branch(at).and_then(|b| b.here.as_ref());
+        let mut asides = here.iter().flat_map(|here| &here.tree.aside);
+        let aside = asides.find(|aside| aside.id == *id);
+        match aside.and_then(|aside| aside.words.clone()) {
+            Some(words) => drop(self.board.returning.insert(at.clone(), (id.clone(), words))),
+            None => drop(self.board.returning.remove(at)),
+        }
+        self.do_project(Do::BringBack(at.clone(), id.clone()));
+    }
+
+    fn discard_aside(&mut self, at: &At, id: &Id) {
+        if self.can_change(at) {
+            self.board.returning.remove(at);
+            self.do_project(Do::DiscardAside(at.clone(), id.clone()));
+        }
+    }
+
+    fn send_aside(&mut self, at: &At, id: &Id, large: bool) {
+        if self.can_change(at) {
+            self.board.returning.remove(at);
+            self.do_project(Do::SendAside {
+                at: at.clone(),
+                id: id.clone(),
+                large,
+            });
+        }
+    }
+
+    pub fn show_discarded(&mut self, at: At, wanted: bool, cx: &mut Context<Self>) {
+        self.board.discarded = wanted.then_some(at);
+        cx.notify();
+    }
+
     fn send_changes(&mut self, at: &At, large: bool, window: &mut Window, cx: &mut Context<Self>) {
         let branch = self.data.projects.branch(at);
         let branch = branch.filter(|b| b.work.is_none() && b.is_unsent());
-        let Some(branch) = branch else {
+        if branch.is_none() {
             return;
-        };
-        // Where changes go by themselves there is no field, and nobody would see what goes along.
-        let project = self.data.projects.project(&at.project);
-        let words = match project.is_some_and(|p| p.auto) {
-            true => String::new(),
-            false => self.board.drafts.get(at).cloned().unwrap_or_default(),
-        };
-        let said = branch.said;
-        self.keep_words();
-        self.board.sending.insert(at.clone(), (words.clone(), said));
+        }
+        let words = self.hand_over_words(at);
         if self.board.words.focus_handle(cx).is_focused(window) {
             self.rows_focus.focus(window, cx);
         }
         self.do_project(Do::Send {
             at: at.clone(),
-            words: words.trim().to_owned(),
+            words,
             large,
         });
     }
@@ -654,22 +777,23 @@ impl Launcher {
         parts::confirm_question(question, done, window, cx);
     }
 
-    pub(super) fn start_again(&self, at: At, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_again(&mut self, at: At, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.data.projects.branch(&at).and_then(|b| b.here.as_ref());
-        let side = here.and_then(|here| here.tree.side.clone());
-        let own = here.is_some_and(|here| here.tree.own > 0);
-        let stays = match side.filter(|_| own) {
-            Some(side) => {
-                format!(" What you had stays on {side}, and nobody has to do anything about it.")
-            }
-            None => String::new(),
+        let Some(here) = here else {
+            return;
         };
-        let send = self.send.clone();
+        let (text, sets_aside) = here.starting_again();
+        let this = cx.entity();
         parts::confirm(
             format!("Start again with the newest “{}”?", at.branch),
-            format!("The folder gets the files of the newest commit, without your changes.{stays}"),
+            text,
             "Start again",
-            move |_, _| send(Intent::Project(Do::Again(at.clone()))),
+            move |_, cx| {
+                this.update(cx, |this, _| match sets_aside {
+                    true => this.get_new(&at),
+                    false => this.do_project(Do::Again(at.clone())),
+                });
+            },
             window,
             cx,
         );
@@ -702,13 +826,18 @@ impl Launcher {
             }
         };
         let question = project::removal(&leaving, folders);
-        let Leaving { target, files } = leaving;
+        let Leaving {
+            target,
+            files,
+            changes,
+        } = leaving;
+        let changes: Vec<_> = changes.into_iter().map(|(file, _)| file.path).collect();
         let send = self.send.clone();
         let done = move |_: &mut Window, _: &mut App| {
             // Exactly what was shown. If there is more by now, core refuses.
             let files = files.clone();
             send(Intent::Project(match &target {
-                Removable::Folder(at) => Do::Close(at.clone(), files),
+                Removable::Folder(at) => Do::Close(at.clone(), files, changes.clone()),
                 Removable::Project(name) => Do::Remove(name.clone(), files),
             }));
         };
@@ -1098,7 +1227,7 @@ impl Launcher {
         let open = project.branches.iter().any(Branch::is_running);
         let why_not = match (open, unsent) {
             (true, _) => Some("One of its branches is open. Close the editor first."),
-            (_, true) => Some("There are changes that aren't sent. Send them first."),
+            (_, true) => Some("There are changes that aren't sent. Send or discard them first."),
             _ => None,
         };
         let remove = name.clone();
@@ -1202,7 +1331,8 @@ fn copied(id: &'static str, text: &str, cx: &App) -> Div {
 }
 
 /// Something to take elsewhere, shown shorter than it is.
-pub(super) fn copied_as(id: &'static str, shown: String, whole: &str, cx: &App) -> Div {
+pub(super) fn copied_as(id: impl Into<ElementId>, shown: String, whole: &str, cx: &App) -> Div {
+    let id = id.into();
     h_flex()
         .min_w_0()
         .gap_1()

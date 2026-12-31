@@ -199,6 +199,20 @@ impl Projects {
         Ok(all)
     }
 
+    /// The same for a folder whose changes somebody wants to discard and then close it: what goes
+    /// besides them. So a question can name all of it at once, before anything is done. Whoever
+    /// agrees has the changes discarded with [`set_aside`](Projects::set_aside) first.
+    pub fn before_discarding_and_closing(
+        &self,
+        name: &Id,
+        branch: &str,
+        patience: Patience<'_>,
+    ) -> Result<Vec<OnlyHere>> {
+        let project = self.get(name)?;
+        let mut tree = self.hold_tree(&project, branch, patience)?;
+        tree.check_closable_but(true, patience)
+    }
+
     /// What only goes with all of a project: what was discarded and can still be brought back, and
     /// what was set aside in a folder that an older Rampe has removed.
     fn rest(&self, name: &Id, patience: Patience<'_>) -> Result<Vec<OnlyHere>> {
@@ -318,6 +332,15 @@ impl Tree<'_> {
     /// Fails while there is something in it that was never sent. Returns what goes and is nowhere
     /// else.
     pub fn check_closable(&mut self, patience: Patience<'_>) -> Result<Vec<OnlyHere>> {
+        self.check_closable_but(false, patience)
+    }
+
+    /// The same, and `discarding` if changes are no reason to fail, because they go before that.
+    fn check_closable_but(
+        &mut self,
+        discarding: bool,
+        patience: Patience<'_>,
+    ) -> Result<Vec<OnlyHere>> {
         self.refuse_running()?;
         if self.record.closing {
             self.settle(patience)?;
@@ -351,7 +374,7 @@ impl Tree<'_> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         let (state, _) = self.check(patience)?;
         self.refuse_modules(&state)?;
-        if state.all().next().is_some() {
+        if !discarding && state.all().next().is_some() {
             let what = self.named(state.all());
             return Err(Error::busy(format!(
                 "`{branch}` can't be closed, it has changes that were not sent: {what}. `rampe project send {name} {branch}` sends it, and `rampe project discard {name} {branch}` throws it away"

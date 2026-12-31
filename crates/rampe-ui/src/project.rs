@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    Address, BranchRelease, ChangeKind, Closed, HowToOpen, LARGE, NewCommit, OnlyHere, Sent,
-    Standing, Whereabouts, Worktree, kept_text,
+    Address, Aside, BranchRelease, Change, ChangeKind, Closed, HowToOpen, LARGE, NewCommit,
+    OnlyHere, Sent, Standing, Whereabouts, Worktree, kept_text,
 };
 use rampe_core::store::ReleaseRef;
 use rampe_core::{Misfit, NoFit};
@@ -107,8 +107,6 @@ impl Stand {
 pub struct Press {
     pub text: String,
     pub ready: bool,
-    /// Only what wasn't sent is in the way. An older release that the folder has still opens.
-    pub older_opens: bool,
 }
 
 /// What a press opens and brings along, before somebody presses. `branch` is the one of the
@@ -117,7 +115,6 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
     let say = |text: &str, ready| Press {
         text: text.to_owned(),
         ready,
-        older_opens: false,
     };
     let ready = |text: &str| say(text, true);
     let not = |text: &str| say(text, false);
@@ -147,24 +144,20 @@ pub fn press(stand: &Stand, branch: Option<&Branch>) -> Press {
         (false, true) => return ready("Already in its folder."),
         (false, false) => {}
     }
-    let is_apart = matches!(
-        branch.problem,
-        Some(Problem::Conflict { .. } | Problem::Rewritten)
-    );
-    if branch.is_stuck() || is_apart {
+    if branch.is_apart() {
         return not("It can't come in like this. What you can do about it is below.");
     }
-    if !here.tree.changed.is_empty() {
-        return Press {
-            older_opens: true,
-            ..not(&format!(
-                "Send your changes first, then this brings in {new}."
-            ))
-        };
-    }
-    match stand.commit {
-        Whereabouts::NotHere => ready("Brings in the new commits from the repository first."),
-        _ => ready(&format!("Brings in {new} first.")),
+    // What is in the folder keeps nothing out, and nobody may be surprised by where it went.
+    match here.set_aside_first(branch.is_stuck()) {
+        Some(aside) => ready(&aside),
+        None if branch.is_stuck() => ready(&format!(
+            "This branch was rewritten. What you have sent stays on {}, and this opens without it.",
+            here.side()
+        )),
+        None if stand.commit == Whereabouts::NotHere => {
+            ready("Brings in the new commits from the repository first.")
+        }
+        None => ready(&format!("Brings in {new} first.")),
     }
 }
 
@@ -219,16 +212,41 @@ pub struct Branch {
     pub problem: Option<Problem>,
     /// The release that this was about, if it was opened as one.
     pub problem_of: Option<ReleaseRef>,
+    /// Changes were set aside for what didn't work then, and still are.
+    pub aside_all_the_same: bool,
     /// The release that was opened last in this window, if that was the last thing opened here.
     pub opened: Option<ReleaseRef>,
     /// The newest release of it.
     pub release: Option<BranchRelease>,
     /// What to know about how it was opened.
     pub remarks: Vec<String>,
+    /// What was discarded last in this window, as long as that can be undone with a press.
+    pub undo: Option<Undo>,
+    /// What became of the person's work when the folder started again without it.
+    pub left: Option<Left>,
+    /// The side branches that something set aside went to, in this window.
+    pub sent_as_it_was: Vec<String>,
     /// How often this window has seen its program end.
     pub ended: u64,
     /// How often words from this window have gone into a commit.
     pub said: u64,
+}
+
+/// Something that was discarded with the last press.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undo {
+    pub id: Id,
+    /// It was in the folder until then. Otherwise it was set aside before that.
+    pub from_folder: bool,
+}
+
+/// The person's commits didn't go together with the new ones, and the folder has only those.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// The side branch that has what was sent, if anything was.
+    pub side: Option<String>,
+    /// Something wasn't sent, and is set aside.
+    pub aside: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +281,11 @@ pub enum Work {
     Sending,
     Getting,
     StartingAgain,
+    SettingAside,
+    Discarding,
+    BringingBack,
+    /// Something that was set aside, as it is.
+    SendingAside(Id),
     /// Looking what would go with the folder, for the question about that.
     Looking,
     Removing,
@@ -275,20 +298,36 @@ impl Work {
             Work::Opening { stopping: true, .. } => "Stopping.".into(),
             Work::Opening { step, .. } if step.is_empty() => "Opening.".into(),
             Work::Opening { step, .. } => sentence(step),
-            Work::Sending => "Sending.".into(),
+            Work::Sending | Work::SendingAside(_) => "Sending.".into(),
             Work::Getting => "Getting the new commits.".into(),
             Work::StartingAgain => "Starting again.".into(),
+            Work::SettingAside => "Setting your changes aside.".into(),
+            Work::Discarding => "Discarding.".into(),
+            Work::BringingBack => "Bringing your changes back.".into(),
             Work::Looking => "Looking at what is in the folder.".into(),
             Work::Removing => "Removing the folder.".into(),
         }
     }
 
+    /// Whether the folder is another one after it, so that what was said about the last thing that
+    /// somebody did there is old.
+    pub fn moves_on(&self) -> bool {
+        use Work::*;
+        matches!(
+            self,
+            Opening { .. } | Sending | Getting | StartingAgain | Removing
+        )
+    }
+
     pub fn failed(&self) -> &'static str {
         match self {
             Work::Opening { .. } => "It didn't open",
-            Work::Sending => "It wasn't sent",
+            Work::Sending | Work::SendingAside(_) => "It wasn't sent",
             Work::Getting => "The new commits didn't come in",
             Work::StartingAgain => "It didn't start again",
+            Work::SettingAside => "Nothing was set aside",
+            Work::Discarding => "Nothing was discarded",
+            Work::BringingBack => "It wasn't brought back",
             Work::Looking | Work::Removing => "The folder is still there",
         }
     }
@@ -301,6 +340,8 @@ pub enum Decision {
     OpenAnyway(Misfit),
     /// Send also these files that are over the limit, each with its size.
     SendLarge(Vec<(String, u64)>),
+    /// The same for something that was set aside.
+    SendAside(Id),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,9 +353,12 @@ pub enum Problem {
     },
     /// The same places were changed on both sides. Nothing was touched.
     Conflict { files: Vec<String> },
-    /// The own commits go on from what the branch was before, and by now the repository doesn't
-    /// have the branch either. As long as it has it, that is said without this.
+    /// The own commits go on from what the branch was before, and nobody can say which of them were
+    /// sent, or the repository doesn't have the branch either. Nothing was touched.
     Rewritten,
+    /// What was set aside doesn't fit to these files as they are now. Nothing was touched, and it
+    /// is still set aside.
+    Unfit { aside: Id, files: Vec<String> },
     /// The program that it was opened with ended with an error.
     Ended { heading: String },
 }
@@ -331,9 +375,13 @@ impl Branch {
             how_far: None,
             problem: None,
             problem_of: None,
+            aside_all_the_same: false,
             opened: None,
             release: None,
             remarks: Vec::new(),
+            undo: None,
+            left: None,
+            sent_as_it_was: Vec::new(),
             ended: 0,
             said: 0,
         }
@@ -360,6 +408,33 @@ impl Branch {
     pub fn is_stuck(&self) -> bool {
         let here = self.here.as_ref();
         here.is_some_and(|h| h.tree.rewritten && h.tree.own > 0 && !h.tree.gone)
+    }
+
+    /// Whether somebody has tried to bring the new commits in, and nothing was touched.
+    pub fn is_apart(&self) -> bool {
+        matches!(
+            self.problem,
+            Some(Problem::Conflict { .. } | Problem::Rewritten)
+        )
+    }
+
+    /// Why nobody can change the files of its folder just now.
+    pub fn why_not_change(&self) -> Option<&'static str> {
+        let trouble = self.here.as_ref().is_some_and(|h| h.tree.trouble.is_some());
+        match self.is_running() {
+            true => Some("Close the editor first."),
+            false if self.work.is_some() => Some(""),
+            false if trouble => Some("The folder isn't as Rampe left it."),
+            false => None,
+        }
+    }
+
+    /// What was discarded with the last press, if it can still be brought back.
+    pub fn undoable(&self) -> Option<(&Aside, bool)> {
+        let undo = self.undo.as_ref()?;
+        let here = self.here.as_ref()?;
+        let aside = here.discarded().find(|aside| aside.id == undo.id)?;
+        Some((aside, undo.from_folder))
     }
 
     /// What a person knows it by.
@@ -439,6 +514,55 @@ impl Branch {
 }
 
 impl Here {
+    /// What a person has out of the way and wants to keep, the newest first.
+    pub fn kept_aside(&self) -> impl Iterator<Item = &Aside> {
+        let aside = self.tree.aside.iter();
+        aside.filter(|aside| aside.discarded.is_none())
+    }
+
+    /// What nobody needs any more, as long as Rampe has it.
+    pub fn discarded(&self) -> impl Iterator<Item = &Aside> {
+        let aside = self.tree.aside.iter();
+        aside.filter(|aside| aside.discarded.is_some())
+    }
+
+    /// The branch in the repository that has what was changed here.
+    pub fn side(&self) -> &str {
+        self.tree.side.as_deref().unwrap_or("a branch of its own")
+    }
+
+    /// What a press says beforehand that sets something aside. `commits` if commits go too that
+    /// were never sent, because they can't be joined with what is new.
+    pub fn set_aside_first(&self, commits: bool) -> Option<String> {
+        let files = self.tree.changed.len();
+        let commits = commits && self.tree.unsent_work > 0;
+        Some(match (files, commits) {
+            (0, false) => return None,
+            (_, true) => "What you haven't sent is set aside first. You can bring it back.".into(),
+            (1, _) => "1 changed file is set aside first. You can bring it back.".into(),
+            (n, _) => format!("{n} changed files are set aside first. You can bring them back."),
+        })
+    }
+
+    /// What the question before that says, and whether something is set aside for it. Where the
+    /// branch was rewritten, bringing in what is new is the same, and does that.
+    pub fn starting_again(&self) -> (String, bool) {
+        let first = self.set_aside_first(true).filter(|_| self.tree.rewritten);
+        let files = match &first {
+            Some(first) => format!("The folder gets the files of the newest commit. {first}"),
+            None => {
+                "The folder gets the files of the newest commit, without your changes.".to_owned()
+            }
+        };
+        let stays = match &self.tree.side {
+            Some(side) if self.tree.own > 0 => {
+                format!(" What you have sent stays on {side}, for whoever takes it over.")
+            }
+            _ => String::new(),
+        };
+        (format!("{files}{stays}"), first.is_some())
+    }
+
     fn is_unsent(&self) -> bool {
         !self.tree.changed.is_empty() || self.tree.unsent_work > 0
     }
@@ -619,11 +743,13 @@ pub enum Do {
         at: At,
         anyway: bool,
     },
-    /// Open a release as the branch that it names. `at` is where it is likely to be.
+    /// Open a release as the branch that it names. `at` is where it is likely to be. Changes that
+    /// are in its way are set aside, with `words`, which is what was typed about them.
     OpenRelease {
         release: ReleaseRef,
         at: At,
         anyway: bool,
+        words: String,
     },
     StopOpening(At),
     /// What was typed about the changes and isn't sent. Empty to forget what was there.
@@ -634,12 +760,37 @@ pub enum Do {
         /// Also files that git keeps for ever and that are large.
         large: bool,
     },
-    Get(At),
+    /// Bring in the new commits. Changes are set aside for that, with what was typed about them.
+    Get {
+        at: At,
+        words: String,
+    },
     Again(At),
+    /// Take the changes out of the folder and keep them.
+    SetAside {
+        at: At,
+        words: String,
+    },
+    /// The same for what nobody needs: these files, or all.
+    Discard {
+        at: At,
+        files: Option<Vec<String>>,
+        words: String,
+    },
+    /// Put something into the folder again that was set aside or discarded.
+    BringBack(At, Id),
+    /// Something that is set aside isn't needed any more.
+    DiscardAside(At, Id),
+    /// Send something that is set aside to a branch of its own, without the folder.
+    SendAside {
+        at: At,
+        id: Id,
+        large: bool,
+    },
     /// Look what would go with the folder, and ask about that.
     AskToClose(At),
-    /// With these files, which the question has shown.
-    Close(At, Vec<OnlyHere>),
+    /// With these files and changes, which the question has shown.
+    Close(At, Vec<OnlyHere>, Vec<String>),
     /// Which program's output to keep reading.
     ShowLog(Option<At>),
 }
@@ -657,7 +808,12 @@ pub struct Leaving {
     pub target: Removable,
     /// What goes with it and wasn't sent.
     pub files: Vec<OnlyHere>,
+    /// What is changed in the folder and wasn't sent, each with its size. It is discarded.
+    pub changes: Vec<(Change, u64)>,
 }
+
+/// A file and its size. Without one it was removed already.
+pub type Going = (String, Option<u64>);
 
 /// The question before something is removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -665,7 +821,7 @@ pub struct Removal {
     pub heading: String,
     pub text: String,
     /// What goes with it and wasn't sent, the largest first, below why that is.
-    pub lists: Vec<(String, Vec<(String, u64)>)>,
+    pub lists: Vec<(String, Vec<Going>)>,
     pub button: &'static str,
 }
 
@@ -674,7 +830,10 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
     let (heading, text, button) = match &leaving.target {
         Removable::Folder(at) => (
             format!("Remove the folder of “{}”?", at.branch),
-            "Everything you changed was sent, so that stays in the repository. The branch can be opened again.".to_owned(),
+            match leaving.changes.is_empty() && leaving.files.iter().all(|f| f.aside.is_none()) {
+                true => "Everything you changed was sent, so that stays in the repository. The branch can be opened again.".to_owned(),
+                false => "What you have sent stays in the repository. The branch can be opened again.".to_owned(),
+            },
             "Remove folder",
         ),
         Removable::Project(name) => {
@@ -696,17 +855,23 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
     };
     let aside = {
         let files = leaving.files.iter().filter(|file| file.aside.is_some());
-        let files: Vec<_> = files.map(|file| (name(file), file.size)).collect();
-        let why =
-            "This was set aside or discarded and never sent. It goes too, and is nowhere else.";
+        let files: Vec<_> = files.map(|file| (name(file), Some(file.size))).collect();
+        let why = match leaving.target {
+            Removable::Folder(_) => {
+                "This was set aside and never sent. It goes too, and is nowhere else."
+            }
+            Removable::Project(_) => {
+                "This was set aside or discarded and never sent. It goes too, and is nowhere else."
+            }
+        };
         (!files.is_empty()).then(|| (why.to_owned(), files))
     };
     let list = |repository: bool| {
         let files = leaving.files.iter().filter(|file| file.aside.is_none());
         let files = files.filter(|file| file.repository == repository);
-        let mut files: Vec<_> = files.map(|file| (name(file), file.size)).collect();
+        let mut files: Vec<_> = files.map(|file| (name(file), Some(file.size))).collect();
         files.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-        let size = model::bytes(files.iter().map(|(_, size)| size).sum());
+        let size = model::bytes(files.iter().filter_map(|(_, size)| *size).sum());
         let why = match (files.len(), repository) {
             (0, _) => return None,
             (1, false) => "This was never sent, because the repository leaves it out, and it goes too. Is there something in it that you still need?".to_owned(),
@@ -716,10 +881,27 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
         };
         Some((why, files))
     };
+    let changes = {
+        let files = leaving.changes.iter();
+        let files = files.map(|(change, size)| {
+            let is_there = change.kind != ChangeKind::Removed;
+            (change.path.clone(), is_there.then_some(*size))
+        });
+        let files: Vec<_> = files.collect();
+        let why = match files.len() {
+            1 => {
+                "This change wasn't sent, and is discarded. If you open the branch again within 14 days, you can bring it back from its menu."
+            }
+            _ => {
+                "These changes weren't sent, and are discarded. If you open the branch again within 14 days, you can bring them back from its menu."
+            }
+        };
+        (!files.is_empty()).then(|| (why.to_owned(), files))
+    };
     Removal {
         heading,
         text,
-        lists: [list(false), list(true), aside]
+        lists: [changes, aside, list(false), list(true)]
             .into_iter()
             .flatten()
             .collect(),
@@ -803,8 +985,35 @@ pub fn explain(text: &str, decision: Option<&Decision>) -> String {
                 named.collect::<Vec<_>>().join(", ")
             )
         }
+        // Core names the files, and then its option for a terminal.
+        Some(Decision::SendAside(_)) => {
+            let named = text.split(" Git keeps them").next().unwrap_or(text);
+            format!("{named} Everybody who gets this repository gets them, for ever.")
+        }
         None => text.to_owned(),
     }
+}
+
+/// `lantern.tscn`, or how many there are.
+pub fn files_text(files: &[Change]) -> String {
+    match files {
+        [one] => one.path.clone(),
+        files => count(files.len(), "file"),
+    }
+}
+
+/// What became of the person's work, where the folder started again without it.
+pub fn left_text(left: &Left) -> String {
+    let lost = match (&left.side, left.aside) {
+        (Some(side), true) => {
+            format!("what you have sent is on {side}, and what you hadn't sent is set aside below.")
+        }
+        (Some(side), false) => format!("what you have sent is on {side}."),
+        (None, _) => "all of it is set aside below.".into(),
+    };
+    format!(
+        "What you changed and what is new don't go together, so the folder has only what is new. Nothing is lost: {lost}"
+    )
 }
 
 /// What core says, with the lines apart that it wants in a terminal.
@@ -1004,7 +1213,7 @@ mod tests {
         says(&new, Some(&branch), true, "Brings in 3 new commits first");
         says(&unknown, Some(&branch), true, "from the repository first");
 
-        // What isn't sent is only in the way of something new.
+        // What isn't sent keeps nothing out, and is said only if something new comes in.
         let change = |branch: &mut Branch, what: &dyn Fn(&mut Worktree)| {
             what(&mut branch.here.as_mut().unwrap().tree);
         };
@@ -1015,25 +1224,40 @@ mod tests {
             }];
         });
         says(&has, Some(&branch), true, "Already in its folder");
-        says(
-            &new,
-            Some(&branch),
-            false,
-            "Send your changes first, then this brings in 3 new",
-        );
-        says(&unknown, Some(&branch), false, "Send your changes first");
-        assert!(press(&new, Some(&branch)).older_opens);
+        let one = "1 changed file is set aside first. You can bring it back.";
+        says(&new, Some(&branch), true, one);
+        says(&unknown, Some(&branch), true, one);
+        change(&mut branch, &|tree| {
+            let mut other = tree.changed[0].clone();
+            other.path = "b.txt".into();
+            tree.changed.push(other);
+        });
+        let both = "2 changed files are set aside first. You can bring them back.";
+        says(&new, Some(&branch), true, both);
+        // A commit that wasn't sent comes along if it can, and nobody knows that before.
+        change(&mut branch, &|tree| tree.unsent_work = 1);
+        says(&new, Some(&branch), true, both);
         change(&mut branch, &|tree| tree.running = true);
         says(&has, Some(&branch), false, "It is open.");
         says(&new, Some(&branch), false, "Close the editor first");
-        assert!(!press(&new, Some(&branch)).older_opens);
 
         change(&mut branch, &|tree| {
             (tree.running, tree.rewritten, tree.own) = (false, true, 1);
+            (tree.side, tree.unsent_work) = (Some("rampe/look/1".into()), 0);
             tree.changed.clear();
         });
-        says(&new, Some(&branch), false, "below");
+        // The folder starts again with it, and what was sent stays where it is.
+        says(&new, Some(&branch), true, "stays on rampe/look/1");
         says(&has, Some(&branch), true, "Already in its folder");
+        change(&mut branch, &|tree| tree.unsent_work = 1);
+        let unsent = "What you haven't sent is set aside first. You can bring it back.";
+        says(&new, Some(&branch), true, unsent);
+        let again = |branch: &Branch| branch.here.as_ref().unwrap().starting_again();
+        let (text, sets_aside) = again(&branch);
+        assert!(sets_aside && text.contains(unsent), "{text}");
+        assert!(text.contains("stays on rampe/look/1"), "{text}");
+        change(&mut branch, &|tree| tree.unsent_work = 0);
+        assert!(!again(&branch).1);
         change(&mut branch, &|tree| tree.rewritten = false);
         for problem in [Problem::Conflict { files: Vec::new() }, Problem::Rewritten] {
             branch.problem = Some(problem);
@@ -1078,15 +1302,22 @@ mod tests {
             aside: None,
         };
         let ask = |target: &Removable, files: &[OnlyHere]| {
-            let (target, files) = (target.clone(), files.to_vec());
-            removal(&Leaving { target, files }, 2)
+            let leaving = Leaving {
+                target: target.clone(),
+                files: files.to_vec(),
+                changes: Vec::new(),
+            };
+            removal(&leaving, 2)
         };
         let folder = Removable::Folder(At::new(&name, "look"));
         let found = ask(&folder, &[]);
         assert_eq!(found.lists, []);
         let files = [one("a.txt", 0), one("out/", 1_500_000_000)];
         let found = ask(&folder, &files);
-        let wanted = [("out/".to_owned(), 1_500_000_000), ("a.txt".into(), 0)];
+        let wanted = [
+            ("out/".to_owned(), Some(1_500_000_000)),
+            ("a.txt".into(), Some(0)),
+        ];
         assert_eq!(found.lists.len(), 1);
         assert_eq!(found.lists[0].1, wanted);
         assert!(found.lists[0].0.contains("1.5 GB in all"));
@@ -1110,12 +1341,49 @@ mod tests {
         };
         let found = ask(&folder, &[aside, files[0].clone()]);
         assert_eq!(found.lists.len(), 2);
-        assert!(found.lists[1].0.starts_with("This was set aside"));
-        assert_eq!(found.lists[1].1, [("look.txt".to_owned(), 7)]);
+        // What the person made comes before what a program has left there.
+        assert!(found.lists[0].0.starts_with("This was set aside and"));
+        assert_eq!(found.lists[0].1, [("look.txt".to_owned(), Some(7))]);
+        assert!(!found.text.contains("Everything you changed was sent"));
+        let change = Change {
+            path: "b.txt".into(),
+            kind: ChangeKind::Added,
+        };
+        let gone = Change {
+            path: "c.txt".into(),
+            kind: ChangeKind::Removed,
+        };
+        let leaving = Leaving {
+            target: folder.clone(),
+            files: files.to_vec(),
+            changes: vec![(change, 5), (gone, 0)],
+        };
+        let found = removal(&leaving, 1);
+        assert_eq!(found.lists.len(), 2);
+        assert_eq!(
+            found.lists[0].1,
+            [("b.txt".to_owned(), Some(5)), ("c.txt".to_owned(), None)]
+        );
+        assert!(found.lists[0].0.contains("within 14 days"));
+        assert!(!found.text.contains("Everything you changed was sent"));
         let project = Removable::Project(name);
         let found = ask(&project, &files);
         assert!(found.text.contains("the folders of its 2 branches"));
         assert_eq!(found.lists[0].1[1].0, "look: a.txt");
+    }
+
+    #[test]
+    fn what_became_of_work_that_didnt_fit_is_said_with_where_it_is() {
+        let left = |side: Option<&str>, aside| {
+            let side = side.map(str::to_owned);
+            left_text(&Left { side, aside })
+        };
+        let sent = left(Some("rampe/look/1"), false);
+        assert!(sent.contains("is on rampe/look/1") && !sent.contains("set aside"));
+        let both = left(Some("rampe/look/1"), true);
+        assert!(both.contains("is on rampe/look/1") && both.contains("set aside below"));
+        let nothing = left(None, true);
+        assert!(!nothing.contains("have sent") && nothing.contains("all of it is set aside"));
     }
 
     #[test]

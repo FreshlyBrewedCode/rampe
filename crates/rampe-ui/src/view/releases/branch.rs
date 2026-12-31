@@ -39,16 +39,11 @@ impl Launcher {
         let branch = self.data.branch_of(release);
         let at = stand.and_then(|stand| stand.at.clone());
         let label = stand.map_or_else(|| "Open".to_owned(), |stand| projects.label(stand));
-        let Press {
-            text,
-            ready,
-            older_opens,
-        } = match stand {
+        let Press { text, ready } = match stand {
             Some(stand) => press(stand, branch),
             None => Press {
                 text: "Looking at the projects on this computer.".into(),
                 ready: false,
-                older_opens: false,
             },
         };
         let work = branch.and_then(|branch| branch.work.as_ref());
@@ -85,7 +80,16 @@ impl Launcher {
             Some(Work::Sending | Work::Getting) => String::new(),
             Some(_) => branch.and_then(Branch::doing).unwrap_or_default(),
             None if needs_a_file && ready => {
-                "It needs a file that no release has yet. Opening it again looks for one.".into()
+                // The press does all of it again, also the first part.
+                let first = branch.and_then(|branch| branch.here.as_ref());
+                let first = first.filter(|_| !stand.is_some_and(Stand::is_in_folder));
+                let first = first.and_then(|here| here.set_aside_first(false));
+                let again =
+                    "It needs a file that no release has yet. Opening it again looks for one.";
+                match first {
+                    Some(first) => format!("{again} {first}"),
+                    None => again.into(),
+                }
             }
             None => text,
         };
@@ -115,11 +119,6 @@ impl Launcher {
                         .child(status("branch-state", text, cx).flex_1().min_w_0()),
                 )
             })
-            .children(
-                older_opens
-                    .then(|| self.older_release(release, cx))
-                    .flatten(),
-            )
             .children(remarks)
             .children(below)
     }
@@ -296,7 +295,7 @@ impl Launcher {
                     }
                     (true, Some(branch), Some(at)) if !branch.is_stuck() => {
                         let button = Button::new("again").outline().label("Start again…");
-                        let button = button.disabled(busy || branch.is_unsent());
+                        let button = button.disabled(busy);
                         Some(button.on_click(cx.listener(move |this, _, window, cx| {
                             this.start_again(at.clone(), window, cx);
                         })))
@@ -348,10 +347,16 @@ impl Launcher {
         }
         self.forget_log();
         self.turn_to_app(window, cx);
+        // What is in its folder already needs no room.
+        let words = match stand.is_in_folder() {
+            true => String::new(),
+            false => self.words_to_set_aside(&at),
+        };
         self.do_project(Do::OpenRelease {
             release: id.clone(),
             at,
             anyway,
+            words,
         });
     }
 
@@ -360,15 +365,6 @@ impl Launcher {
         let newer = self.data.newer(release)?;
         let text = "There is a newer release of this branch:";
         Some(way_to("newer-release", text, newer, cx))
-    }
-
-    /// The way to the release that the folder is at, while this one has to wait.
-    fn older_release(&self, release: &Release, cx: &mut Context<Self>) -> Option<Div> {
-        let here = self.data.branch_of(release)?.here.as_ref()?;
-        let older = self.data.release(&here.tree.release.as_ref()?.name)?;
-        let opens = self.data.stand(&older.id).is_some_and(|s| s.is_in_folder());
-        let text = "The one in the folder still opens as it is:";
-        (opens && older.id != release.id).then(|| way_to("older-release", text, older, cx))
     }
 
     /// Whether the page is the one of a release from this address that has no project yet.

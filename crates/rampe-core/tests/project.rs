@@ -789,3 +789,56 @@ fn an_empty_name_does_not_mean_everything() {
         .unwrap();
     assert_eq!(aside.files.len(), 1);
 }
+
+/// Somebody who wants to be rid of a folder is asked once, about everything in it.
+#[test]
+fn what_goes_with_a_folder_is_known_before_its_changes_are_discarded() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(scene.path("agent/.gitignore"), "*.cache\n").unwrap();
+    scene.push("Ignore some");
+    let projects = &scene.projects;
+    let get = projects.get_new(&id(), "main", Getting::default(), patience());
+    get.unwrap();
+    fs::write(dir.join("one.cache"), "1").unwrap();
+    fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    assert!(
+        projects
+            .before_closing(&id(), Some("main"), patience())
+            .is_err()
+    );
+    let look = || projects.before_discarding_and_closing(&id(), "main", patience());
+    let seen = look().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "one.cache");
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine\n");
+    let close = || projects.close(&id(), "main", Agreed::To(&seen), patience());
+    assert_eq!(
+        close().unwrap_err().kind,
+        Kind::Busy,
+        "they are still there"
+    );
+    let setting = SettingAside {
+        discard: true,
+        ..SettingAside::default()
+    };
+    let aside = projects.set_aside(&id(), "main", setting, patience());
+    assert_eq!(close().unwrap().ignored, ["one.cache"]);
+    // What was discarded outlives the folder.
+    let left = projects.asides(&id(), patience()).unwrap();
+    assert_eq!(left, [aside.unwrap().unwrap()]);
+    scene.make();
+    projects
+        .bring_back(&id(), "main", Some(&left[0].id), patience())
+        .unwrap();
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine\n");
+
+    // A commit that was never sent is another matter: nothing here would keep it.
+    git(&dir, &["commit", "--quiet", "--all", "-m", "Mine"]);
+    let error = look().unwrap_err();
+    assert_eq!(error.kind, Kind::Busy);
+    assert!(
+        error.message.contains("a commit in it was never sent"),
+        "{error}"
+    );
+}

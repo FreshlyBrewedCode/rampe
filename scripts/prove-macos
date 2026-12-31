@@ -321,8 +321,40 @@ check "putting both together is nothing to send" moss_is '["unsent_work"]' 0
 sleep 2; shot branch-next-open
 touch "$moss/.closed"
 check "and it ends" eventually moss_is '["running"]' False
+# Now something that nobody has sent is in the way. The places of the buttons are the ones that the
+# test `the_places_that_the_mac_run_clicks_are_the_buttons` finds on the same way.
+fern_is() { [ "$(cat "$moss/fern.txt")" = "$1" ]; }
+echo huge >"$moss/fern.txt"
+check "a change that isn't sent is seen" eventually moss_is '["changed"].__len__()' 1
+echo sharp >"$yard/agent/nettle.txt"; push "Nettle"
+three=$(publish "Nettles behind the ferns")
+sleep 2; open "$(link garden "$three")"; sleep 5; shot branch-aside-before
+click 395 200
+check "the one after that opens with one press all the same" eventually is_opened "$three"
+check "its program runs" moss_is '["running"]' True
+check "with what is new" [ "$(cat "$moss/nettle.txt")" = sharp ]
+check "the change is out of the folder" fern_is tall
+check "and set aside" moss_is '["aside"].__len__()' 1
+sleep 2; shot branch-aside-open
+touch "$moss/.closed"
+check "it ends too" eventually moss_is '["running"]' False
+sleep 3; shot branch-aside
+click 380 390
+check "one press brings the change back" eventually fern_is huge
+check "and nothing is set aside any more" eventually moss_is '["aside"].__len__()' 0
+sleep 3; shot branch-aside-back
+click 930 318
+check "a file is discarded" eventually fern_is tall
+check "and nothing looks changed" eventually moss_is '["changed"]' "[]"
+sleep 3; shot branch-discarded
+click 493 283
+check "Undo brings it back" eventually fern_is huge
+sleep 3; shot branch-undone
+check "a folder with a change isn't removed" eval '! "$bin" project close garden moss'
+check "it is discarded with the command too" "$bin" project discard garden moss
 check "its folder is removed" "$bin" project close garden moss
-check "the project is removed" "$bin" project remove garden
+check "the project isn't removed as long as something is discarded only here" eval '! "$bin" project remove garden'
+check "with a yes to that it is" "$bin" project remove garden --yes
 key 'keystroke "1" using command down'
 echo "that took $((SECONDS - began)) seconds"
 

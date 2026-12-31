@@ -258,6 +258,14 @@ impl Desk {
             release: release.clone(),
             at: at(branch),
             anyway: false,
+            words: String::new(),
+        });
+    }
+
+    pub fn get(&self, branch: &str) {
+        self.project(Do::Get {
+            at: at(branch),
+            words: String::new(),
         });
     }
 
@@ -290,7 +298,9 @@ impl Desk {
     #[track_caller]
     pub fn close_folder(&mut self, branch: &str) -> Snapshot {
         let leaving = self.asked(&Removable::Folder(at(branch)));
-        self.project(Do::Close(at(branch), leaving.files));
+        let changes = leaving.changes.into_iter();
+        let changes = changes.map(|(file, _)| file.path).collect();
+        self.project(Do::Close(at(branch), leaving.files, changes));
         // If the repository doesn't have the branch either, nothing is left of it.
         self.until("the folder is gone", |d| {
             self::branch(d, branch).is_none_or(|b| b.here.is_none() && b.work.is_none())

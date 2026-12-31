@@ -515,7 +515,7 @@ What happens to the folder:
 
 ### Changes that are set aside
 
-*Built* in core and on the command line. The window doesn't have it yet.
+*Built*, also [in the window](ui.md#changes-that-are-in-the-way).
 
 Changes that weren't sent don't have to be in the way. `project set-aside` takes them out of the folder and keeps them, all or only some files. The folder is then as its last commit has it, and what git ignores stays. `project discard` does the same with a mark: Rampe forgets them once they have been too old, after 14 days, for one more day.
 
@@ -542,7 +542,7 @@ Changes that weren't sent don't have to be in the way. `project set-aside` takes
 
 **Sending it as it is** puts it on a side branch of its own, with the next free number and by the same rule as every push. Something that was discarded is sent only by its id. The folder and its side branch stay. The commit goes on from where the changes were made, has the person's name, and says when they were set aside. The folder can send to a lower number later. So its time is that of sending, not that of setting aside, and an agent that lists side branches by `-committerdate`, [as it is told to](cli.md#open-a-branch-and-send-changes-back), finds what came last at the top. The folder doesn't get another number for that.
 
-**Nothing goes quietly.** `close` and `remove` list what is set aside with everything else that is nowhere else, and want the same yes. What was discarded isn't asked about in `close`, because it stays in the clone until its 14 days are over and can come back into a new folder. `remove` lists it, because the clone goes.
+**Nothing goes quietly.** `close` and `remove` list what is set aside with everything else that is nowhere else, and want the same yes. What was discarded isn't asked about in `close`, because it stays in the clone until its 14 days are over and can come back into a new folder. `remove` lists it, because the clone goes. The window asks once about a folder with changes and all the rest: `Projects::before_discarding_and_closing` says what goes besides the changes, and after the yes they are discarded and the folder is closed. If something was changed after the question, or closing fails, the changes come back into the folder.
 
 **An older Rampe** doesn't know about any of it. It ignores what is set aside and works with the clone as before. Three things to know if somebody goes back to one:
 
