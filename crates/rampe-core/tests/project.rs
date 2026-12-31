@@ -11,11 +11,13 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use jiff::SignedDuration;
 use rampe_core::error::Kind;
 use rampe_core::login::SearchPath;
 use rampe_core::model::{Id, Target};
 use rampe_core::project::{
-    Address, Agreed, Got, Offered, Opening, Pace, Patience, Projects, Sending, Watched, Watcher,
+    Address, Agreed, Getting, Got, KEPT_FOR, Offered, Opening, Pace, Patience, Projects, Sending,
+    SettingAside, Watched, Watcher,
 };
 use rampe_core::store::Store;
 
@@ -436,7 +438,11 @@ fn a_file_without_the_last_changes_goes_by_itself_too() {
     let dir = scene.make();
     fs::write(scene.path("agent/a.txt"), "theirs\n").unwrap();
     scene.push("Theirs");
-    let got = scene.projects.get_new(&id(), "main", patience()).unwrap();
+    let got = scene
+        .projects
+        .get_new(&id(), "main", Getting::default(), patience())
+        .unwrap()
+        .got;
     assert_eq!(got, Got::Moved);
     scene.projects.set_auto(&id(), true, patience()).unwrap();
     let mut watcher = Watcher::new(Pace {
@@ -457,7 +463,10 @@ fn only_what_somebody_has_agreed_to_goes() {
     let dir = scene.make();
     fs::write(scene.path("agent/.gitignore"), "*.cache\n").unwrap();
     scene.push("Ignore some");
-    scene.projects.get_new(&id(), "main", patience()).unwrap();
+    scene
+        .projects
+        .get_new(&id(), "main", Getting::default(), patience())
+        .unwrap();
     let before = |branch| scene.projects.before_closing(&id(), branch, patience());
     assert_eq!(before(Some("main")).unwrap(), []);
     fs::write(dir.join("one.cache"), "1").unwrap();
@@ -593,7 +602,13 @@ fn a_page_can_say_what_is_new_and_when_something_went_out() {
     let agent = |subject: &str| ("Agent".to_owned(), subject.to_owned());
     assert_eq!(new(), [agent("Three"), agent("Two | with a bar")]);
     assert_eq!(status().new, 3);
-    let get = || scene.projects.get_new(&id(), "main", patience()).unwrap();
+    let get = || {
+        scene
+            .projects
+            .get_new(&id(), "main", Getting::default(), patience())
+            .unwrap()
+            .got
+    };
     assert_eq!(get(), Got::Merged);
     assert_eq!(new(), []);
 }
@@ -629,4 +644,148 @@ fn words_are_kept_beside_the_folder_and_go_with_it() {
         .close(&id(), "main", Agreed::To(&[]), patience())
         .unwrap();
     assert_eq!(projects.draft(&id(), "main").unwrap(), None);
+}
+
+/// The window looks each second and a half, so nothing is asked twice.
+#[test]
+fn a_look_knows_what_is_set_aside_without_asking_again() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    let log = scene.path("log");
+    let script = format!(
+        "echo \" $* \" >> '{}'; exec \"$REAL\" \"$@\"",
+        log.display()
+    );
+    let path = search_path(scene.dir.path(), Some(&script));
+    let projects = Projects::new(Store::open(&scene.path("store")).unwrap(), path);
+    let mut watcher = Watcher::new(pace(None));
+    let mut look = || {
+        let _ = fs::remove_file(&log);
+        let seen = watcher.look(&projects, &GO_ON).unwrap().remove(0);
+        let calls = fs::read_to_string(&log).unwrap().lines().count();
+        (seen.worktrees[0].worktree.clone(), calls)
+    };
+    look();
+    let (tree, before) = look();
+    assert_eq!(tree.aside, []);
+    let set_aside = |text: &str, setting: SettingAside<'_>| {
+        fs::write(dir.join("a.txt"), text).unwrap();
+        let aside = projects.set_aside(&id(), "main", setting, patience());
+        aside.unwrap().unwrap()
+    };
+    let words = Some("For later");
+    let one = set_aside(
+        "one\n",
+        SettingAside {
+            words,
+            ..SettingAside::default()
+        },
+    );
+    let two = set_aside(
+        "two\n",
+        SettingAside {
+            discard: true,
+            ..SettingAside::default()
+        },
+    );
+    assert_eq!((&one.words, one.until()), (&Some("For later".into()), None));
+    let until = two.discarded.unwrap() + SignedDuration::try_from(KEPT_FOR).unwrap();
+    assert_eq!(two.until(), Some(until));
+    let all = [two.clone(), one.clone()];
+    assert_eq!(look().0.aside, all);
+    let (tree, after) = look();
+    assert_eq!((&tree.aside[..], after), (&all[..], before));
+    assert_eq!(projects.asides(&id(), patience()).unwrap(), all);
+    assert_eq!(
+        projects.status(&id(), "main", patience()).unwrap().aside,
+        all
+    );
+
+    // Two weeks later nobody has to work on the folder for it to go.
+    let clone = scene.path("store/projects/game/repository");
+    let message = git(&clone, &["log", "-1", "--format=%B", &two.commit]);
+    let then = two.discarded.unwrap() - SignedDuration::from_hours(15 * 24);
+    let message = message.replace(&two.discarded.unwrap().to_string(), &then.to_string());
+    let files = format!("{}^{{tree}}", two.commit);
+    let args = ["commit-tree", "-p", &two.base, "-m", &message, &files];
+    let old = git(&clone, &args);
+    let name = format!("refs/rampe/aside/{}", two.id);
+    git(&clone, &["update-ref", &name, &old]);
+    // What isn't from Rampe is no trouble either.
+    git(&clone, &["update-ref", "refs/rampe/aside/other", &two.base]);
+    // Unless its clock is wrong. So it takes a second look, a day later.
+    let looks = scene.path("store/projects/game/aside-old.json");
+    assert_eq!(look().0.aside.len(), 2);
+    let first = fs::read_to_string(&looks).unwrap();
+    assert_eq!(look().0.aside.len(), 2);
+    assert_eq!(fs::read_to_string(&looks).unwrap(), first);
+    let then = jiff::Timestamp::now() - SignedDuration::from_hours(25);
+    fs::write(&looks, format!("{{\"{}\": \"{then}\"}}", two.id)).unwrap();
+    assert_eq!(look().0.aside, [one]);
+    assert!(!looks.exists());
+    let left = ["for-each-ref", "--format=%(refname)", &name];
+    assert_eq!(git(&clone, &left), "");
+}
+
+/// Whoever says yes to something says it to that, and not to what comes later.
+#[test]
+fn only_the_aside_that_somebody_has_seen_goes() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    let projects = &scene.projects;
+    let set_aside = |text: &str| {
+        fs::write(dir.join("a.txt"), text).unwrap();
+        let setting = SettingAside::default();
+        let aside = projects.set_aside(&id(), "main", setting, patience());
+        aside.unwrap().unwrap()
+    };
+    let one = set_aside("one\n");
+    let seen = projects.before_closing(&id(), Some("main"), patience());
+    let seen = seen.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((&seen[0].aside, &*seen[0].path), (&Some(one.id), "a.txt"));
+    set_aside("two\n");
+    let agreed = Agreed::To(&seen);
+    for error in [
+        projects
+            .close(&id(), "main", agreed, patience())
+            .unwrap_err(),
+        projects.remove(&id(), agreed, patience()).unwrap_err(),
+    ] {
+        assert_eq!(error.kind, Kind::Busy);
+        assert!(error.message.contains("nobody has agreed to"), "{error}");
+    }
+    assert!(dir.join("a.txt").exists());
+    let seen = projects.before_closing(&id(), None, patience()).unwrap();
+    let closed = projects.close(&id(), "main", Agreed::To(&seen), patience());
+    assert_eq!(closed.unwrap().aside.len(), 2);
+}
+
+/// Everything goes only if somebody names nothing or the folder itself.
+#[test]
+fn an_empty_name_does_not_mean_everything() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    let set_aside = |paths: &[PathBuf], discard: bool| {
+        let setting = SettingAside {
+            paths: Some(paths),
+            discard,
+            ..SettingAside::default()
+        };
+        scene.projects.set_aside(&id(), "main", setting, patience())
+    };
+    for discard in [false, true] {
+        for paths in [&[""][..], &["a.txt", ""]] {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            let refused = set_aside(&paths, discard).unwrap_err();
+            assert_eq!(refused.kind, Kind::Invalid, "{refused}");
+            assert!(refused.message.contains("is empty"), "{refused}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine\n");
+    }
+    let aside = set_aside(std::slice::from_ref(&dir), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(aside.files.len(), 1);
 }

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
+use crate::project::Aside;
 use crate::store::ReleaseRef;
 use crate::token::Mark;
 
@@ -77,6 +78,7 @@ pub struct Error {
     pub(crate) login: Option<Login>,
     pub(crate) token_trouble: Option<TokenTrouble>,
     pub(crate) misfit: Option<Box<Misfit>>,
+    pub(crate) aside: Option<Box<Aside>>,
 }
 
 /// Why a branch could not be opened with the files of any release, for whoever asks whether to do
@@ -134,6 +136,7 @@ impl Error {
             login: None,
             token_trouble: None,
             misfit: None,
+            aside: None,
         }
     }
 
@@ -151,6 +154,12 @@ impl Error {
 
     pub fn misfit(&self) -> Option<&Misfit> {
         self.misfit.as_deref()
+    }
+
+    /// Changes of the person's that are not in their folder any more although something didn't
+    /// work: they were set aside for it, now or by an earlier try. One line of the message is [`aside_text`](crate::project::aside_text) about them.
+    pub fn aside(&self) -> Option<&Aside> {
+        self.aside.as_deref()
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

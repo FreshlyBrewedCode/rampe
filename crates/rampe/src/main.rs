@@ -383,7 +383,12 @@ fn main() -> ExitCode {
                 eprintln!("error: {}", output::printable(&message));
             }
             let error = json!({"error": {"kind": e.kind.name(), "message": e.message}});
-            (Output::new(error, String::new()), exit_code(e.kind))
+            let output = Output::new(error, String::new());
+            let output = match e.aside() {
+                Some(aside) => output.and("set_aside", aside),
+                None => output,
+            };
+            (output, exit_code(e.kind))
         }
     };
     let text = if json {

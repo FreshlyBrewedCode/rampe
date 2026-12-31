@@ -17,6 +17,7 @@
 //!   `running`.
 
 mod address;
+mod aside;
 mod closing;
 mod draft;
 mod files;
@@ -51,9 +52,10 @@ use crate::model::{Id, is_commit};
 use crate::store::{ReleaseRef, Store};
 
 pub use address::Address;
+pub use aside::{Aside, BroughtBack, KEPT_FOR, SentAside, SettingAside, aside_text};
 pub use closing::{Agreed, Closed, OnlyHere, described, going_text};
 pub use files::{Fit, Placed};
-pub use get::{Again, Got};
+pub use get::{Again, Getting, Got, Gotten};
 pub use git::Patience;
 pub use news::NewCommit;
 pub use open::{HowToOpen, Offered, Opened, Opening};
@@ -74,6 +76,12 @@ const HEADS: &str = "refs/heads/";
 
 /// What of each side branch was sent, by its name. No other program looks there.
 const SENT: &str = "refs/rampe/sent/";
+
+/// What was set aside, by its id. It is in the clone alone, and this is all that keeps it there.
+const ASIDE: &str = "refs/rampe/aside/";
+
+/// What is being brought back, by the directory that has what is known of the worktree.
+const CHANGING: &str = "refs/rampe/changing/";
 
 /// How the clone is set up besides where it comes from. Git would tidy up in the background, while
 /// somebody works in the same clone, and version 2.54.0 loses commits that way.
@@ -188,6 +196,7 @@ struct Refs {
     remote: BTreeMap<String, String>,
     local: BTreeMap<String, String>,
     sent: BTreeMap<String, String>,
+    aside: BTreeMap<String, String>,
 }
 
 impl Refs {
@@ -581,8 +590,9 @@ impl Projects {
             .ok_or_else(|| Error::not_found(format!("`{branch}` of `{name}` is not open here")))?;
         let refs = self.refs(name, patience)?;
         let releases = Known::read(self)?;
+        let asides = self.known_asides(name, &refs, &mut BTreeMap::new(), patience)?;
         tree::look(
-            self, &project, &record, &refs, &releases, &mut None, patience,
+            self, &project, &record, &refs, &releases, &asides, &mut None, patience,
         )
     }
 
@@ -595,9 +605,10 @@ impl Projects {
             true => Known::default(),
             false => Known::read(self)?,
         };
+        let asides = self.known_asides(name, &refs, &mut BTreeMap::new(), patience)?;
         let look = |record| {
             tree::look(
-                self, &project, record, &refs, &releases, &mut None, patience,
+                self, &project, record, &refs, &releases, &asides, &mut None, patience,
             )
         };
         records.iter().map(look).collect()
@@ -630,6 +641,7 @@ impl Projects {
             let all = tree.check_closable(patience)?;
             agreed.check(tree, &all)?;
         }
+        self.check_rest(name, agreed, patience)?;
         let shared = self.hold(name, &patience)?;
         if self.records(name)?.len() != trees.len() {
             return Err(busy());
@@ -749,7 +761,7 @@ fn fetch(call: &Call<'_>) -> Result<()> {
 
 fn refs(call: &Call<'_>) -> Result<Refs> {
     let format = "--format=%(objectname) %(symref) %(refname)";
-    let out = call.run(["for-each-ref", format, REMOTE, HEADS, SENT])?;
+    let out = call.run(["for-each-ref", format, REMOTE, HEADS, SENT, ASIDE])?;
     let out = out.or(Kind::Io, "list the branches")?;
     let mut refs = Refs::default();
     for line in out.split(|b| *b == b'\n') {
@@ -764,6 +776,8 @@ fn refs(call: &Call<'_>) -> Result<Refs> {
             refs.local.insert(name.to_owned(), commit.to_owned());
         } else if let Some(name) = name.strip_prefix(SENT) {
             refs.sent.insert(name.to_owned(), commit.to_owned());
+        } else if let Some(name) = name.strip_prefix(ASIDE) {
+            refs.aside.insert(name.to_owned(), commit.to_owned());
         }
     }
     Ok(refs)

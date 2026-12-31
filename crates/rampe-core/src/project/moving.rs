@@ -28,10 +28,11 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
 use crate::worktree::as_a_mac_reads;
 
+use super::aside::{Of, copy_index};
 use super::git::{Apart, Call, Patience, in_the_way, text};
 use super::names::Side;
 use super::swap::{self, Found, QUIET, found, put, trade, wait_until_quiet};
-use super::tree::{ChangeKind, Moving, State, Tree, admin_of, check_place, state};
+use super::tree::{ChangeKind, Changes, Moving, State, Tree, admin_of, check_place, state};
 use super::{busy, gone};
 
 /// Files that git gets in one command.
@@ -252,13 +253,30 @@ impl Tree<'_> {
     /// has seen that it has no changes. Nothing is changed if a file is in the way that git
     /// doesn't know, also an ignored one.
     pub fn go(&mut self, to: Moving, patience: Patience<'_>) -> Result<()> {
-        self.record.moving = Some(to);
+        self.record.moving = Some(to.clone());
         self.save()?;
-        self.go_on(true, patience).map(|_| ())
+        let named = match (&to.changes, &to.from) {
+            (Some(Changes::Aside { id, .. }), Some(from)) => self.name_aside(id, from, patience),
+            (Some(Changes::Back { .. }), _) => self.name_changing(&to.to, patience),
+            _ => Ok(()),
+        };
+        swap::at("named", self.dir());
+        let done = named.and_then(|()| self.go_on(true, patience).map(|_| ()));
+        // Whatever stopped it that early, nothing has changed in the folder. So the changes are
+        // there, and nowhere else.
+        if done.is_err() && to.changes.is_some() && self.record.moving.is_some() {
+            let has_plan = disk::is_there(&self.home.join(PLAN)).unwrap_or(true);
+            if !has_plan {
+                // If that doesn't work either, the next command does it.
+                let _ = self.call_off(&to, to.start(), patience);
+            }
+        }
+        done
     }
 
     /// Goes on where somebody was interrupted.
     pub fn settle(&mut self, patience: Patience<'_>) -> Result<()> {
+        self.forget_old(patience);
         if let Some(placing) = self.record.placing.take() {
             self.settle_file(placing)?;
             self.save()?;
@@ -273,7 +291,9 @@ impl Tree<'_> {
         // One that is new has nothing that anybody could take for something else.
         let is_known = |moving: &Moving| moving.from.is_some();
         let is_known = self.record.moving.as_ref().is_some_and(is_known);
+        let was_there = self.finished.is_some();
         self.arrived = self.go_on(false, patience)?.filter(|_| is_known);
+        self.resumed |= !was_there && self.finished.is_some();
         Ok(())
     }
 
@@ -295,7 +315,7 @@ impl Tree<'_> {
         let plan = self.read_plan(&moving)?;
         if let Some(trouble) = state.trouble(&self.record.branch, &self.home) {
             if is_new {
-                self.drop_note(&moving, None, patience)?;
+                self.call_off(&moving, None, patience)?;
             }
             return Err(Error::busy(format!("{}: {trouble}", self.dir().display())));
         }
@@ -305,14 +325,20 @@ impl Tree<'_> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         let tip = refs.local.get(&side.name());
         let head = state.commit.as_ref();
-        let has_arrived = head == Some(&moving.to) && here.as_ref() == Some(&side);
+        let stays = moving.stays();
+        let is_there = head == Some(&moving.to) && here.as_ref() == Some(&side);
+        let has_arrived = is_there && !stays;
         let is_before = head.is_some()
-            && head == moving.from.as_ref()
-            && here.is_some()
-            && (tip.is_none() || tip == head || tip == Some(&moving.to));
+            && head == moving.start()
+            && match stays {
+                true => here.as_ref() == Some(&side),
+                false => {
+                    here.is_some() && (tip.is_none() || tip == head || tip == Some(&moving.to))
+                }
+            };
         if !has_arrived && !is_before {
             if is_new {
-                self.drop_note(&moving, None, patience)?;
+                self.call_off(&moving, None, patience)?;
                 return Err(busy());
             }
             let has_begun = plan.is_some() || moving.from.is_none();
@@ -327,7 +353,7 @@ impl Tree<'_> {
                     Err(e) => {
                         self.clear_stage()?;
                         if moving.from.is_some() {
-                            self.drop_note(&moving, head, patience)?;
+                            self.call_off(&moving, head, patience)?;
                         }
                         return Err(e);
                     }
@@ -335,11 +361,11 @@ impl Tree<'_> {
             }
             None => {
                 // It had changed nothing.
-                self.drop_note(&moving, head, patience)?;
+                self.call_off(&moving, head, patience)?;
                 return Ok(None);
             }
         };
-        if plan.is_done && !has_arrived && self.has_an_old_one(&plan)? {
+        if plan.is_done && !has_arrived && !stays && self.has_an_old_one(&plan)? {
             // Somebody has used git to go somewhere else and back, and has the old files again.
             plan.is_done = false;
         }
@@ -349,7 +375,7 @@ impl Tree<'_> {
             stop: &still,
             ..patience
         };
-        let needs_git = !(has_arrived && moving.from.is_some());
+        let needs_git = !stays && !(has_arrived && moving.from.is_some());
         let tip = needs_git.then(|| tip.map_or("", String::as_str));
         let done = self.carry_out(&mut plan, &moving, &admin, &index, tip, patience);
         done.map_err(|e| {
@@ -362,13 +388,57 @@ impl Tree<'_> {
                 ),
             )
         })?;
-        if let Some(moving) = self.record.moving.take() {
-            self.record.number = moving.number;
-            self.got(moving.base);
+        if let (Some(Changes::Aside { left, .. }), Some(head)) = (&moving.changes, &moving.head)
+            && let Some(left) = left
+        {
+            self.leave_behind(left, head, patience)?;
         }
+        self.record.moving = None;
+        self.record.number = moving.number;
+        self.got(moving.base);
         self.save()?;
         self.clear_stage()?;
-        Ok(Some(plan.steps.len()))
+        if let Some(changes) = moving.changes {
+            self.clear_index()?;
+            if let Changes::Back { id } = &changes {
+                // Only now, because all of it is in the folder and on the disk. If this doesn't
+                // work, it is in both, and nothing is lost.
+                self.drop_aside(id, patience)?;
+                self.drop_changing(patience)?;
+            }
+            self.finished = Some(changes);
+        }
+        Ok((!stays).then_some(plan.steps.len()))
+    }
+
+    /// Drops a change that has changed nothing yet, also for somebody who has stopped it. What
+    /// would have been set aside is still in the folder.
+    fn call_off(
+        &mut self,
+        moving: &Moving,
+        head: Option<&String>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let still = AtomicBool::new(false);
+        let patience = Patience {
+            stop: &still,
+            ..patience
+        };
+        match &moving.changes {
+            None => {}
+            Some(Changes::Aside { id, .. }) => self.drop_aside(id, patience)?,
+            Some(Changes::Back { .. }) => self.drop_changing(patience)?,
+        }
+        self.drop_note(moving, head, patience)
+    }
+
+    /// What is done now that somebody had begun before, for whoever has asked for something else.
+    pub fn finished_text(&self) -> Option<String> {
+        let what = match self.finished.as_ref().filter(|_| self.resumed)? {
+            Changes::Aside { .. } => "setting your changes aside",
+            Changes::Back { .. } => "bringing your changes back",
+        };
+        Some(format!("{what} was interrupted before, and is done now"))
     }
 
     /// Notes that the worktree has this commit of the branch.
@@ -390,6 +460,7 @@ impl Tree<'_> {
             self.got(moving.base.clone());
         }
         self.save()?;
+        self.clear_index()?;
         self.clear_stage()
     }
 
@@ -407,7 +478,10 @@ impl Tree<'_> {
         let known = |kind: &ChangeKind| *kind != ChangeKind::Added;
         let changed = state.changed.iter().filter(|(_, kind)| known(kind));
         let changed: Vec<_> = changed.map(|(path, _)| path).collect();
-        if !changed.is_empty() {
+        // If nothing came from the branch, all of it is the person's. And what was set aside still
+        // is.
+        let stays = moving.stays();
+        if !changed.is_empty() && !stays {
             return Err(Error::busy(format!(
                 "getting the files of `{}` was interrupted, and somebody has used git in {} since. Rampe can't tell whose changes these are: {}. Commit them with git if they are yours, or take them back with `git restore`",
                 self.record.branch,
@@ -428,8 +502,11 @@ impl Tree<'_> {
         if let Some(here) = here {
             self.record.number = here.number();
         }
-        if has_begun {
+        if has_begun && !stays {
             self.record.half.push(moving.clone());
+        }
+        if let Some(Changes::Back { .. }) = &moving.changes {
+            self.drop_changing(patience)?;
         }
         self.drop_note(&moving, state.commit.as_ref(), patience)
     }
@@ -484,14 +561,14 @@ impl Tree<'_> {
         let now = admin.join("index");
         if moving.from.is_some() && now.exists() {
             // It knows which of the others have not changed.
-            fs::copy(&now, &index).at(&index)?;
+            copy_index(&now, &index)?;
         }
         let apart = Apart {
             admin,
             files: &files,
             index: Some(&index),
         };
-        let call = self.call(patience).apart(apart);
+        let call = self.call(patience).without_hooks().apart(apart);
         let from = self.before(moving, patience)?;
         for args in [
             &["read-tree", "--reset", &from][..],
@@ -506,6 +583,39 @@ impl Tree<'_> {
             // What git has just made for a new worktree.
             disk::sync_many(admin, &disk::tree(admin)?)?;
             disk::sync_many(self.dir(), &[self.dir().join(".git")])?;
+        }
+        Ok(())
+    }
+
+    /// Puts the `.gitattributes` of a commit next to its new files, those that aren't among them. Git
+    /// has written the files by these: their line ends, or what a filter such as that of LFS makes
+    /// of them. When it is asked about one of the files, it looks for them only in the directory.
+    /// `--attr-source` would do the same, but only since 2.41, and Apple's is older.
+    fn write_attributes(&self, commit: &str, patience: Patience<'_>) -> Result<()> {
+        let call = self.repository_call(patience);
+        let listed = call.run(["ls-tree", "-r", "-z", "--full-tree", commit])?;
+        let listed = listed.or(Kind::Io, "look for the rules of the files")?;
+        for line in listed.split(|b| *b == 0) {
+            // `<mode> blob <hash>`, a tab and the name.
+            let Some(at) = line.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let (about, name) = (&line[..at], Path::new(OsStr::from_bytes(&line[at + 1..])));
+            let is_file = about.starts_with(b"100");
+            if !is_file || name.file_name() != Some(OsStr::new(".gitattributes")) {
+                continue;
+            }
+            let path = self.new_files().join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            let about = text(about);
+            let hash = about.rsplit(' ').next().unwrap_or_default();
+            let rules = call.run(["cat-file", "blob", hash])?;
+            let rules = rules.or(Kind::Io, "read the rules of the files")?;
+            let parent = path.parent().unwrap_or(&path);
+            fs::create_dir_all(parent).at(parent)?;
+            fs::write(&path, rules).at(&path)?;
         }
         Ok(())
     }
@@ -556,6 +666,7 @@ impl Tree<'_> {
         let after = differing
             .iter()
             .filter_map(|file| Some((&file.name, file.after.as_ref()?)));
+        self.write_attributes(&moving.to, patience)?;
         let bad = not_as_in(&apart, &files, after, &moving.to)?;
         if !bad.is_empty() {
             return Err(Error::new(
@@ -567,7 +678,7 @@ impl Tree<'_> {
             ));
         }
         let mut steps = self.steps(&differing)?;
-        self.refuse_in_the_way(&steps)?;
+        self.refuse_in_the_way(&steps, moving)?;
         for step in &mut steps {
             if step.after.is_some() {
                 step.after = content_of(&files, &step.name)?;
@@ -585,7 +696,12 @@ impl Tree<'_> {
             let bad = not_as_in(&self.call(patience), self.dir(), before, from)?;
             // And all of it is as it was a moment ago.
             let state = state(&self.call(patience))?;
-            self.refuse_changes(&state)?;
+            match &moving.changes {
+                None => self.refuse_changes(&state)?,
+                Some(changes) => {
+                    self.refuse_newer(&state, from, changes, &differing, patience)?;
+                }
+            }
             if !bad.is_empty() {
                 return Err(Error::busy(format!(
                     "these files are not as they were committed, although git says nothing about that: {}. Somebody can have told it to overlook them, with `git update-index`",
@@ -602,6 +718,37 @@ impl Tree<'_> {
         self.write_plan(&plan)?;
         swap::at("planned", self.dir());
         Ok(plan)
+    }
+
+    /// Fails if the files of the person's aren't those any more that were put into a commit.
+    fn refuse_newer(
+        &self,
+        state: &State,
+        from: &str,
+        changes: &Changes,
+        differing: &[Differing],
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let some: Vec<_>;
+        let of = match changes {
+            Changes::Aside { all: false, .. } => {
+                let names: BTreeSet<&Path> = differing.iter().map(|f| f.name.path()).collect();
+                let changed = state.changed.iter();
+                some = changed
+                    .filter(|(path, _)| names.contains(path.as_path()))
+                    .cloned()
+                    .collect();
+                Of::Some(&some)
+            }
+            _ => Of::All,
+        };
+        if self.tree_of_files(state, of, false, patience)? == self.tree_of(from, patience)? {
+            return Ok(());
+        }
+        Err(Error::busy(format!(
+            "somebody has just changed something in {}, so nothing was done there. Try again",
+            self.dir().display()
+        )))
     }
 
     fn differing(&self, moving: &Moving, patience: Patience<'_>) -> Result<Vec<Differing>> {
@@ -661,7 +808,7 @@ impl Tree<'_> {
     }
 
     /// Fails if something is where a new file comes, and it isn't one that goes.
-    fn refuse_in_the_way(&self, steps: &[Step]) -> Result<()> {
+    fn refuse_in_the_way(&self, steps: &[Step], moving: &Moving) -> Result<()> {
         let goes = steps.iter().filter(|step| step.before.is_some());
         let goes: BTreeSet<&Path> = goes
             .map(|step| step.was.as_ref().unwrap_or(&step.name).path())
@@ -691,8 +838,12 @@ impl Tree<'_> {
         if found.is_empty() {
             return Ok(());
         }
+        let what = match moving.stays() {
+            true => "this brings",
+            false => "the new commits bring",
+        };
         Err(Error::busy(format!(
-            "the new commits bring files where others are that git ignores or doesn't know: {}. Nothing was changed. Move them somewhere else, and try again",
+            "{what} files where others are that git ignores or doesn't know: {}. Nothing was changed. Move them somewhere else, and try again",
             self.named(&found)
         )))
     }
@@ -749,12 +900,67 @@ impl Tree<'_> {
                 call.run(args)?.or(Kind::Io, "go to the new commit")?;
             }
         }
+        if moving.stays() {
+            self.finish_index(plan, moving, admin, index, patience)?;
+        }
         // Somebody can have had an old file open and still be at it.
         std::thread::sleep(QUIET);
         for (at, step) in plan.steps.iter().enumerate() {
             self.look_after(at, step, moving, &mut taken, patience)?;
         }
         self.sync_names(plan)
+    }
+
+    /// What git's index says once only files have changed. What the person has in it for other files
+    /// stays.
+    fn finish_index(
+        &self,
+        plan: &Plan,
+        moving: &Moving,
+        admin: &Path,
+        index: &IndexLock,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let mut new = self.stage().join("index");
+        match &moving.changes {
+            // The one that git has made with the files is what it has to be.
+            None | Some(Changes::Aside { all: true, .. }) => {}
+            Some(Changes::Aside { .. }) => {
+                new = self.stage().join("index of some");
+                copy_index(&admin.join("index"), &new)?;
+                let mut lines = Vec::new();
+                for file in self.differing(moving, patience)? {
+                    let nothing = || ("0".to_owned(), "0".repeat(moving.to.len()));
+                    let (mode, hash) = file.after.unwrap_or_else(nothing);
+                    lines.extend(format!("{mode} {hash}\t").into_bytes());
+                    lines.extend(&file.name.0);
+                    lines.push(0);
+                }
+                let call = self.call(patience).without_hooks().apart(Apart {
+                    admin,
+                    files: self.dir(),
+                    index: Some(&new),
+                });
+                let done = call.ask(["update-index", "-z", "--index-info"], lines)?;
+                done.or(Kind::Io, "write down which files it knows")?;
+            }
+            Some(Changes::Back { .. }) => {
+                new = self.stage().join("index of some");
+                let steps = plan.steps.iter();
+                let added = steps.filter(|step| step.before.is_none() && step.after.is_some());
+                let added: Vec<_> = added.map(|step| step.name.path()).collect();
+                if !self.track_ignored(&added, admin, &new, patience)? {
+                    return Ok(());
+                }
+            }
+        }
+        let call = self.call(patience).without_hooks().apart(Apart {
+            admin,
+            files: self.dir(),
+            index: Some(&new),
+        });
+        call.run(["update-index", "-q", "--refresh"])?;
+        index.replace(&new)
     }
 
     /// Whether a file is as it was before.
@@ -841,8 +1047,13 @@ impl Tree<'_> {
                         return Ok(());
                     }
                 }
+                // Somebody's own that can't be merged goes to where they find it, once the new one
+                // has its place. It is never missing in between, where the disk can trade them: a
+                // commit by hand would take that for a deletion.
                 Found::File(content) if content.starts_with("l:") => {
-                    self.set_aside(&here, step.name.path())?;
+                    if trade(&new, &here, &self.keep(at, taken))? {
+                        return Ok(());
+                    }
                 }
                 Found::File(content) => {
                     wait_until_quiet(&here);
@@ -860,7 +1071,11 @@ impl Tree<'_> {
                                 return Ok(());
                             }
                         }
-                        Merged::No => self.set_aside(&here, step.name.path())?,
+                        Merged::No => {
+                            if trade(&new, &here, &self.keep(at, taken))? {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 Found::Other => {

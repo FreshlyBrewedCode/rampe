@@ -1578,7 +1578,7 @@ fn what_a_person_does_after_an_interruption_is_theirs() {
     let output = scene.project(&["status", "game", "look"]).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        text.contains("would undo what the branch has changed"),
+        text.contains("these files of yours could not stay in the folder"),
         "{text}"
     );
     for (name, text) in [
@@ -3112,7 +3112,7 @@ impl Chance<'_> {
     }
 
     /// Gives a command while something happens at one of its points.
-    fn disturbed(&mut self, command: &str) {
+    fn disturbed(&mut self, command: &[&str]) {
         let scene = self.scene;
         let line = self.line("mine");
         let kill = "kill -9 $PPID";
@@ -3142,7 +3142,8 @@ impl Chance<'_> {
             "n=$(($(cat '{count}' 2>/dev/null) + 1)); echo $n > '{count}'\n\
              if test $n = {step}; then {what}; fi"
         ));
-        let mut command = scene.project(&[command, "game", "look"]);
+        let args = [&[command[0], "game", "look"], &command[1..]].concat();
+        let mut command = scene.project(&args);
         let output = command.env("RAMPE_TEST_HOOK", hook).output().unwrap();
         self.kills += usize::from(output.status.code().is_none());
         if fs::remove_file(scene.path("saved")).is_ok() {
@@ -3152,10 +3153,15 @@ impl Chance<'_> {
 
     /// Does what Rampe says until the command works.
     fn settle(&mut self, command: &str) {
+        self.settle_all(&[command]);
+    }
+
+    fn settle_all(&mut self, all: &[&str]) {
+        let command = all[0];
         let tree = self.scene.tree("look");
         let mut said = String::new();
         for _ in 0..12 {
-            let args = [command, "game", "look"];
+            let args = [&[command, "game", "look"], &all[1..]].concat();
             let output = self.scene.project(&args).arg("--json").output().unwrap();
             let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
             if output.status.success() {
@@ -3165,7 +3171,17 @@ impl Chance<'_> {
                 return;
             }
             said = answer["error"]["message"].to_string();
-            if answer["done"] == "conflict" || answer["done"] == "rewritten" {
+            if command == "bring-back" && answer["done"] == "conflict" {
+                self.settle("send-aside");
+                return;
+            } else if said.contains("nothing is set aside") {
+                return;
+            } else if said.contains("nothing was changed in") {
+                // What an interrupted command had left was seen to first.
+                return;
+            } else if command == "close" && said.contains("set aside") {
+                self.settle("send-aside");
+            } else if answer["done"] == "conflict" || answer["done"] == "rewritten" {
                 self.settle("again");
             } else if said.contains("Send them first") || said.contains("sends it") {
                 self.settle("send");
@@ -3222,13 +3238,41 @@ impl Chance<'_> {
                 self.scene.git(&tree, &args);
             }
             _ => {
-                let all = ["send", "get", "get", "get", "again", "open", "close"];
-                let command = all[self.below(all.len())];
+                let all = [
+                    "send",
+                    "get",
+                    "get",
+                    "get",
+                    "again",
+                    "open",
+                    "close",
+                    "get --set-aside",
+                    "get --set-aside",
+                    "set-aside",
+                    "discard",
+                    "discard one",
+                    "bring-back",
+                    "bring-back",
+                    "send-aside",
+                ];
+                let mut command: Vec<&str> = all[self.below(all.len())].split(' ').collect();
+                let one;
+                if command[1..] == ["one"] {
+                    let changed = self.scene.json(0, &["status", "game"]);
+                    let changed = &changed["projects"][0]["worktrees"][0]["changed"];
+                    let changed = changed.as_array().cloned().unwrap_or_default();
+                    let at = self.below(changed.len().max(1));
+                    let Some(file) = changed.get(at) else {
+                        return;
+                    };
+                    one = file["path"].as_str().unwrap().to_owned();
+                    command[1] = &one;
+                }
                 if self.below(3) > 0 {
                     self.agent();
-                    self.disturbed(command);
+                    self.disturbed(&command);
                 } else {
-                    self.settle(command);
+                    self.settle_all(&command);
                 }
             }
         }
@@ -3309,12 +3353,13 @@ fn work_survives_whatever_happens() {
             chance.settle(command);
             chance.check();
         }
-        scene.json(0, &["remove", "game"]);
+        // What was discarded is still there, and that is asked about.
+        scene.json(0, &["remove", "game", "--yes"]);
         assert!(!scene.stage("look").exists());
         chance.kills
     };
     let kills: usize = std::thread::scope(|scope| {
-        let all = [1, 2, 3, 4].map(|seed| scope.spawn(move || run(seed)));
+        let all = [1, 2, 3, 4, 1113].map(|seed| scope.spawn(move || run(seed)));
         all.into_iter().map(|one| one.join().unwrap()).sum()
     });
     // Or this shows less than it says.
@@ -4689,4 +4734,1870 @@ fn a_branch_travels_to_another_computer() {
         page.contains("rampe://release?") && !page.contains("expired"),
         "{page}"
     );
+}
+
+// Changes that are set aside
+
+/// A file as somebody finds it: its name, whether it is a link or can be run, and what it has.
+type Found = (PathBuf, char, Vec<u8>);
+
+impl Scene {
+    /// All files of a worktree but `.git`, whatever they are called.
+    fn found(&self, dir: &str) -> Vec<Found> {
+        fn list(top: &Path, dir: &Path, all: &mut Vec<Found>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(top).unwrap().to_owned();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if name == Path::new(".git") {
+                    continue;
+                }
+                if meta.is_dir() {
+                    list(top, &path, all);
+                } else if meta.is_symlink() {
+                    let to = fs::read_link(&path).unwrap();
+                    all.push((name, 'l', to.into_os_string().into_encoded_bytes()));
+                } else {
+                    let kind = match meta.permissions().mode() & 0o100 {
+                        0 => 'f',
+                        _ => 'x',
+                    };
+                    all.push((name, kind, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut all = Vec::new();
+        let top = self.path(dir);
+        list(&top, &top, &mut all);
+        all.sort();
+        all
+    }
+
+    /// What is set aside of a branch, the newest first.
+    fn aside(&self, branch: &str) -> Vec<Value> {
+        let listed = self.json(0, &["aside", "game", branch]);
+        let listed = listed["aside"].as_array().unwrap().clone();
+        // Both ways to ask know the same.
+        let status = self.json(0, &["status", "game"]);
+        let trees = status["projects"][0]["worktrees"].as_array().unwrap();
+        if let Some(tree) = trees.iter().find(|tree| tree["branch"] == branch) {
+            assert_eq!(tree["aside"], Value::Array(listed.clone()));
+        }
+        listed
+    }
+
+    /// What Rampe names in the clone so that git keeps it.
+    fn asides_in_clone(&self) -> Vec<String> {
+        let args = [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/rampe/aside",
+            "refs/rampe/changing",
+        ];
+        let refs = self.git("store/projects/game/repository", &args);
+        refs.lines().map(str::to_owned).collect()
+    }
+
+    /// Nothing is left of a step that takes files out or brings them.
+    #[track_caller]
+    fn is_tidy(&self, branch: &str, context: &str) {
+        let status = self.status(branch);
+        assert_eq!(status["trouble"], Value::Null, "{context}");
+        assert_eq!(status["kept"], serde_json::json!([]), "{context}");
+        assert!(!self.stage(branch).exists(), "{context}");
+        let changing = self.asides_in_clone();
+        let changing = changing.iter().find(|name| name.contains("changing"));
+        assert_eq!(changing, None, "{context}");
+        let left = self.files("store/projects/game/trees");
+        let left = left.iter().find(|(name, _)| name.contains("aside.index"));
+        assert_eq!(left, None, "{context}");
+    }
+}
+
+/// The names of the files, of a list in JSON.
+fn paths(files: &Value) -> Vec<String> {
+    let files = files.as_array().unwrap().iter();
+    let name = |file: &Value| file["path"].as_str().unwrap().to_owned();
+    let mut names: Vec<_> = files.map(name).collect();
+    names.sort();
+    names
+}
+
+/// Everything that somebody can do to files.
+fn play_around(scene: &Scene, tree: &str) {
+    let path = |name: &str| scene.path(&format!("{tree}/{name}"));
+    scene.write(&format!("{tree}/world.txt"), "one\nmine\nthree\n");
+    fs::set_permissions(path("build.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(path("old.txt")).unwrap();
+    // A link where a file was, a file where a directory was, and the other way round.
+    fs::remove_file(path("look.txt")).unwrap();
+    symlink("world.txt", path("look.txt")).unwrap();
+    symlink("nowhere/at all", path("link")).unwrap();
+    fs::remove_dir_all(path("native")).unwrap();
+    scene.write(&format!("{tree}/native"), "a file\n");
+    fs::remove_file(path("tools/edit")).unwrap();
+    scene.write(&format!("{tree}/tools/edit/one"), "a directory\n");
+    scene.write(&format!("{tree}/empty"), "");
+    fs::write(path("bytes"), [0, 255, 13, 10, 0]).unwrap();
+    for name in [
+        "-x",
+        ":(top)y",
+        "a \"b\"\tc\\d",
+        "new\nline",
+        " ends ",
+        "*.txt",
+        "ünï/çödé",
+        "deep/er/file",
+    ] {
+        scene.write(&format!("{tree}/{name}"), "mine\n");
+    }
+}
+
+#[test]
+fn changes_go_aside_and_come_back() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    // Nothing is published, so git needs to know nobody. And nothing of the repository's is run.
+    scene.know(Some("[commit]\ngpgSign = true\n[gpg]\nprogram = false\n"));
+    scene.open("look", "true");
+    let clean = scene.found(&tree);
+    let head = scene.head(&tree);
+    let set_aside = ["set-aside", "game", "look"];
+    assert_eq!(scene.json(0, &set_aside)["done"], "unchanged");
+    assert_eq!(scene.aside("look"), Vec::<Value>::new());
+    let hooks = scene.path("store/projects/game/repository/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for hook in [
+        "reference-transaction",
+        "post-index-change",
+        "post-checkout",
+    ] {
+        let hook = hooks.join(hook);
+        let script = format!("#!/bin/sh\ntouch '{}'\n", scene.path("hooked").display());
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    play_around(&scene, &tree);
+    scene.write(&format!("{tree}/warm.cache"), "ignored\n");
+    let mine = scene.found(&tree);
+    let _ = fs::remove_file(scene.path("hooked"));
+    let changed = scene.status("look")["changed"].clone();
+    let _ = fs::remove_file(scene.path("hooked"));
+    let words = "Lights, -m \"and\" more";
+    let done = scene.json(0, &[&set_aside[..], &["-m", words]].concat());
+    assert!(!scene.path("hooked").exists());
+    assert_eq!(done["done"], "set-aside");
+    assert_eq!(done["changed"], serde_json::json!([]));
+    let aside = scene.aside("look");
+    assert_eq!(aside.len(), 1);
+    assert_eq!(aside[0], done["set_aside"]);
+    assert_eq!(aside[0]["words"], words);
+    assert_eq!(aside[0]["discarded"], Value::Null);
+    assert_eq!(aside[0]["commits"], 0);
+    assert_eq!(paths(&aside[0]["files"]), paths(&changed));
+    // The folder is as if nobody had changed anything, but for what git ignores.
+    let without = |mut files: Vec<Found>| {
+        files.retain(|(name, _, _)| name != Path::new("warm.cache"));
+        files
+    };
+    assert_eq!(without(scene.found(&tree)), clean);
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(scene.head(&tree), head);
+    assert_eq!(scene.status("look")["unsent"], 0);
+    scene.is_tidy("look", "aside");
+    // No branch has it, and nothing goes to the remote by itself.
+    assert_eq!(scene.git(&tree, &["log", "--branches", "--grep=aside"]), "");
+    assert_eq!(
+        scene.json(0, &["send", "game", "look"])["done"],
+        "unchanged"
+    );
+
+    let back = scene.json(0, &["bring-back", "game", "look"]);
+    assert_eq!(
+        (&back["done"], &back["changed"]),
+        (&"back".into(), &changed)
+    );
+    assert_eq!(scene.found(&tree), mine);
+    assert_eq!(scene.head(&tree), head);
+    assert_eq!(scene.aside("look"), Vec::<Value>::new());
+    assert_eq!(scene.asides_in_clone(), Vec::<String>::new());
+    scene.is_tidy("look", "back");
+    let words = "nothing is set aside for `look`";
+    scene.fails(3, &["bring-back", "game", "look"], words);
+}
+
+#[test]
+fn some_files_go_aside_and_the_others_stay() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    play_around(&scene, &tree);
+    // One that is staged stays so.
+    scene.git(&tree, &["add", "world.txt", "bytes", "deep/er/file"]);
+    let staged = [
+        "diff",
+        "--cached",
+        "--raw",
+        "--no-abbrev",
+        "world.txt",
+        "bytes",
+    ];
+    let index = scene.git(&tree, &staged);
+    let mine = scene.found(&tree);
+    let set_aside = ["set-aside", "game", "look"];
+    let error = scene.fails(
+        2,
+        &[&set_aside[..], &["nothing.txt"]].concat(),
+        "nothing.txt",
+    );
+    assert!(error.contains("so nothing was done"), "{error}");
+    scene.fails(
+        2,
+        &[&set_aside[..], &["../look/world.txt"]].concat(),
+        "nothing was done",
+    );
+    assert_eq!(scene.found(&tree), mine);
+
+    let some = [
+        ":(top)y", "*.txt", "ünï", "deep", "old.txt", "native", "look.txt",
+    ];
+    let done = scene.json(0, &[&set_aside[..], &some].concat());
+    let files = paths(&done["set_aside"]["files"]);
+    let expected = [
+        "*.txt",
+        ":(top)y",
+        "deep/er/file",
+        "look.txt",
+        "native",
+        "native/lib.txt",
+        "old.txt",
+        "ünï/çödé",
+    ];
+    assert_eq!(files, expected);
+    let is_one = |(name, _, _): &&Found| expected.iter().any(|one| name == Path::new(one));
+    let others: Vec<_> = mine.iter().filter(|f| !is_one(f)).cloned().collect();
+    let here = scene.found(&tree);
+    let of_branch: Vec<_> = here.iter().filter(is_one).cloned().collect();
+    let still: Vec<_> = here.iter().filter(|f| !is_one(f)).cloned().collect();
+    assert_eq!(still, others);
+    let names: Vec<_> = of_branch
+        .iter()
+        .map(|(name, _, _)| name.to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["look.txt", "native/lib.txt", "old.txt"]);
+    assert_eq!(scene.git(&tree, &staged), index);
+    let status = scene.git(
+        &tree,
+        &["status", "--porcelain", "--", "deep", "old.txt", "native"],
+    );
+    assert_eq!(status, "");
+    scene.is_tidy("look", "some");
+
+    // The rest, and both again in the other order.
+    let rest = scene.json(0, &["discard", "game", "look"]);
+    assert_eq!(rest["done"], "discarded");
+    assert_eq!(rest["changed"], serde_json::json!([]));
+    let id = rest["set_aside"]["id"].as_str().unwrap();
+    assert_eq!(scene.aside("look").len(), 2);
+    // What was discarded comes only if somebody says so, or if there is nothing else.
+    let back = scene.json(0, &["bring-back", "game", "look"]);
+    assert_eq!(paths(&back["brought"]["files"]), expected);
+    scene.json(0, &["bring-back", "game", "look", id]);
+    assert_eq!(scene.found(&tree), mine);
+    scene.is_tidy("look", "both");
+}
+
+#[test]
+fn discarded_changes_can_come_back_for_two_weeks() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let clone = "store/projects/game/repository";
+    scene.open("look", "echo mine > world.txt; echo kept > look.txt");
+    let discard = ["discard", "game", "look"];
+    scene.json(0, &[&discard[..], &["world.txt"]].concat());
+    let kept = scene.json(0, &["set-aside", "game", "look"])["set_aside"].clone();
+    let kept_id = kept["id"].as_str().unwrap();
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    let all = scene.aside("look");
+    let of = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();
+    assert_eq!(of(kept_id), kept);
+    let gone = all.iter().find(|a| a["id"] != kept_id).unwrap().clone();
+    assert!(gone["discarded"].is_string());
+    let output = scene.project(&["aside", "game"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("discarded") && text.contains("Gone after"),
+        "{text}"
+    );
+
+    // Whatever git tidies up by itself, or somebody makes it.
+    scene.git(clone, &["reflog", "expire", "--expire=now", "--all"]);
+    scene.git(clone, &["gc", "--quiet", "--prune=now"]);
+    scene.git(clone, &["pack-refs", "--all", "--prune"]);
+    assert_eq!(scene.aside("look"), all);
+
+    // Two weeks later. When it was is only in the message of the commit.
+    let age = |aside: &Value, days: i64| {
+        let commit = aside["commit"].as_str().unwrap();
+        let message = scene.git(clone, &["log", "-1", "--format=%B", commit]);
+        let then = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+        let message = message.replace(aside["discarded"].as_str().unwrap(), &then.to_string());
+        let (files, parent) = (format!("{commit}^{{tree}}"), format!("{commit}^"));
+        let made = scene.git(
+            clone,
+            &["commit-tree", "-p", &parent, "-m", &message, &files],
+        );
+        let name = format!("refs/rampe/aside/{}", aside["id"].as_str().unwrap());
+        scene.git(clone, &["update-ref", &name, &made]);
+        made
+    };
+    age(&gone, 13);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look").len(), 2);
+    let old = age(&gone, 15);
+    // Whichever command works on the folder next. But the clock can be wrong now, or have been then,
+    // so nothing goes before it was too old for a day.
+    let looks = "store/projects/game/aside-old.json";
+    let id = gone["id"].as_str().unwrap();
+    let seen = |hours: i64| {
+        let then = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(hours);
+        scene.write(looks, &serde_json::json!({id: then}).to_string());
+    };
+    let first_seen = || {
+        let looks: Value = serde_json::from_str(&scene.read(looks)).unwrap();
+        let first = looks[id].as_str().unwrap().parse::<jiff::Timestamp>();
+        jiff::Timestamp::now().duration_since(first.unwrap())
+    };
+    let minute = jiff::SignedDuration::from_mins(1);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look").len(), 2);
+    assert!(first_seen() < minute);
+    seen(23);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look").len(), 2);
+    assert!(first_seen() > minute);
+    // The clock was wrong when somebody looked.
+    seen(-1000);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look").len(), 2);
+    assert!(first_seen() < minute && first_seen() >= jiff::SignedDuration::ZERO);
+    // It was wrong before, so it isn't too old any more. Then the day begins again.
+    seen(25);
+    age(&gone, 1);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look").len(), 2);
+    assert!(!scene.path(looks).exists());
+    assert_eq!(age(&gone, 15).len(), old.len());
+    seen(25);
+    scene.json(0, &["send", "game", "look"]);
+    assert_eq!(scene.aside("look"), std::slice::from_ref(&kept));
+    assert!(!scene.path(looks).exists());
+    scene.git(clone, &["gc", "--quiet", "--prune=now"]);
+    let there = Command::new("git")
+        .args(["cat-file", "-e", &old])
+        .current_dir(scene.path(clone))
+        .output();
+    assert!(!there.unwrap().status.success(), "git still has it");
+
+    // Something can also be discarded once it is set aside.
+    let done = scene.json(0, &[&discard[..], &["--aside", &kept_id[..18]]].concat());
+    assert_eq!(done["done"], "discarded");
+    let all = scene.aside("look");
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (&all[0]["id"], &all[0]["discarded"]),
+        (&kept_id.into(), &done["set_aside"]["discarded"])
+    );
+    scene.fails(
+        3,
+        &[&discard[..], &["--aside", "19"]].concat(),
+        "nothing with the id `19`",
+    );
+    scene.json(0, &["bring-back", "game", "look", kept_id]);
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "kept\n");
+}
+
+#[test]
+fn what_comes_back_is_merged_or_nothing_is_touched() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let world = format!("{tree}/world.txt");
+    scene.open("look", "true");
+    scene.write(&world, "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    scene.write(&format!("{tree}/look.txt"), "mine\n");
+    scene.json(0, &["set-aside", "game", "look"]);
+    // The branch goes on, and so does the person, at other places of the same file.
+    scene.write(
+        "agent/world.txt",
+        "one\ntwo\nthree\nFOUR\nfive\nsix\nseven\n",
+    );
+    scene.write("agent/new.cache.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write(&world, "one\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\n");
+    scene.write(&format!("{tree}/more.txt"), "more\n");
+    let before = scene.found(&tree);
+    // One of the files doesn't fit.
+    scene.write(&format!("{tree}/look.txt"), "something else\n");
+    let conflict = scene.found(&tree);
+    let bring = ["bring-back", "game", "look"];
+    let answer = scene.json(8, &bring);
+    assert_eq!(answer["done"], "conflict");
+    assert_eq!(answer["files"], serde_json::json!(["look.txt"]));
+    assert_eq!(scene.found(&tree), conflict);
+    assert_eq!(scene.aside("look").len(), 1);
+    scene.is_tidy("look", "conflict");
+    let text = scene.project(&bring).output().unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("send-aside game look"), "{text}");
+    scene.json(0, &["discard", "game", "look", "look.txt"]);
+    assert_eq!(scene.found(&tree), before);
+
+    let kept = scene.aside("look");
+    let kept = kept.iter().find(|a| a["discarded"].is_null()).unwrap();
+    scene.json(0, &[&bring[..], &[kept["id"].as_str().unwrap()]].concat());
+    assert_eq!(
+        scene.read(&world),
+        "ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\n"
+    );
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "mine\n");
+    assert_eq!(scene.read(&format!("{tree}/more.txt")), "more\n");
+    scene.json(0, &["send", "game", "look"]);
+
+    // The branch was made anew and has nothing of what the changes were made on.
+    scene.write(&format!("{tree}/more.txt"), "and more\n");
+    scene.write(&format!("{tree}/fresh.txt"), "fresh\n");
+    scene.json(0, &["set-aside", "game", "look"]);
+    scene.git("agent", &["switch", "--quiet", "--orphan", "fresh"]);
+    scene.git("agent", &["checkout", "--quiet", "main", "--", "."]);
+    scene.git("agent", &["branch", "-M", "look"]);
+    scene.push("From the start");
+    scene.json(0, &["again", "game", "look"]);
+    let answer = scene.json(8, &bring);
+    // It changes a file that isn't there any more.
+    assert_eq!(answer["files"], serde_json::json!(["more.txt"]));
+    scene.write(&format!("{tree}/more.txt"), "more\n");
+    let answer = scene.json(0, &bring);
+    assert_eq!(scene.read(&format!("{tree}/more.txt")), "and more\n");
+    assert_eq!(scene.read(&format!("{tree}/fresh.txt")), "fresh\n");
+    assert_eq!(answer["changed"].as_array().unwrap().len(), 2);
+    scene.is_tidy("look", "rewritten");
+}
+
+/// Somebody can have told git since to ignore what comes back, and has the same file already.
+#[test]
+fn what_git_ignores_by_now_is_named_and_not_written_over() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > notes.tmp");
+    scene.json(0, &["set-aside", "game", "look"]);
+    scene.write("agent/.gitignore", "out/\nbin/\n*.cache\n*.tmp\n");
+    scene.push("Ignore more");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write(&format!("{tree}/notes.tmp"), "precious\n");
+    let bring = ["bring-back", "game", "look"];
+    let error = scene.fails(8, &bring, "notes.tmp");
+    assert!(error.contains("Nothing was changed"), "{error}");
+    assert_eq!(scene.read(&format!("{tree}/notes.tmp")), "precious\n");
+    assert_eq!(scene.aside("look").len(), 1);
+    scene.is_tidy("look", "in the way");
+    fs::remove_file(scene.path(&format!("{tree}/notes.tmp"))).unwrap();
+    let back = scene.json(0, &bring);
+    // Or it would go with the folder, and nobody would hear of it.
+    assert_eq!(paths(&back["changed"]), ["notes.tmp"]);
+    assert_eq!(scene.read(&format!("{tree}/notes.tmp")), "mine\n");
+    assert_eq!(scene.json(0, &["send", "game", "look"])["files"], 1);
+    let sent = scene.git("game.git", &["show", "rampe/look/1:notes.tmp"]);
+    assert_eq!(sent, "mine");
+}
+
+#[test]
+fn what_is_set_aside_can_be_sent_as_it_is() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    let old = scene.head(&tree);
+    scene.write(&format!("{tree}/look.txt"), "mine\n");
+    scene.json(0, &["set-aside", "game", "look", "-m", "Colder light"]);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.json(0, &["get", "game", "look"]);
+    scene.write(&format!("{tree}/world.txt"), "going on\n");
+    let before = (scene.found(&tree), scene.head(&tree), scene.status("look"));
+    // Whoever git doesn't know can't send, and it stays.
+    scene.know(None);
+    let send = ["send-aside", "game", "look"];
+    scene.fails(2, &send, "user.name");
+    assert_eq!(scene.aside("look").len(), 1);
+    scene.know(Some("[user]\nname = Person\nemail = person@example.com\n"));
+    // Somebody else has the first number.
+    let main = scene.git("game.git", &["rev-parse", "main"]);
+    scene.git(
+        "game.git",
+        &["update-ref", "refs/heads/rampe/look/1", &main],
+    );
+    let sent = scene.json(0, &send);
+    assert_eq!(sent["side"], "rampe/look/2");
+    assert_eq!(scene.git("game.git", &["rev-parse", "rampe/look/1"]), main);
+    let log = ["log", "-1", "--format=%an|%s|%b|%P", "rampe/look/2"];
+    let log = scene.git("game.git", &log);
+    assert!(
+        log.starts_with("Person|Colder light|This was set aside at "),
+        "{log}"
+    );
+    assert!(log.contains(&format!("|{old}")), "{log}");
+    assert_eq!(
+        scene.git("game.git", &["show", "rampe/look/2:look.txt"]),
+        "mine"
+    );
+    assert_eq!(scene.aside("look"), Vec::<Value>::new());
+    let mut after = scene.status("look");
+    after["aside"] = before.2["aside"].clone();
+    assert_eq!((scene.found(&tree), scene.head(&tree), after), before);
+
+    // The folder sends to a number of its own.
+    let folder = scene.json(0, &["send", "game", "look"]);
+    assert_eq!(folder["side"], "rampe/look/3");
+    // Whoever reads the newest first finds each when it was sent, whatever its number is.
+    scene.write(&format!("{tree}/world.txt"), "and on\n");
+    scene.json(0, &["discard", "game", "look"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Nobody pushes by accident what somebody has thrown away.
+    scene.fails(3, &send, "that needs its id");
+    let id = scene.aside("look")[0]["id"].clone();
+    let by_id = [&send[..], &[id.as_str().unwrap(), "-m", "For another time"]].concat();
+    let sent = scene.json(0, &by_id);
+    assert_eq!(sent["side"], "rampe/look/4");
+    let sort = [
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)",
+        "refs/heads/rampe",
+    ];
+    let newest = scene.git("game.git", &sort);
+    assert_eq!(newest.lines().next(), Some("rampe/look/4"));
+
+    // Files that git keeps for ever.
+    let large = scene.path(&format!("{tree}/large.bin"));
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(50_000_001)
+        .unwrap();
+    scene.json(0, &["set-aside", "game", "look"]);
+    scene.fails(2, &send, "large.bin");
+    assert_eq!(scene.aside("look").len(), 1);
+    scene.json(0, &[&send[..], &["--large"]].concat());
+    // A remote that is away.
+    scene.write(&format!("{tree}/world.txt"), "once more\n");
+    scene.json(0, &["set-aside", "game", "look"]);
+    fs::rename(scene.path("game.git"), scene.path("away")).unwrap();
+    scene.json(9, &send);
+    assert_eq!(scene.aside("look").len(), 1);
+}
+
+/// The same commands as before, but nothing is in the way of them.
+#[test]
+fn new_commits_come_although_there_are_changes() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt; echo mine > new.txt");
+    let mine = scene.found(&tree);
+    let get = ["get", "game", "look"];
+    let get_aside = ["get", "game", "look", "--set-aside"];
+    // Nothing comes, so nothing goes.
+    let got = scene.json(0, &get_aside);
+    assert_eq!(
+        (&got["done"], &got["set_aside"]),
+        (&"unchanged".into(), &Value::Null)
+    );
+    assert_eq!(scene.found(&tree), mine);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.write("agent/new.txt", "theirs too\n");
+    scene.push("Theirs");
+    scene.fails(8, &get, "rampe project set-aside game look");
+    let got = scene.json(0, &get_aside);
+    assert_eq!(got["done"], "moved");
+    assert_eq!(paths(&got["set_aside"]["files"]), ["look.txt", "new.txt"]);
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(scene.head(&tree), scene.head("agent"));
+    assert_eq!(scene.read(&format!("{tree}/new.txt")), "theirs too\n");
+    scene.is_tidy("look", "moved");
+
+    // Commits of the person that go together with the new ones stay on their side branch.
+    scene.write(&format!("{tree}/mine.txt"), "sent\n");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write(&format!("{tree}/mine.txt"), "played with\n");
+    scene.write("agent/look.txt", "theirs again\n");
+    scene.push("Theirs");
+    let got = scene.json(0, &get_aside);
+    assert_eq!(
+        (&got["done"], &got["side"]),
+        (&"merged".into(), &"rampe/look/1".into())
+    );
+    assert_eq!(scene.read(&format!("{tree}/mine.txt")), "sent\n");
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs again\n");
+    assert_eq!(scene.aside("look").len(), 2);
+
+    // And if they don't, it goes on without them. One was sent, one was not.
+    scene.write(&format!("{tree}/look.txt"), "sent\n");
+    scene.json(0, &["send", "game", "look"]);
+    let sent = scene.head(&tree);
+    scene.write(&format!("{tree}/by-hand.txt"), "committed\n");
+    scene.git(&tree, &["add", "--all"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "By hand"]);
+    scene.write(&format!("{tree}/look.txt"), "played with\n");
+    scene.write("agent/look.txt", "theirs once more\n");
+    scene.push("Theirs");
+    scene.fails(8, &get, "Send them first");
+    let got = scene.json(0, &get_aside);
+    assert_eq!(
+        (&got["done"], &got["side"]),
+        (&"again".into(), &"rampe/look/2".into())
+    );
+    assert_eq!(got["before"], "rampe/look/1");
+    assert_eq!(scene.head(&tree), scene.head("agent"));
+    let aside = &got["set_aside"];
+    assert_eq!(paths(&aside["files"]), ["by-hand.txt", "look.txt"]);
+    assert_eq!(
+        (&aside["commits"], &aside["base"]),
+        (&1.into(), &sent.as_str().into())
+    );
+    // What was sent is where it was, and nobody finds a commit there that wasn't.
+    assert_eq!(scene.git(&tree, &["rev-parse", "rampe/look/1"]), sent);
+    let status = scene.status("look");
+    assert_eq!((&status["unsent"], &status["own"]), (&0.into(), &0.into()));
+    scene.is_tidy("look", "again");
+    let id = aside["id"].as_str().unwrap();
+    let bring = ["bring-back", "game", "look", id];
+    assert_eq!(
+        scene.json(8, &bring)["files"],
+        serde_json::json!(["look.txt"])
+    );
+    let sent = scene.json(0, &["send-aside", "game", "look", id]);
+    let side = sent["side"].as_str().unwrap();
+    let log = ["log", "--format=%s", "-3", side];
+    let log = scene.git("game.git", &log);
+    assert!(log.contains("By hand"), "{log}");
+
+    // Only commits, and the branch was made anew.
+    scene.write(&format!("{tree}/by-hand.txt"), "once more\n");
+    scene.git(&tree, &["add", "--all"]);
+    scene.git(&tree, &["commit", "--quiet", "-m", "By hand again"]);
+    let own = scene.head(&tree);
+    scene.git("agent", &["reset", "--quiet", "--hard", "HEAD~2"]);
+    scene.write("agent/another.txt", "theirs\n");
+    scene.push("Another way");
+    assert_eq!(scene.json(8, &get)["done"], "rewritten");
+    let got = scene.json(0, &get_aside);
+    assert_eq!(got["done"], "again");
+    assert_eq!(scene.head(&tree), scene.head("agent"));
+    assert_eq!(paths(&got["set_aside"]["files"]), ["by-hand.txt"]);
+    let id = got["set_aside"]["id"].as_str().unwrap();
+    // It is only the commit, so that is sent.
+    let sent = scene.json(0, &["send-aside", "game", "look", id]);
+    assert_eq!(sent["commit"], own);
+}
+
+/// Whatever keeps the new commits out leaves the changes in the folder.
+#[test]
+fn changes_stay_if_nothing_comes() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt; echo mine > new.txt");
+    scene.write(&format!("{tree}/data.cache"), "precious\n");
+    let mine = scene.found(&tree);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.write("agent/world.txt", "a long text of theirs\n");
+    scene.write("agent/data.cache", "theirs\n");
+    scene.git("agent", &["add", "--force", "data.cache"]);
+    scene.push("Theirs");
+    let get = ["get", "game", "look", "--set-aside"];
+    let plain = ["get", "game", "look"];
+    let untouched = |context: &str| {
+        assert_eq!(scene.found(&tree), mine, "{context}");
+        if context == "update-ref" {
+            // Then it can't be taken back either, before the next command.
+            scene.fails(8, &plain, "not sent");
+        }
+        assert_eq!(scene.asides_in_clone(), Vec::<String>::new(), "{context}");
+        scene.is_tidy("look", context);
+    };
+    scene.fails(8, &get, "data.cache");
+    untouched("in the way");
+    scene.git("agent", &["rm", "--quiet", "data.cache"]);
+    scene.push("Without it");
+    // A disk that is full once the files are written, or before the changes are in a commit.
+    let full = "echo 'error: No space left on device' >&2; exit 128";
+    for what in [
+        "add",
+        "write-tree",
+        "commit-tree",
+        "update-ref",
+        "read-tree",
+    ] {
+        let failed = scene.with_git(what, full, &get);
+        let words = String::from_utf8_lossy(&failed.stderr).into_owned();
+        assert_eq!(failed.status.code(), Some(1), "{what}: {words}");
+        untouched(what);
+    }
+    let cut_off = "\"$REAL\" \"$@\"; echo 'error: No space left on device' >&2; \
+                   for one; do case $one in --work-tree=*) cd \"${one#*=}\";; esac; done; \
+                   test -e world.txt && printf 'a long' > world.txt; exit 0";
+    let failed = scene.with_git("read-tree", cut_off, &get);
+    assert_eq!(failed.status.code(), Some(1));
+    untouched("cut off");
+    fs::rename(scene.path("game.git"), scene.path("away")).unwrap();
+    scene.json(9, &get);
+    untouched("no remote");
+    fs::rename(scene.path("away"), scene.path("game.git")).unwrap();
+    // Setting aside by itself is the same.
+    for what in [
+        "add",
+        "write-tree",
+        "commit-tree",
+        "update-ref",
+        "read-tree",
+    ] {
+        let failed = scene.with_git(what, full, &["set-aside", "game", "look"]);
+        assert_eq!(failed.status.code(), Some(1), "{what}");
+        untouched(what);
+    }
+    assert_eq!(scene.json(0, &get)["done"], "moved");
+
+    // And bringing back.
+    let clean = scene.found(&tree);
+    scene.write(&format!("{tree}/look.txt"), "theirs\n");
+    for what in [
+        "add",
+        "write-tree",
+        "commit-tree",
+        "update-ref",
+        "read-tree",
+    ] {
+        scene.with_git(what, full, &["bring-back", "game", "look"]);
+        assert_eq!(scene.found(&tree), clean, "{what}");
+        assert_eq!(scene.json(0, &plain)["done"], "unchanged");
+        assert_eq!(scene.aside("look").len(), 1, "{what}");
+        scene.is_tidy("look", what);
+    }
+}
+
+#[test]
+fn a_release_opens_although_there_are_changes() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let release = scene.release();
+    let commit = scene.head("agent");
+    scene.write("agent/look.txt", "half done\n");
+    scene.push("Half done");
+    let open = ["open", "--release", &release];
+    scene.fails(8, &open, "rampe project set-aside game look");
+    let aside = [&open[..], &["--set-aside"]].concat();
+    let opened = scene.json(0, &aside);
+    assert_eq!(opened["done"], "moved");
+    assert_eq!(scene.head(&tree), commit);
+    assert_eq!(paths(&opened["set_aside"]["files"]), ["look.txt"]);
+    assert_eq!(scene.aside("look").len(), 1);
+    let standing = scene.standing(&release);
+    assert_eq!(standing["worktree"]["aside"], opened["aside"]);
+    // The same release has nothing new, so whoever goes on in it is left alone.
+    scene.write(&format!("{tree}/look.txt"), "going on\n");
+    let opened = scene.json(0, &aside);
+    assert_eq!(
+        (&opened["done"], &opened["set_aside"]),
+        (&"unchanged".into(), &Value::Null)
+    );
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "going on\n");
+    // Without a release there is nothing that could be in the way.
+    let output = scene
+        .project(&["open", "game", "look", "--set-aside"])
+        .output();
+    assert_eq!(output.unwrap().status.code(), Some(2));
+    // Sent, and it doesn't go together with the next one.
+    scene.json(0, &["send", "game", "look"]);
+    let release = scene.release();
+    let open = ["open", "--release", &release];
+    assert_eq!(scene.json(8, &open)["done"], "conflict");
+    let opened = scene.json(0, &[&open[..], &["--set-aside"]].concat());
+    assert_eq!(
+        (&opened["done"], &opened["side"]),
+        (&"again".into(), &"rampe/look/2".into())
+    );
+    assert_eq!(opened["set_aside"], Value::Null);
+    assert_eq!(scene.head(&tree), scene.head("agent"));
+    assert_eq!(
+        scene.git("game.git", &["show", "rampe/look/1:look.txt"]),
+        "going on"
+    );
+}
+
+#[test]
+fn changes_dont_go_or_come_while_the_program_runs() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.json(0, &["set-aside", "game", "look"]);
+    let id = scene.aside("look")[0]["id"].as_str().unwrap().to_owned();
+    let gate = scene.path("gate");
+    let script = format!(
+        "echo more > new.txt; echo $$ > ../../../pid; while ! test -e '{}'; do sleep 0.05; done",
+        gate.display()
+    );
+    let mut child = scene
+        .project(&["open", "game", "look"])
+        .env("DO", script)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the program runs", || scene.path("home/pid").exists());
+    let mine = scene.found(&tree);
+    for args in [
+        &["set-aside", "game", "look"][..],
+        &["discard", "game", "look"],
+        &["bring-back", "game", "look"],
+        &["get", "game", "look", "--set-aside"],
+    ] {
+        scene.fails(8, args, "still open");
+        assert_eq!(scene.found(&tree), mine);
+    }
+    // These change nothing in the folder.
+    scene.json(0, &["discard", "game", "look", "--aside", &id]);
+    scene.json(0, &["send-aside", "game", "look", &id]);
+    fs::write(&gate, "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    scene.json(0, &["set-aside", "game", "look"]);
+}
+
+#[test]
+fn a_repository_inside_is_not_set_aside() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt; echo mine > world.txt");
+    scene.json(0, &["set-aside", "game", "look", "world.txt"]);
+    let inner = format!("{tree}/inner");
+    scene.git(".", &["init", "--quiet", &inner]);
+    scene.git(
+        &inner,
+        &["commit", "--quiet", "--allow-empty", "-m", "Inner"],
+    );
+    scene.write(&format!("{inner}/file"), "mine\n");
+    let mine = scene.found(&tree);
+    for args in [
+        &["set-aside", "game", "look"][..],
+        &["discard", "game", "look"],
+        &["discard", "game", "look", "inner"],
+        &["bring-back", "game", "look"],
+    ] {
+        scene.fails(8, args, "inner");
+        assert_eq!(scene.found(&tree), mine);
+    }
+    // The other files are nobody's problem.
+    let done = scene.json(0, &["discard", "game", "look", "look.txt"]);
+    assert_eq!(done["done"], "discarded");
+    assert_eq!(scene.read(&format!("{inner}/file")), "mine\n");
+    scene.is_tidy("look", "inner");
+}
+
+#[test]
+fn what_is_set_aside_goes_only_with_a_yes() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let close = ["close", "game", "look"];
+    scene.open("look", "echo mine > look.txt; echo mine > world.txt");
+    scene.json(0, &["set-aside", "game", "look", "look.txt"]);
+    scene.json(0, &["discard", "game", "look"]);
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    let error = scene.fails(8, &close, "look.txt");
+    assert!(error.contains("With --yes it goes too"), "{error}");
+    assert!(!error.contains("world.txt"), "{error}");
+    let error = scene.fails(8, &["remove", "game"], "look.txt");
+    assert!(error.contains("world.txt"), "{error}");
+    assert_eq!(scene.aside("look").len(), 2);
+    let closed = scene.json(0, &[&close[..], &["--yes"]].concat());
+    assert_eq!(closed["aside"].as_array().unwrap().len(), 1);
+    // What was discarded has its two weeks, also without the folder.
+    assert!(!scene.path(&tree).exists());
+    let all = scene.json(0, &["aside", "game"])["aside"].clone();
+    assert_eq!(paths(&all[0]["files"]), ["world.txt"]);
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    scene.fails(8, &["remove", "game"], "world.txt");
+    // And comes back into a new one.
+    scene.open("look", "true");
+    scene.json(0, &["bring-back", "game", "look"]);
+    assert_eq!(scene.read(&format!("{tree}/world.txt")), "mine\n");
+    scene.json(0, &["discard", "game", "look"]);
+    scene.json(0, &["close", "game", "look"]);
+    scene.json(0, &["remove", "game", "--yes"]);
+    assert!(!scene.path("store/projects/game").exists());
+}
+
+/// Two windows, or a window and a terminal.
+#[test]
+fn two_rampes_set_aside_once() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    play_around(&scene, &tree);
+    let mine = scene.found(&tree);
+    for args in [
+        ["set-aside", "game", "look"],
+        ["bring-back", "game", "look"],
+    ] {
+        let start = || {
+            let mut command = scene.project(&args);
+            command
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let all = [start(), start(), start()].map(|child| child.wait_with_output().unwrap());
+        let done = all.iter().filter(|output| {
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            answer["done"] == "set-aside" || answer["done"] == "back"
+        });
+        assert_eq!(done.count(), 1, "{args:?}: {all:?}");
+        scene.is_tidy("look", args[0]);
+        let expected = usize::from(args[0] == "set-aside");
+        assert_eq!(scene.aside("look").len(), expected);
+    }
+    assert_eq!(scene.found(&tree), mine);
+}
+
+/// The same scene again and again, which is a lot faster than to make it each time.
+struct Again {
+    scene: Scene,
+    copy: tempfile::TempDir,
+}
+
+impl Again {
+    fn new(scene: Scene) -> Self {
+        let copy = tempfile::tempdir().unwrap();
+        copy_all(scene.dir.path(), copy.path());
+        Again { scene, copy }
+    }
+
+    fn begin(&self) -> &Scene {
+        for entry in fs::read_dir(self.scene.dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => fs::remove_dir_all(path).unwrap(),
+                false => fs::remove_file(path).unwrap(),
+            }
+        }
+        copy_all(self.copy.path(), self.scene.dir.path());
+        &self.scene
+    }
+}
+
+/// With the times, which git goes by.
+fn copy_all(from: &Path, to: &Path) {
+    let from = from.join(".");
+    let copied = Command::new("cp").arg("-Rp").arg(from).arg(to).status();
+    assert!(copied.unwrap().success());
+}
+
+/// What somebody does to a folder, and the command that is killed then.
+fn before_a_kill(what: &str) -> (Scene, Vec<String>) {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    if what == "again" {
+        scene.write(&format!("{tree}/sent.txt"), "sent\n");
+        scene.json(0, &["send", "game", "look"]);
+        scene.write(&format!("{tree}/by-hand.txt"), "never sent\n");
+        scene.git(&tree, &["add", "--all"]);
+        scene.git(&tree, &["commit", "--quiet", "-m", "By hand"]);
+    }
+    play_around(&scene, &tree);
+    if ["get", "again", "release", "back"].contains(&what) {
+        scene.write("agent/sent.txt", "theirs\n");
+        scene.write("agent/theirs/new.txt", "theirs\n");
+        scene.write("agent/native/lib.txt", "engine one\n");
+        let build = scene.read("agent/build.sh") + "echo more\n";
+        scene.write("agent/build.sh", &build);
+        scene.push("Theirs");
+    }
+    let mut release = String::new();
+    match what {
+        "release" => release = scene.release(),
+        "back" => {
+            scene.json(0, &["get", "game", "look", "--set-aside"]);
+            // Something of their own, at another place.
+            scene.write(&format!("{tree}/more.txt"), "more\n");
+        }
+        "send" => {
+            scene.json(0, &["set-aside", "game", "look"]);
+        }
+        _ => {}
+    }
+    let args = match what {
+        "aside" => &["set-aside", "game", "look"][..],
+        "some" => &[
+            "discard",
+            "game",
+            "look",
+            "native",
+            "world.txt",
+            "deep",
+            "new\nline",
+            "old.txt",
+        ],
+        "back" => &["bring-back", "game", "look"],
+        "send" => &["send-aside", "game", "look"],
+        "release" => &["open", "--release", &release, "--set-aside"],
+        _ => &["get", "game", "look", "--set-aside"],
+    };
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect();
+    (scene, args)
+}
+
+/// All that there is to compare after a command, whatever happened on the way.
+fn after_a_kill(scene: &Scene, context: &str) -> Value {
+    let tree = scene.tree("look");
+    scene.is_tidy("look", context);
+    let status = scene.git(&tree, &["status", "--porcelain", "--branch"]);
+    let files = scene.found(&tree);
+    let sides = scene.remote().into_iter().map(|(name, _)| name);
+    let sides: Vec<_> = sides.collect();
+    let aside = scene.aside("look");
+    let of_aside: Vec<_> = aside
+        .iter()
+        .map(|a| {
+            let tree = format!("{}^{{tree}}", a["commit"].as_str().unwrap());
+            let tree = scene.git("store/projects/game/repository", &["rev-parse", &tree]);
+            (
+                paths(&a["files"]),
+                a["commits"].clone(),
+                a["discarded"].is_null(),
+                tree,
+            )
+        })
+        .collect();
+    let refs = scene.asides_in_clone().len();
+    let side = scene.git(
+        &tree,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(tree)",
+            "refs/heads/rampe",
+        ],
+    );
+    serde_json::json!([status, files, sides, of_aside, refs, side])
+}
+
+/// Kills a command at each step, gives it again, and compares with one that nobody has killed.
+fn going_aside_is_killed(what: &str) {
+    let (scene, args) = before_a_kill(what);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    scene.json(0, &args);
+    let expected = after_a_kill(&scene, what);
+    std::thread::scope(|scope| {
+        for kind in ["before", "after", "middle"] {
+            // Sending changes no files.
+            if (what, kind) == ("send", "middle") {
+                continue;
+            }
+            let expected = &expected;
+            scope.spawn(move || {
+                let (scene, args) = before_a_kill(what);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let again = Again::new(scene);
+                for step in 1.. {
+                    assert!(step < 200, "{what} never ends");
+                    let scene = again.begin();
+                    if !scene.kill_at(step, kind, &args) {
+                        assert!(step > 3, "{what} was hardly killed {kind} something");
+                        break;
+                    }
+                    let context = format!("{what}, killed {kind} step {step}");
+                    let output = scene.project(&args).arg("--json").output().unwrap();
+                    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+                    // It can have been done already, and only nobody was told.
+                    let is_done = output.status.success()
+                        || matches!(what, "back" | "send") && said.contains("nothing is set aside")
+                        || what == "some" && said.contains("nothing was changed in");
+                    assert!(is_done, "{context}: {said}");
+                    let after = after_a_kill(scene, &context);
+                    assert_eq!(&after, expected, "{context}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn setting_aside_that_is_killed_loses_nothing() {
+    going_aside_is_killed("aside");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn discarding_some_that_is_killed_loses_nothing() {
+    going_aside_is_killed("some");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn bringing_back_that_is_killed_loses_nothing() {
+    going_aside_is_killed("back");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn getting_and_setting_aside_that_is_killed_loses_nothing() {
+    going_aside_is_killed("get");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn starting_again_and_setting_aside_that_is_killed_loses_nothing() {
+    going_aside_is_killed("again");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn opening_a_release_and_setting_aside_that_is_killed_loses_nothing() {
+    going_aside_is_killed("release");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn sending_what_is_aside_that_is_killed_loses_nothing() {
+    going_aside_is_killed("send");
+}
+
+/// Somebody goes on in the folder and doesn't give the same command again.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn after_an_interruption_another_command_goes_on() {
+    for (point, file) in [
+        ("named", ""),
+        ("planned", ""),
+        ("traded", "world.txt"),
+        ("changed", ""),
+    ] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "true");
+        play_around(&scene, &tree);
+        let mine = scene.found(&tree);
+        let changed = scene.status("look")["changed"].as_array().unwrap().len();
+        scene.kill_when(point, file, &["set-aside", "game", "look"]);
+        scene.write(&format!("{tree}/later.txt"), "later\n");
+        let sent = scene.json(0, &["send", "game", "look"]);
+        scene.is_tidy("look", point);
+        if point == "named" {
+            // Nothing had changed yet, so all of it was sent.
+            assert_eq!(scene.aside("look"), Vec::<Value>::new());
+            assert_eq!(sent["files"], changed + 1);
+            continue;
+        }
+        let remarks = sent["remarks"].to_string();
+        assert!(
+            remarks.contains("setting your changes aside was interrupted"),
+            "{remarks}"
+        );
+        assert_eq!(sent["files"], 1);
+        assert_eq!(scene.aside("look").len(), 1, "{point}");
+        scene.kill_when(point, file, &["bring-back", "game", "look"]);
+        // Closing it asks for what is in it, wherever that is by now.
+        scene.fails(8, &["close", "game", "look"], "world.txt");
+        scene.json(0, &["get", "game", "look"]);
+        let mut expected = mine.clone();
+        expected.push(("later.txt".into(), 'f', b"later\n".to_vec()));
+        expected.sort();
+        assert_eq!(scene.found(&tree), expected, "{point}");
+        assert_eq!(scene.aside("look"), Vec::<Value>::new());
+    }
+}
+
+/// An editor saves while the files go or come.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn what_is_saved_while_changes_go_or_come_is_not_lost() {
+    let old = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+    let mine = old.replace("one", "ONE");
+    let set_aside = ["set-aside", "game", "look"];
+    let bring_back = ["bring-back", "game", "look"];
+    for point in ["named", "planned", "before", "traded", "after"] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        let world = format!("{tree}/world.txt");
+        scene.open("look", "true");
+        scene.write(&world, &mine);
+        scene.write(&format!("{tree}/new.txt"), "mine\n");
+        let save = format!(
+            "test -e once || {{ : > once; echo late >> '{}'; }}",
+            scene.path(&world).display()
+        );
+        let is_early = point == "named";
+        let file = match point {
+            "named" | "planned" => "",
+            _ => "world.txt",
+        };
+        let done = scene.at_point(point, file, &save, &set_aside);
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(scene.path("agent/once").exists(), "{point}");
+        fs::remove_file(scene.path("agent/once")).unwrap();
+        if is_early {
+            assert_eq!(done.status.code(), Some(8), "{point}: {said}");
+            assert!(
+                said.contains("somebody has just changed something"),
+                "{said}"
+            );
+            assert_eq!(scene.read(&world), format!("{mine}late\n"));
+            assert_eq!(scene.asides_in_clone(), Vec::<String>::new());
+            scene.is_tidy("look", point);
+            continue;
+        }
+        assert_eq!(done.status.code(), Some(0), "{point}: {said}");
+        assert_eq!(scene.read(&world), format!("{old}late\n"), "{point}");
+        assert_eq!(scene.aside("look").len(), 1);
+        scene.json(0, &["send", "game", "look"]);
+        let save = save.replace("late", "later");
+        let done = scene.at_point(point, file, &save, &bring_back);
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert_eq!(done.status.code(), Some(0), "{point}: {said}");
+        assert_eq!(
+            scene.read(&world),
+            format!("{mine}late\nlater\n"),
+            "{point}"
+        );
+        scene.is_tidy("look", point);
+    }
+    // A new file that goes, and somebody saves into it.
+    for point in ["before", "after"] {
+        let scene = Scene::new();
+        let tree = scene.tree("look");
+        scene.open("look", "echo mine > new.txt");
+        let save = format!(
+            "test -e once || {{ : > once; echo late >> '{}'; }}",
+            scene.path(&format!("{tree}/new.txt")).display()
+        );
+        let done = scene.at_point(point, "new.txt", &save, &set_aside);
+        assert_eq!(done.status.code(), Some(0), "{point}");
+        let folder = scene.files("home/Rampe/game");
+        let is_late = |(_, text): &&(String, String)| text.contains("late\n");
+        let late: Vec<_> = folder.iter().filter(is_late).collect();
+        assert_eq!(late.len(), 1, "{point}: {folder:?}");
+        assert_eq!(scene.aside("look").len(), 1);
+        // The branch has nothing to do with it.
+        let output = scene.project(&["status", "game", "look"]).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let is_next_to_it = late[0].0.contains("(kept)");
+        assert_eq!(text.contains("could not stay"), is_next_to_it, "{text}");
+        assert!(!text.contains("the branch and you have"), "{text}");
+    }
+}
+
+/// Upper and lower case, on both kinds of disks.
+#[test]
+fn names_in_another_case_go_aside_and_come_back() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let path = |name: &str| scene.path(&format!("{tree}/{name}"));
+    scene.open("look", "true");
+    fs::rename(path("look.txt"), path("between")).unwrap();
+    fs::rename(path("between"), path("Look.txt")).unwrap();
+    fs::rename(path("native"), path("between")).unwrap();
+    fs::rename(path("between"), path("Native")).unwrap();
+    scene.write(&format!("{tree}/World.txt"), "one\nWORLD\n");
+    let mine = scene.found(&tree);
+    scene.json(0, &["set-aside", "game", "look"]);
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "");
+    let names: Vec<_> = scene
+        .found(&tree)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    assert!(names.contains(&"look.txt".into()), "{names:?}");
+    assert!(names.contains(&"world.txt".into()), "{names:?}");
+    // A directory keeps its name where git can't tell the two apart either.
+    let native = match folds(&scene) {
+        true => "Native/lib.txt",
+        false => "native/lib.txt",
+    };
+    assert!(names.contains(&native.into()), "{names:?}");
+    scene.json(0, &["bring-back", "game", "look"]);
+    assert_eq!(scene.found(&tree), mine);
+    // One half of a name in another case is nothing by itself where both are one file.
+    let one = scene.json(0, &["discard", "game", "look", "Look.txt"]);
+    let expected = match folds(&scene) {
+        true => &["Look.txt", "look.txt"][..],
+        false => &["Look.txt"],
+    };
+    assert_eq!(paths(&one["set_aside"]["files"]), expected);
+    let id = one["set_aside"]["id"].as_str().unwrap();
+    scene.json(0, &["bring-back", "game", "look", id]);
+    assert_eq!(scene.found(&tree), mine);
+    scene.is_tidy("look", "case");
+}
+
+/// What an older Rampe has written knows nothing of all this.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn the_clone_of_an_older_rampe_goes_on() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "true");
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.kill_when("traded", "look.txt", &["get", "game", "look"]);
+    let trees = scene.path("store/projects/game/trees");
+    let record = fs::read_dir(trees).unwrap().next().unwrap().unwrap();
+    let record = record.path().join("tree.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("going").is_some());
+    for name in ["head", "changes"] {
+        let moving = value["moving"].as_object_mut().unwrap();
+        assert!(moving.remove(name).is_some());
+    }
+    fs::write(&record, value.to_string()).unwrap();
+    scene.json(0, &["get", "game", "look"]);
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs\n");
+    scene.write(&format!("{tree}/look.txt"), "mine\n");
+    scene.json(0, &["set-aside", "game", "look"]);
+    scene.json(0, &["bring-back", "game", "look"]);
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "mine\n");
+}
+
+/// Closing that is interrupted goes on with what somebody has agreed to, and with nothing else.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn what_is_set_aside_goes_once_the_folder_is_gone() {
+    for point in ["closing", "away", "closed"] {
+        let scene = Scene::new();
+        scene.open("look", "echo mine > look.txt");
+        scene.json(0, &["set-aside", "game", "look"]);
+        let close = ["close", "game", "look"];
+        scene.kill_when(point, "", &[&close[..], &["--yes"]].concat());
+        if point != "closed" {
+            // The folder is still there, or comes back, so somebody is asked again.
+            assert_eq!(scene.aside("look").len(), 1);
+            scene.fails(8, &close, "look.txt");
+            continue;
+        }
+        let _ = scene.project(&close).output().unwrap();
+        assert!(!scene.path(&scene.tree("look")).exists(), "{point}");
+        assert_eq!(scene.asides_in_clone(), Vec::<String>::new(), "{point}");
+        scene.open("look", "true");
+        assert_eq!(scene.aside("look"), Vec::<Value>::new());
+    }
+}
+
+/// Ctrl-C, before and after it is too late.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn whoever_stops_in_time_has_the_changes_in_the_folder() {
+    let stop = "kill -INT $PPID; sleep 0.2";
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    let mine = scene.found(&tree);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let get = ["get", "game", "look", "--set-aside"];
+    for args in [&get[..], &["discard", "game", "look"]] {
+        for point in ["named", "locked"] {
+            let output = scene.at_point(point, "", stop, args);
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(said.contains("stopped before it was done"), "{said}");
+            assert_eq!(scene.found(&tree), mine);
+            assert_eq!(scene.asides_in_clone(), Vec::<String>::new());
+            scene.is_tidy("look", point);
+        }
+    }
+    let output = scene.at_point("traded", "look.txt", stop, &get);
+    let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert_eq!(said["done"], "moved");
+    assert_eq!(paths(&said["set_aside"]["files"]), ["look.txt"]);
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs\n");
+}
+
+/// While somebody's file makes room for the new one, there is always one of the two. Otherwise
+/// whoever commits by hand after an interruption deletes a file that they never touched.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn no_file_is_missing_while_it_changes() {
+    for link in [false, true] {
+        for step in 1.. {
+            let scene = Scene::new();
+            let tree = scene.tree("look");
+            let look = format!("{tree}/look.txt");
+            scene.open("look", "true");
+            scene.write("agent/look.txt", "theirs\n");
+            scene.write("agent/world.txt", "theirs\n");
+            scene.push("Theirs");
+            let get = ["get", "game", "look"];
+            scene.kill_when("planned", "", &get);
+            // Nobody can merge that.
+            if link {
+                fs::remove_file(scene.path(&look)).unwrap();
+                symlink("mine", scene.path(&look)).unwrap();
+            } else {
+                scene.write(&look, "mine\n");
+            }
+            let was_killed = scene.kill_at(step, "middle", &get);
+            let names = scene.found(&tree);
+            let is_there = names
+                .iter()
+                .any(|(name, _, _)| name == Path::new("look.txt"));
+            assert!(is_there, "step {step}");
+            scene.json(0, &get);
+            assert_eq!(scene.read(&look), "theirs\n");
+            let kept = scene.found(&scene.kept("look"));
+            assert_eq!(kept.len(), 1, "step {step}");
+            if !was_killed {
+                assert!(step > 3);
+                break;
+            }
+        }
+    }
+}
+
+/// Some files are not in the folder as they are in git: their line ends, or what a filter such as
+/// that of LFS makes of them. The rules are those of the commit that comes, also if they came with
+/// it.
+#[test]
+fn files_that_git_writes_in_another_way_go_aside_and_come_back() {
+    let filter =
+        "[filter \"swap\"]\nclean = tr a-z n-za-m\nsmudge = tr a-z n-za-m\nrequired = true\n";
+    let auto = "[core]\nautocrlf = true\n";
+    let bat = ("a\r\nb\r\n", "a\r\nmine\r\n");
+    std::thread::scope(|scope| {
+        for (name, (before, after), config) in [
+            ("run.bat", bat, ""),
+            ("deep/run.bat", bat, ""),
+            ("large.data", ("abc\n", "mine\n"), filter),
+            ("one.id", ("$Id$\nabc\n", "$Id$\nmine\n"), ""),
+            ("text.txt", bat, auto),
+        ] {
+            scope.spawn(move || {
+                for is_new in [true, false] {
+                    // The rules are in the branch, come with the next commits, or are the person's.
+                    for whose in ["branch", "next", "person"] {
+                        if !["text.txt", "deep/run.bat"].contains(&name) || whose == "branch" {
+                            written_in_another_way(name, [before, after], config, is_new, whose);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn written_in_another_way(
+    name: &str,
+    [before, after]: [&str; 2],
+    config: &str,
+    is_new: bool,
+    whose: &str,
+) {
+    let context = format!("{name}, new: {is_new}, {whose}");
+    let rules = "tools/* -text\n*.bat text eol=crlf\n*.data filter=swap\n*.id ident\n";
+    let person = "[user]\nname = Person\nemail = person@example.com\n";
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let file = format!("{tree}/{name}");
+    scene.know(Some(&format!("{person}{config}")));
+    // The agent has the same filter, but its git doesn't know that of the person.
+    for line in ["clean", "smudge"] {
+        let key = format!("filter.swap.{line}");
+        scene.git("agent", &["config", &key, "tr a-z n-za-m"]);
+    }
+    if whose == "branch" {
+        scene.write("agent/.gitattributes", rules);
+    }
+    if !is_new {
+        scene.write(&format!("agent/{name}"), before);
+    }
+    scene.write("agent/round.txt", "one\n");
+    scene.push("Files");
+    scene.open("look", "true");
+    if whose == "person" {
+        scene.write(&format!("{tree}/.gitattributes"), rules);
+    }
+    scene.write(&file, after);
+    // As the person's own git sees it.
+    let status = || {
+        let output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(scene.path(&tree))
+            .env("GIT_CONFIG_GLOBAL", scene.path("home/.gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mine = status();
+    for command in ["set-aside", "discard"] {
+        let gone = scene.json(0, &[command, "game", "look"]);
+        assert!(gone["set_aside"].is_object(), "{context}: {gone}");
+        assert_eq!(status(), "", "{context}");
+        assert_eq!(scene.path(&file).exists(), !is_new, "{context}");
+        let back = scene.json(0, &["bring-back", "game", "look"]);
+        assert_eq!(back["done"], "back", "{context}: {back}");
+        assert_eq!(status(), mine, "{context}");
+        // What git writes for an `ident` has the hash of the file in it.
+        let text = scene.read(&file);
+        let is_it = text == after || (name == "one.id" && text.ends_with("$\nmine\n"));
+        assert!(is_it, "{context}: {text}");
+    }
+    // The next commits have such a file too, and maybe the rules for it.
+    if whose == "next" {
+        scene.write("agent/.gitattributes", rules);
+    }
+    for (round, args) in [("two", &["--set-aside"][..]), ("three", &[])] {
+        scene.write(&format!("agent/{name}"), &before.replace('a', round));
+        scene.push("Next");
+        let got = scene.json(0, &[&["get", "game", "look"], args].concat());
+        assert_eq!(got["done"], "moved", "{context}: {got}");
+        assert_eq!(status(), "", "{context}");
+        scene.is_tidy("look", &context);
+    }
+}
+
+/// The error of a command, and what it says is set aside.
+#[track_caller]
+fn failed_with_aside(scene: &Scene, code: i32, args: &[&str]) -> (String, Value) {
+    let said = scene.json(code, args);
+    let message = said["error"]["message"].as_str().unwrap().to_owned();
+    (message, said["set_aside"].clone())
+}
+
+/// What can be known from the commit is known before anything goes aside.
+#[test]
+fn nothing_goes_aside_for_a_release_that_cant_be_opened() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    scene.open_release(&first, "true");
+    // No release was made from this.
+    scene.write(&format!("{tree}/native/lib.txt"), "engine of mine\n");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write(&format!("{tree}/world.txt"), "mine\n");
+    let refused = |context: &str, words: &str| {
+        let release = scene.release();
+        let before = (
+            scene.found(&tree),
+            scene.head(&tree),
+            scene.status("look")["side"].clone(),
+        );
+        let open = ["open", "--release", &release, "--set-aside"];
+        for _ in 0..2 {
+            let (message, aside) = failed_with_aside(&scene, 5, &open);
+            assert!(message.contains(words), "{context}: {message}");
+            assert!(
+                message.contains("Nothing was changed in the folder"),
+                "{message}"
+            );
+            assert_eq!(aside, Value::Null, "{context}");
+        }
+        let after = (
+            scene.found(&tree),
+            scene.head(&tree),
+            scene.status("look")["side"].clone(),
+        );
+        assert_eq!(after, before, "{context}");
+        assert_eq!(scene.asides_in_clone(), Vec::<String>::new(), "{context}");
+        scene.is_tidy("look", context);
+        release
+    };
+    scene.write("agent/look.txt", "next\n");
+    scene.push("The next round");
+    let release = refused("compiled", "no release has one that fits");
+    // Whoever says so opens it all the same.
+    let open = ["open", "--release", &release, "--set-aside", "--anyway"];
+    let opened = scene.json(0, &open);
+    assert_eq!(opened["done"], "merged");
+    assert_eq!(paths(&opened["set_aside"]["files"]), ["world.txt"]);
+    let id = opened["set_aside"]["id"].as_str().unwrap();
+    scene.json(0, &["bring-back", "game", "look", id]);
+
+    scene.write("agent/rampe.toml", &manifest(""));
+    fs::remove_file(scene.path("agent/tools/edit")).unwrap();
+    scene.push("Without the program");
+    refused("missing", "isn't there");
+    scene.write("agent/tools/edit", EDIT);
+    scene.push("Not to be run");
+    refused("mode", "is not executable");
+    let gone = manifest("").replace("[checkout]", "[checkouts]");
+    scene.write("agent/rampe.toml", &gone);
+    fs::set_permissions(
+        scene.path("agent/tools/edit"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    scene.git("agent", &["add", "--all"]);
+
+    // The program can also be there without being in the commit: behind a link, or made by hand.
+    scene.write("agent/rampe.toml", &manifest(""));
+    fs::rename(scene.path("agent/tools"), scene.path("agent/programs")).unwrap();
+    symlink("programs", scene.path("agent/tools")).unwrap();
+    scene.push("Behind a link");
+    let release = scene.release();
+    let opened = scene.json(0, &["open", "--release", &release, "--set-aside"]);
+    assert_eq!(paths(&opened["set_aside"]["files"]), ["world.txt"]);
+}
+
+/// The rest is only known once the folder is at the release.
+#[test]
+fn whoever_cant_open_hears_what_is_set_aside() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    let world = format!("{tree}/world.txt");
+    scene.open("look", "true");
+    scene.write(&world, "mine\n");
+    scene.write("agent/tools/edit", "#!/no/such/program\n");
+    scene.push("Nothing can start this");
+    let release = scene.release();
+    let open = ["open", "--release", &release, "--set-aside"];
+    let one = ["open", "game", "look"];
+    // Also whoever tries again, and only opens the branch.
+    for args in [&open[..], &open, &open[..3], &one] {
+        let code = scene.project(args).output().unwrap().status.code().unwrap();
+        let (message, aside) = failed_with_aside(&scene, code, args);
+        let all = scene.aside("look");
+        assert_eq!(all, std::slice::from_ref(&aside), "{message}");
+        assert_eq!(paths(&aside["files"]), ["world.txt"]);
+        let id = aside["id"].as_str().unwrap();
+        let words =
+            format!("not in the folder now: world.txt. `rampe project bring-back game look {id}`");
+        assert_eq!(message.matches(&words).count(), 1, "{message}");
+        let output = scene.project(args).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(said.contains(&words), "{said}");
+    }
+    // Sent, and it doesn't go together with the next one.
+    let id = scene.aside("look")[0]["id"].clone();
+    scene.json(0, &["bring-back", "game", "look", id.as_str().unwrap()]);
+    scene.json(0, &["send", "game", "look"]);
+    scene.write("agent/world.txt", "theirs\n");
+    scene.push("Theirs");
+    scene.write(&format!("{tree}/look.txt"), "mine\n");
+    let release = scene.release();
+    let open = ["open", "--release", &release, "--set-aside"];
+    let code = 5;
+    let (message, aside) = failed_with_aside(&scene, code, &open);
+    assert!(
+        message.contains("started again on rampe/look/2"),
+        "{message}"
+    );
+    assert!(message.contains("stays on rampe/look/1"), "{message}");
+    assert_eq!(paths(&aside["files"]), ["look.txt"]);
+    // Nobody wants to hear of what they have thrown away.
+    scene.json(
+        0,
+        &[
+            "discard",
+            "game",
+            "look",
+            "--aside",
+            aside["id"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(failed_with_aside(&scene, code, &open).1, Value::Null);
+}
+
+#[test]
+fn a_server_that_is_away_is_no_reason_to_forget_the_changes() {
+    let scene = Scene::new();
+    scene.write("agent/rampe.toml", &manifest(&library("bin/lib")));
+    scene.push("The library");
+    let first = scene.release();
+    let (server, _, link) = serve(&scene);
+    let there = |code: i32, args: &[&str]| {
+        let mut command = scene.rampe(args);
+        answer(code, args, command.env("RAMPE_STORE", scene.path("person")))
+    };
+    let (url, dir) = (scene.path("game.git"), scene.path("trees"));
+    let (url, dir) = (url.to_str().unwrap(), dir.to_str().unwrap());
+    there(0, &["source", "add", &link, "--yes"]);
+    there(0, &["sync"]);
+    there(0, &["project", "add", url, "--dir", dir, "--yes"]);
+    there(0, &["project", "open", "--release", &first]);
+    scene.write("agent/native/lib.txt", "engine two\n");
+    scene.push("Another engine");
+    let second = scene.release();
+    there(0, &["sync"]);
+    drop(server);
+    scene.write("trees/look/world.txt", "mine\n");
+    let open = ["project", "open", "--release", &second, "--set-aside"];
+    for _ in 0..2 {
+        let mut command = scene.rampe(&open);
+        let output = command
+            .env("RAMPE_STORE", scene.path("person"))
+            .arg("--json")
+            .output();
+        let said: Value = serde_json::from_slice(&output.unwrap().stdout).unwrap();
+        assert!(said["error"].is_object(), "{said:#}");
+        assert_eq!(
+            paths(&said["set_aside"]["files"]),
+            ["world.txt"],
+            "{said:#}"
+        );
+    }
+}
+
+/// Between the two steps too.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "it interrupts Rampe at points that only a debug build has"
+)]
+fn whoever_stops_opening_hears_what_is_set_aside() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let release = scene.release();
+    let open = ["open", "--release", &release, "--set-aside"];
+    let output = scene.at_point("traded", "look.txt", "kill -INT $PPID; sleep 0.2", &open);
+    let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(said["error"].is_object(), "{said:#}");
+    assert_eq!(said["set_aside"], scene.aside("look")[0], "{said:#}");
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs\n");
+}
+
+#[test]
+fn a_release_that_starts_the_folder_again_says_so() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Theirs");
+    let release = scene.release();
+    let open = ["open", "--release", &release, "--set-aside"];
+    let output = scene.project(&open).output().unwrap();
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("it has started again on rampe/look/2"),
+        "{said}"
+    );
+    assert!(
+        said.contains("what was sent of them stays on rampe/look/1"),
+        "{said}"
+    );
+    assert_eq!(scene.read(&format!("{tree}/look.txt")), "theirs\n");
+}
+
+/// Only what the person did counts as theirs, although the last commit that was sent is older than
+/// what has come since.
+#[test]
+fn what_the_branch_has_brought_is_not_set_aside() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open("look", "echo mine > look.txt");
+    scene.json(0, &["send", "game", "look"]);
+    scene.write("agent/extra.txt", "theirs\n");
+    scene.push("Something more");
+    assert_eq!(scene.json(0, &["get", "game", "look"])["done"], "merged");
+    scene.write(&format!("{tree}/mine.txt"), "never sent\n");
+    fs::rename(scene.path("game.git"), scene.path("away")).unwrap();
+    scene.json(9, &["send", "game", "look"]);
+    fs::rename(scene.path("away"), scene.path("game.git")).unwrap();
+    fs::remove_file(scene.path("agent/extra.txt")).unwrap();
+    scene.write("agent/look.txt", "theirs\n");
+    scene.push("Without it");
+    let got = scene.json(0, &["get", "game", "look", "--set-aside"]);
+    assert_eq!(got["done"], "again");
+    assert_eq!(paths(&got["set_aside"]["files"]), ["mine.txt"]);
+    assert_eq!(got["set_aside"]["commits"], 1);
+    // Also after git has tidied up, and somebody has changed their mind.
+    let id = got["set_aside"]["id"].as_str().unwrap();
+    let clone = "store/projects/game/repository";
+    let tidy = || {
+        scene.git(clone, &["reflog", "expire", "--expire=now", "--all"]);
+        scene.git(clone, &["gc", "--quiet", "--prune=now"]);
+    };
+    tidy();
+    scene.json(0, &["discard", "game", "look", "--aside", id]);
+    tidy();
+    assert_eq!(paths(&scene.aside("look")[0]["files"]), ["mine.txt"]);
+    let back = scene.json(0, &["bring-back", "game", "look", id]);
+    assert_eq!(back["done"], "back", "{back:#}");
+    assert_eq!(scene.git(&tree, &["status", "--porcelain"]), "?? mine.txt");
+    assert!(!scene.path(&format!("{tree}/extra.txt")).exists());
+}
+
+#[test]
+fn an_empty_name_is_not_everything() {
+    let scene = Scene::new();
+    let tree = scene.tree("look");
+    scene.open(
+        "look",
+        "echo mine > look.txt; echo mine > world.txt; echo mine > old.txt",
+    );
+    let mine = scene.found(&tree);
+    for command in ["set-aside", "discard"] {
+        for names in [&[""][..], &["look.txt", ""]] {
+            let args = [&[command, "game", "look"], names].concat();
+            let output = scene.project(&args).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+        }
+        scene.fails(
+            2,
+            &[command, "game", "look", "../look/look.txt"],
+            "nothing was changed in",
+        );
+    }
+    assert_eq!(scene.found(&tree), mine);
+    assert_eq!(scene.asides_in_clone(), Vec::<String>::new());
+    let gone = |name: &str| {
+        let gone = scene.json(0, &["discard", "game", "look", name]);
+        paths(&gone["set_aside"]["files"])
+    };
+    assert_eq!(gone("./look.txt"), ["look.txt"]);
+    assert_eq!(gone("."), ["old.txt", "world.txt"]);
 }

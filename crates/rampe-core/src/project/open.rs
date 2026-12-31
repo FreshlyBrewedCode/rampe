@@ -20,6 +20,7 @@ use crate::model::{Id, Launch, Target, arguments};
 use crate::release::Release;
 use crate::run::Outcome;
 
+use super::files::Opens;
 use super::git::{Call, Patience, text};
 use super::names::{Side, is_side};
 use super::tree::{Record, Tree, Worktree};
@@ -51,9 +52,14 @@ pub struct Offered<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Opening {
+pub struct Opening<'a> {
     /// Also if no release has the files that fit.
     pub anyway: bool,
+    /// For a release that brings something in: sets changes aside that weren't sent, and doesn't
+    /// fail because of them. See [`Getting::aside`](super::Getting::aside).
+    pub aside: bool,
+    /// What the person has typed about them.
+    pub words: Option<&'a str>,
 }
 
 /// A worktree with its program running. The program goes on if this is dropped: it is an editor,
@@ -74,7 +80,7 @@ impl Projects {
         &self,
         name: &Id,
         branch: &str,
-        opening: Opening,
+        opening: Opening<'_>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<Opened> {
@@ -234,21 +240,24 @@ impl Tree<'_> {
     pub(super) fn open(
         &mut self,
         running: File,
-        opening: Opening,
+        opening: Opening<'_>,
         release: Option<&Release>,
         offered: &Offered<'_>,
         mut remarks: Vec<String>,
         patience: Patience<'_>,
     ) -> Result<Opened> {
         let done = self.make_ready(opening, release, offered, patience);
-        let (launch, more) = self.telling(done)?;
-        remarks.extend(more);
-        if patience.has_stopped() {
-            return Err(Error::unreachable(
-                "it was stopped before the program started",
-            ));
-        }
-        let mut opened = self.start(&launch, running)?;
+        let opened = done.and_then(|(launch, more)| {
+            remarks.extend(more);
+            if patience.has_stopped() {
+                return Err(Error::unreachable(
+                    "it was stopped before the program started",
+                ));
+            }
+            self.start(&launch, running)
+        });
+        let opened = self.telling(opened);
+        let mut opened = opened.map_err(|e| self.with_aside(e, true))?;
         opened.remarks = remarks;
         Ok(opened)
     }
@@ -256,7 +265,7 @@ impl Tree<'_> {
     /// Everything that has to be there before the program starts.
     fn make_ready(
         &mut self,
-        opening: Opening,
+        opening: Opening<'_>,
         release: Option<&Release>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
@@ -270,6 +279,7 @@ impl Tree<'_> {
                 "getting its new commits was interrupted before, and their {count} files are here now"
             ));
         }
+        remarks.extend(self.finished_text());
         let state = self.state_to_open(patience)?;
         let (manifest, launch) = self.manifest()?;
         let anyway = opening.anyway;
@@ -342,6 +352,56 @@ impl Tree<'_> {
             ))
         })?;
         Ok((manifest, launch))
+    }
+
+    /// Whether a commit could be opened in this folder, as far as that can be known before it is
+    /// there. What nobody can be sure about is not refused.
+    pub(super) fn check_opens(
+        &self,
+        commit: &str,
+        opens: Opens<'_>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let name = &self.project.name;
+        let found = self.projects.manifests(name, &[commit], patience)?;
+        let Some(manifest) = found.into_values().next() else {
+            return Ok(());
+        };
+        let bad = |what: String| Error::unavailable(format!("this branch {what}"));
+        let manifest = manifest.map_err(bad)?;
+        let launch = launch(&manifest);
+        let launch = launch.map_err(|what| bad(format!("has a {MANIFEST} that {what}")))?;
+        self.check_program(commit, &launch, patience)?;
+        self.check_files(&manifest, commit, opens, patience)
+    }
+
+    fn check_program(&self, commit: &str, launch: &Launch, patience: Patience<'_>) -> Result<()> {
+        let program = &launch.command.program;
+        let bad = |what: &str| {
+            Err(Error::unavailable(format!(
+                "`{program}` in this branch {what}, so nothing would be started"
+            )))
+        };
+        let call = self.repository_call(patience);
+        let listed = call.run(["ls-tree", "-z", commit, "--", program.as_str()])?;
+        let listed = text(&listed.or(Kind::Io, "look for the program")?);
+        match listed.split(' ').next() {
+            Some("100644") => return bad("is not executable"),
+            Some("") | None => {}
+            _ => return Ok(()),
+        }
+        // It can be behind a link to another directory, or a file that git doesn't have.
+        let question = format!("{commit}:{program}\n");
+        let args = ["cat-file", "--batch-check", "--follow-symlinks"];
+        let found = text(&call.ask(args, question.into_bytes())?.out);
+        let tracked = self
+            .call(patience)
+            .run(["ls-files", "-z", "--", program.as_str()])?;
+        let is_own = tracked.out.is_empty() && self.dir().join(program.as_str()).exists();
+        match found.ends_with(" missing") && !is_own {
+            true => bad("isn't there"),
+            false => Ok(()),
+        }
     }
 
     /// The file in the worktree that the manifest names.

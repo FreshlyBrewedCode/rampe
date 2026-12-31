@@ -128,6 +128,13 @@ pub(super) fn hash_of(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// What is opened once new commits are there.
+#[derive(Clone, Copy)]
+pub(super) struct Opens<'a> {
+    pub release: &'a Release,
+    pub anyway: bool,
+}
+
 impl Spot<'_> {
     fn made_from(&self) -> Vec<String> {
         self.content
@@ -229,31 +236,7 @@ impl Tree<'_> {
                         is_alike: true,
                     }]
                 }
-                (
-                    Err(Nothing {
-                        why,
-                        words,
-                        nearest,
-                    }),
-                    None,
-                ) => {
-                    let nearest = nearest.map(|nearest| ReleaseRef::from(&nearest.release));
-                    let with = nearest.as_ref().map_or_else(String::new, |nearest| {
-                        format!(" with the nearest one, {nearest}")
-                    });
-                    let error = Error::unavailable(format!(
-                        "{to} isn't in git, and no release has one that fits: {words}. `rampe sync` asks for new releases, and --anyway opens it{with}"
-                    ));
-                    let made_from = plain(file)?.iter().map(ToString::to_string).collect();
-                    let file = to.to_string();
-                    let misfit = Some(Box::new(Misfit {
-                        file,
-                        why,
-                        made_from,
-                        nearest,
-                    }));
-                    return Err(Error { misfit, ..error });
-                }
+                (Err(nothing), None) => return Err(no_fit(file, &to, nothing)?),
             };
             if let Some(own) = own {
                 let is_other = |f: &Fitting| {
@@ -272,6 +255,61 @@ impl Tree<'_> {
             remarks.extend(self.use_best(file, &spot, fitting, offered, patience)?);
         }
         Ok(remarks)
+    }
+
+    /// Whether [`place_files`](Tree::place_files) would find something for everything once the
+    /// folder is at this commit. It asks no server for a file.
+    pub fn check_files(
+        &self,
+        manifest: &Manifest,
+        commit: &str,
+        opens: Opens<'_>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        if opens.anyway {
+            return Ok(());
+        }
+        let target = Target::current();
+        let files = manifest.checkout.iter().flat_map(|c| &c.files);
+        let mut listing = None;
+        for file in files.filter(|f| f.target == target) {
+            let to = PlainPath::try_from(&file.to)?;
+            let hash = hash_of(&self.dir().join(to.as_path()))?;
+            let placed = self.record.placed.get(to.as_str());
+            if hash.is_some() && hash.as_ref() != placed.map(|placed| &placed.sha256) {
+                // It is the person's, and stays.
+                continue;
+            }
+            let paths = plain(file)?;
+            let content = self.contents(&[commit], &paths, patience)?.remove(commit);
+            let content = content.unwrap_or_default();
+            check_all_there(file, &paths, &content)?;
+            let wanted = manifest.recipe(file).map(|recipe| recipe.key());
+            let is_here = |here: &Placed| {
+                here.from == file.from.as_str()
+                    && here.fit == Fit::Same
+                    && here.made_from.iter().eq(content.iter().flatten())
+                    && here.recipe == wanted
+            };
+            if hash.is_some() && placed.is_some_and(is_here) {
+                continue;
+            }
+            let own = self.own_build(opens.release, file, &content, wanted.as_ref(), patience)?;
+            if own.is_some() {
+                continue;
+            }
+            let listing = match &mut listing {
+                Some(listing) => listing,
+                None => {
+                    let sources = self.projects.store.all_trusted()?;
+                    listing.insert(Listing::merged(&sources)?)
+                }
+            };
+            if let Err(nothing) = self.choose(manifest, file, Some(&content), listing, patience)? {
+                return Err(no_fit(file, &to, nothing)?);
+            }
+        }
+        Ok(())
     }
 
     /// The build of the release that is opened, if the file can come from there.
@@ -470,12 +508,7 @@ impl Tree<'_> {
         }
         let mut found = self.contents(&["HEAD"], &paths, patience)?;
         let content = found.remove("HEAD").unwrap_or_default();
-        if let Some(missing) = content.iter().position(Option::is_none) {
-            return Err(Error::invalid(format!(
-                "the manifest says that `{}` is made from `{}`, and that isn't in the branch",
-                file.to, paths[missing]
-            )));
-        }
+        check_all_there(file, &paths, &content)?;
         Ok(Some(content))
     }
 
@@ -738,6 +771,37 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     file.sync_all().at(to)?;
     drop(file);
     disk::sync_dir(to.parent().unwrap_or(to))
+}
+
+/// Why no release has the file, for somebody who can decide to open it all the same.
+fn no_fit(file: &CheckoutFile, to: &PlainPath, nothing: Nothing) -> Result<Error> {
+    let nearest = nothing.nearest;
+    let nearest = nearest.map(|nearest| ReleaseRef::from(&nearest.release));
+    let with = nearest.as_ref().map_or_else(String::new, |nearest| {
+        format!(" with the nearest one, {nearest}")
+    });
+    let error = Error::unavailable(format!(
+        "{to} isn't in git, and no release has one that fits: {}. `rampe sync` asks for new releases, and --anyway opens it{with}",
+        nothing.words
+    ));
+    let made_from = plain(file)?.iter().map(ToString::to_string).collect();
+    let misfit = Some(Box::new(Misfit {
+        file: to.to_string(),
+        why: nothing.why,
+        made_from,
+        nearest,
+    }));
+    Ok(Error { misfit, ..error })
+}
+
+fn check_all_there(file: &CheckoutFile, paths: &[PlainPath], content: &Content) -> Result<()> {
+    match content.iter().position(Option::is_none) {
+        None => Ok(()),
+        Some(missing) => Err(Error::invalid(format!(
+            "the manifest says that `{}` is made from `{}`, and that isn't in the branch",
+            file.to, paths[missing]
+        ))),
+    }
 }
 
 fn plain(file: &CheckoutFile) -> Result<Vec<PlainPath>> {

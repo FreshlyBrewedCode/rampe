@@ -88,6 +88,7 @@ fn here(name: &str, subject: &str, minutes: i64) -> Branch {
             log: Some("/home/demo/open.log".into()),
             trouble: None,
             kept: Vec::new(),
+            aside: Vec::new(),
         },
         new: Vec::new(),
         sent: None,
@@ -551,6 +552,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         path: path.into(),
         size,
         repository: false,
+        aside: None,
     };
     let removing = |name, target: Removable, files: Vec<OnlyHere>| {
         let pick = match &target {
@@ -574,6 +576,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
     ];
     let addon = OnlyHere {
         repository: true,
+        aside: None,
         ..only_here("lantern-light", "addons/dialogue/", 3_100_000)
     };
     let folder_of_first = || Removable::Folder(first.clone());

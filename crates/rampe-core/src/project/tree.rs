@@ -7,13 +7,16 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
+use crate::model::Id;
 
+use super::aside::{Aside, aside_text};
 use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
 use super::moving::kept_files;
@@ -61,9 +64,14 @@ pub(super) struct Record {
     pub placed: BTreeMap<String, Placed>,
     #[serde(default)]
     pub placing: Option<Placing>,
+    /// What was set aside and goes with the worktree, once [`closed`](Record::closed) is set.
+    /// Somebody has agreed to that.
+    #[serde(default)]
+    pub going: Vec<Id>,
 }
 
-/// From one commit to another, in a worktree that had no changes.
+/// From one commit to another, in a worktree that had no changes. Or that had some, and they are in
+/// one of the two.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Moving {
     /// None if it is new and empty.
@@ -75,6 +83,49 @@ pub(super) struct Moving {
     pub base: String,
     /// Whether that side branch is a new one.
     pub again: bool,
+    /// The commit that the worktree is on, if `from` isn't that one but what its files are like.
+    #[serde(default)]
+    pub head: Option<String>,
+    /// What becomes of the person's changes with this.
+    #[serde(default)]
+    pub changes: Option<Changes>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Changes {
+    /// `from` has them, and that is set aside under this id.
+    Aside {
+        id: Id,
+        /// Not if only some of them go, and the others stay.
+        all: bool,
+        left: Option<Left>,
+    },
+    /// `to` has them, and they were set aside under this id.
+    Back { id: Id },
+}
+
+/// A side branch that has commits which were never sent, and that they are taken from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Left {
+    pub side: String,
+    pub to: String,
+}
+
+impl Moving {
+    /// The commit that the worktree is on before.
+    pub fn start(&self) -> Option<&String> {
+        self.head.as_ref().or(self.from.as_ref())
+    }
+
+    /// Only files change, and the worktree is on the same commit after it.
+    pub fn stays(&self) -> bool {
+        match &self.changes {
+            None => false,
+            Some(Changes::Back { .. }) => true,
+            Some(Changes::Aside { .. }) => self.head.as_ref() == Some(&self.to),
+        }
+    }
 }
 
 impl Record {
@@ -161,6 +212,8 @@ pub struct Worktree {
     pub log: Option<PathBuf>,
     /// Why Rampe can't do anything with it as it is.
     pub trouble: Option<String>,
+    /// What was changed in it and is out of it now: set aside or discarded, the newest first.
+    pub aside: Vec<Aside>,
     /// Files of the person's that Rampe has put next to the worktree, because the branch has
     /// changed the same. They are named until somebody removes them there.
     pub kept: Vec<PathBuf>,
@@ -234,6 +287,8 @@ fn parse_status(out: &[u8]) -> Result<State> {
                 let kind = match (state_of.first(), now) {
                     (_, b"000000") => ChangeKind::Removed,
                     (Some(b'A'), _) => ChangeKind::Added,
+                    // Git only knows that it will be added.
+                    (Some(b'.'), _) if state_of == b".A" => ChangeKind::Added,
                     _ => ChangeKind::Changed,
                 };
                 state.changed.push((path(name), kind));
@@ -366,7 +421,7 @@ pub(super) fn named(home: &Path, paths: impl IntoIterator<Item = impl AsRef<Path
 pub fn kept_text(files: &[PathBuf]) -> String {
     let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
     format!(
-        "the branch and you have changed the same, so your files are next to the folder: {}. Take from them what you need. Putting one back as it is would undo what the branch has changed in it",
+        "these files of yours could not stay in the folder and are next to it: {}. Take from them what you need. Where the branch has changed the same, putting one back as it is would undo that",
         files.join(", ")
     )
 }
@@ -455,12 +510,14 @@ pub(super) fn is_ancestor(call: &Call<'_>, one: &str, of: &str) -> Result<bool> 
 }
 
 /// How a worktree is, without a lock. `counted` is from the last time, if there was one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn look(
     projects: &Projects,
     project: &Project,
     record: &Record,
     refs: &Refs,
     releases: &Known,
+    asides: &[Aside],
     counted: &mut Option<Counted>,
     patience: Patience<'_>,
 ) -> Result<Worktree> {
@@ -486,6 +543,11 @@ pub(super) fn look(
         files: record.placed.clone(),
         log: log.exists().then_some(log),
         trouble: None,
+        aside: asides
+            .iter()
+            .filter(|aside| aside.branch == record.branch)
+            .cloned()
+            .collect(),
         kept: kept_files(&record.dir),
     };
     if let Err(trouble) = check_place(&record.dir, &repository) {
@@ -581,7 +643,12 @@ impl Record {
     }
 
     fn trouble(&self) -> Option<String> {
+        let changes = self.moving.as_ref().and_then(|m| m.changes.as_ref());
         let what = match (&self.moving, self.closing) {
+            (Some(moving), _) if moving.stays() => match changes {
+                Some(Changes::Back { .. }) => "bringing changes back was interrupted",
+                _ => "taking changes out of it was interrupted",
+            },
             (Some(_), _) => "getting its files was interrupted, and some can look like changes",
             (_, true) => "closing it was interrupted",
             _ => return None,
@@ -624,6 +691,10 @@ pub(super) struct Tree<'a> {
     pub kept: Vec<PathBuf>,
     /// How many files came that somebody else had begun to get.
     pub arrived: Option<usize>,
+    /// What became of the person's changes, the last time that files have changed here.
+    pub finished: Option<Changes>,
+    /// Somebody else had begun with that.
+    pub resumed: bool,
 }
 
 impl<'a> Tree<'a> {
@@ -643,6 +714,8 @@ impl<'a> Tree<'a> {
             repository: projects.repository(&project.name),
             kept: Vec::new(),
             arrived: None,
+            finished: None,
+            resumed: false,
         }
     }
 
@@ -696,18 +769,41 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Whoever hears that something didn't work also hears where Rampe has put files of theirs.
+    /// Whoever hears that something didn't work also hears where Rampe has put files of theirs, and
+    /// that their changes are set aside if they are.
     pub fn telling<T>(&self, done: Result<T>) -> Result<T> {
-        done.map_err(|e| match self.kept.is_empty() {
-            true => e,
-            false => {
-                let words = format!("{e}\n{}", kept_text(&self.kept));
-                Error {
-                    message: words,
-                    ..e
-                }
+        done.map_err(|mut e| {
+            if !self.kept.is_empty() {
+                e.message = format!("{e}\n{}", kept_text(&self.kept));
             }
+            self.with_aside(e, false)
         })
+    }
+
+    /// The error with what this has set aside. `also_before` is for somebody who tries the same
+    /// again: what was set aside then isn't in the folder now either.
+    pub fn with_aside(&self, mut error: Error, also_before: bool) -> Error {
+        if error.aside.is_some() || (self.finished.is_none() && !also_before) {
+            return error;
+        }
+        // Also for somebody who has stopped it.
+        let still = AtomicBool::new(false);
+        let patience = Patience::of_a_person(&still);
+        let found = match self.finished_aside(patience) {
+            Ok(None) if also_before => self.asides(patience).map(|all| {
+                let mut kept = all.into_iter().filter(|aside| aside.discarded.is_none());
+                kept.next()
+            }),
+            found => found,
+        };
+        if let Ok(Some(aside)) = found
+            && aside.discarded.is_none()
+        {
+            let text = aside_text(&self.project.name, &aside);
+            error.message = format!("{error}\n{text}");
+            error.aside = Some(Box::new(aside));
+        }
+        error
     }
 
     /// Changes in a submodule go to its own remote, and Rampe doesn't know that.
@@ -729,7 +825,7 @@ impl<'a> Tree<'a> {
         }
         let (name, branch) = (&self.project.name, &self.record.branch);
         Err(Error::busy(format!(
-            "there are changes that were not sent: {}. Send them first with `rampe project send {name} {branch}`",
+            "there are changes that were not sent: {}. Send them first with `rampe project send {name} {branch}`, or take them out of the way with `rampe project set-aside {name} {branch}`",
             self.named(state.all())
         )))
     }
@@ -763,10 +859,15 @@ impl<'a> Tree<'a> {
     /// [`own`](Tree::own), one that only puts together what is at the remote doesn't count.
     pub fn unsent_work(&self, from: &str, refs: &Refs, patience: Patience<'_>) -> Result<usize> {
         let call = self.repository_call(patience);
+        self.record.work(&call, from, &self.known(refs))
+    }
+
+    /// The commits that are at the remote or came from there.
+    pub fn known<'b>(&'b self, refs: &'b Refs) -> Vec<&'b str> {
         let mut known: Vec<&str> = self.record.given().collect();
         known.extend(refs.remote.get(&self.record.branch).map(String::as_str));
         known.extend(refs.sent_of(&self.record.branch));
-        self.record.work(&call, from, &known)
+        known
     }
 
     /// Whether [`get`](Projects::get_new) has made this commit. Its name is that of everything in
@@ -832,6 +933,8 @@ impl<'a> Tree<'a> {
                 number,
                 base: tip.to_owned(),
                 again: false,
+                head: None,
+                changes: None,
             }),
             closing: false,
             closed: false,
@@ -839,6 +942,7 @@ impl<'a> Tree<'a> {
             merges: Vec::new(),
             placed: BTreeMap::new(),
             placing: None,
+            going: Vec::new(),
         };
         let tree = Tree::new(projects, project, home, record, lock);
         tree.save()?;
@@ -914,6 +1018,8 @@ impl<'a> Tree<'a> {
             number: self.record.number,
             base,
             again: false,
+            head: None,
+            changes: None,
         });
         self.save()?;
         let mut args: Vec<&OsStr> = args.map(OsStr::new).to_vec();

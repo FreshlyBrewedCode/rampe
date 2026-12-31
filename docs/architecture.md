@@ -431,7 +431,7 @@ As after a download, nothing starts when a build ends in the window. *Play* neve
 
 ## Projects
 
-*Built*: `rampe project` and [the page in the window](ui.md#projects). Why it is like this: [ADR 0003](adr/0003-projects-are-git-checkouts.md).
+*Built*: `rampe project` and [the page in the window](ui.md#projects). Why it is like this: [ADR 0003](adr/0003-projects-are-git-checkouts.md), and for [changes that are set aside](#changes-that-are-set-aside) [ADR 0005](adr/0005-changes-can-be-set-aside.md).
 
 A project is a git repository that a person added. Rampe clones it, opens each branch in a folder of its own and sends what the person changed back to a side branch. A release can [name a branch](#a-release-that-is-a-branch) and be opened as one. That changes nothing about signatures or about trust in a project. **A branch is not signed.** Whoever can push to the repository can run programs on this computer once somebody opens it. `project add` says that and asks. Nothing but a person's press adds a project or starts a program from one.
 
@@ -507,15 +507,52 @@ What happens to the folder:
 
 - **There is none**: it is made at the commit of the release.
 - **It has the commit**: it is opened as it is, with what the person has changed and whatever is new on the branch.
-- **It is behind**: it is brought to the commit by the rules of `get`, which is the same code. Changes have to be sent first, and the program has to be closed. Without own commits the folder is then exactly at that commit, otherwise both are merged. A conflict changes nothing, names the files and offers `again`.
+- **It is behind**: it is brought to the commit by the rules of `get`, which is the same code. Changes have to be sent first or [set aside](#changes-that-are-set-aside), and the program has to be closed. Without own commits the folder is then exactly at that commit, otherwise both are merged. A conflict changes nothing, names the files and offers `again`.
 - **The branch was rewritten**: if it doesn't have the commit any more, that is refused, with the way to open the branch as it is now. If the folder has own commits on what the branch was before, nothing changes and `again` is offered. That needs a branch to start from. If the branch is gone and the release is on another one, which it was merged into, the way on is to send, to `close` the folder and to open the release again.
 - A release from a part of the branch that was merged into it, next to what is here, takes nothing away from the folder. Both are merged.
 
 `project status` says which release a worktree is at: the newest of the branch whose commit is in it. `project branches` names the newest release that is on a branch, also if the branch has gone on since. `project status --release` tells how a release stands to the projects here, and asks no remote.
 
+### Changes that are set aside
+
+*Built* in core and on the command line. The window doesn't have it yet.
+
+Changes that weren't sent don't have to be in the way. `project set-aside` takes them out of the folder and keeps them, all or only some files. The folder is then as its last commit has it, and what git ignores stays. `project discard` does the same with a mark: Rampe forgets them once they have been too old, after 14 days, for one more day.
+
+**What is set aside is one commit in the clone** on top of the one that the folder was at, under `refs/rampe/aside/<id>`. When it was, the branch, what the person had typed and whether it was discarded are in its message. There is no second place that could say something else.
+
+- It is on no branch, and nothing pushes it by itself. It is by nobody, so it works without a name in git. No hook runs for it and nothing is signed.
+- **The commit and its name are on the disk before a file in the folder changes.** Then the files go in the way that [all files change](#how-files-change), with the same promises about interruptions, a full disk and an editor that saves meanwhile.
+- With one of two names that are the same file on a Mac goes the other one too.
+- It is refused while the program runs, which would write its old files back, and for submodules and repositories inside, like `send`. There is no limit on size, because it goes nowhere.
+- The name keeps it from every git that tidies up, also from `gc --prune=now`. `git lfs prune` doesn't know such names: large files that were only set aside can go if somebody runs that by hand.
+- **Files that git writes in another way than it stores them** come back too: other line ends, or what a filter such as that of LFS makes of them. Before a file changes, Rampe compares what git has written with the commit, by the rules in the `.gitattributes` of the commit that comes. That is so for every change of the files, also for a plain `get`.
+- **What git's own rules change comes back as git writes it.** With `text=auto eol=lf`, a file with CRLF comes back with LF. A filter that leaves something out leaves it out here too. The bytes of before are nowhere then. `send` stores the same, but there the folder keeps its file.
+- **Nothing discarded is forgotten because a clock was wrong**, when it was discarded or now. The first time that Rampe finds something too old it only writes that down, in `aside-old.json` next to the clone. It goes if it still is too old a day later. If the file is lost, the day begins again.
+- What is forgotten takes space until git tidies up, and [in a clone it never does](#git). It only has no name any more. `project remove` and `project add` make a small clone.
+
+**New commits and releases can set changes aside in the same step**, with `--set-aside` on `project get` and `project open --release`. The rule is that **either both are done or nothing is**. The files go from what they are to the new commit with one plan. If something fails or somebody stops it before the first file changes, the changes never left the folder and nothing is set aside. After that it can't be stopped, and after a kill the next command goes on to the end. If there is nothing new, nothing is set aside.
+
+- **Commits of the person don't keep anything out either then.** If they can be merged, they are, as always. If not, or if the branch was rewritten, the folder starts again on the next side branch, as with `again`. What was sent stays on the one before. Commits that were never sent are set aside together with the changes, and the side branch before goes back to what was sent.
+- What the branch had brought into the folder before isn't the person's, also if a commit that was never sent is on top of it. It isn't in the list of files, and doesn't come back.
+- **Before anything goes aside for a release, Rampe looks whether it can be opened**, as far as the commit says it: its `rampe.toml`, the program, and whether a release has the compiled files. If not, nothing changes. The rest shows only later, such as a server that is away or a program that doesn't start. Then the changes stay aside, because the folder is at the release now, and **the error names them and the command that brings them back**. So does every later error of opening that branch, until nothing is set aside there any more that wasn't discarded.
+- If nobody can tell which commits were sent, none of this is done, and `get` answers as without `--set-aside`.
+
+**Bringing back** is a merge with the folder as it is now, also after new commits, a rewritten branch or changes to other places of the same files. The common state is what the changes were made on. What comes back is a change that wasn't sent, and commits that were set aside come back as that too, without their messages. If a file doesn't fit, nothing is touched and it is named. It is off the list only once all files are there and on the disk. A computer that crashes right in between has it in both places. A file that git ignores by now is brought back as one that git knows of, or nobody would hear of it.
+
+**Sending it as it is** puts it on a side branch of its own, with the next free number and by the same rule as every push. Something that was discarded is sent only by its id. The folder and its side branch stay. The commit goes on from where the changes were made, has the person's name, and says when they were set aside. The folder can send to a lower number later. So its time is that of sending, not that of setting aside, and an agent that lists side branches by `-committerdate`, [as it is told to](cli.md#open-a-branch-and-send-changes-back), finds what came last at the top. The folder doesn't get another number for that.
+
+**Nothing goes quietly.** `close` and `remove` list what is set aside with everything else that is nowhere else, and want the same yes. What was discarded isn't asked about in `close`, because it stays in the clone until its 14 days are over and can come back into a new folder. `remove` lists it, because the clone goes.
+
+**An older Rampe** doesn't know about any of it. It ignores what is set aside and works with the clone as before. Three things to know if somebody goes back to one:
+
+- Its `project remove` takes away what is set aside without a word.
+- It forgets nothing after 14 days. The next newer one does.
+- If a newer one was killed while it changed files, the older one can say that somebody has used git there, or show files of new commits as changes. Nothing is lost, and what was set aside still is.
+
 ### Nothing that wasn't sent is lost
 
-- `get`, `again`, `close` and `remove` refuse while files are changed and not sent, and while the program runs. The last three also refuse while there are commits that nobody sent. A merge that `get` has made from commits that are all at the remote isn't one of them. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
+- `get`, `again`, `close` and `remove` refuse while files are changed and not sent, and while the program runs. The way out is to send them, to [set them aside](#changes-that-are-set-aside) or to discard them. `again`, `close` and `remove` also refuse while there are commits that nobody sent. A merge that `get` has made from commits that are all at the remote isn't one of them. `remove` also looks for stashes, and for branches and worktrees that somebody made by hand.
 - **The program has to be closed before `get`**, because an editor keeps the files that it has read. After a `get` it would save the old ones over the new, and that looks like a change of the person's. There is no switch for it. Looking for new commits goes on.
 - **What git ignores is only on this computer.** `status` names it with its size. `get` and `again` never write over it. `close` and `remove` would take it away, so they list it and want a yes: a question in a terminal, `--yes` in a script. What Rampe has placed there itself doesn't count. Where a large file is named, the advice says so too: whoever puts it into `.gitignore` keeps it only here.
 - **`close` refuses if there is a repository inside** that has anything its own remote doesn't: a change, a stash, a commit on a branch or on none. Git says nothing of one in a directory whose files the outer one tracks too, so Rampe looks for them itself. If everything is at its remote, it is listed too, and the question says that it is a repository of its own. `close` also refuses for a submodule that somebody has set up, and for changes that git was told to overlook. Each refusal says how to go on. `remove` checks all worktrees before it closes the first.
@@ -573,6 +610,8 @@ Everywhere else Rampe shields git from the computer's settings, because [a relea
 `Watcher::look` in `rampe-core` is for a timer. It says how all worktrees are, and does at most one thing over the network: it asks one remote for news, each once a minute, or sends one worktree where `project auto` is on and no file has changed for 15 seconds. It waits for no lock. A remote that is silent costs a minute, and what gets on may take longer, so it needs a thread of its own. If many files have a new time without new content, git would read all of them at every look, so a slow look lets git write the times down, at most every five minutes. A project whose `project.toml` can't be read stops no other: `Projects::unreadable` names it. After a failure it waits longer each time, up to a quarter of an hour. While something is in the way, such as a large file, it says so and sends nothing. **Without a window nothing is sent by itself.**
 
 **For a release that names a branch**: `Projects::standings` says for many releases at once whether a project has the commit, the label of its button, the folder with everything that isn't sent, and how many commits opening would bring in. `Standing::in_folder` says that the folder has the commit: then `Projects::open` opens it, also if the release itself is `OnNoBranch` or `NotOnBranch`. After a `Conflict` or `Rewritten`, `Worktree::gone` says that `again` has nothing to start from. It asks no remote, and takes the worktrees that the `Watcher` has just seen. `Projects::open_release` opens one. Its result has no program if there is a conflict or the branch was rewritten. `Worktree::release` is the release that a folder is at. The `Watcher` reads the records again only if a release came or went.
+
+**For what is set aside**: `Worktree::aside` has it for each branch, the newest first, with its files, its time and `Aside::until` for what was discarded. The `Watcher` and `standings` fill it in. Its names come with the one call that lists the branches, and git is asked about each only once. `Projects::set_aside`, `discard_aside`, `bring_back` and `send_aside` do the rest, and `Getting::aside` and `Opening::aside` set aside first. `Projects::asides` also has what was discarded in a folder that is closed by now. If opening doesn't work, `Error::aside` is what is set aside and not in the folder, from now or from an earlier try, and `aside_text` the line about it in the message.
 
 `Projects::how_to_open` reads the label of `[checkout]` from a commit, before there is a folder. It checks out nothing and starts nothing. `new_commits` says what `get` would bring. `sent_at` says when something last went. It is read from a file of git's that git may tidy away, so sometimes nobody knows.
 

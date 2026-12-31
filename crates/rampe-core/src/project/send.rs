@@ -21,10 +21,19 @@ use super::{Projects, Refs, SENT, is_commit};
 pub const LARGE: u64 = 50_000_000;
 
 /// Bytes of a message.
-const LONGEST: usize = 64 * 1024;
+pub(super) const LONGEST: usize = 64 * 1024;
 
 /// How often a number that somebody else has taken is given up for the next.
 const ATTEMPTS: usize = 20;
+
+/// Whose commit is pushed, which matters if somebody else has its number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// That of the folder, which goes on with another number then.
+    Folder,
+    /// Something that was set aside. The folder has nothing to do with it.
+    Aside,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sending<'a> {
@@ -90,6 +99,7 @@ impl Tree<'_> {
                 self.record.branch
             ));
         }
+        remarks.extend(self.finished_text());
         let words = sending.message.map(str::trim).filter(|m| !m.is_empty());
         if !state.changed.is_empty() || !state.nested.is_empty() {
             self.check_sendable(&state, sending.large)?;
@@ -97,7 +107,8 @@ impl Tree<'_> {
             let message = match words {
                 Some(message) => message,
                 None => {
-                    usual = usual_message(&state);
+                    let changed = state.changed.iter();
+                    usual = usual_message(changed.map(|(path, _)| shown(path)));
                     &usual
                 }
             };
@@ -140,7 +151,7 @@ impl Tree<'_> {
         let (side, pushed) = match unsent {
             0 => (side, false),
             _ => {
-                let pushed = self.push(side, &head, refs, patience);
+                let pushed = self.push(side, &head, refs, Whose::Folder, patience);
                 let side = pushed.map_err(|e| match files {
                     0 => e,
                     _ => Error::new(
@@ -194,11 +205,12 @@ impl Tree<'_> {
 
     /// Pushes this commit to the side branch, or to the next one that is free. This is the only
     /// place that pushes.
-    fn push(
+    pub(super) fn push(
         &mut self,
         mut side: Side,
         head: &str,
         mut refs: Refs,
+        whose: Whose,
         patience: Patience<'_>,
     ) -> Result<Side> {
         let mut there = self.sides_there(patience)?;
@@ -218,7 +230,10 @@ impl Tree<'_> {
             };
             if !is_free {
                 refs.remote.extend(std::mem::take(&mut there));
-                side = self.renumber(&refs, head, patience)?;
+                side = match whose {
+                    Whose::Folder => self.renumber(&refs, head, patience)?,
+                    Whose::Aside => Side::next(&self.record.branch, refs.names())?,
+                };
                 there = self.sides_there(patience)?;
                 refs.local.insert(side.name(), head.to_owned());
                 continue;
@@ -275,7 +290,7 @@ impl Tree<'_> {
     }
 
     /// All side branches at the remote now.
-    fn sides_there(&self, patience: Patience<'_>) -> Result<BTreeMap<String, String>> {
+    pub(super) fn sides_there(&self, patience: Patience<'_>) -> Result<BTreeMap<String, String>> {
         let args = [
             "ls-remote",
             "--quiet",
@@ -348,7 +363,6 @@ pub(super) fn check_identity(call: &Call<'_>) -> Result<()> {
     Ok(())
 }
 
-fn usual_message(state: &State) -> String {
-    let names = state.changed.iter().map(|(path, _)| shown(path));
+pub(super) fn usual_message(names: impl Iterator<Item = String>) -> String {
     printable(&format!("Change {}", some_of(names))).replace(['\n', '\t'], " ")
 }
