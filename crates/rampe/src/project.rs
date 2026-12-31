@@ -158,8 +158,8 @@ pub enum Command {
         name: Id,
         #[arg(allow_hyphen_values = true)]
         branch: String,
-        /// Which, by its id or the start of it. Default: the newest that was set aside, or else the
-        /// newest that was discarded.
+        /// Which, by its id or the start of it. Default: the newest that was set aside. Something
+        /// that was discarded needs its id.
         id: Option<String>,
         /// What this is about. Default: what you said when you set it aside, or the names of the
         /// files.
@@ -578,7 +578,8 @@ fn files_text(aside: &Aside) -> String {
     };
     let commits = match aside.commits {
         0 => String::new(),
-        n => format!(", with {} that were never sent", counted(n, "commit")),
+        1 => ", with a commit that was never sent".to_owned(),
+        n => format!(", with {n} commits that were never sent"),
     };
     let files = counted(aside.files.len(), "file");
     format!("{files} ({}{more}){commits}", names.join(", "))
@@ -957,7 +958,7 @@ fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
         ),
         Got::Again { before, .. } => (
             format!(
-                "your commits don't go together with `{branch}` as it is now, so the worktree starts there again, on {side}. What you sent stays on {before}\n"
+                "your commits don't go together with `{branch}` as it is now, so the worktree has started again there, on {side}. What was sent of them stays on {before}\n"
             ),
             0,
         ),
@@ -1136,9 +1137,12 @@ fn open(
         tell(out_of_the_way(aside.as_ref()).trim_end());
     }
     if let Some(got @ (Got::Moved | Got::Merged | Got::Again { .. })) = &got {
-        tell(match got {
-            Got::Moved | Got::Again { .. } => "the folder is at the commit of the release now",
-            _ => "merged the commits of the release with yours",
+        tell(&match got {
+            Got::Moved => "the folder is at the commit of the release now".to_owned(),
+            Got::Again { side, before } => format!(
+                "the folder is at the commit of the release now. Your commits don't go together with that, so it has started again on {side}, and what was sent of them stays on {before}"
+            ),
+            _ => "merged the commits of the release with yours".to_owned(),
         });
     }
     tell(&format!(

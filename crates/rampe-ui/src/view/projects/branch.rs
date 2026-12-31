@@ -769,7 +769,7 @@ fn kept(here: &Here, cx: &App) -> Option<Div> {
         .when(more > 0, |this| {
             this.child(muted(format!("and {more} more"), cx))
         });
-    let text = "The branch and you have changed the same files. The folder has them as the branch does, and yours are beside it. Take from them what you need, and remove them then. Putting one back as it is would undo what the branch has changed in it.";
+    let text = "They could not stay in the folder. Take from them what you need, and remove them then. Where the branch has changed the same, putting one back as it is would undo that.";
     let show = Button::new("show-kept")
         .outline()
         .label(SHOW_FOLDER)

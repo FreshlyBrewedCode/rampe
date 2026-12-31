@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -38,8 +38,15 @@ use super::tree::{
 };
 use super::{ASIDE, CHANGING, Projects, Refs, Sending, busy, gone, is_commit};
 
-/// How long something that was discarded can be brought back.
+/// How long something that was discarded can be brought back, at least.
 pub const KEPT_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Between finding that something was discarded too long ago and letting go of it. If a clock was
+/// wrong, at either of the two, nobody loses it at once.
+const GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// In the directory of the project: when something was found to be too old.
+const OLD: &str = "aside-old.json";
 
 /// The line of the message that Rampe reads.
 const ABOUT: &str = "Rampe-Aside: ";
@@ -57,7 +64,7 @@ pub struct Aside {
     pub id: Id,
     pub branch: String,
     pub at: Timestamp,
-    /// When somebody discarded it. Rampe forgets it [`KEPT_FOR`] after that.
+    /// When somebody discarded it. Rampe forgets it some time after [`until`](Aside::until).
     pub discarded: Option<Timestamp>,
     /// What the person had typed about it.
     pub words: Option<String>,
@@ -70,8 +77,34 @@ pub struct Aside {
     pub base: String,
 }
 
+/// Commits of the person's that can't stay on the side branch of the folder.
+pub(super) struct Unsent {
+    /// What stays there.
+    pub left: Left,
+    pub count: usize,
+    /// The folder without them, but with all that had come from the branch. So the files that the
+    /// branch has changed don't count as the person's.
+    pub base: String,
+}
+
+/// Where changes of the person's are that are not in their folder any more.
+pub fn aside_text(project: &Id, aside: &Aside) -> String {
+    let names = match aside.files.is_empty() {
+        true => String::new(),
+        false => {
+            let names = aside.files.iter().map(|file| file.path.clone());
+            format!(": {}", some_of(names))
+        }
+    };
+    format!(
+        "changes of yours are set aside, and not in the folder now{names}. `rampe project bring-back {project} {} {}` brings them back",
+        shell_word(&aside.branch),
+        aside.id
+    )
+}
+
 impl Aside {
-    /// When it is forgotten. Never, if nobody has discarded it.
+    /// Until when it can be brought back for sure. For ever, if nobody has discarded it.
     pub fn until(&self) -> Option<Timestamp> {
         self.discarded?.checked_add(KEPT_FOR).ok()
     }
@@ -204,7 +237,7 @@ impl Projects {
         let project = self.get(name)?;
         let mut tree = self.hold_tree(&project, branch, patience)?;
         tree.settle(patience)?;
-        let aside = tree.aside(Some(id), patience)?;
+        let aside = tree.aside(Some(id), true, patience)?;
         match aside.discarded {
             Some(_) => Ok(aside),
             None => tree.mark_discarded(aside, patience),
@@ -213,7 +246,8 @@ impl Projects {
 
     /// Pushes something that was set aside as it is to a side branch of its own, for whoever works
     /// on the branch. The folder and its own side branch stay as they are. The newest if no `id` is
-    /// given. It isn't set aside any more then, because it is at the remote.
+    /// given, but nothing that was discarded: that needs its `id`. It isn't set aside any more
+    /// then, because it is at the remote.
     pub fn send_aside(
         &self,
         name: &Id,
@@ -263,7 +297,8 @@ impl Projects {
     }
 
     /// Lets go of what was discarded long ago. Then nothing in the clone names it any more, and git
-    /// may remove it. Whether there was something.
+    /// may remove it. Whether there was something. It goes only if it was found to be too old
+    /// before, at least [`GRACE`] ago.
     pub(super) fn forget_old(
         &self,
         name: &Id,
@@ -271,14 +306,36 @@ impl Projects {
         patience: Patience<'_>,
     ) -> Result<bool> {
         let now = Timestamp::now();
-        let old: Vec<_> = all.iter().filter(|aside| aside.is_over(now)).collect();
+        let path = self.repository(name).with_file_name(OLD);
+        let known: BTreeMap<Id, Timestamp> = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
         let repository = self.repository(name);
         let call = self.git.nowhere(patience).in_repository(&repository);
         let call = call.without_hooks();
-        for aside in &old {
-            drop_reference(&call, &format!("{ASIDE}{}", aside.id))?;
+        let (mut waiting, mut has_gone) = (BTreeMap::new(), false);
+        for aside in all.iter().filter(|aside| aside.is_over(now)) {
+            // One from the future is from a clock that was wrong too.
+            let found = known.get(&aside.id).filter(|found| **found <= now);
+            let found = found.copied().unwrap_or(now);
+            if found.checked_add(GRACE).is_ok_and(|end| end <= now) {
+                drop_reference(&call, &format!("{ASIDE}{}", aside.id))?;
+                has_gone = true;
+            } else {
+                waiting.insert(aside.id.clone(), found);
+            }
         }
-        Ok(!old.is_empty())
+        if waiting != known {
+            match waiting.is_empty() {
+                true => gone(fs::remove_file(&path), &path)?,
+                false => {
+                    let bytes = serde_json::to_vec(&waiting).unwrap_or_default();
+                    disk::replace(&path, &bytes)?;
+                }
+            }
+        }
+        Ok(has_gone)
     }
 
     /// Whether a clone can have something with a name that begins like this, without a git.
@@ -394,22 +451,31 @@ impl Tree<'_> {
         Ok(all.into_iter().filter(ours).collect())
     }
 
-    fn aside(&self, id: Option<&Id>, patience: Patience<'_>) -> Result<Aside> {
+    /// By its id. Without one it is the newest that was set aside, or if there is none and
+    /// `also_discarded` is set, the newest that was discarded.
+    fn aside(
+        &self,
+        id: Option<&Id>,
+        also_discarded: bool,
+        patience: Patience<'_>,
+    ) -> Result<Aside> {
         let mut all = self.asides(patience)?.into_iter();
         let found = match id {
             Some(id) => all.find(|aside| aside.id == *id),
-            // What was thrown away comes only after what was kept.
             None => {
                 let all: Vec<_> = all.collect();
                 let kept = all.iter().find(|aside| aside.discarded.is_none());
-                kept.or(all.first()).cloned()
+                kept.or(all.first().filter(|_| also_discarded)).cloned()
             }
         };
         found.ok_or_else(|| {
             let (name, branch) = (&self.project.name, shell_word(&self.record.branch));
             let what = match id {
                 Some(id) => format!("nothing with the id {id} is set aside"),
-                None => "nothing is set aside".to_owned(),
+                None if also_discarded => "nothing is set aside".to_owned(),
+                None => {
+                    "nothing is set aside that wasn't discarded, and that needs its id".to_owned()
+                }
             };
             Error::not_found(format!(
                 "{what} for `{}`, see `rampe project aside {name} {branch}`",
@@ -462,7 +528,7 @@ impl Tree<'_> {
                     stop: &still,
                     ..patience
                 };
-                self.aside(Some(id), patience).map(Some)
+                self.aside(Some(id), true, patience).map(Some)
             }
             _ => Ok(None),
         }
@@ -516,7 +582,7 @@ impl Tree<'_> {
         state: &State,
         of: Of<'_>,
         setting: &SettingAside<'_>,
-        unsent: Option<(&str, usize)>,
+        unsent: Option<&Unsent>,
         patience: Patience<'_>,
     ) -> Result<Option<(Id, String)>> {
         self.refuse_unfit(state, of, "set aside")?;
@@ -543,10 +609,13 @@ impl Tree<'_> {
             at: now,
             discarded: setting.discard.then_some(now),
             words: words.map(str::to_owned),
-            base: unsent.map(|(base, _)| base.to_owned()),
-            commits: unsent.map_or(0, |(_, count)| count),
+            base: unsent.map(|unsent| unsent.base.clone()),
+            commits: unsent.map_or(0, |unsent| unsent.count),
         };
-        let commit = self.commit_tree(&made, &[head], &about.message()?, patience);
+        // Nothing else may keep git from tidying up what it is compared with.
+        let mut parents = vec![head];
+        parents.extend(unsent.map(|unsent| &*unsent.base));
+        let commit = self.commit_tree(&made, &parents, &about.message()?, patience);
         if commit.is_err() {
             self.clear_index()?;
         }
@@ -602,7 +671,15 @@ impl Tree<'_> {
         let all: Vec<(&PathBuf, ChangeKind)> = changed.chain(nested).chain(modules).collect();
         let mut chosen: BTreeSet<&Path> = BTreeSet::new();
         for wanted in paths {
-            let inside = self.inside(wanted);
+            // Most often a script whose variable is empty. That must not mean everything.
+            if wanted.as_os_str().is_empty() {
+                return Err(Error::invalid(
+                    "one of the names is empty, so nothing was done. Without any name it is about everything",
+                ));
+            }
+            let inside = self.inside(wanted).components();
+            let inside: PathBuf = inside.filter(|part| *part != Component::CurDir).collect();
+            let inside = inside.as_path();
             let is_meant = |path: &Path| {
                 is_or_is_below(path, inside)
                     // A window has only text.
@@ -785,9 +862,49 @@ impl Tree<'_> {
         Ok(text(&made.or(Kind::Io, "write down the changes")?))
     }
 
+    /// What becomes of `count` commits in `head` that were never sent. Nothing if nobody can say
+    /// where the others end.
+    pub fn unsent(
+        &self,
+        head: &str,
+        count: usize,
+        side: String,
+        refs: &Refs,
+        patience: Patience<'_>,
+    ) -> Result<Option<Unsent>> {
+        let Some(to) = self.sent_until(head, refs, patience)? else {
+            return Ok(None);
+        };
+        // What has come from the branch, by `get` or by hand.
+        let call = self.repository_call(patience);
+        let mut came: Vec<String> = self.record.bases.last().cloned().into_iter().collect();
+        if let Some(tip) = refs.remote.get(&self.record.branch) {
+            let common = call.run(["merge-base", head, tip])?;
+            came.extend(common.is_success().then(|| text(&common.out)));
+        }
+        let mut base = to.clone();
+        for commit in came {
+            if !self.is_ancestor(&commit, head, patience)?
+                || self.is_ancestor(&commit, &base, patience)?
+            {
+                continue;
+            }
+            if self.is_ancestor(&base, &commit, patience)? {
+                base = commit;
+                continue;
+            }
+            // If somebody has put the two together by hand, only they know how.
+            if let Merge::Clean(made) = merge(&call, &base, &commit, "compare commits")? {
+                base = self.commit_tree(&made, &[&base, &commit], "What was sent", patience)?;
+            }
+        }
+        let left = Left { side, to };
+        Ok(Some(Unsent { left, count, base }))
+    }
+
     /// The last commit in the line of the person's own ones that was sent or came from the branch.
     /// All after it was never sent. Nothing if there is none.
-    pub fn sent_until(
+    fn sent_until(
         &self,
         head: &str,
         refs: &Refs,
@@ -820,7 +937,9 @@ impl Tree<'_> {
             commits: aside.commits,
         };
         let made = self.tree_of(&aside.commit, patience)?;
-        let commit = self.commit_tree(&made, &[&parent], &about.message()?, patience)?;
+        let mut parents = vec![&*parent];
+        parents.extend(about.base.as_deref());
+        let commit = self.commit_tree(&made, &parents, &about.message()?, patience)?;
         // The name goes from one to the other in one step.
         self.name_aside(&aside.id, &commit, patience)?;
         Ok(Aside {
@@ -851,7 +970,7 @@ impl Tree<'_> {
         {
             return Ok(BroughtBack::Back { aside });
         }
-        let aside = self.aside(id, patience)?;
+        let aside = self.aside(id, true, patience)?;
         let (state, side) = self.check(patience)?;
         self.refuse_unfit(&state, Of::All, "brought back")?;
         let done = self.put_back(aside, &state, &side, patience);
@@ -957,7 +1076,8 @@ impl Tree<'_> {
         sending: Sending<'_>,
         patience: Patience<'_>,
     ) -> Result<SentAside> {
-        let aside = self.aside(id, patience)?;
+        // Nobody pushes by accident what somebody has thrown away.
+        let aside = self.aside(id, false, patience)?;
         let parent = self.parent_of(&aside, patience)?;
         self.refuse_large(&aside, sending.large, patience)?;
         let given = sending.message.map(str::trim).filter(|m| !m.is_empty());

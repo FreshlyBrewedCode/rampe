@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
 use crate::model::Id;
 
-use super::aside::Aside;
+use super::aside::{Aside, aside_text};
 use super::files::{Placed, Placing};
 use super::git::{Call, Patience, text};
 use super::moving::kept_files;
@@ -420,7 +421,7 @@ pub(super) fn named(home: &Path, paths: impl IntoIterator<Item = impl AsRef<Path
 pub fn kept_text(files: &[PathBuf]) -> String {
     let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
     format!(
-        "the branch and you have changed the same, so your files are next to the folder: {}. Take from them what you need. Putting one back as it is would undo what the branch has changed in it",
+        "these files of yours could not stay in the folder and are next to it: {}. Take from them what you need. Where the branch has changed the same, putting one back as it is would undo that",
         files.join(", ")
     )
 }
@@ -768,18 +769,41 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Whoever hears that something didn't work also hears where Rampe has put files of theirs.
+    /// Whoever hears that something didn't work also hears where Rampe has put files of theirs, and
+    /// that their changes are set aside if they are.
     pub fn telling<T>(&self, done: Result<T>) -> Result<T> {
-        done.map_err(|e| match self.kept.is_empty() {
-            true => e,
-            false => {
-                let words = format!("{e}\n{}", kept_text(&self.kept));
-                Error {
-                    message: words,
-                    ..e
-                }
+        done.map_err(|mut e| {
+            if !self.kept.is_empty() {
+                e.message = format!("{e}\n{}", kept_text(&self.kept));
             }
+            self.with_aside(e, false)
         })
+    }
+
+    /// The error with what this has set aside. `also_before` is for somebody who tries the same
+    /// again: what was set aside then isn't in the folder now either.
+    pub fn with_aside(&self, mut error: Error, also_before: bool) -> Error {
+        if error.aside.is_some() || (self.finished.is_none() && !also_before) {
+            return error;
+        }
+        // Also for somebody who has stopped it.
+        let still = AtomicBool::new(false);
+        let patience = Patience::of_a_person(&still);
+        let found = match self.finished_aside(patience) {
+            Ok(None) if also_before => self.asides(patience).map(|all| {
+                let mut kept = all.into_iter().filter(|aside| aside.discarded.is_none());
+                kept.next()
+            }),
+            found => found,
+        };
+        if let Ok(Some(aside)) = found
+            && aside.discarded.is_none()
+        {
+            let text = aside_text(&self.project.name, &aside);
+            error.message = format!("{error}\n{text}");
+            error.aside = Some(Box::new(aside));
+        }
+        error
     }
 
     /// Changes in a submodule go to its own remote, and Rampe doesn't know that.

@@ -5,11 +5,12 @@ use serde::Serialize;
 use crate::error::{Error, Kind, Result};
 use crate::model::Id;
 
-use super::aside::{Aside, Of, SettingAside};
+use super::aside::{Aside, Of, SettingAside, Unsent};
+use super::files::Opens;
 use super::git::{Call, Patience, text};
 use super::names::Side;
 use super::send::check_identity;
-use super::tree::{Changes, Left, Moving, State, Tree};
+use super::tree::{Changes, Moving, State, Tree};
 use super::{Projects, Refs, is_commit, not_a_branch};
 
 /// How to get.
@@ -22,6 +23,14 @@ pub struct Getting<'a> {
     pub aside: bool,
     /// What the person has typed about them.
     pub words: Option<&'a str>,
+}
+
+/// The same, and what is to be opened after it.
+#[derive(Clone, Copy)]
+pub(super) struct Way<'a> {
+    pub getting: Getting<'a>,
+    /// Before anything goes aside, Rampe looks whether that can work.
+    pub opens: Option<Opens<'a>>,
 }
 
 /// What came of [`get_new`](Projects::get_new).
@@ -97,7 +106,11 @@ impl Projects {
                 )));
             };
             let to = tip.clone();
-            let got = tree.get(&Goal { to, tip }, getting, patience)?;
+            let way = Way {
+                getting,
+                opens: None,
+            };
+            let got = tree.get(&Goal { to, tip }, way, patience)?;
             let aside = tree.finished_aside(patience)?;
             Ok(Gotten { got, aside })
         });
@@ -121,12 +134,7 @@ impl Projects {
 impl Tree<'_> {
     /// Brings the worktree to a commit, or that commit into it if the person has some of their
     /// own.
-    pub(super) fn get(
-        &mut self,
-        goal: &Goal,
-        getting: Getting<'_>,
-        patience: Patience<'_>,
-    ) -> Result<Got> {
+    pub(super) fn get(&mut self, goal: &Goal, way: Way<'_>, patience: Patience<'_>) -> Result<Got> {
         let refs = self.projects.refs(&self.project.name, patience)?;
         let branch = self.record.branch.clone();
         let Goal { to: wanted, tip } = goal;
@@ -140,7 +148,7 @@ impl Tree<'_> {
                 Some(_) => Got::Merged,
             });
         }
-        if !getting.aside {
+        if !way.getting.aside {
             self.refuse_changes(&state)?;
         }
         let head = there;
@@ -161,11 +169,11 @@ impl Tree<'_> {
         // Nothing of the branch goes away because somebody opens that.
         let has_all = wanted == tip || is_rewritten || self.is_ancestor(&head, wanted, patience)?;
         if own == 0 && has_all {
-            self.go_without(moving(wanted.clone()), &state, None, getting, patience)?;
+            self.go_without(moving(wanted.clone()), &state, None, way, patience)?;
             return Ok(Got::Moved);
         }
         if own > 0 && is_rewritten {
-            let again = self.leave(wanted, &state, &side, &refs, getting, patience)?;
+            let again = self.leave(wanted, &state, &side, &refs, way, patience)?;
             return Ok(again.unwrap_or(Got::Rewritten { own }));
         }
         let call = self.call(patience);
@@ -174,7 +182,7 @@ impl Tree<'_> {
         let made = match merge(&call, &head, wanted, "merge the new commits")? {
             Merge::Clean(made) => made,
             Merge::Conflict(files) => {
-                let again = self.leave(wanted, &state, &side, &refs, getting, patience)?;
+                let again = self.leave(wanted, &state, &side, &refs, way, patience)?;
                 return Ok(again.unwrap_or(Got::Conflict { files }));
             }
         };
@@ -192,7 +200,7 @@ impl Tree<'_> {
         ];
         let commit = text(&call.run(args)?.or(Kind::Io, "commit the merge")?);
         self.record.merges.push(commit.clone());
-        self.go_without(moving(commit), &state, None, getting, patience)?;
+        self.go_without(moving(commit), &state, None, way, patience)?;
         Ok(Got::Merged)
     }
 
@@ -202,23 +210,32 @@ impl Tree<'_> {
         &mut self,
         mut moving: Moving,
         state: &State,
-        unsent: Option<(Left, usize)>,
-        getting: Getting<'_>,
+        unsent: Option<Unsent>,
+        way: Way<'_>,
         patience: Patience<'_>,
     ) -> Result<()> {
-        if getting.aside && (state.all().next().is_some() || unsent.is_some()) {
+        let goes = state.all().next().is_some() || unsent.is_some();
+        if way.getting.aside
+            && (goes || moving.again)
+            && let Some(opens) = way.opens
+        {
+            self.check_opens(&moving.to, opens, patience).map_err(|e| {
+                let message = format!("{e}. Nothing was changed in the folder yet");
+                Error { message, ..e }
+            })?;
+        }
+        if way.getting.aside && goes {
             let setting = SettingAside {
-                words: getting.words,
+                words: way.getting.words,
                 ..SettingAside::default()
             };
-            let commits = unsent.as_ref().map(|(left, count)| (&*left.to, *count));
-            let commit = self.commit_aside(state, Of::All, &setting, commits, patience)?;
+            let commit = self.commit_aside(state, Of::All, &setting, unsent.as_ref(), patience)?;
             if let Some((id, commit)) = commit {
                 moving.head = moving.from.replace(commit);
                 moving.changes = Some(Changes::Aside {
                     id,
                     all: true,
-                    left: unsent.map(|(left, _)| left),
+                    left: unsent.map(|unsent| unsent.left),
                 });
             }
         }
@@ -234,21 +251,21 @@ impl Tree<'_> {
         state: &State,
         side: &Side,
         refs: &Refs,
-        getting: Getting<'_>,
+        way: Way<'_>,
         patience: Patience<'_>,
     ) -> Result<Option<Got>> {
-        if !getting.aside {
+        if !way.getting.aside {
             return Ok(None);
         }
         let head = state.commit.clone().unwrap_or_default();
         let unsent = match self.unsent_work(&head, refs, patience)? {
             0 => None,
             count => {
-                let Some(to) = self.sent_until(&head, refs, patience)? else {
+                let unsent = self.unsent(&head, count, side.name(), refs, patience)?;
+                if unsent.is_none() {
                     return Ok(None);
-                };
-                let side = side.name();
-                Some((Left { side, to }, count))
+                }
+                unsent
             }
         };
         let next = Side::next(&self.record.branch, refs.names())?;
@@ -261,7 +278,7 @@ impl Tree<'_> {
             head: None,
             changes: None,
         };
-        self.go_without(moving, state, unsent, getting, patience)?;
+        self.go_without(moving, state, unsent, way, patience)?;
         Ok(Some(Got::Again {
             side: next.name(),
             before: side.name(),

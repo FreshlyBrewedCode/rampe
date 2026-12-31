@@ -587,6 +587,39 @@ impl Tree<'_> {
         Ok(())
     }
 
+    /// Puts the `.gitattributes` of a commit next to its new files, those that aren't among them. Git
+    /// has written the files by these: their line ends, or what a filter such as that of LFS makes
+    /// of them. When it is asked about one of the files, it looks for them only in the directory.
+    /// `--attr-source` would do the same, but only since 2.41, and Apple's is older.
+    fn write_attributes(&self, commit: &str, patience: Patience<'_>) -> Result<()> {
+        let call = self.repository_call(patience);
+        let listed = call.run(["ls-tree", "-r", "-z", "--full-tree", commit])?;
+        let listed = listed.or(Kind::Io, "look for the rules of the files")?;
+        for line in listed.split(|b| *b == 0) {
+            // `<mode> blob <hash>`, a tab and the name.
+            let Some(at) = line.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let (about, name) = (&line[..at], Path::new(OsStr::from_bytes(&line[at + 1..])));
+            let is_file = about.starts_with(b"100");
+            if !is_file || name.file_name() != Some(OsStr::new(".gitattributes")) {
+                continue;
+            }
+            let path = self.new_files().join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            let about = text(about);
+            let hash = about.rsplit(' ').next().unwrap_or_default();
+            let rules = call.run(["cat-file", "blob", hash])?;
+            let rules = rules.or(Kind::Io, "read the rules of the files")?;
+            let parent = path.parent().unwrap_or(&path);
+            fs::create_dir_all(parent).at(parent)?;
+            fs::write(&path, rules).at(&path)?;
+        }
+        Ok(())
+    }
+
     /// Makes the names of the files survive a crash too, before Rampe forgets that they changed.
     fn sync_names(&self, plan: &Plan) -> Result<()> {
         let mut dirs = BTreeSet::from([self.stage(), self.stage().join("old")]);
@@ -633,6 +666,7 @@ impl Tree<'_> {
         let after = differing
             .iter()
             .filter_map(|file| Some((&file.name, file.after.as_ref()?)));
+        self.write_attributes(&moving.to, patience)?;
         let bad = not_as_in(&apart, &files, after, &moving.to)?;
         if !bad.is_empty() {
             return Err(Error::new(
@@ -1014,8 +1048,8 @@ impl Tree<'_> {
                     }
                 }
                 // Somebody's own that can't be merged goes to where they find it, once the new one
-                // has its place. In between there is never no file: a commit by hand would take
-                // that for a deletion.
+                // has its place. It is never missing in between, where the disk can trade them: a
+                // commit by hand would take that for a deletion.
                 Found::File(content) if content.starts_with("l:") => {
                     if trade(&new, &here, &self.keep(at, taken))? {
                         return Ok(());

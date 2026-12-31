@@ -713,7 +713,16 @@ fn a_look_knows_what_is_set_aside_without_asking_again() {
     git(&clone, &["update-ref", &name, &old]);
     // What isn't from Rampe is no trouble either.
     git(&clone, &["update-ref", "refs/rampe/aside/other", &two.base]);
+    // Unless its clock is wrong. So it takes a second look, a day later.
+    let looks = scene.path("store/projects/game/aside-old.json");
+    assert_eq!(look().0.aside.len(), 2);
+    let first = fs::read_to_string(&looks).unwrap();
+    assert_eq!(look().0.aside.len(), 2);
+    assert_eq!(fs::read_to_string(&looks).unwrap(), first);
+    let then = jiff::Timestamp::now() - SignedDuration::from_hours(25);
+    fs::write(&looks, format!("{{\"{}\": \"{then}\"}}", two.id)).unwrap();
     assert_eq!(look().0.aside, [one]);
+    assert!(!looks.exists());
     let left = ["for-each-ref", "--format=%(refname)", &name];
     assert_eq!(git(&clone, &left), "");
 }
@@ -750,4 +759,33 @@ fn only_the_aside_that_somebody_has_seen_goes() {
     let seen = projects.before_closing(&id(), None, patience()).unwrap();
     let closed = projects.close(&id(), "main", Agreed::To(&seen), patience());
     assert_eq!(closed.unwrap().aside.len(), 2);
+}
+
+/// Everything goes only if somebody names nothing or the folder itself.
+#[test]
+fn an_empty_name_does_not_mean_everything() {
+    let scene = Scene::new();
+    let dir = scene.make();
+    fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    let set_aside = |paths: &[PathBuf], discard: bool| {
+        let setting = SettingAside {
+            paths: Some(paths),
+            discard,
+            ..SettingAside::default()
+        };
+        scene.projects.set_aside(&id(), "main", setting, patience())
+    };
+    for discard in [false, true] {
+        for paths in [&[""][..], &["a.txt", ""]] {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            let refused = set_aside(&paths, discard).unwrap_err();
+            assert_eq!(refused.kind, Kind::Invalid, "{refused}");
+            assert!(refused.message.contains("is empty"), "{refused}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine\n");
+    }
+    let aside = set_aside(std::slice::from_ref(&dir), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(aside.files.len(), 1);
 }

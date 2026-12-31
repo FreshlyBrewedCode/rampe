@@ -52,7 +52,7 @@ use crate::model::{Id, is_commit};
 use crate::store::{ReleaseRef, Store};
 
 pub use address::Address;
-pub use aside::{Aside, BroughtBack, KEPT_FOR, SentAside, SettingAside};
+pub use aside::{Aside, BroughtBack, KEPT_FOR, SentAside, SettingAside, aside_text};
 pub use closing::{Agreed, Closed, OnlyHere, described, going_text};
 pub use files::{Fit, Placed};
 pub use get::{Again, Getting, Got, Gotten};

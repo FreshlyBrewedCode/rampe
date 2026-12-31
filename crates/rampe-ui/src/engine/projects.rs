@@ -998,7 +998,10 @@ impl super::Work {
                 Ok(match got.got {
                     Got::Unchanged => Done::Say("There is nothing new.".into()),
                     Got::Moved => Done::Say("The new commits are here.".into()),
-                    Got::Merged | Got::Again { .. } => {
+                    Got::Again { before, .. } => Done::Say(format!(
+                        "The new commits are here. Yours don't go together with them, so the folder has started again. What was sent of them stays on {before}."
+                    )),
+                    Got::Merged => {
                         Done::Say("The new commits are here, together with your changes.".into())
                     }
                     Got::Conflict { files } => Done::Conflict(files),
