@@ -914,7 +914,7 @@ fn a_repository_has_a_permission_of_its_own_and_hears_of_nothing() {
     // Its own permission is one that the repository doesn't have after it is gone.
     allow(store, "apps");
     refused(make(&source), Kind::NotFound, "apps");
-    store.rename_added(&id("apps"), &id("server")).unwrap();
+    once_free(|| store.rename_added(&id("apps"), &id("server")));
     assert!(store.allows_building(&id("server")) && !store.allows_building(&id("apps")));
     allow(store, "apps");
     // What was here went with the server, until the repository is asked again.
