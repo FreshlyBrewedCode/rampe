@@ -343,7 +343,7 @@ click 380 390
 check "one press brings the change back" eventually fern_is huge
 check "and nothing is set aside any more" eventually moss_is '["aside"].__len__()' 0
 sleep 3; shot branch-aside-back
-click 930 318
+click 896 318
 check "a file is discarded" eventually fern_is tall
 check "and nothing looks changed" eventually moss_is '["changed"]' "[]"
 sleep 3; shot branch-discarded

@@ -9,15 +9,16 @@ permissions:
 concurrency:
   group: macos-${{ github.ref }}
   cancel-in-progress: true
+env:
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  CARGO_INCREMENTAL: "0"
+# Next to each other, because the tests are slow there, above all those that interrupt Rampe. The
+# run counts as a success only if all of them are one, and only then `scripts/publish-self` takes the app.
 jobs:
   app:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
     runs-on: macos-26
-    # The tests are slow there, above all those that interrupt Rampe.
-    timeout-minutes: 90
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-      CARGO_INCREMENTAL: "0"
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
@@ -27,7 +28,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: macos-app-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: build and bundle
         id: bundle
         # The first one stands for the version that a release replaces. Only the link step is new.
@@ -43,20 +44,6 @@ jobs:
       - name: use it
         run: scripts/prove-macos
         timeout-minutes: 8
-      - name: tests
-        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
-        run: time cargo test --release --workspace --locked --no-fail-fast
-      # Homebrew's git comes first on this machine. A person's Mac has Apple's. Only a debug build
-      # has the points at which a test interrupts Rampe. The step above leaves those tests out.
-      - name: tests of projects with Apple's git
-        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
-        run: |
-          export PATH="/usr/bin:$PATH"
-          git --version
-          time cargo test --locked --no-fail-fast -p rampe-core -p rampe --test project 2>&1 | tee projects.log
-          echo "Tests that interrupted Rampe:"
-          scripts/interrupted projects.log
-        shell: bash
       - name: pictures on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: time SHOT_PROFILE=release scripts/shot proof/pictures
@@ -67,3 +54,70 @@ jobs:
           name: proof
           path: proof
           retention-days: 14
+  tests:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: macos-tests-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: time cargo test --release --workspace --locked --no-fail-fast
+        shell: bash
+  # Homebrew's git comes first on this machine. A person's Mac has Apple's. Only a debug build has
+  # the points at which a test interrupts Rampe. The job above leaves those tests out.
+  projects:
+    name: projects with Apple's git, part ${{ matrix.part }}
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: macos-projects-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: |
+          export PATH="/usr/bin:$PATH"
+          git --version
+          tests=(cargo test --locked --no-fail-fast -p rampe-core -p rampe --test project)
+          "${tests[@]}" -- --list --format terse >listed.txt
+          sed -n 's/: test$//p' listed.txt | sort -u | awk "NR % 3 == ${{ matrix.part }}" >names.txt
+          wc -l names.txt; [ -s names.txt ]
+          time "${tests[@]}" -- --exact $(cat names.txt) 2>&1 | tee "projects-${{ matrix.part }}.log"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: projects-${{ matrix.part }}
+          path: projects-*.log
+          retention-days: 14
+  interrupted:
+    needs: projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: projects-*
+          path: logs
+          merge-multiple: true
+      - name: all tests that interrupt Rampe have run
+        run: |
+          cat logs/projects-*.log >projects.log
+          scripts/interrupted projects.log

@@ -83,6 +83,9 @@ impl Scene {
             "user.name=Agent",
             "-c",
             "user.email=agent@example.com",
+            // It goes on by itself after a commit, and has a file of its own there meanwhile.
+            "-c",
+            "maintenance.auto=false",
         ];
         let output = Command::new("git")
             .args(identity)

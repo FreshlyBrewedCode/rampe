@@ -784,6 +784,10 @@ fn the_menu_of_a_release_sets_aside(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_places_that_the_mac_run_clicks_are_the_buttons(cx: &mut TestAppContext) {
     let (mut yard, _, _) = between(cx, Scene::added());
+    // As wide as the screen of that machine, which is less than the window would like.
+    let window = yard.screen.window.into();
+    let wide = gpui_kit::size(px(1024.), px(1400.));
+    yard.screen.cx.simulate_window_resize(window, wide);
     let is_open =
         |d: &Snapshot| branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none());
     let rests = |d: &Snapshot, changed| {
@@ -843,7 +847,7 @@ fn the_places_that_the_mac_run_clicks_are_the_buttons(cx: &mut TestAppContext) {
     yard.wait("it is back", |d| rests(d, 1));
     let line = ("changed-file", 0usize);
     yard.screen.with(|window, cx| window.hover(line, cx));
-    is_at(&mut yard, ("discard-file", 0usize), 930., 318.);
+    is_at(&mut yard, ("discard-file", 0usize), 896., 318.);
     yard.screen.click(("discard-file", 0usize));
     yard.pass_on();
     yard.wait("it is gone", |d| rests(d, 0));
