@@ -14,8 +14,8 @@ use jiff::Timestamp;
 use rampe_core::login::SearchPath;
 use rampe_core::model::Id;
 use rampe_core::project::{
-    self as core, Address, Agreed, Closed, Got, HowToOpen, Offered, Opened, Opening, Patience,
-    Sending, Standing, Watched, Watcher, Whereabouts, Worktree,
+    self as core, Address, Agreed, Closed, Getting, Got, HowToOpen, Offered, Opened, Opening,
+    Patience, Sending, Standing, Watched, Watcher, Whereabouts, Worktree,
 };
 use rampe_core::release::Release;
 use rampe_core::run::{self, Outcome};
@@ -935,7 +935,10 @@ impl super::Work {
                     stopping: false,
                 };
                 self.with_branch(at, work, move |work, projects, at, patience| {
-                    let opening = Opening { anyway };
+                    let opening = Opening {
+                        anyway,
+                        ..Opening::default()
+                    };
                     let opened = work.telling_steps(at, patience, |offered| {
                         projects.open(&at.project, &at.branch, opening, offered, patience)
                     });
@@ -986,11 +989,16 @@ impl super::Work {
                 })
             }
             Do::Get(at) => self.with_branch(at, Work::Getting, |_, projects, at, patience| {
-                let got = projects.get_new(&at.project, &at.branch, patience)?;
-                Ok(match got {
+                let got = projects.get_new(
+                    &at.project,
+                    &at.branch,
+                    Getting::default(),
+                    patience,
+                )?;
+                Ok(match got.got {
                     Got::Unchanged => Done::Say("There is nothing new.".into()),
                     Got::Moved => Done::Say("The new commits are here.".into()),
-                    Got::Merged => {
+                    Got::Merged | Got::Again { .. } => {
                         Done::Say("The new commits are here, together with your changes.".into())
                     }
                     Got::Conflict { files } => Done::Conflict(files),
@@ -1415,7 +1423,10 @@ impl super::Work {
         anyway: bool,
         patience: Patience<'_>,
     ) -> Result<Done> {
-        let opening = Opening { anyway };
+        let opening = Opening {
+            anyway,
+            ..Opening::default()
+        };
         let source = projects.store().trusted(&name.source)?;
         let release = source.release(&name.app, &name.release)?;
         let left_behind = || {

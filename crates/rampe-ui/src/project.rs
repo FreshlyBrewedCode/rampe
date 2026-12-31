@@ -694,8 +694,15 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
         Removable::Folder(_) => file.path.clone(),
         Removable::Project(_) => format!("{}: {}", file.branch, file.path),
     };
+    let aside = {
+        let files = leaving.files.iter().filter(|file| file.aside.is_some());
+        let files: Vec<_> = files.map(|file| (name(file), file.size)).collect();
+        let why =
+            "This was set aside or discarded and never sent. It goes too, and is nowhere else.";
+        (!files.is_empty()).then(|| (why.to_owned(), files))
+    };
     let list = |repository: bool| {
-        let files = leaving.files.iter();
+        let files = leaving.files.iter().filter(|file| file.aside.is_none());
         let files = files.filter(|file| file.repository == repository);
         let mut files: Vec<_> = files.map(|file| (name(file), file.size)).collect();
         files.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
@@ -712,7 +719,10 @@ pub fn removal(leaving: &Leaving, folders: usize) -> Removal {
     Removal {
         heading,
         text,
-        lists: [list(false), list(true)].into_iter().flatten().collect(),
+        lists: [list(false), list(true), aside]
+            .into_iter()
+            .flatten()
+            .collect(),
         button,
     }
 }
@@ -962,6 +972,7 @@ mod tests {
             log: None,
             files: BTreeMap::new(),
             kept: Vec::new(),
+            aside: Vec::new(),
             trouble: None,
             release: None,
         };
@@ -1064,6 +1075,7 @@ mod tests {
             path: path.into(),
             size,
             repository: false,
+            aside: None,
         };
         let ask = |target: &Removable, files: &[OnlyHere]| {
             let (target, files) = (target.clone(), files.to_vec());
@@ -1092,6 +1104,14 @@ mod tests {
                 .0
                 .starts_with("This is a repository of its own")
         );
+        let aside = OnlyHere {
+            aside: Some("20261231-120000-abcdef".parse().unwrap()),
+            ..one("look.txt", 7)
+        };
+        let found = ask(&folder, &[aside, files[0].clone()]);
+        assert_eq!(found.lists.len(), 2);
+        assert!(found.lists[1].0.starts_with("This was set aside"));
+        assert_eq!(found.lists[1].1, [("look.txt".to_owned(), 7)]);
         let project = Removable::Project(name);
         let found = ask(&project, &files);
         assert!(found.text.contains("the folders of its 2 branches"));
@@ -1136,6 +1156,7 @@ mod tests {
             ignored: vec!["out/".into()],
             saved_since: Vec::new(),
             kept: Vec::new(),
+            aside: Vec::new(),
         };
         assert_eq!(left_behind(std::slice::from_ref(&closed)), None);
         let left = Closed {

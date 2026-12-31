@@ -23,4 +23,4 @@ That was the other idea. A new folder starts without everything that git ignores
 
 - Only the clone and the window change. Nothing about records, signatures or the wire does, so the build server and whoever publishes need no update.
 - What was set aside is in one clone only. Whoever loses the computer loses it, as with every change that wasn't sent.
-- An older Rampe on the same store doesn't know about it and ignores it. It loses nothing.
+- An older Rampe on the same store doesn't know about it and ignores it. It loses nothing, with one exception: its `project remove` takes the clone away without naming what is set aside in it.

@@ -51,9 +51,14 @@ pub struct Offered<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Opening {
+pub struct Opening<'a> {
     /// Also if no release has the files that fit.
     pub anyway: bool,
+    /// For a release that brings something in: sets changes aside that weren't sent, and doesn't
+    /// fail because of them. See [`Getting::aside`](super::Getting::aside).
+    pub aside: bool,
+    /// What the person has typed about them.
+    pub words: Option<&'a str>,
 }
 
 /// A worktree with its program running. The program goes on if this is dropped: it is an editor,
@@ -74,7 +79,7 @@ impl Projects {
         &self,
         name: &Id,
         branch: &str,
-        opening: Opening,
+        opening: Opening<'_>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<Opened> {
@@ -234,7 +239,7 @@ impl Tree<'_> {
     pub(super) fn open(
         &mut self,
         running: File,
-        opening: Opening,
+        opening: Opening<'_>,
         release: Option<&Release>,
         offered: &Offered<'_>,
         mut remarks: Vec<String>,
@@ -256,7 +261,7 @@ impl Tree<'_> {
     /// Everything that has to be there before the program starts.
     fn make_ready(
         &mut self,
-        opening: Opening,
+        opening: Opening<'_>,
         release: Option<&Release>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
@@ -270,6 +275,7 @@ impl Tree<'_> {
                 "getting its new commits was interrupted before, and their {count} files are here now"
             ));
         }
+        remarks.extend(self.finished_text());
         let state = self.state_to_open(patience)?;
         let (manifest, launch) = self.manifest()?;
         let anyway = opening.anyway;

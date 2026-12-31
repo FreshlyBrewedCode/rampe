@@ -10,8 +10,9 @@ use clap::Subcommand;
 use rampe_core::login::{self, SearchPath};
 use rampe_core::model::{Id, shell_word};
 use rampe_core::project::{
-    Address, Agreed, Branch, Closed, Got, Offered, OnlyHere, Opening, Patience, Project, Projects,
-    Sending, Whereabouts, Worktree, described as sizes, going_text, kept_text,
+    Address, Agreed, Aside, Branch, BroughtBack, Closed, Getting, Got, Offered, OnlyHere, Opening,
+    Patience, Project, Projects, Sending, SettingAside, Whereabouts, Worktree, described as sizes,
+    going_text, kept_text,
 };
 use rampe_core::release::Release;
 use rampe_core::run::Outcome;
@@ -81,6 +82,11 @@ pub enum Command {
         /// Also if no release has the compiled files that fit to it.
         #[arg(long)]
         anyway: bool,
+        /// If the release brings something in, set changes aside first that were not sent. Without
+        /// it they have to be sent. If your commits and those of the release can't be merged, start
+        /// again on the next side branch.
+        #[arg(long, requires = "release", conflicts_with_all = ["name", "branch"])]
+        set_aside: bool,
     },
     /// Commit everything that was changed and push it to a side branch, `rampe/<branch>/<n>`.
     Send {
@@ -95,11 +101,73 @@ pub enum Command {
         large: bool,
     },
     /// Bring new commits of the branch into its worktree. Changes that were not sent have to be
-    /// sent first.
+    /// sent first, or set aside.
     Get {
         name: Id,
         #[arg(allow_hyphen_values = true)]
         branch: String,
+        /// Set changes aside first that were not sent. If your commits and the new ones can't be
+        /// merged, start again on the next side branch.
+        #[arg(long)]
+        set_aside: bool,
+    },
+    /// Take changes out of a worktree and keep them here. `bring-back` puts them back.
+    SetAside {
+        name: Id,
+        #[arg(allow_hyphen_values = true)]
+        branch: String,
+        /// Only these files or directories, by their names in the worktree. Default: everything
+        /// that was changed.
+        files: Vec<PathBuf>,
+        /// What this is about. It is the message if you send it later.
+        #[arg(long, short, allow_hyphen_values = true)]
+        message: Option<String>,
+    },
+    /// Throw changes away. For 14 days `bring-back` still has them.
+    Discard {
+        name: Id,
+        #[arg(allow_hyphen_values = true)]
+        branch: String,
+        /// Only these files or directories, by their names in the worktree. Default: everything
+        /// that was changed.
+        #[arg(conflicts_with = "aside")]
+        files: Vec<PathBuf>,
+        /// Something that is set aside already, by its id or the start of it.
+        #[arg(long, value_name = "ID")]
+        aside: Option<String>,
+    },
+    /// List what was set aside or discarded.
+    Aside {
+        name: Id,
+        #[arg(allow_hyphen_values = true)]
+        branch: Option<String>,
+    },
+    /// Put changes back into a worktree that were set aside or discarded. Nothing is changed if they
+    /// don't fit any more.
+    BringBack {
+        name: Id,
+        #[arg(allow_hyphen_values = true)]
+        branch: String,
+        /// Which, by its id or the start of it. Default: the newest that was set aside, or else the
+        /// newest that was discarded.
+        id: Option<String>,
+    },
+    /// Push something that was set aside to a side branch of its own, as it is. The worktree stays
+    /// as it is.
+    SendAside {
+        name: Id,
+        #[arg(allow_hyphen_values = true)]
+        branch: String,
+        /// Which, by its id or the start of it. Default: the newest that was set aside, or else the
+        /// newest that was discarded.
+        id: Option<String>,
+        /// What this is about. Default: what you said when you set it aside, or the names of the
+        /// files.
+        #[arg(long, short, allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Also send files over 50 MB.
+        #[arg(long)]
+        large: bool,
     },
     /// Start again where the branch is now, on the next side branch. The one before stays.
     Again {
@@ -242,13 +310,19 @@ fn execute(
             branch,
             release,
             anyway,
+            set_aside,
         } => {
             let what = match (name, branch, release) {
                 (_, _, Some(release)) => What::Release(find(projects.store(), &release)?),
                 (Some(name), Some(branch), None) => What::Branch(name, branch),
                 _ => return Err(Error::invalid("say which branch or which release to open")),
             };
-            return open(projects, what, anyway, &signals.stop, patience);
+            let opening = Opening {
+                anyway,
+                aside: set_aside,
+                words: None,
+            };
+            return open(projects, what, opening, &signals.stop, patience);
         }
         Command::Send {
             name,
@@ -281,11 +355,129 @@ fn execute(
             let done = if sent.pushed { "sent" } else { "unchanged" };
             Output::new(json!(sent), text).and("done", &done)
         }
-        Command::Get { name, branch } => {
-            let got = projects.get_new(&name, &branch, patience)?;
+        Command::Get {
+            name,
+            branch,
+            set_aside,
+        } => {
+            let getting = Getting {
+                aside: set_aside,
+                words: None,
+            };
+            let done = projects.get_new(&name, &branch, getting, patience)?;
             let tree = after(projects, &name, &branch)?;
-            let (said, code) = got_text(&got, &tree);
-            return Ok((with_got(with_tree(&tree, &said), &got), code));
+            let (said, code) = got_text(&done.got, &tree);
+            let said = out_of_the_way(done.aside.as_ref()) + &said;
+            let output = with_got(with_tree(&tree, &said), &done.got);
+            return Ok((output.and("set_aside", &done.aside), code));
+        }
+        Command::SetAside {
+            name,
+            branch,
+            files,
+            message,
+        } => {
+            let setting = SettingAside {
+                paths: Some(&files[..]).filter(|files| !files.is_empty()),
+                words: message.as_deref(),
+                discard: false,
+            };
+            let aside = projects.set_aside(&name, &branch, setting, patience)?;
+            let tree = after(projects, &name, &branch)?;
+            out_of_the_folder(&tree, aside)
+        }
+        Command::Discard {
+            name,
+            branch,
+            files,
+            aside,
+        } => {
+            let aside = match &aside {
+                Some(id) => {
+                    let id = find_aside(projects, &name, &branch, id, patience)?;
+                    Some(projects.discard_aside(&name, &branch, &id, patience)?)
+                }
+                None => {
+                    let setting = SettingAside {
+                        paths: Some(&files[..]).filter(|files| !files.is_empty()),
+                        words: None,
+                        discard: true,
+                    };
+                    projects.set_aside(&name, &branch, setting, patience)?
+                }
+            };
+            let tree = after(projects, &name, &branch)?;
+            out_of_the_folder(&tree, aside)
+        }
+        Command::Aside { name, branch } => {
+            let mut all = projects.asides(&name, patience)?;
+            if let Some(branch) = &branch {
+                all.retain(|aside| aside.branch == *branch);
+            }
+            let text = match all.is_empty() {
+                true => "nothing is set aside\n".to_owned(),
+                false => all
+                    .iter()
+                    .map(|aside| format!("{} {}\n", aside.branch, aside_text(aside)))
+                    .collect(),
+            };
+            Output::new(json!({"project": name, "aside": all}), text)
+        }
+        Command::BringBack { name, branch, id } => {
+            let id = id.map(|id| find_aside(projects, &name, &branch, &id, patience));
+            let id = id.transpose()?;
+            let done = projects.bring_back(&name, &branch, id.as_ref(), patience)?;
+            let tree = after(projects, &name, &branch)?;
+            let (done, aside, files) = match done {
+                BroughtBack::Back { aside } => ("back", aside, Vec::new()),
+                BroughtBack::Conflict { aside, files } => ("conflict", aside, files),
+            };
+            let named: String = files.iter().map(|file| format!("  {file}\n")).collect();
+            let said = match done {
+                "back" => format!("brought back {}\n", files_text(&aside)),
+                _ => format!(
+                    "nothing was changed, and it is still set aside: it doesn't fit to what the folder has now in\n{named}`rampe project send-aside {name} {} {}` sends it as it is, to a side branch of its own\n",
+                    shell_word(&branch),
+                    aside.id
+                ),
+            };
+            let code = match done {
+                "back" => 0,
+                _ => exit_code(Kind::Busy),
+            };
+            let output = with_tree(&tree, &said)
+                .and("done", &done)
+                .and("brought", &aside);
+            let output = match code {
+                0 => output,
+                _ => output.and("files", &files),
+            };
+            return Ok((output, code));
+        }
+        Command::SendAside {
+            name,
+            branch,
+            id,
+            message,
+            large,
+        } => {
+            let id = id.map(|id| find_aside(projects, &name, &branch, &id, patience));
+            let id = id.transpose()?;
+            let sending = Sending {
+                message: message.as_deref(),
+                large,
+            };
+            let sent = projects.send_aside(&name, &branch, id.as_ref(), sending, patience)?;
+            let text = format!(
+                "sent {} as {} to {}\n",
+                files_text(&sent.aside),
+                &sent.commit[..10],
+                sent.side
+            );
+            Output::new(json!(sent), text)
+                .and("project", &name)
+                .and("branch", &branch)
+                .and("done", &"sent")
         }
         Command::Again { name, branch } => {
             let again = projects.again(&name, &branch, patience)?;
@@ -348,6 +540,102 @@ fn execute(
         }
     };
     Ok((output, 0))
+}
+
+/// Something that was set aside, by its id or the start of it.
+fn find_aside(
+    projects: &Projects,
+    name: &Id,
+    branch: &str,
+    start: &str,
+    patience: Patience<'_>,
+) -> Result<Id> {
+    let all = projects.asides(name, patience)?.into_iter();
+    let ids = all
+        .filter(|aside| aside.branch == branch)
+        .map(|aside| aside.id);
+    let mut found = ids.filter(|id| id.as_str().starts_with(start));
+    let one = found.next().ok_or_else(|| {
+        Error::not_found(format!(
+            "nothing with the id `{start}` is set aside for `{branch}`, see `rampe project aside {name} {}`",
+            shell_word(branch)
+        ))
+    })?;
+    match found.next() {
+        None => Ok(one),
+        Some(other) => Err(Error::invalid(format!(
+            "`{start}` can be {one} or {other}, use more of the id"
+        ))),
+    }
+}
+
+/// `2 files (look.txt, old.txt)`
+fn files_text(aside: &Aside) -> String {
+    let names: Vec<_> = aside.files.iter().take(5).map(|f| f.path.clone()).collect();
+    let more = match aside.files.len() - names.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let commits = match aside.commits {
+        0 => String::new(),
+        n => format!(", with {} that were never sent", counted(n, "commit")),
+    };
+    let files = counted(aside.files.len(), "file");
+    format!("{files} ({}{more}){commits}", names.join(", "))
+}
+
+fn aside_text(aside: &Aside) -> String {
+    let id = &aside.id;
+    let mut text = match aside.discarded {
+        None => format!("{id} set aside {}: ", age(aside.at)),
+        Some(at) => format!("{id} discarded {}: ", age(at)),
+    };
+    text += &files_text(aside);
+    if let Some(words) = &aside.words {
+        text += &format!(". {}", words.lines().next().unwrap_or_default());
+    }
+    if let Some(until) = aside.until() {
+        text += &format!(". Gone after {}", until.strftime("%Y-%m-%d"));
+    }
+    text
+}
+
+/// What was set aside for something else.
+fn out_of_the_way(aside: Option<&Aside>) -> String {
+    let said = |aside: &Aside| {
+        format!(
+            "set aside {}. `rampe project bring-back` with the id {} brings it back\n",
+            files_text(aside),
+            aside.id
+        )
+    };
+    aside.map(said).unwrap_or_default()
+}
+
+/// After changes were set aside or discarded.
+fn out_of_the_folder(tree: &Worktree, aside: Option<Aside>) -> Output {
+    let (project, branch) = (&tree.project, shell_word(&tree.branch));
+    let (done, said) = match &aside {
+        None => ("unchanged", "there is nothing to set aside\n".to_owned()),
+        Some(aside) => {
+            let (done, how) = match aside.until() {
+                None => ("set-aside", "set aside"),
+                Some(_) => ("discarded", "discarded"),
+            };
+            let until = aside.until().map_or_else(String::new, |until| {
+                format!(" until {}", until.strftime("%Y-%m-%d"))
+            });
+            let said = format!(
+                "{how} {}\n`rampe project bring-back {project} {branch} {}` brings it back{until}\n",
+                files_text(aside),
+                aside.id
+            );
+            (done, said)
+        }
+    };
+    with_tree(tree, &said)
+        .and("done", &done)
+        .and("set_aside", &aside)
 }
 
 /// Asks whether what is nowhere else may go. Nothing is asked if there is nothing like that.
@@ -591,7 +879,13 @@ fn tree_text(tree: &Worktree) -> String {
         ));
     }
     if !tree.has_unsent() && tree.trouble.is_none() {
-        line("everything was sent");
+        line(match tree.aside.iter().any(|a| a.discarded.is_none()) {
+            true => "everything in it was sent",
+            false => "everything was sent",
+        });
+    }
+    for aside in &tree.aside {
+        line(&aside_text(aside));
     }
     match (tree.gone, tree.rewritten, tree.new) {
         (true, ..) => line("the branch is gone at the remote"),
@@ -661,6 +955,12 @@ fn got_text(got: &Got, tree: &Worktree) -> (String, u8) {
             format!("merged the new commits of `{branch}` with yours\n"),
             0,
         ),
+        Got::Again { before, .. } => (
+            format!(
+                "your commits don't go together with `{branch}` as it is now, so the worktree starts there again, on {side}. What you sent stays on {before}\n"
+            ),
+            0,
+        ),
         Got::Conflict { files } => (
             format!(
                 "nothing was changed: you and `{branch}` have changed the same in\n{}{way}\n",
@@ -700,6 +1000,9 @@ fn closed_text(closed: &Closed) -> String {
             "with it went what git ignores there: {}{more}\n",
             names.join(", ")
         );
+    }
+    for aside in &closed.aside {
+        text += &format!("with it went what was set aside: {}\n", files_text(aside));
     }
     if !closed.saved_since.is_empty() {
         text += &format!(
@@ -794,7 +1097,7 @@ fn standing(projects: &Projects, release: &str, patience: Patience<'_>) -> Resul
 fn open(
     projects: &Projects,
     what: What,
-    anyway: bool,
+    opening: Opening<'_>,
     stop: &AtomicBool,
     patience: Patience<'_>,
 ) -> Result<(Output, u8)> {
@@ -807,16 +1110,15 @@ fn open(
         tell: &tell,
         go_on: &go_on,
     };
-    let opening = Opening { anyway };
     let is_release = matches!(what, What::Release(_));
-    let (name, branch, got, opened) = match what {
+    let (name, branch, got, aside, opened) = match what {
         What::Branch(name, branch) => {
             let opened = projects.open(&name, &branch, opening, &offered, patience)?;
-            (name, branch, None, Some(opened))
+            (name, branch, None, None, Some(opened))
         }
         What::Release(release) => {
             let done = projects.open_release(&release, opening, &offered, patience)?;
-            (done.project, done.branch, done.got, done.opened)
+            (done.project, done.branch, done.got, done.aside, done.opened)
         }
     };
     let (name, branch) = (&name, branch.as_str());
@@ -830,9 +1132,12 @@ fn open(
     for remark in &remarks {
         eprintln!("{}", output::printable(&output::continued(remark)));
     }
-    if let Some(got @ (Got::Moved | Got::Merged)) = &got {
+    if aside.is_some() {
+        tell(out_of_the_way(aside.as_ref()).trim_end());
+    }
+    if let Some(got @ (Got::Moved | Got::Merged | Got::Again { .. })) = &got {
         tell(match got {
-            Got::Moved => "the folder is at the commit of the release now",
+            Got::Moved | Got::Again { .. } => "the folder is at the commit of the release now",
             _ => "merged the commits of the release with yours",
         });
     }
@@ -861,7 +1166,7 @@ fn open(
         .and("outcome", &outcome)
         .and("remarks", &remarks);
     let output = match (&got, is_release) {
-        (Some(got), _) => with_got(output, got),
+        (Some(got), _) => with_got(output, got).and("set_aside", &aside),
         (None, true) => output.and("done", &"made"),
         (None, false) => output,
     };

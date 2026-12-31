@@ -13,6 +13,7 @@ use crate::model::Id;
 
 use crate::store::ReleaseRef;
 
+use super::aside::{Aside, Memory};
 use super::git::Patience;
 use super::release::Known;
 use super::send::Sending;
@@ -118,6 +119,8 @@ pub struct Watcher {
     remotes: BTreeMap<Id, Turn>,
     /// With the names of all that there were. Their signatures are checked again if those change.
     releases: Option<(Vec<ReleaseRef>, Known)>,
+    /// What was set aside in each clone. Git is asked once about each.
+    asides: BTreeMap<Id, Memory>,
 }
 
 impl Default for Watcher {
@@ -133,6 +136,7 @@ impl Watcher {
             trees: BTreeMap::new(),
             remotes: BTreeMap::new(),
             releases: None,
+            asides: BTreeMap::new(),
         }
     }
 
@@ -157,6 +161,8 @@ impl Watcher {
         let mut all = Vec::new();
         let list = projects.list()?;
         self.remotes
+            .retain(|name, _| list.iter().any(|p| p.name == *name));
+        self.asides
             .retain(|name, _| list.iter().any(|p| p.name == *name));
         self.trees
             .retain(|(name, _), _| list.iter().any(|p| p.name == *name));
@@ -204,17 +210,37 @@ impl Watcher {
             true => Known::default(),
             false => self.releases(projects)?,
         };
+        let known = self.asides.entry(project.name.clone()).or_default();
+        let mut asides = projects.known_asides(&project.name, &refs, known, patience)?;
+        // Nobody has to hear of it if that doesn't work. It comes again at the next look.
+        if projects
+            .forget_old(&project.name, &asides, patience)
+            .unwrap_or(false)
+        {
+            refs = projects.refs(&project.name, patience)?;
+            asides = projects.known_asides(&project.name, &refs, known, patience)?;
+        }
         for record in records {
             let key = (project.name.clone(), record.branch.clone());
             let memory = self.trees.entry(key).or_default();
-            let seen = memory.look(projects, project, &record, &refs, &releases, patience)?;
+            let known = About {
+                refs: &refs,
+                releases: &releases,
+                asides: &asides,
+            };
+            let seen = memory.look(projects, project, &record, known, patience)?;
             let Some(mut seen) = seen else { continue };
             if project.auto && !*used_network && memory.is_quiet(&seen, self.pace.quiet) {
                 *used_network = true;
                 let quiet = self.pace.quiet;
                 memory.send(projects, project, &record.branch, patience, quiet);
                 refs = projects.refs(&project.name, patience)?;
-                let after = memory.look(projects, project, &record, &refs, &releases, patience)?;
+                let known = About {
+                    refs: &refs,
+                    releases: &releases,
+                    asides: &asides,
+                };
+                let after = memory.look(projects, project, &record, known, patience)?;
                 seen = after.unwrap_or(seen);
             }
             worktrees.push(seen);
@@ -253,6 +279,14 @@ impl Watcher {
     }
 }
 
+/// What was read once for all worktrees of a project.
+#[derive(Clone, Copy)]
+struct About<'a> {
+    refs: &'a Refs,
+    releases: &'a Known,
+    asides: &'a [Aside],
+}
+
 impl TreeMemory {
     /// How it is now, or how it was if somebody is at work in it. None if that isn't known.
     fn look(
@@ -260,8 +294,7 @@ impl TreeMemory {
         projects: &Projects,
         project: &Project,
         record: &Record,
-        refs: &Refs,
-        releases: &Known,
+        about: About<'_>,
         patience: Patience<'_>,
     ) -> Result<Option<Seen>> {
         let not_sent = self.sending.error.clone().filter(|_| project.auto);
@@ -285,8 +318,9 @@ impl TreeMemory {
             projects,
             project,
             &tree.record,
-            refs,
-            releases,
+            about.refs,
+            about.releases,
+            about.asides,
             &mut self.counted,
             patience,
         )?;

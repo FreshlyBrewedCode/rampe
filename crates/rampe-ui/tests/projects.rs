@@ -327,6 +327,7 @@ fn what_was_never_sent_goes_only_if_it_was_shown() {
         path: path.into(),
         size,
         repository: false,
+        aside: None,
     };
     fs::create_dir(scene.path("work/look/out")).unwrap();
     scene.write("work/look/out/cache.txt", "12345");

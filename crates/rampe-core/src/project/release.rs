@@ -17,7 +17,8 @@ use crate::release::Release;
 use crate::source::Listing;
 use crate::store::ReleaseRef;
 
-use super::get::{Goal, Got};
+use super::aside::Aside;
+use super::get::{Getting, Goal, Got};
 use super::git::{Call, Patience, text};
 use super::names::is_side;
 use super::open::{HowToOpen, Offered, Opened, Opening, how};
@@ -33,6 +34,8 @@ pub struct OpenedRelease {
     pub branch: String,
     /// What came of bringing the commit into the folder. Nothing if that was made for it.
     pub got: Option<Got>,
+    /// What was set aside for it.
+    pub aside: Option<Aside>,
     /// The program. It wasn't started if there is a conflict or the branch was rewritten: the
     /// folder is as it was then, and [`again`](Projects::again) is a way on.
     pub opened: Option<Opened>,
@@ -225,7 +228,7 @@ impl Projects {
     pub fn open_release(
         &self,
         release: &Release,
-        opening: Opening,
+        opening: Opening<'_>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<OpenedRelease> {
@@ -258,10 +261,15 @@ impl Projects {
         let got = match is_new {
             true => None,
             false => {
-                let got = tree.bring_release(&goal, offered, patience);
+                let getting = Getting {
+                    aside: opening.aside,
+                    words: opening.words,
+                };
+                let got = tree.bring_release(&goal, getting, offered, patience);
                 Some(tree.telling(got)?)
             }
         };
+        let aside = tree.finished_aside(patience)?;
         let opened = match got {
             Some(Got::Conflict { .. } | Got::Rewritten { .. }) => None,
             _ => {
@@ -279,6 +287,7 @@ impl Projects {
             project: project.name,
             branch: wanted.branch,
             got,
+            aside,
             opened,
         })
     }
@@ -688,6 +697,7 @@ impl Tree<'_> {
     fn bring_release(
         &mut self,
         goal: &Goal,
+        getting: Getting<'_>,
         offered: &Offered<'_>,
         patience: Patience<'_>,
     ) -> Result<Got> {
@@ -699,7 +709,7 @@ impl Tree<'_> {
             return Ok(Got::Unchanged);
         }
         (offered.tell)("bringing in the commits of the release");
-        self.get(goal, patience)
+        self.get(goal, getting, patience)
     }
 }
 

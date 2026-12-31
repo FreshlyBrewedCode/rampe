@@ -18,12 +18,13 @@ use crate::error::{At, Error, Kind, Result};
 use crate::files as disk;
 use crate::model::{Id, size_text};
 
+use super::aside::{self, Aside};
 use super::files::hash_of;
 use super::git::{Apart, Call, Patience, text};
 use super::moving::{hashes, kept_files, stage_of};
 use super::names::Side;
 use super::swap::{self, QUIET, put};
-use super::tree::{Record, State, Tree, admin_of, check_place, state};
+use super::tree::{Record, State, Tree, admin_of, check_place, some_of, state};
 use super::{Project, Projects, busy, gone, not_open};
 
 /// What came of closing a worktree.
@@ -39,6 +40,8 @@ pub struct Closed {
     pub saved_since: Vec<String>,
     /// Files of the person's next to it, see [`Worktree::kept`](super::Worktree::kept).
     pub kept: Vec<PathBuf>,
+    /// What was set aside and went with it.
+    pub aside: Vec<Aside>,
 }
 
 /// Something in a worktree that isn't sent and goes when it is closed.
@@ -51,6 +54,10 @@ pub struct OnlyHere {
     /// It is a repository of its own, whose commits are all at its own remote. Otherwise it is
     /// something that git ignores.
     pub repository: bool,
+    /// It is something that was set aside or discarded and never sent, and this is its id. It isn't
+    /// in the worktree, and `path` has the names of some of its files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aside: Option<Id>,
 }
 
 /// What a person has said may go.
@@ -68,20 +75,32 @@ impl Agreed<'_> {
             Agreed::ToAll => true,
             Agreed::To(some) => some
                 .iter()
-                .any(|a| (&a.branch, &a.path) == (&one.branch, &one.path)),
+                .any(|a| (&a.branch, &a.path, &a.aside) == (&one.branch, &one.path, &one.aside)),
         }
     }
 
     /// Fails if something would go that nobody has agreed to.
     pub(super) fn check(&self, tree: &Tree<'_>, all: &[OnlyHere]) -> Result<()> {
+        let named = |some: &[&OnlyHere]| tree.named(some.iter().map(|one| &one.path));
+        self.check_as(
+            &format!("`{}` was not closed", tree.record.branch),
+            all,
+            named,
+        )
+    }
+
+    fn check_as(
+        &self,
+        what: &str,
+        all: &[OnlyHere],
+        named: impl Fn(&[&OnlyHere]) -> String,
+    ) -> Result<()> {
         let new: Vec<_> = all.iter().filter(|one| !self.allows(one)).collect();
         if new.is_empty() {
             return Ok(());
         }
-        let named = |some: &[&OnlyHere]| tree.named(some.iter().map(|one| &one.path));
         Err(Error::busy(format!(
-            "`{}` was not closed, because something would go with it that nobody has agreed to: {}",
-            tree.record.branch,
+            "{what}, because something would go with it that nobody has agreed to: {}",
             by_kind(&new, named)
         )))
     }
@@ -103,7 +122,10 @@ pub fn going_text(all: &[OnlyHere]) -> String {
 }
 
 fn by_kind(all: &[&OnlyHere], named: impl Fn(&[&OnlyHere]) -> String) -> String {
-    let (repositories, ignored): (Vec<_>, Vec<_>) = all.iter().partition(|one| one.repository);
+    let (aside, others): (Vec<_>, Vec<&OnlyHere>) =
+        all.iter().copied().partition(|one| one.aside.is_some());
+    let (repositories, ignored): (Vec<_>, Vec<_>) =
+        others.into_iter().partition(|one| one.repository);
     let mut texts = Vec::new();
     if !ignored.is_empty() {
         let names = named(&ignored);
@@ -121,6 +143,12 @@ fn by_kind(all: &[&OnlyHere], named: impl Fn(&[&OnlyHere]) -> String) -> String 
                 "these are repositories of their own, whose commits are all at their own remotes: {names}"
             ),
         });
+    }
+    if !aside.is_empty() {
+        let names = named(&aside);
+        texts.push(format!(
+            "this was set aside or discarded and never sent, so it is only here: {names}"
+        ));
     }
     texts.join(". And ")
 }
@@ -165,7 +193,32 @@ impl Projects {
                 all.extend(tree.check_closable(patience)?);
             }
         }
+        if branch.is_none() {
+            all.extend(self.rest(name, patience)?);
+        }
         Ok(all)
+    }
+
+    /// What only goes with all of a project: what was discarded and can still be brought back, and
+    /// what was set aside in a folder that an older Rampe has removed.
+    fn rest(&self, name: &Id, patience: Patience<'_>) -> Result<Vec<OnlyHere>> {
+        let open = self.open_branches(name)?;
+        let all = self.asides(name, patience)?.into_iter();
+        let all = all.filter(|one| one.discarded.is_some() || !open.contains(&one.branch));
+        let repository = self.repository(name);
+        let call = self.git.nowhere(patience).in_repository(&repository);
+        all.map(|one| aside::only_here(&call, &one)).collect()
+    }
+
+    pub(super) fn check_rest(
+        &self,
+        name: &Id,
+        agreed: Agreed<'_>,
+        patience: Patience<'_>,
+    ) -> Result<()> {
+        let named = |some: &[&OnlyHere]| some_of(some.iter().map(|one| one.path.clone()));
+        let what = format!("`{name}` was not removed");
+        agreed.check_as(&what, &self.rest(name, patience)?, named)
     }
 
     /// Removes the worktree of a branch, if all that was made in it was sent and somebody has
@@ -288,7 +341,7 @@ impl Tree<'_> {
             let unsent = |commit: String| self.unsent_work(&commit, &refs, patience);
             let unsent = commit.map_or(Ok(0), unsent)?;
             return match unsent {
-                0 => Ok(Vec::new()),
+                0 => self.asides_here(patience),
                 n => refuse(format!(
                     "its files are gone, and {n} commits were never sent"
                 )),
@@ -300,7 +353,9 @@ impl Tree<'_> {
         self.refuse_modules(&state)?;
         if state.all().next().is_some() {
             let what = self.named(state.all());
-            return refuse(format!("it has changes that were not sent: {what}"));
+            return Err(Error::busy(format!(
+                "`{branch}` can't be closed, it has changes that were not sent: {what}. `rampe project send {name} {branch}` sends it, and `rampe project discard {name} {branch}` throws it away"
+            )));
         }
         let head = state.commit.unwrap_or_default();
         match self.unsent_work(&head, &refs, patience)? {
@@ -322,10 +377,21 @@ impl Tree<'_> {
                 path: dir.to_string_lossy().into_owned(),
                 size: disk::size(&self.dir().join(dir)),
                 repository: true,
+                aside: None,
             })
             .collect();
         all.extend(more);
+        all.extend(self.asides_here(patience)?);
         Ok(all)
+    }
+
+    /// What was set aside and goes with the worktree. What was discarded stays in the clone, where
+    /// it can be brought back for as long as was promised, so nobody has to be asked about it.
+    fn asides_here(&self, patience: Patience<'_>) -> Result<Vec<OnlyHere>> {
+        let call = self.repository_call(patience);
+        let all = self.asides(patience)?.into_iter();
+        let all = all.filter(|aside| aside.discarded.is_none());
+        all.map(|one| aside::only_here(&call, &one)).collect()
     }
 
     /// The repositories inside of this one, if everything in them is at their own remotes. Fails
@@ -420,7 +486,11 @@ impl Tree<'_> {
     /// Removes it. Whoever calls this has asked [`check_closable`](Tree::check_closable).
     pub fn close(&mut self, agreed: Agreed<'_>, patience: Patience<'_>) -> Result<Closed> {
         let refs = self.projects.refs(&self.project.name, patience)?;
+        let going = self.asides_here(patience)?;
+        agreed.check(self, &going)?;
+        self.record.going = going.into_iter().filter_map(|one| one.aside).collect();
         let Some(admin) = admin_of(self.dir(), &self.repository) else {
+            self.save()?;
             return self.remove(Vec::new(), patience);
         };
         // Somebody can have saved something since all of it was looked at.
@@ -523,6 +593,14 @@ impl Tree<'_> {
                 self.note_sent(&side, commit, patience)?;
             }
         }
+        let is_going = |aside: &Aside| self.record.going.contains(&aside.id);
+        let aside = self.asides(patience)?.into_iter().filter(is_going);
+        let aside: Vec<_> = aside.collect();
+        for one in &aside {
+            self.drop_aside(&one.id, patience)?;
+        }
+        self.drop_changing(patience)?;
+        self.clear_index()?;
         let was_there = self.record.closed;
         let stage = stage_of(self.dir());
         gone(disk::remove_tree(&stage), &stage)?;
@@ -544,6 +622,7 @@ impl Tree<'_> {
             ignored: ignored.into_iter().map(|one| one.path).collect(),
             saved_since: since.map(|p| p.to_string_lossy().into_owned()).collect(),
             kept: kept_files(self.dir()),
+            aside,
         })
     }
 }
@@ -574,6 +653,7 @@ fn ignored(call: &Call<'_>, dir: &Path, record: &Record) -> Result<Vec<OnlyHere>
                 path: name.to_string_lossy().into_owned(),
                 size,
                 repository: false,
+                aside: None,
             });
         }
     }

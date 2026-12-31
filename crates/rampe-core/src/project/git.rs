@@ -162,6 +162,8 @@ pub(super) struct Call<'a> {
     at_most: Option<Duration>,
     /// Whether it may write down what it has found out about the files.
     refreshes: bool,
+    /// Whether it starts the programs that a person has set up for when something changes.
+    has_hooks: bool,
     /// The address of [`REMOTE_BY_NAME`].
     remote: Option<&'a str>,
 }
@@ -234,6 +236,7 @@ impl Git {
             place: Place::Nowhere,
             at_most: None,
             refreshes: false,
+            has_hooks: true,
             remote: None,
         }
     }
@@ -271,6 +274,14 @@ impl<'a> Call<'a> {
     pub fn refreshing(self) -> Self {
         Call {
             refreshes: true,
+            ..self
+        }
+    }
+
+    /// For what is only between Rampe and the clone.
+    pub fn without_hooks(self) -> Self {
+        Call {
+            has_hooks: false,
             ..self
         }
     }
@@ -337,6 +348,12 @@ impl<'a> Call<'a> {
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             // Somebody can have switched off that git tells of new files. Then they would be lost.
             .args(["-c", "status.showUntrackedFiles=all"])
+            .args(
+                (!self.has_hooks)
+                    .then_some(["-c", "core.hooksPath=/dev/null"])
+                    .into_iter()
+                    .flatten(),
+            )
             // Slower than this for a minute is not coming.
             .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"])
             .env("PATH", self.git.path.dirs())
