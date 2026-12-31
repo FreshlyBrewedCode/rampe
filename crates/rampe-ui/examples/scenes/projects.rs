@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
-use rampe_core::project::{Change, ChangeKind, Fit, NewCommit, OnlyHere, Placed, Worktree};
+use rampe_core::project::{Aside, Change, ChangeKind, Fit, NewCommit, OnlyHere, Placed, Worktree};
 use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::Library;
 use rampe_ui::project::{
-    Adding, At, Branch, Decision, Here, Leaving, NotAdded, Problem, Project, Removable, Tip, Work,
+    Adding, At, Branch, Decision, Here, Leaving, Left, NotAdded, Problem, Project, Removable, Tip,
+    Undo, Work,
 };
 use rampe_ui::view::Pick;
 
@@ -56,9 +57,13 @@ fn branch(name: &str, subject: &str, minutes: i64) -> Branch {
         how_far: None,
         problem: None,
         problem_of: None,
+        aside_all_the_same: false,
         opened: None,
         release: None,
         remarks: Vec::new(),
+        undo: None,
+        left: None,
+        sent_as_it_was: Vec::new(),
         ended: 0,
         said: 0,
     }
@@ -126,6 +131,60 @@ pub fn changes() -> Vec<Change> {
         change("textures/moss_albedo.png", ChangeKind::Changed),
         change("textures/old_moss.png", ChangeKind::Removed),
     ]
+}
+
+/// Two files that somebody has set aside.
+pub fn aside(minutes: i64, words: Option<&str>) -> Aside {
+    let id = format!("20261229-101200-{:06x}", minutes);
+    Aside {
+        id: id.parse().expect("an id"),
+        branch: "lantern-light".into(),
+        at: ago(minutes),
+        discarded: None,
+        words: words.map(str::to_owned),
+        files: changes()[..2].to_vec(),
+        commits: 0,
+        commit: commit("set aside"),
+        base: commit("before it"),
+    }
+}
+
+/// What the press on a newer release has left here.
+pub fn set_aside(branch: &mut Branch) {
+    let words = "The lantern was too bright against the moss.";
+    here_of(branch).tree.aside = vec![aside(4, Some(words))];
+}
+
+/// What was changed there last, gone with one press.
+pub fn discarded(branch: &mut Branch, files: Vec<Change>) {
+    let gone = Aside {
+        discarded: Some(ago(0)),
+        files,
+        ..aside(1, None)
+    };
+    branch.undo = Some(Undo {
+        id: gone.id.clone(),
+        from_folder: true,
+    });
+    here_of(branch).tree.aside.insert(0, gone);
+}
+
+/// It was set aside, and by now it doesn't fit.
+pub fn unfit(branch: &mut Branch) {
+    set_aside(branch);
+    branch.problem = Some(Problem::Unfit {
+        aside: aside(4, None).id,
+        files: vec!["scenes/garden/lantern.tscn".into()],
+    });
+}
+
+/// The folder started again without what was changed there.
+pub fn left(branch: &mut Branch) {
+    set_aside(branch);
+    branch.left = Some(Left {
+        side: Some("rampe/lantern-light/1".into()),
+        aside: true,
+    });
 }
 
 /// The usual branches, the first of them as `with` leaves it.
@@ -554,12 +613,18 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         repository: false,
         aside: None,
     };
-    let removing = |name, target: Removable, files: Vec<OnlyHere>| {
+    let removing = |name, target: Removable, files: Vec<OnlyHere>, changes: Vec<Change>| {
         let pick = match &target {
             Removable::Folder(at) => Pick::Branch(at.clone()),
             Removable::Project(name) => Pick::Project(name.clone()),
         };
-        let leaving = Leaving { target, files };
+        let sizes = [4_100, 12_300, 2_400_000, 0];
+        let changes = changes.into_iter().zip(sizes).collect();
+        let leaving = Leaving {
+            target,
+            files,
+            changes,
+        };
         let mut scene = scene(name, of(garden(sent)), None, still);
         scene.look = Box::new(move |view, window, cx| {
             view.show_pick(pick.clone(), window, cx);
@@ -580,11 +645,27 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         ..only_here("lantern-light", "addons/dialogue/", 3_100_000)
     };
     let folder_of_first = || Removable::Folder(first.clone());
-    scenes.push(removing("115-branch-remove", folder_of_first(), Vec::new()));
+    scenes.push(removing(
+        "115-branch-remove",
+        folder_of_first(),
+        Vec::new(),
+        Vec::new(),
+    ));
     scenes.push(removing(
         "137-branch-remove-files",
         folder_of_first(),
         [caches.clone(), vec![addon]].concat(),
+        Vec::new(),
+    ));
+    let of_aside = OnlyHere {
+        aside: Some(aside(4, None).id),
+        ..only_here("lantern-light", "scenes/garden/gate.tscn", 5_200)
+    };
+    scenes.push(removing(
+        "191-aside-branch-remove",
+        folder_of_first(),
+        vec![of_aside, caches[0].clone()],
+        changes(),
     ));
     let mut all = caches;
     all.push(only_here("pond", ".godot/", 960_000_000));
@@ -592,6 +673,7 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         "138-project-remove",
         Removable::Project(game()),
         all,
+        Vec::new(),
     ));
     scenes.push(page(
         "139-branch-kept",
@@ -611,6 +693,122 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             new(b);
             changed(b);
             here_of(b).tree.running = true;
+        },
+        still,
+    ));
+    scenes.push(page("180-aside-branch", &set_aside, still));
+    scenes.push(page(
+        "181-aside-branch-changed",
+        &|b| {
+            set_aside(b);
+            here_of(b).tree.changed = changes()[2..].to_vec();
+        },
+        still,
+    ));
+    scenes.push(page("182-aside-branch-unfit", &unfit, still));
+    scenes.push(page(
+        "183-aside-branch-open",
+        &|b| {
+            set_aside(b);
+            here_of(b).tree.changed = changes()[2..].to_vec();
+            here_of(b).tree.running = true;
+        },
+        still,
+    ));
+    scenes.push(page(
+        "184-aside-branch-sent-as-it-was",
+        &|b| b.sent_as_it_was = vec!["rampe/lantern-light/2".into()],
+        still,
+    ));
+    scenes.push(page(
+        "185-aside-branch-discarded",
+        &|b| discarded(b, changes()),
+        still,
+    ));
+    scenes.push(page(
+        "186-aside-branch-one-discarded",
+        &|b| {
+            discarded(b, changes()[..1].to_vec());
+            here_of(b).tree.changed = changes()[1..].to_vec();
+        },
+        still,
+    ));
+    scenes.push(page("187-aside-branch-hover", &changed, |window, cx| {
+        window.hover(("changed-file", 1usize), cx)
+    }));
+    scenes.push(page(
+        "188-aside-branch-many",
+        &|b| {
+            let more = [30, 60 * 5, 60 * 26, 60 * 50, 60 * 80];
+            set_aside(b);
+            let more = more.map(|minutes| aside(minutes, None));
+            here_of(b).tree.aside.extend(more);
+            here_of(b).tree.aside[1].files = changes();
+            here_of(b).tree.aside[1].commits = 1;
+        },
+        still,
+    ));
+    let menu: Press = |window, cx| window.click("more-of-branch", cx);
+    scenes.push(page(
+        "189-aside-branch-menu",
+        &|b| {
+            discarded(b, changes()[..1].to_vec());
+            changed(b);
+        },
+        menu,
+    ));
+    scenes.push(page(
+        "190-aside-branch-menu-open",
+        &|b| {
+            changed(b);
+            here_of(b).tree.running = true;
+        },
+        menu,
+    ));
+    let mut shown = page(
+        "192-aside-branch-old-discarded",
+        &|b| {
+            let mut gone = aside(60 * 24 * 3, None);
+            gone.discarded = Some(gone.at);
+            here_of(b).tree.aside = vec![gone];
+        },
+        still,
+    );
+    shown.look = Box::new(|view, window, cx| {
+        let at = At::new(&game(), "lantern-light");
+        view.show_pick(Pick::Branch(at.clone()), window, cx);
+        view.show_discarded(at, true, cx);
+    });
+    scenes.push(shown);
+    scenes.push(page("193-aside-branch-left", &left, still));
+    let rewritten = |b: &mut Branch| {
+        sent(b);
+        changed(b);
+        here_of(b).tree.new = 4;
+        here_of(b).tree.rewritten = true;
+    };
+    scenes.push(page(
+        "194-aside-branch-rewritten-again",
+        &rewritten,
+        |window, cx| window.click("again", cx),
+    ));
+    scenes.push(page(
+        "195-aside-branch-rewritten-apart",
+        &|b| {
+            rewritten(b);
+            b.problem = Some(Problem::Rewritten);
+        },
+        still,
+    ));
+    let text = "The files captures/evening.mov (184 MB) are large. Git keeps them";
+    scenes.push(page(
+        "196-aside-branch-large",
+        &|b| {
+            set_aside(b);
+            let id = aside(4, None).id;
+            let decision = Decision::SendAside(id);
+            let text = rampe_ui::project::explain(text, Some(&decision));
+            b.problem = Some(failed("It wasn't sent", &text, Some(decision)));
         },
         still,
     ));
@@ -636,6 +834,13 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
         ("127-branch-changed-narrow", "103-branch-changed"),
         ("128-branch-conflict-narrow", "108-branch-conflict"),
         ("129-project-narrow", "122-project"),
+        ("197-aside-branch-narrow", "181-aside-branch-changed"),
+        ("198-aside-branch-unfit-narrow", "182-aside-branch-unfit"),
+        ("199-aside-branch-open-narrow", "183-aside-branch-open"),
+        (
+            "200-aside-branch-discarded-narrow",
+            "186-aside-branch-one-discarded",
+        ),
     ] {
         let at = scenes
             .iter()

@@ -479,6 +479,10 @@ impl Launcher {
         });
         let alone = release.state == State::OnlyBranch && !opens;
         let problem = folder.is_some_and(|b| self.data.shows_problem(release, b));
+        // Its main button does what the way out would.
+        let starts_again = stand
+            .as_ref()
+            .is_some_and(|stand| opens && !stand.is_in_folder());
         let is_running = self.latest_run().is_some_and(Run::is_running);
         let unreadable = self.data.projects.problem.clone();
         let unreadable = unreadable.filter(|_| {
@@ -518,7 +522,7 @@ impl Launcher {
             )
             .children(
                 folder
-                    .map(|branch| self.about_folder(branch, problem, cx))
+                    .map(|branch| self.about_folder(branch, problem, !starts_again, cx))
                     .unwrap_or_default(),
             )
             .children(
@@ -990,7 +994,8 @@ impl Launcher {
         let folder = folder.and_then(|branch| {
             let tree = &branch.here.as_ref()?.tree;
             let shows_log = tree.log.is_some().then(|| self.shows_log(branch));
-            Some((branch.at.clone(), tree.dir.clone(), shows_log))
+            let aside = std::rc::Rc::new(self.aside_items(branch, cx));
+            Some((branch.at.clone(), tree.dir.clone(), shows_log, aside))
         });
         let branch = branch.map(|branch| branch.at.clone());
         let id = release.id.clone();
@@ -1010,7 +1015,7 @@ impl Launcher {
             .accessibility_label("More")
             .dropdown_menu(move |menu, _, _| {
                 let menu = match folder.clone() {
-                    Some((at, dir, shows_log)) => menu
+                    Some((at, dir, shows_log, aside)) => menu
                         .item(
                             PopupMenuItem::new(SHOW_FOLDER)
                                 .icon(Icon::new(Lucide::FolderOpen))
@@ -1030,7 +1035,8 @@ impl Launcher {
                                     });
                                 }),
                             )
-                        }),
+                        })
+                        .map(|menu| aside.add_to(menu)),
                     None => menu,
                 };
                 let menu = match branch.clone() {

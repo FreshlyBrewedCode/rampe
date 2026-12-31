@@ -11,7 +11,8 @@ use rampe_ui::project::{
 };
 
 use super::projects::{
-    URL, ago, changes, commit, game, garden, here_of, new_commits, project, sent,
+    URL, ago, changes, commit, discarded, game, garden, here_of, left, new_commits, project, sent,
+    set_aside, unfit,
 };
 use super::*;
 
@@ -502,6 +503,101 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             NEWEST,
             still,
         ),
+        // The same press as in 149, half an hour later.
+        scene(
+            "210-aside-inbox-open",
+            &with(&current, &|data| {
+                set_aside(first(data));
+                running(data);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "211-aside-inbox-closed",
+            &with(&current, &|data| {
+                set_aside(first(data));
+                changed(data);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "212-aside-inbox-unfit",
+            &with(&current, &|data| {
+                unfit(first(data));
+                first(data).problem_of = Some(id_of(NEWEST));
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "213-aside-inbox-left",
+            &with(&current, &|data| {
+                left(first(data));
+                running(data);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "214-aside-inbox-discarded",
+            &with(&current, &|data| discarded(first(data), changes())),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "215-aside-inbox-next-rewritten-unsent",
+            &with(&behind, &|data| {
+                sent(first(data));
+                changed(data);
+                let tree = &mut here_of(first(data)).tree;
+                (tree.rewritten, tree.unsent_work) = (true, 1);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "216-aside-inbox-rewritten-apart",
+            &with(&behind, &|data| {
+                sent(first(data));
+                changed(data);
+                here_of(first(data)).tree.rewritten = true;
+                first(data).problem = Some(Problem::Rewritten);
+                first(data).problem_of = Some(id_of(NEWEST));
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "222-aside-inbox-failed",
+            &with(&current, &|data| {
+                let text = "lab can't be reached, and bin/libgarden.dylib comes from there.";
+                failed(data, "It didn't open", text, None);
+                set_aside(first(data));
+                first(data).aside_all_the_same = true;
+            }),
+            NEWEST,
+            still,
+        ),
+        // Core looks for the file before anything goes aside.
+        scene(
+            "223-aside-inbox-misfit",
+            &with(&behind, &|data| {
+                let text = rampe_ui::project::explain("", Some(&misfit));
+                let heading = "No release fits this branch yet";
+                failed(data, heading, &text, Some(misfit.clone()));
+                changed(data);
+            }),
+            NEWEST,
+            still,
+        ),
+        scene(
+            "217-aside-inbox-menu",
+            &with(&current, &changed),
+            NEWEST,
+            |window, cx| window.click("more", cx),
+        ),
         Scene {
             look: on_section(Section::Projects),
             ..scene("169-project-no-folder", &bare, NEWEST, still)
@@ -517,9 +613,13 @@ pub fn scenes(data: &Snapshot) -> Vec<Scene> {
             "179-inbox-rewritten-gone-narrow",
             "177-inbox-rewritten-gone",
         ),
+        ("218-aside-inbox-next-narrow", "149-inbox-next-unsent"),
+        ("219-aside-inbox-open-narrow", "210-aside-inbox-open"),
+        ("220-aside-inbox-unfit-narrow", "212-aside-inbox-unfit"),
+        ("221-aside-inbox-left-narrow", "213-aside-inbox-left"),
     ] {
         let found = scenes.iter().find(|s| s.name == wide).expect("the scene");
-        let title = match wide.contains("left") {
+        let title = match wide.contains("left-behind") {
             true => BEFORE,
             false => NEWEST,
         };

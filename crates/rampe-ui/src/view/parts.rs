@@ -16,6 +16,7 @@ use gpui_kit::{
 use rampe_core::building::BuildingQuestion;
 
 use crate::model::{self, Mood, State, Where};
+use crate::project::Going;
 
 /// Text that explains rather than leads.
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -407,7 +408,7 @@ pub struct Question {
     /// Each with whether it is something to compare letter by letter, such as an address.
     pub paragraphs: Vec<(String, bool)>,
     /// Below that: some words each, and files with their sizes.
-    pub lists: Vec<(String, Vec<(String, u64)>)>,
+    pub lists: Vec<(String, Vec<Going>)>,
     /// The id and the text of the button that agrees.
     pub button: (&'static str, &'static str),
 }
@@ -429,9 +430,10 @@ pub fn confirm_question(
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, window, cx| {
         let paragraphs = question.paragraphs.iter();
-        let size = |size: u64| match size {
-            0 => "empty".to_owned(),
-            size => model::bytes(size),
+        let size = |size: Option<u64>| match size {
+            None => "removed".to_owned(),
+            Some(0) => "empty".to_owned(),
+            Some(size) => model::bytes(size),
         };
         let whole = paragraphs.clone().map(|(text, _)| text.clone());
         let listed = question.lists.iter().flat_map(|(text, files)| {

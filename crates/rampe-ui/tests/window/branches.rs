@@ -6,7 +6,7 @@ use rampe_core::store::ReleaseRef;
 use rampe_core::{Misfit, NoFit};
 use rampe_ui::model::{Mark, Release};
 use rampe_ui::project::{
-    Adding, At, Branch, Decision, Do, Leaving, NotAdded, Problem, Removable, Stand, Work,
+    Adding, At, Branch, Decision, Do, Leaving, Left, NotAdded, Problem, Removable, Stand, Work,
 };
 use rampe_ui::view::Pick;
 
@@ -19,6 +19,7 @@ fn open(release: &ReleaseRef, anyway: bool) -> Do {
         release: release.clone(),
         at: at("look"),
         anyway,
+        words: String::new(),
     }
 }
 
@@ -214,23 +215,34 @@ fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
 
     // Changes that aren't sent. They are here too, because the folder is the same.
     yard.change(change_file);
-    assert!(yard.screen.disabled("open-release"));
-    assert!(yard.state().starts_with("Send your changes first"));
+    assert!(!yard.screen.disabled("open-release"));
+    let aside = "1 changed file is set aside first. You can bring it back.";
+    assert_eq!(yard.state(), aside);
     assert!(yard.screen.has("send-changes") && yard.screen.has("words-area"));
     // In the list they are at the one that they were made in.
     assert_eq!(yard.line("One"), "One, changes not sent");
     assert_eq!(yard.line("Two"), "Two, not opened yet");
-    // And that one opens all the same.
-    assert_eq!(yard.screen.label("older-release"), "“One”");
-    yard.screen.click("older-release");
+    // What was typed about them goes along, but not if they stay where they are.
+    yard.screen.click("words-area");
+    yard.screen.type_text("Too bright");
+    yard.screen.click(("release", 2usize));
     assert_eq!(yard.screen.label("title"), "One");
-    assert!(!yard.screen.disabled("open-release") && !yard.screen.has("older-release"));
+    assert_eq!(yard.state(), "Already in its folder.");
+    yard.screen.click("open-release");
+    assert_eq!(yard.asked(), [open(&one, false)]);
     yard.screen.click("newer-release");
     yard.screen.click("open-release");
-    assert_eq!(yard.asked(), []);
+    let with_words = Do::OpenRelease {
+        release: two.clone(),
+        at: at("look"),
+        anyway: false,
+        words: "Too bright".into(),
+    };
+    assert_eq!(yard.asked(), [with_words]);
 
     yard.change(|d| tree(d).running = true);
     assert!(yard.state().contains("Close the editor first"));
+    assert!(yard.screen.disabled("open-release"));
     yard.change(|d| {
         tree(d).running = false;
         tree(d).changed.clear();
@@ -253,13 +265,18 @@ fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
     yard.screen.click("ok");
     assert_eq!(yard.asked(), [Do::Again(at("look"))]);
 
-    // The person's own commits on a branch that goes on from somewhere else now.
+    // The person's own commits on a branch that goes on from somewhere else now. The press does
+    // what starting again would, so there is one button for it.
     yard.change(|d| {
         tree(d).rewritten = true;
         look(d).problem = None;
     });
-    assert!(yard.screen.label("way-out").contains("were replaced"));
+    assert!(!yard.screen.disabled("open-release") && !yard.screen.has("way-out"));
+    assert!(yard.state().contains("stays on rampe/look/1"));
+    // Somebody has tried, and nobody could tell what was sent.
+    yard.change(|d| look(d).problem = Some(Problem::Rewritten));
     assert!(yard.screen.disabled("open-release"));
+    assert!(yard.screen.label("way-out").contains("were replaced"));
 
     // No release with the compiled file. That is about the one that was opened.
     let misfit = Misfit {
@@ -289,6 +306,12 @@ fn what_is_in_the_way_is_said_with_the_way_out(cx: &mut TestAppContext) {
     });
     assert!(yard.screen.has("misfit"));
     assert!(yard.state().ends_with("Opening it again looks for one."));
+    // Nothing is set aside before it is known whether it opens, so that is still to come.
+    yard.change(change_file);
+    let both =
+        "Opening it again looks for one. 1 changed file is set aside first. You can bring it back.";
+    assert!(yard.state().ends_with(both), "{}", yard.state());
+    yard.change(|d| tree(d).changed.clear());
     yard.screen.click("open-anyway");
     assert_eq!(yard.asked(), [open(&two, true)]);
 
@@ -330,7 +353,13 @@ fn a_release_that_its_branch_has_left_behind_says_so(cx: &mut TestAppContext) {
     yard.change(|d| tree(d).rewritten = true);
     assert!(!yard.screen.has("open-as-it-is"));
     yard.change(change_file);
-    assert!(yard.screen.disabled("again"), "that would throw them away");
+    yard.screen.click("again");
+    yard.screen.click("ok");
+    let get = Do::Get {
+        at: at("look"),
+        words: String::new(),
+    };
+    assert_eq!(yard.asked(), [get], "which sets them aside");
     yard.change(|d| tree(d).changed.clear());
     yard.screen.click("again");
     yard.screen.click("ok");
@@ -384,6 +413,7 @@ fn where_the_branch_is_gone_the_folder_makes_room(cx: &mut TestAppContext) {
     let leaving = Leaving {
         target: Removable::Folder(at("look")),
         files: Vec::new(),
+        changes: Vec::new(),
     };
     for problem in [conflict, Problem::Rewritten] {
         yard.change(|d| {
@@ -395,21 +425,27 @@ fn where_the_branch_is_gone_the_folder_makes_room(cx: &mut TestAppContext) {
         });
         assert!(yard.screen.disabled("open-release"));
         assert!(!yard.screen.has("again") && !yard.screen.has("gone"));
-        assert!(
-            yard.screen.disabled("remove-folder"),
-            "not everything is sent"
-        );
         let text = yard.screen.label("way-out");
-        assert!(text.contains("Send your changes, then remove"), "{text}");
+        assert!(text.contains("Send your changes if somebody"), "{text}");
         assert!(text.contains("stays on rampe/look/1"), "{text}");
-        yard.change(|d| tree(d).changed.clear());
+        // The question lists them. For commits there would be no way back.
+        assert!(!yard.screen.disabled("remove-folder"));
+        yard.change(|d| tree(d).unsent_work = 1);
+        assert!(yard.screen.disabled("remove-folder"));
+        yard.change(|d| {
+            tree(d).unsent_work = 0;
+            tree(d).changed.clear();
+        });
         assert!(yard.screen.label("way-out").contains("Remove the folder"));
         yard.screen.click("remove-folder");
         assert_eq!(yard.asked(), [Do::AskToClose(at("look"))]);
         // The question comes to this page.
         yard.ask(&leaving);
         yard.screen.click("remove");
-        assert_eq!(yard.asked(), [Do::Close(at("look"), Vec::new())]);
+        assert_eq!(
+            yard.asked(),
+            [Do::Close(at("look"), Vec::new(), Vec::new())]
+        );
     }
     // Whoever has gone to another release isn't called back.
     yard.screen.click(("release", 2usize));
@@ -630,4 +666,196 @@ fn a_release_can_be_opened_before_anybody_has_heard_of_its_branch(cx: &mut TestA
         branch(d, "moss").is_some_and(|b| b.is_running() && b.work.is_none())
     });
     assert_eq!(yard.line("Moss"), "Moss, open now");
+}
+
+/// One press sets aside what is in the way, brings the release in and opens it.
+#[gpui_kit::test]
+fn the_next_release_needs_one_press_whatever_was_changed(cx: &mut TestAppContext) {
+    let (mut yard, _, two) = between(cx, Scene::added());
+    yard.scene.write("work/look/look.txt", "mine\n");
+    yard.wait("the change", |d| branch(d, "look").unwrap().is_unsent());
+    assert!(yard.state().starts_with("1 changed file is set aside"));
+    yard.screen.click("words-area");
+    yard.screen.type_text("Too bright");
+    yard.screen.click("open-release");
+    let asked = yard.pass_on();
+    assert!(matches!(&asked[..], [Do::OpenRelease { words, .. }] if words == "Too bright"));
+    yard.wait("it is open", |d| {
+        branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none())
+    });
+    assert_eq!(yard.scene.read("work/look/look.txt"), "warm\n");
+    assert_eq!(yard.scene.read("work/look/world.txt"), "one\ntwo\nfour\n");
+    // Nothing is left to send, and nothing in the list says so.
+    assert!(!yard.screen.has("send-changes") && !yard.screen.has("words-area"));
+    assert_eq!(yard.line("Two"), "Two, open now");
+    let aside = here(&yard.data, "look").unwrap().kept_aside().next();
+    let id = aside.unwrap().id.clone();
+    let about = yard.screen.label(format!("aside-{id}"));
+    assert!(about.ends_with("· 1 file"), "{about}");
+    // While the editor is open it stays there, and the page says why.
+    let back = format!("bring-back-{id}");
+    assert!(yard.screen.disabled(back.clone()));
+    assert_eq!(yard.screen.label("aside-off"), "Close the editor first.");
+    yard.screen.click(back.clone());
+    assert_eq!(yard.asked(), []);
+    yard.scene.close_editor(0);
+    yard.wait("it is closed", |d| branch(d, "look").unwrap().ended == 2);
+    assert_eq!(yard.line("Two"), "Two, in its folder");
+    yard.screen.click(back.clone());
+    assert_eq!(yard.pass_on(), [Do::BringBack(at("look"), id)]);
+    yard.wait("it is back", |d| {
+        let look = branch(d, "look").unwrap();
+        look.is_unsent() && look.work.is_none()
+    });
+    assert_eq!(yard.scene.read("work/look/look.txt"), "mine\n");
+    assert!(!yard.screen.has(back) && !yard.screen.has("aside-state"));
+    assert_eq!(yard.screen.selected().as_ref(), Some(&two));
+    // The words came back with it.
+    yard.screen.click("send-changes");
+    let asked = yard.asked();
+    assert!(matches!(&asked[..], [Do::Send { words, .. }] if words == "Too bright"));
+}
+
+#[gpui_kit::test]
+fn the_page_says_what_became_of_work_that_didnt_fit(cx: &mut TestAppContext) {
+    let (mut yard, _, _) = between(cx, Scene::added());
+    assert!(!yard.screen.has("left"));
+    let left = |side: Option<&str>| Left {
+        side: side.map(str::to_owned),
+        aside: true,
+    };
+    yard.change(|d| look(d).left = Some(left(Some("rampe/look/1"))));
+    let text = yard.screen.label("left");
+    assert!(text.contains("rampe/look/1") && text.contains("set aside below"));
+    assert_eq!(yard.screen.label("copy-left-text"), "rampe/look/1");
+    yard.change(|d| look(d).left = Some(left(None)));
+    assert!(!yard.screen.has("copy-left-text"));
+    assert!(yard.screen.label("left").contains("all of it is set aside"));
+}
+
+/// The error isn't all that has happened.
+#[gpui_kit::test]
+fn a_release_that_didnt_open_says_where_the_changes_are(cx: &mut TestAppContext) {
+    let (mut yard, _, two) = between(cx, Scene::added());
+    yard.change(|d| {
+        look(d).problem = Some(Problem::Failed {
+            heading: "It didn't open",
+            text: "There is no such program.".into(),
+            decision: None,
+        });
+        look(d).problem_of = Some(two.clone());
+    });
+    assert!(!yard.screen.has("aside-all-the-same"));
+    yard.change(|d| look(d).aside_all_the_same = true);
+    let text = yard.screen.label("aside-all-the-same");
+    assert!(text.contains("set aside already"), "{text}");
+}
+
+/// The menu of a release has it too, because the folder is the same.
+#[gpui_kit::test]
+fn the_menu_of_a_release_sets_aside(cx: &mut TestAppContext) {
+    let (mut yard, _, _) = between(cx, Scene::added());
+    let from_menu = |yard: &mut Yard<'_>, down: usize| {
+        yard.screen.click("more");
+        yard.screen.with(|window, cx| {
+            (0..down).for_each(|_| window.press("down", cx));
+            window.press("enter", cx);
+        });
+    };
+    yard.change(|d| {
+        change_file(d);
+        tree(d).log = None;
+    });
+    // After the one that shows the folder.
+    from_menu(&mut yard, 2);
+    let set_aside = Do::SetAside {
+        at: at("look"),
+        words: String::new(),
+    };
+    assert_eq!(yard.asked(), [set_aside]);
+    // It can't be picked while the editor is open.
+    yard.change(|d| tree(d).running = true);
+    from_menu(&mut yard, 2);
+    let is_aside = |what: &Do| matches!(what, Do::SetAside { .. });
+    assert!(!yard.asked().iter().any(is_aside));
+}
+
+/// `scripts/prove-macos` goes the same way on a Mac and clicks at places, because it knows no names.
+#[gpui_kit::test]
+fn the_places_that_the_mac_run_clicks_are_the_buttons(cx: &mut TestAppContext) {
+    let (mut yard, _, _) = between(cx, Scene::added());
+    // As wide as the screen of that machine, which is less than the window would like.
+    let window = yard.screen.window.into();
+    let wide = gpui_kit::size(px(1024.), px(1400.));
+    yard.screen.cx.simulate_window_resize(window, wide);
+    let is_open =
+        |d: &Snapshot| branch(d, "look").is_some_and(|b| b.is_running() && b.work.is_none());
+    let rests = |d: &Snapshot, changed| {
+        let look = branch(d, "look").unwrap();
+        look.work.is_none() && look.here.as_ref().unwrap().tree.changed.len() == changed
+    };
+    #[track_caller]
+    fn is_at(yard: &mut Yard<'_>, id: impl Into<gpui_kit::ElementId>, x: f32, y: f32) {
+        let bounds = yard.screen.with(|window, _| window.find(id).bounds());
+        assert!(
+            bounds.contains(&gpui_kit::point(px(x), px(y))),
+            "{bounds:?}"
+        );
+        // The window there is as high as it is by itself.
+        assert!(bounds.bottom() < px(740.), "{bounds:?}");
+    }
+    // Something was sent before, so both are put together.
+    yard.scene.write("work/look/look.txt", "thick\n");
+    yard.wait("the change", |d| rests(d, 1));
+    yard.desk.send_words("look", "Thicker");
+    yard.wait("it is sent", |d| {
+        rests(d, 0) && here(d, "look").unwrap().sent_to().is_some()
+    });
+    is_at(&mut yard, "open-release", 395., 200.);
+    yard.screen.click("open-release");
+    yard.pass_on();
+    yard.wait("the second one", is_open);
+    yard.scene.close_editor(0);
+    yard.wait("it is closed", |d| branch(d, "look").unwrap().ended == 2);
+
+    yard.scene.write("work/look/look.txt", "huge\n");
+    yard.wait("the next change", |d| rests(d, 1));
+    yard.scene.write("agent/nettle.txt", "sharp\n");
+    yard.scene.push("look", "Nettle");
+    let three = yard.scene.publish_branch("Nettles", false);
+    yard.desk.project(Do::Ask(id("game")));
+    yard.wait("the third one", |d| {
+        d.stand(&three).is_some_and(|s| s.brings == Some(1)) && d.release(&three).is_some()
+    });
+    yard.screen.click(("release", 1usize));
+    assert!(yard.state().contains("set aside first"), "{}", yard.state());
+    is_at(&mut yard, "open-release", 395., 200.);
+    yard.screen.click("open-release");
+    yard.pass_on();
+    yard.wait("it is open", is_open);
+    yard.scene.close_editor(0);
+    yard.wait("it is closed", |d| branch(d, "look").unwrap().ended == 3);
+
+    // Nobody may take the side branch for the whole of it.
+    let sent = |yard: &mut Yard<'_>| yard.screen.label("sent-state");
+    assert!(sent(&mut yard).contains("apart from what is set aside"));
+    let aside = here(&yard.data, "look").unwrap().kept_aside().next();
+    let back = format!("bring-back-{}", aside.unwrap().id);
+    is_at(&mut yard, back.clone(), 380., 390.);
+    yard.screen.click(back);
+    yard.pass_on();
+    yard.wait("it is back", |d| rests(d, 1));
+    let line = ("changed-file", 0usize);
+    yard.screen.with(|window, cx| window.hover(line, cx));
+    is_at(&mut yard, ("discard-file", 0usize), 896., 318.);
+    yard.screen.click(("discard-file", 0usize));
+    yard.pass_on();
+    yard.wait("it is gone", |d| rests(d, 0));
+    // The letters of a test are wider than the real ones. This is on the button with both.
+    is_at(&mut yard, "undo-discard", 493., 283.);
+    assert!(sent(&mut yard).contains("What you have sent is there."));
+    yard.screen.click("undo-discard");
+    yard.pass_on();
+    yard.wait("it is back again", |d| rests(d, 1));
+    assert_eq!(yard.scene.read("work/look/look.txt"), "huge\n");
 }
